@@ -29,8 +29,8 @@ Ichor's self-hosted compiler (`compiler/ichorc.ichor`) and pure-Ichor systems ru
 
 ```text
 $ sh bootstrap/build.sh --verify
-  stage1.ll sha256: d57229618cbeb297f4a8451736a7dd2f03d8c91e607068e42e4258a0b6d7ec2b
-  stage2.ll sha256: d57229618cbeb297f4a8451736a7dd2f03d8c91e607068e42e4258a0b6d7ec2b
+  stage1.ll sha256: cfb79f44c02cb4657b99fa647d48a9fdfeae073bff8840cf826f4e04a3d37806
+  stage2.ll sha256: cfb79f44c02cb4657b99fa647d48a9fdfeae073bff8840cf826f4e04a3d37806
 [ichor bootstrap] FIXED POINT VERIFIED: Stage-1 == Stage-2 (bit-for-bit identical!)
 ```
 

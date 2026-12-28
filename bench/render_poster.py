@@ -359,7 +359,7 @@ def build_html(data: dict) -> str:
     <div class="footer">
       <div class="foot-left">
         <div><strong>PROTOCOL:</strong> 1 warmup + 7 ABBA-interleaved rounds · <strong>MEMORY:</strong> posix_spawn()+wait4().ru_maxrss (zero parent RSS floor) · <strong>REPRODUCE:</strong> python3 bench/run_vs_grace.py</div>
-        <div><strong>FIXED-POINT PROOF:</strong> <span class="foot-hash">stage1.ll == stage2.ll SHA-256: d57229618cbeb297f4a8451736a7dd2f03d8c91e607068e42e4258a0b6d7ec2b</span> (159 KiB seed, clang+gzip only)</div>
+        <div><strong>FIXED-POINT PROOF:</strong> <span class="foot-hash">stage1.ll == stage2.ll SHA-256: cfb79f44c02cb4657b99fa647d48a9fdfeae073bff8840cf826f4e04a3d37806</span> (159 KiB seed, clang+gzip only)</div>
         <div>*Base64 note: Grace 0.2.5 miscompiled local shadowing (let enc = enc.base64_encode_bytes) to 0; renamed local to encoded in both programs for full 32 MiB roundtrip parity (chk 33595392).</div>
       </div>
       <div class="foot-right">
