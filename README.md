@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="https://yetone.github.io/ichor/"><strong>Official Website (Built by Ichor)</strong></a> ·
+  <a href="https://ichorlang.org"><strong>Official Website — ichorlang.org (Built by Ichor)</strong></a> ·
   <a href="docs/SPEC.md">Language Spec</a> ·
   <a href="docs/VS_GRACE.md">Architecture vs Grace</a> ·
   <a href="bench/results_vs_grace.json">Raw Benchmark JSON</a>
@@ -62,7 +62,7 @@ Verified bit-for-bit fixed point from the **87 KiB** seed (`bootstrap/ichor_stag
 
 ## Official Website — Built with Ichor Itself
 
-Ichor's [official website](https://yetone.github.io/ichor/) is dogfooded end-to-end by Ichor:
+Ichor's [official website (`ichorlang.org`)](https://ichorlang.org) is dogfooded end-to-end by Ichor:
 
 1. **Static Site Generator in Pure Ichor** ([`site/gen_site.ichor`](site/gen_site.ichor)): Compiled natively by our self-hosted compiler (`build/ichor`) to generate [`site/index.html`](site/index.html) and embed a live ARMv8 hardware SHA-256 fingerprint of its own body.
 2. **398-Byte Zero-Dependency Wasm32 Island** ([`site/island.ichor`](site/island.ichor) → [`site/island.wasm`](site/island.wasm)): Compiled directly by Ichor's **100% self-hosted Wasm32 backend** (zero Go, zero LLVM), running 4 live exported functions (`collatz_steps`, `fib_iter`, `prime_count`, `oct_prove_bounds`) natively in visitors' browsers.

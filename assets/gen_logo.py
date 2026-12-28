@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Generate ZERO-GRADIENT, pure flat-vector Ichor (ἰχώρ) logos & brand marks.
+"""Generate HIGH-CRAFT SOVIET CONSTRUCTIVIST / SUPREMATIST Ichor (ἰχώρ) logos.
 
-Strict design discipline:
-  - ZERO linear-gradients, ZERO radial-gradients, ZERO Gaussian glow filters.
-  - Pure matte obsidian (#08080A), solid Ichor gold (#E5B64B), crisp bone alabaster (#F4F2EC).
-  - Concept: Ichor (ἰχώρ) — ethereal golden lifeblood flowing through divine vessels:
-    two calligraphic arterial vessel-ribbons cradling a rising weightless drop cleft
-    by an obsidian negative-space fissure ('I'), crowned by a detached rising micro-drop.
+Inspired by El Lissitzky (1919), Alexander Rodchenko, Kazimir Malevich, and
+VKhUTEMAS / Soviet Space Program scientific-brutalist graphic monuments:
+  - ZERO gradients, ZERO blurs, ZERO rounded corners (0px radius).
+  - Palette: Matte Carbon (#121110), Archival Concrete Cream (#E9E2D0),
+    Constructivist Vermilion (#C8281E), Matte Ichor Ochre-Gold (#D49F2A).
+  - Visual thesis: A monumental Suprematist circle pierced at 45° by a sharp
+    Constructivist vermilion wedge, fracturing the center into a luminous
+    ochre-gold vertical Ichor vein ('I') suspended in geometric tension.
 """
 
 from pathlib import Path
@@ -17,71 +19,57 @@ SITE = ROOT / "site"
 ASSETS.mkdir(exist_ok=True)
 SITE.mkdir(exist_ok=True)
 
-GOLD = "#E5B64B"
-GOLD_DIM = "#8C6E2B"
-BONE = "#F4F2EC"
-VOID = "#08080A"
-HAIRLINE = "#24242A"
+CARBON = "#121110"
+CREAM = "#E9E2D0"
+RED = "#C8281E"
+OCHRE = "#D49F2A"
+STEEL = "#2B2926"
 
 
 def build_mark_svg(include_bg=True):
     bg = (
-        f'  <rect width="512" height="512" rx="96" fill="{VOID}"/>\n'
-        f'  <rect x="1" y="1" width="510" height="510" rx="95" fill="none" stroke="{HAIRLINE}" stroke-width="2"/>\n'
+        f'  <rect width="512" height="512" fill="{CARBON}"/>\n'
+        f'  <rect x="14" y="14" width="484" height="484" fill="none" stroke="{CREAM}" stroke-width="4"/>\n'
+        f'  <rect x="26" y="26" width="460" height="460" fill="none" stroke="{STEEL}" stroke-width="1.5"/>\n'
         if include_bg
         else ""
     )
 
     return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
-{bg}  <!-- Detached rising antigravity micro-drop of pure Ichor -->
-  <path d="M 256 54
-           C 262 67, 268 78, 268 87
-           C 268 94.5, 262.6 100, 256 100
-           C 249.4 100, 244 94.5, 244 87
-           C 244 78, 250 67, 256 54 Z"
-        fill="{BONE}"/>
+{bg}  <!-- Architectural Constructivist datum axes (VKhUTEMAS drafting grid) -->
+  <line x1="256" y1="36" x2="256" y2="476" stroke="{STEEL}" stroke-width="2"/>
+  <line x1="36" y1="256" x2="476" y2="256" stroke="{STEEL}" stroke-width="2"/>
 
-  <!-- Left Divine Arterial Current: sweeps from apex down around the left cradling the drop -->
-  <path d="M 234 114
-           C 192 162, 128 224, 128 304
-           C 128 378, 182 430, 256 432
-           C 292 433, 326 420, 352 398
-           C 320 412, 288 416, 256 414
-           C 196 410, 152 364, 152 302
-           C 152 232, 206 168, 234 114 Z"
-        fill="{GOLD}"/>
+  <!-- Monumental Suprematist Celestial Circle (Formal Proof Sphere) -->
+  <circle cx="282" cy="236" r="154" fill="{CREAM}"/>
 
-  <!-- Right Divine Arterial Current: counter-sweeps gracefully from upper-right to lower-right -->
-  <path d="M 278 114
-           C 306 168, 360 232, 360 302
-           C 360 338, 346 368, 322 388
-           C 358 368, 384 334, 384 294
-           C 384 222, 320 162, 278 114 Z"
-        fill="{GOLD_DIM}"/>
+  <!-- Asymmetric Carbon Counter-Arc carving geometric tension into upper-right sphere -->
+  <path d="M 282 79 A 157 157 0 0 1 439 236 L 372 236 A 90 90 0 0 0 282 146 Z" fill="{CARBON}"/>
 
-  <!-- Central Sculpted Ichor Droplet (pure flat matte gold) -->
-  <path d="M 256 128
-           C 282 182, 326 234, 326 294
-           C 326 344, 294 378, 256 378
-           C 218 378, 186 344, 186 294
-           C 186 234, 230 182, 256 128 Z"
-        fill="{GOLD}"/>
+  <!-- El Lissitzky 45-degree Constructivist Vermilion Wedge piercing the sphere -->
+  <polygon points="58,448 274,232 236,194 58,348" fill="{RED}"/>
+  <!-- Sharp secondary red counter-blade extending past center (dynamic vector thrust) -->
+  <polygon points="274,232 394,112 372,112 260,218" fill="{RED}"/>
 
-  <!-- Razor-sharp obsidian negative-space arterial fissure (stylized 'I' of Ichor) -->
-  <path d="M 256 178
-           C 268 218, 284 256, 282 292
-           C 280 322, 268 344, 256 356
-           C 244 344, 232 322, 230 292
-           C 228 256, 244 218, 256 178 Z"
-        fill="{VOID}"/>
+  <!-- Heavy Matte-Carbon Structural Bar (Rodchenko counterweight) -->
+  <rect x="58" y="218" width="118" height="24" fill="{CARBON}"/>
+  <rect x="58" y="218" width="118" height="24" fill="none" stroke="{CREAM}" stroke-width="3"/>
+  <rect x="330" y="346" width="118" height="20" fill="{CREAM}"/>
+  <rect x="330" y="376" width="76" height="10" fill="{RED}"/>
 
-  <!-- Suspended Bone-White Divine Core Needle inside the obsidian fissure -->
-  <path d="M 256 220
-           C 262 246, 267 270, 266 292
-           C 265 308, 261 320, 256 328
-           C 251 320, 247 308, 246 292
-           C 245 270, 250 246, 256 220 Z"
-        fill="{BONE}"/>
+  <!-- Central Fractured Chamber: Pure Carbon Diamond Housing the Divine Ichor Vein -->
+  <polygon points="256,144 334,256 256,368 178,256" fill="{CARBON}"/>
+
+  <!-- Pure Matte Ochre-Gold ICHOR Vertical Vein ('I' / Divine Lifeblood released at the fracture) -->
+  <polygon points="256,168 292,256 256,344 220,256" fill="{OCHRE}"/>
+  <!-- Razor black center needle splitting the golden Ichor core -->
+  <rect x="252" y="198" width="8" height="116" fill="{CARBON}"/>
+  <!-- Pure Cream zenith spark above the core -->
+  <rect x="248" y="120" width="16" height="16" fill="{OCHRE}"/>
+
+  <!-- Precision Suprematist corner registration marks -->
+  <rect x="58" y="58" width="28" height="28" fill="{RED}"/>
+  <rect x="94" y="58" width="10" height="28" fill="{CREAM}"/>
 </svg>
 """
 
@@ -91,36 +79,51 @@ def build_logo_lockup_svg():
     lines = mark_inner.splitlines()[1:-1]
     body = "\n".join(lines)
 
-    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 400" width="1440" height="400">
-  <rect width="1440" height="400" fill="{VOID}"/>
-  <rect x="1" y="1" width="1438" height="398" fill="none" stroke="{HAIRLINE}" stroke-width="2"/>
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 420" width="1440" height="420">
+  <!-- Archival Concrete Cream & Carbon Black Constructivist Poster Lockup -->
+  <rect width="1440" height="420" fill="{CARBON}"/>
+  <rect x="10" y="10" width="1420" height="400" fill="none" stroke="{CREAM}" stroke-width="4"/>
 
-  <!-- Pure Swiss vertical architectural divider -->
-  <line x1="400" y1="0" x2="400" y2="400" stroke="{HAIRLINE}" stroke-width="1"/>
-  <line x1="400" y1="274" x2="1440" y2="274" stroke="{HAIRLINE}" stroke-width="1"/>
+  <!-- Left Monumental Emblem Block -->
+  <rect x="10" y="10" width="400" height="400" fill="{CARBON}"/>
+  <line x1="410" y1="10" x2="410" y2="410" stroke="{CREAM}" stroke-width="4"/>
 
-  <!-- Pure Flat Ichor Mark -->
-  <svg x="46" y="24" width="308" height="352" viewBox="0 0 512 512">
+  <!-- Top Signal-Red Constructivist Header Stripe -->
+  <rect x="410" y="10" width="1020" height="62" fill="{RED}"/>
+  <text x="444" y="49" font-family="'IBM Plex Mono', 'JetBrains Mono', 'SF Mono', monospace"
+        font-size="18" font-weight="700" letter-spacing="4.5" fill="{CREAM}">
+    СИСТЕМА № 01  //  ICHORLANG.ORG  //  100% SELF-HOSTED  //  0% GO
+  </text>
+
+  <!-- Right-bottom Archival Cream Specification Band -->
+  <rect x="410" y="328" width="1020" height="82" fill="{CREAM}"/>
+  <line x1="410" y1="328" x2="1430" y2="328" stroke="{CARBON}" stroke-width="4"/>
+  <text x="444" y="378" font-family="'IBM Plex Mono', 'JetBrains Mono', 'SF Mono', monospace"
+        font-size="18" font-weight="700" letter-spacing="3.2" fill="{CARBON}">
+    STAGE-1 == STAGE-2  ·  OCTAGON DBM  ·  ZERO-GC  ·  LLVM + 398B WASM32
+  </text>
+
+  <!-- Constructivist Mark -->
+  <svg x="32" y="32" width="356" height="356" viewBox="0 0 512 512">
 {body}
   </svg>
 
-  <!-- Pure Flat Typographic Lockup -->
-  <g transform="translate(456, 0)">
-    <text x="0" y="114" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, monospace"
-          font-size="15" font-weight="600" letter-spacing="5.2" fill="{GOLD}">
-      ἰχώρ  /  ZERO-GC SYSTEMS LANGUAGE  /  v0.1.0
-    </text>
-
-    <text x="-4" y="232" font-family="'Cinzel', 'Didot', 'Bodoni 72', Georgia, serif"
-          font-size="122" font-weight="700" letter-spacing="26" fill="{BONE}">
-      ICHOR
-    </text>
-
-    <text x="0" y="328" font-family="'JetBrains Mono', 'SF Mono', ui-monospace, monospace"
-          font-size="16" font-weight="500" letter-spacing="2.8" fill="#8C8A94">
-      100% SELF-HOSTED (STAGE-1 == STAGE-2)  ·  OCTAGON DBM  ·  ALGEBRAIC EFFECTS
-    </text>
-  </g>
+  <!-- Bold Industrial Constructivist Wordmark -->
+  <text x="440" y="256" font-family="'Impact', 'Arial Narrow', 'Oswald', 'Helvetica Neue', sans-serif"
+        font-size="168" font-weight="900" letter-spacing="26" fill="{CREAM}">
+    ICHOR
+  </text>
+  <!-- Accent Ochre-Gold Block Stamp -->
+  <rect x="1290" y="114" width="96" height="148" fill="{OCHRE}"/>
+  <text x="1338" y="176" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', monospace"
+        font-size="28" font-weight="700" fill="{CARBON}">
+    v0.1
+  </text>
+  <line x1="1306" y1="196" x2="1370" y2="196" stroke="{CARBON}" stroke-width="3"/>
+  <text x="1338" y="232" text-anchor="middle" font-family="'IBM Plex Mono', 'JetBrains Mono', monospace"
+        font-size="22" font-weight="700" fill="{CARBON}">
+    8/8
+  </text>
 </svg>
 """
 
@@ -136,7 +139,7 @@ def main():
     (SITE / "ichor-mark.svg").write_text(mark_bg)
     (SITE / "ichor-mark-transparent.svg").write_text(mark_transparent)
     (SITE / "favicon.svg").write_text(mark_bg)
-    print("Generated ZERO-GRADIENT flat-vector Ichor logo assets.")
+    print("Generated HIGH-CRAFT SOVIET CONSTRUCTIVIST Ichor logo assets.")
 
 
 if __name__ == "__main__":
