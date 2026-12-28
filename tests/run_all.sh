@@ -16,21 +16,30 @@ echo "=== 2. Self-Hosted Octagon DBM Static Verifier & Capability Audit ==="
 echo "=== 3. Self-Hosted Native Test Runner (ichor test) ==="
 ./build/ichor test tests/selfhost_suite.ichor
 
-echo "=== 4. Self-Hosted Zero-Dep Wasm32 Binary Emitter (ichor build --target wasm32) ==="
+echo "=== 4. Self-Hosted Zero-Dep Wasm32 Binary Emitter & Pure-Ichor Game (NOCTURNE) ==="
 ./build/ichor build --target wasm32 site/island.ichor -o build/test_island.wasm
+./build/ichor build --target wasm32 game/nocturne.ichor -o build/test_nocturne.wasm
 test -s build/test_island.wasm
+test -s build/test_nocturne.wasm
 if command -v node >/dev/null 2>&1; then
     node -e '
 const fs = require("fs");
-const b = fs.readFileSync("build/test_island.wasm");
-WebAssembly.instantiate(b).then(({instance}) => {
-  const e = instance.exports;
+const b1 = fs.readFileSync("build/test_island.wasm");
+const b2 = fs.readFileSync("build/test_nocturne.wasm");
+Promise.all([WebAssembly.instantiate(b1), WebAssembly.instantiate(b2)]).then(([r1, r2]) => {
+  const e = r1.instance.exports;
   if (e.collatz_steps(27n) !== 111n) process.exit(1);
   if (e.fib_iter(50n) !== 12586269025n) process.exit(1);
   if (e.prime_count(10000n) !== 1229n) process.exit(1);
   if (e.oct_prove_bounds(5n, 10n) !== 1n) process.exit(1);
   if (e.oct_prove_bounds(10n, 10n) !== 0n) process.exit(1);
-  console.log("  PASS  wasm32_island (" + b.length + " bytes, 4 exports verified in Node.js)");
+  console.log("  PASS  wasm32_island (" + b1.length + " bytes, 4 exports verified in Node.js)");
+  const g = r2.instance.exports;
+  g.game_init(42n, 1n);
+  for (let i = 0; i < 600; i++) g.game_tick(0n, 0n);
+  const mem = new BigInt64Array(g.memory.buffer);
+  if (mem[7] <= 0n || mem[11] <= 0n) process.exit(1);
+  console.log("  PASS  nocturne_game (" + b2.length + " bytes, 600 ticks verified, score=" + mem[7] + ")");
 });
 '
 fi

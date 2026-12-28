@@ -25,12 +25,12 @@ Grace (`grace.egoist.dev`) laid out an inspiring manifesto inspired by Blood and
 
 ## Verified Self-Hosting Fixed Point (Stage-1 == Stage-2)
 
-Ichor's self-hosted compiler (`compiler/ichorc.ichor`) and pure-Ichor systems runtime (`runtime/runtime.ichor`) — **0 `.go`, 0 `.c`, 0 `.h` files in the entire repository** — bootstrap with **only `clang` and `gzip`** from a **157 KiB** portable IR seed (`bootstrap/ichor_stage0.ll.gz`):
+Ichor's self-hosted compiler (`compiler/ichorc.ichor`) and pure-Ichor systems runtime (`runtime/runtime.ichor`) — **0 `.go`, 0 `.c`, 0 `.h` files in the entire repository** — bootstrap with **only `clang` and `gzip`** from a **159 KiB** portable IR seed (`bootstrap/ichor_stage0.ll.gz`):
 
 ```text
 $ sh bootstrap/build.sh --verify
-  stage1.ll sha256: 1f6a3a86e7d06cd9077593752865748b481aa44deb70011239d151401c7055b2
-  stage2.ll sha256: 1f6a3a86e7d06cd9077593752865748b481aa44deb70011239d151401c7055b2
+  stage1.ll sha256: d57229618cbeb297f4a8451736a7dd2f03d8c91e607068e42e4258a0b6d7ec2b
+  stage2.ll sha256: d57229618cbeb297f4a8451736a7dd2f03d8c91e607068e42e4258a0b6d7ec2b
 [ichor bootstrap] FIXED POINT VERIFIED: Stage-1 == Stage-2 (bit-for-bit identical!)
 ```
 

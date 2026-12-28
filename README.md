@@ -48,11 +48,11 @@ git clone https://github.com/yetone/ichor && cd ichor
 sh bootstrap/build.sh --verify
 ```
 
-Verified bit-for-bit fixed point from the **157 KiB** portable IR seed (`bootstrap/ichor_stage0.ll.gz`):
+Verified bit-for-bit fixed point from the **159 KiB** portable IR seed (`bootstrap/ichor_stage0.ll.gz`):
 
 ```text
-  stage1.ll sha256: 1f6a3a86e7d06cd9077593752865748b481aa44deb70011239d151401c7055b2
-  stage2.ll sha256: 1f6a3a86e7d06cd9077593752865748b481aa44deb70011239d151401c7055b2
+  stage1.ll sha256: d57229618cbeb297f4a8451736a7dd2f03d8c91e607068e42e4258a0b6d7ec2b
+  stage2.ll sha256: d57229618cbeb297f4a8451736a7dd2f03d8c91e607068e42e4258a0b6d7ec2b
 [ichor bootstrap] FIXED POINT VERIFIED: Stage-1 == Stage-2 (bit-for-bit identical!)
 ```
 
@@ -60,14 +60,15 @@ Verified bit-for-bit fixed point from the **157 KiB** portable IR seed (`bootstr
 
 ---
 
-## Official Website — Built with Ichor Itself
+## Official Website & Playable Game — Built with Ichor Itself
 
 Ichor's [official website (`ichorlang.org`)](https://ichorlang.org) is dogfooded end-to-end by Ichor:
 
 1. **Static Site Generator in Pure Ichor** ([`site/gen_site.ichor`](site/gen_site.ichor)): Compiled natively by our self-hosted compiler (`build/ichor`) to generate [`site/index.html`](site/index.html) and embed a live ARMv8 hardware SHA-256 fingerprint of its own body.
-2. **398-Byte Zero-Dependency Wasm32 Island** ([`site/island.ichor`](site/island.ichor) → [`site/island.wasm`](site/island.wasm)): Compiled directly by Ichor's **100% self-hosted Wasm32 backend** (zero Go, zero LLVM), running 4 live exported functions (`collatz_steps`, `fib_iter`, `prime_count`, `oct_prove_bounds`) natively in visitors' browsers.
+2. **Playable 60 FPS Nocturnal Game in Pure Ichor (`NOCTURNE`)** ([`game/nocturne.ichor`](game/nocturne.ichor) → [`site/nocturne.wasm`](site/nocturne.wasm), **4,061 bytes**, `0.001 ms/tick`): Fixed-point vehicle drift physics, spline road curvature, traffic AI, golden Ichor spark collector, and 96-particle midnight rain/petal/mist simulation compiled directly by Ichor's **100% self-hosted zero-dependency Wasm32 emitter**!
 
 ```sh
+./build/ichor build --target wasm32 game/nocturne.ichor -o site/nocturne.wasm
 ./build/ichor build --release site/gen_site.ichor -o build/gen_site
 ./build/gen_site
 ```
@@ -78,7 +79,7 @@ Ichor's [official website (`ichorlang.org`)](https://ichorlang.org) is dogfooded
 
 | Capability | Ichor 0.1.0 |
 |---|---|
-| **Self-Hosting Compiler & Runtime** | `compiler/ichorc.ichor` + `runtime/runtime.ichor` (**0 `.go`, 0 `.c`, 0 `.h`**) with **Stage-1 == Stage-2 SHA-256 fixed point** & 157 KiB `clang+gzip` portable seed |
+| **Self-Hosting Compiler & Runtime** | `compiler/ichorc.ichor` + `runtime/runtime.ichor` (**0 `.go`, 0 `.c`, 0 `.h`**) with **Stage-1 == Stage-2 SHA-256 fixed point** & 159 KiB `clang+gzip` portable seed |
 | **Static Verifier** | Real Antoine Miné **$2n \times 2n$ Integer Octagon DBM** (`±x ± y ≤ c`, Floyd-Warshall strong closure, integer tightening, widening fixpoints, refutation counterexamples, zero-overhead bounds & div-by-zero elision) |
 | **Algebraic Effects** | Real **one-shot delimited continuations (`ctl`/`resume`)**, row-polymorphic effect inference, and seeded discrete-event simulation (`task.deterministic(seed)`) |
 | **Ownership & Memory** | **Zero GC**, zero `'a` lifetime annotations, **modular split-borrows** (`self.{mut score, level}`), linear **`must`** obligations (`File`/`Tx`/`Task`), deterministic RAII scope drops (**4.0 GB churn in 8.95 MiB Peak RSS**) |

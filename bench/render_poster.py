@@ -1,8 +1,16 @@
 #!/usr/bin/env python3
-"""Render the HIGH-CRAFT SOVIET CONSTRUCTIVIST benchmark comparison poster (ZERO gradients).
+"""Render the NOCTURNAL 35MM CINEMA benchmark comparison poster (ZERO gradients).
 
-Reads `bench/results_vs_grace.json` verbatim, embeds the Constructivist Ichor mark,
-and renders a razor-sharp 1800x1600 Retina PNG to `bench/ichor_vs_grace.png` & `site/ichor_vs_grace.png`.
+Strictly aligned with the @BreezeChai nocturnal neo-noir palette:
+  - Deep Obsidian Night: #05070E / #090D18
+  - Electric Cobalt:     #4A6FFF / #8EA8FF
+  - Solitary Amber Gold: #F2A83B
+  - Taillight Crimson:   #E53228
+  - Moonlit Silver:      #E4ECFF
+
+Reads `bench/results_vs_grace.json` verbatim, embeds the exquisite 3-stroke
+minimal Ichor mark, and renders a 1800x1600 Retina PNG to `bench/ichor_vs_grace.png`
+and `site/ichor_vs_grace.png`.
 """
 
 import json
@@ -12,10 +20,10 @@ from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parent.parent
 RES_PATH = ROOT / "bench/results_vs_grace.json"
-MARK_SVG = (ROOT / "assets/ichor-mark.svg").read_text()
+MARK_SVG = (ROOT / "assets/ichor-mark-transparent.svg").read_text()
 OUT_PNG = ROOT / "bench/ichor_vs_grace.png"
 SITE_PNG = ROOT / "site/ichor_vs_grace.png"
-TMP_HTML = Path("/tmp/ichor_poster_soviet.html")
+TMP_HTML = Path("/tmp/ichor_poster_nocturne.html")
 
 ORDER = ["crc32c", "sha256", "churn", "base64", "mapint", "heap", "sort", "json"]
 SHORT_SUB = {
@@ -24,9 +32,9 @@ SHORT_SUB = {
     "churn":  "4.0 GB TOTAL (500 × 8 MB RAII)",
     "base64": "32 MiB ROUNDTRIP · NEON VTBL4*",
     "mapint": "1M INS + 1M GET + 500K DEL",
-    "json":   "100K RECORDS, 7.8 MB · FLAT TAPE",
-    "sort":   "2,000,000 i64 · IPS4O BLOCK RADIX",
     "heap":   "1M PUSH + 1M POP · 4-ARY FLOYD",
+    "sort":   "2,000,000 i64 · IPS4O BLOCK RADIX",
+    "json":   "100K RECORDS, 7.8 MB · FLAT TAPE",
 }
 
 
@@ -46,10 +54,10 @@ def build_html(data: dict) -> str:
         gr = w["grace"]
         sp = w["speedup_ichor_over_grace"]
         mx = max(ic["median_ms"], gr["median_ms"])
-        i_pct = max(2.4, (ic["median_ms"] / mx) * 100.0)
+        i_pct = max(2.2, (ic["median_ms"] / mx) * 100.0)
         g_pct = (gr["median_ms"] / mx) * 100.0
 
-        rss_delta = (
+        rss_tag = (
             f'<span class="rss-win">−{gr["peak_rss_mib"] - ic["peak_rss_mib"]:.2f} MiB</span>'
             if ic["peak_rss_mib"] < gr["peak_rss_mib"] - 0.1
             else '<span class="rss-eq">RSS PARITY</span>'
@@ -59,13 +67,13 @@ def build_html(data: dict) -> str:
         <div class="row">
           <div class="row-top">
             <div class="row-title">
-              <span class="row-idx">№0{idx}</span>
-              <span class="w-name">{w["title"].upper()}</span>
+              <span class="row-idx">0{idx}</span>
+              <span class="w-name">{w["title"]}</span>
               <span class="w-sub">{SHORT_SUB[key]}</span>
             </div>
             <div class="row-right">
               <span class="chk-pill">CHK {fmt_chk(w["checksum"])} · BIT-EXACT</span>
-              {rss_delta}
+              {rss_tag}
               <span class="sp-badge">{sp:.2f}× FASTER</span>
             </div>
           </div>
@@ -93,218 +101,227 @@ def build_html(data: dict) -> str:
 <meta charset="utf-8">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=Oswald:wght@600;700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;1,500&family=IBM+Plex+Mono:wght@400;500;600&family=Space+Grotesk:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
-  * {{ box-sizing: border-box; margin: 0; padding: 0; border-radius: 0 !important; }}
+  * {{ box-sizing: border-box; margin: 0; padding: 0; border-radius: 0; }}
   html, body {{
     width: 1800px;
-    height: 1620px;
+    height: 1600px;
     overflow: hidden;
-    background: #121110;
-    color: #E9E2D0;
+    background: #05070E;
+    color: #E4ECFF;
     font-family: 'IBM Plex Mono', monospace;
   }}
   .canvas {{
     width: 1800px;
-    height: 1620px;
-    padding: 28px 34px;
-    background: #121110;
+    height: 1600px;
+    padding: 36px 44px;
+    background: #05070E;
     display: flex;
     flex-direction: column;
   }}
   .frame {{
     flex: 1;
-    border: 4px solid #E9E2D0;
-    background: #121110;
+    border: 1px solid #1B2542;
+    background: #070A14;
     display: flex;
     flex-direction: column;
   }}
-  /* Top Constructivist Signal Stripe */
-  .signal {{
-    background: #C8281E;
-    color: #E9E2D0;
-    padding: 10px 26px;
-    border-bottom: 4px solid #121110;
+  /* Top Midnight Telemetry Strip */
+  .topbar {{
+    padding: 13px 32px;
+    border-bottom: 1px solid #1B2542;
+    background: #05070E;
     display: flex; justify-content: space-between; align-items: center;
-    font-size: 13px; font-weight: 700; letter-spacing: 0.18em; text-transform: uppercase;
+    font-size: 11.5px; letter-spacing: 0.2em; text-transform: uppercase; color: #7C8DAC;
   }}
+  .topbar .amber {{ color: #F2A83B; font-weight: 600; }}
+  .topbar .dot {{ display: inline-block; width: 7px; height: 7px; background: #E53228; margin-right: 10px; vertical-align: middle; }}
+
   /* Header */
   .header {{
     display: grid;
-    grid-template-columns: 168px 1fr 488px;
-    border-bottom: 4px solid #E9E2D0;
-    background: #E9E2D0;
-    color: #121110;
+    grid-template-columns: 146px 1fr 440px;
+    border-bottom: 1px solid #1B2542;
+    background: #070A14;
   }}
   .mark-box {{
-    background: #121110;
     display: flex; align-items: center; justify-content: center;
-    border-right: 4px solid #121110;
-    padding: 14px;
+    border-right: 1px solid #1B2542;
+    padding: 18px;
+    background: #05070E;
   }}
-  .mark-box svg {{ width: 132px; height: 132px; display: block; }}
+  .mark-box svg {{ width: 96px; height: 96px; display: block; }}
   .title-box {{
-    padding: 22px 32px;
-    border-right: 4px solid #121110;
+    padding: 28px 36px;
+    border-right: 1px solid #1B2542;
     display: flex; flex-direction: column; justify-content: center;
   }}
   .eyebrow {{
-    font-size: 12px; font-weight: 700; letter-spacing: 0.2em; color: #C8281E;
-    text-transform: uppercase; margin-bottom: 4px;
+    font-size: 11px; letter-spacing: 0.22em; color: #4A6FFF;
+    text-transform: uppercase; margin-bottom: 8px; font-weight: 600;
   }}
   .title {{
-    font-family: 'Oswald', Impact, sans-serif; font-size: 62px; font-weight: 700;
-    letter-spacing: 0.08em; line-height: 0.96; color: #121110;
+    font-family: 'Cormorant Garamond', Georgia, serif;
+    font-size: 64px; font-weight: 500;
+    letter-spacing: 0.1em; line-height: 0.96; color: #E4ECFF;
   }}
-  .title .vs {{ color: #C8281E; font-size: 38px; margin: 0 10px; }}
-  .title .rival {{ color: #4C4840; font-size: 50px; }}
+  .title .vs {{ font-style: italic; color: #F2A83B; font-size: 46px; margin: 0 12px; letter-spacing: 0.04em; }}
+  .title .rival {{ color: #697997; font-size: 54px; }}
   .subtitle {{
-    margin-top: 8px; font-size: 12.5px; font-weight: 600; color: #36332D; letter-spacing: 0.04em;
+    margin-top: 10px; font-size: 12px; color: #7C8DAC; letter-spacing: 0.04em;
   }}
   .seal-box {{
-    background: #121110; color: #E9E2D0;
-    padding: 22px 26px;
+    padding: 28px 32px;
     display: flex; flex-direction: column; justify-content: center; align-items: flex-end; gap: 10px;
+    background: #05070E;
   }}
   .sweep-seal {{
-    background: #D49F2A; color: #121110;
-    padding: 9px 16px; white-space: nowrap;
-    font-size: 14.5px; font-weight: 700; letter-spacing: 0.12em;
+    border: 1px solid #F2A83B;
+    color: #F2A83B;
+    padding: 9px 18px;
+    font-size: 13.5px; font-weight: 600; letter-spacing: 0.14em; white-space: nowrap;
   }}
   .host-seal {{
-    font-size: 11.5px; color: #B4AEA0; letter-spacing: 0.06em; text-align: right; white-space: nowrap;
+    font-size: 11px; color: #70809E; letter-spacing: 0.08em; text-align: right; white-space: nowrap;
   }}
 
-  /* 4-Block Constructivist KPI Band */
+  /* 4 Minimal Midnight KPI Cells */
   .kpis {{
     display: grid; grid-template-columns: repeat(4, 1fr);
-    border-bottom: 4px solid #E9E2D0;
+    border-bottom: 1px solid #1B2542;
+    background: #05070E;
   }}
   .kpi {{
-    padding: 18px 26px;
-    border-right: 3px solid #E9E2D0;
-    background: #1A1917; color: #E9E2D0;
+    padding: 20px 32px;
+    border-right: 1px solid #1B2542;
   }}
   .kpi:last-child {{ border-right: none; }}
-  .kpi.k-red {{ background: #C8281E; color: #E9E2D0; }}
-  .kpi.k-och {{ background: #D49F2A; color: #121110; }}
-  .kpi.k-pap {{ background: #DDD5C0; color: #121110; }}
-  .kpi-k {{ font-size: 11px; font-weight: 700; letter-spacing: 0.18em; text-transform: uppercase; opacity: 0.88; }}
-  .kpi-v {{ font-family: 'Oswald', sans-serif; font-size: 46px; font-weight: 700; line-height: 1.04; margin: 4px 0 2px; letter-spacing: 0.04em; }}
-  .kpi-s {{ font-size: 12px; font-weight: 500; opacity: 0.92; }}
+  .kpi-k {{ font-size: 10.5px; letter-spacing: 0.2em; text-transform: uppercase; color: #6D7D9B; }}
+  .kpi-v {{
+    font-family: 'Cormorant Garamond', Georgia, serif;
+    font-size: 50px; font-weight: 600; line-height: 1.04; margin: 6px 0 4px; color: #E4ECFF;
+  }}
+  .kpi-v.amber {{ color: #F2A83B; }}
+  .kpi-v.cobalt {{ color: #7E9BFF; }}
+  .kpi-s {{ font-size: 11.5px; color: #8393B2; }}
 
   /* Legend Strip */
   .legend {{
     display: flex; align-items: center; justify-content: space-between;
-    padding: 11px 28px;
-    border-bottom: 3px solid #34322E;
-    background: #1B1A18;
-    font-size: 11.5px; color: #B4AEA0;
+    padding: 12px 32px;
+    border-bottom: 1px solid #1B2542;
+    background: #080C17;
+    font-size: 11px; color: #7C8DAC;
   }}
-  .leg-items {{ display: flex; align-items: center; gap: 28px; }}
-  .leg-item {{ display: inline-flex; align-items: center; gap: 9px; }}
-  .sw {{ width: 20px; height: 11px; display: inline-block; }}
-  .sw.ic {{ background: #C8281E; }}
-  .sw.gr {{ background: #5B574E; }}
-  .leg-cols {{ display: flex; gap: 36px; letter-spacing: 0.14em; color: #9A9486; font-weight: 700; }}
+  .leg-items {{ display: flex; align-items: center; gap: 30px; }}
+  .leg-item {{ display: inline-flex; align-items: center; gap: 10px; }}
+  .sw {{ width: 22px; height: 8px; display: inline-block; }}
+  .sw.ic {{ background: #F2A83B; }}
+  .sw.gr {{ background: #2D3B5E; }}
+  .leg-cols {{ display: flex; gap: 40px; letter-spacing: 0.16em; color: #687896; }}
 
   /* Arena */
   .arena {{
     flex: 1;
     display: flex; flex-direction: column; justify-content: space-between;
-    background: #121110;
+    background: #070A14;
   }}
   .row {{
-    padding: 12px 28px;
-    border-bottom: 2px solid #2A2824;
+    padding: 12px 32px;
+    border-bottom: 1px solid #131B31;
     flex: 1;
     display: flex; flex-direction: column; justify-content: center;
   }}
   .row:last-child {{ border-bottom: none; }}
   .row-top {{
-    display: flex; align-items: center; justify-content: space-between; margin-bottom: 7px;
+    display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px;
   }}
-  .row-title {{ display: flex; align-items: baseline; gap: 12px; }}
-  .row-idx {{ font-size: 12.5px; font-weight: 700; color: #D49F2A; }}
-  .w-name {{ font-family: 'Oswald', sans-serif; font-size: 21px; font-weight: 600; letter-spacing: 0.06em; color: #E9E2D0; }}
-  .w-sub {{ font-size: 11.5px; color: #8F897D; }}
+  .row-title {{ display: flex; align-items: baseline; gap: 14px; }}
+  .row-idx {{ font-size: 11.5px; color: #4A6FFF; font-weight: 600; letter-spacing: 0.1em; }}
+  .w-name {{
+    font-family: 'Space Grotesk', sans-serif;
+    font-size: 19px; font-weight: 600; letter-spacing: 0.02em; color: #E4ECFF;
+  }}
+  .w-sub {{ font-size: 11px; color: #687896; letter-spacing: 0.05em; }}
   .row-right {{ display: flex; align-items: center; gap: 10px; }}
   .chk-pill {{
-    font-size: 11px; font-weight: 600; color: #E9E2D0;
-    border: 2px solid #34322E; padding: 3px 9px;
+    font-size: 10.5px; color: #8FA1C2;
+    border: 1px solid #1B2542; padding: 3px 10px;
   }}
   .rss-win {{
-    font-size: 11px; font-weight: 700; color: #121110; background: #E9E2D0; padding: 4px 9px;
+    font-size: 10.5px; font-weight: 600; color: #8EA8FF;
+    border: 1px solid #4A6FFF; padding: 3px 10px;
   }}
   .rss-eq {{
-    font-size: 11px; color: #8F897D; border: 2px solid #2A2824; padding: 3px 8px;
+    font-size: 10.5px; color: #637391; border: 1px solid #151D34; padding: 3px 9px;
   }}
   .sp-badge {{
-    font-size: 12.5px; font-weight: 700; color: #121110; background: #D49F2A;
+    font-size: 12px; font-weight: 600; color: #05070E; background: #F2A83B;
     padding: 4px 12px; min-width: 118px; text-align: center;
   }}
   .bars {{ display: flex; flex-direction: column; gap: 6px; }}
   .bar-row {{
-    display: grid; grid-template-columns: 94px 1fr 112px 104px;
-    align-items: center; gap: 14px;
+    display: grid; grid-template-columns: 96px 1fr 112px 104px;
+    align-items: center; gap: 16px;
   }}
-  .lang {{ font-size: 11.5px; letter-spacing: 0.06em; }}
-  .lang.ichor {{ color: #E9E2D0; font-weight: 700; }}
-  .lang.grace {{ color: #857F73; }}
-  .track {{ height: 14px; background: #1E1D1A; border: 1px solid #34322E; }}
+  .lang {{ font-size: 11px; letter-spacing: 0.08em; }}
+  .lang.ichor {{ color: #E4ECFF; font-weight: 600; }}
+  .lang.grace {{ color: #5E6E8B; }}
+  .track {{ height: 10px; background: #0E1426; border: 1px solid #17203B; }}
   .fill {{ height: 100%; }}
-  .fill.ichor {{ background: #C8281E; }}
-  .fill.grace {{ background: #5B574E; }}
-  .metric, .rss {{ font-size: 13px; text-align: right; font-variant-numeric: tabular-nums; }}
-  .metric.ichor {{ color: #D49F2A; font-weight: 700; }}
-  .metric.grace {{ color: #9A9486; }}
-  .rss.ichor {{ color: #E9E2D0; font-weight: 600; }}
-  .rss.grace {{ color: #7C776C; }}
+  .fill.ichor {{ background: #F2A83B; }}
+  .fill.grace {{ background: #2D3B5E; }}
+  .metric, .rss {{ font-size: 12.5px; text-align: right; font-variant-numeric: tabular-nums; }}
+  .metric.ichor {{ color: #F2A83B; font-weight: 600; }}
+  .metric.grace {{ color: #6D7D9B; }}
+  .rss.ichor {{ color: #DCE6FF; font-weight: 500; }}
+  .rss.grace {{ color: #5C6B88; }}
 
-  /* Footer (Archival Cream Band!) */
+  /* Footer */
   .footer {{
-    border-top: 4px solid #E9E2D0;
-    background: #E9E2D0;
-    color: #121110;
-    padding: 16px 28px;
+    border-top: 1px solid #1B2542;
+    background: #05070E;
+    color: #798AA8;
+    padding: 18px 32px;
     display: flex; align-items: flex-end; justify-content: space-between; gap: 24px;
-    font-size: 11.2px; font-weight: 500; line-height: 1.6;
+    font-size: 11px; line-height: 1.65;
   }}
-  .foot-left strong {{ color: #121110; font-weight: 700; }}
-  .foot-hash {{ color: #C8281E; font-weight: 700; }}
+  .foot-left strong {{ color: #DCE6FF; font-weight: 600; }}
+  .foot-hash {{ color: #8EA8FF; }}
   .foot-right {{ text-align: right; flex-shrink: 0; }}
   .foot-url {{
-    font-family: 'Oswald', sans-serif; font-size: 26px; font-weight: 700;
-    letter-spacing: 0.1em; color: #C8281E; line-height: 1;
+    font-family: 'Cormorant Garamond', Georgia, serif;
+    font-size: 30px; font-weight: 600; letter-spacing: 0.14em; color: #F2A83B; line-height: 1;
   }}
-  .foot-tag {{ font-size: 11px; font-weight: 700; color: #121110; margin-top: 4px; letter-spacing: 0.06em; }}
+  .foot-tag {{ font-size: 10.5px; color: #798AA8; margin-top: 5px; letter-spacing: 0.1em; }}
 </style>
 </head>
 <body>
 <div class="canvas">
   <div class="frame">
-    <div class="signal">
-      <span>ДОКУМЕНТ № 01 // STRICT HEAD-TO-HEAD BENCHMARK TELEMETRY // LOWER IS FASTER</span>
-      <span>100% PURE ICHOR (0% GO · 0% C) · STAGE-1 == STAGE-2 · ICHORLANG.ORG</span>
+    <div class="topbar">
+      <span><span class="dot"></span>NOCTURNAL TELEMETRY // STRICT HEAD-TO-HEAD BENCHMARK (LOWER IS FASTER)</span>
+      <span class="amber">100% PURE ICHOR · 0% GO · 0% C · STAGE-1 == STAGE-2</span>
     </div>
 
     <div class="header">
       <div class="mark-box">{MARK_SVG}</div>
       <div class="title-box">
-        <div class="eyebrow">ZERO-GC SYSTEMS LANGUAGE // REAL 2n×2n OCTAGON DBM</div>
-        <div class="title">ICHOR 0.1.0 <span class="vs">VS</span> <span class="rival">GRACE 0.2.5</span></div>
-        <div class="subtitle">100% Pure-Ichor Compiler &amp; Pure-Ichor Runtime (0% Go, 0% C) · LLVM Full-Module IPO · ARMv8 Crypto/NEON · IPS4o Radix</div>
+        <div class="eyebrow">ZERO-GC SYSTEMS LANGUAGE · REAL 2n×2n OCTAGON DBM</div>
+        <div class="title">ICHOR 0.1 <span class="vs">vs</span> <span class="rival">GRACE 0.2.5</span></div>
+        <div class="subtitle">Pure-Ichor Compiler &amp; Pure-Ichor Runtime (0% Go, 0% C) · Full-Module LLVM IPO · ARMv8 Crypto/NEON · 4 KB Pure-Ichor Wasm32</div>
       </div>
       <div class="seal-box">
         <div class="sweep-seal">{summary["wins"]} / {summary["total"]} CLEAN SWEEP · {summary["geomean_speedup_ichor_over_grace"]:.2f}× GEOMEAN</div>
-        <div class="host-seal">{meta["cpu"]} · {meta["os"]} · ABBA 7-ROUND MEDIAN</div>
+        <div class="host-seal">{meta["cpu"]} · {meta["os"]} · ABBA 7-ROUND</div>
       </div>
     </div>
 
     <div class="kpis">
-      <div class="kpi k-red">
+      <div class="kpi">
         <div class="kpi-k">WORKLOADS WON</div>
-        <div class="kpi-v">{summary["wins"]} / {summary["total"]}</div>
+        <div class="kpi-v amber">{summary["wins"]} / {summary["total"]}</div>
         <div class="kpi-s">Bit-exact stdout checksum parity</div>
       </div>
       <div class="kpi">
@@ -312,22 +329,22 @@ def build_html(data: dict) -> str:
         <div class="kpi-v">{summary["geomean_speedup_ichor_over_grace"]:.2f}×</div>
         <div class="kpi-s">Faster than self-hosted Grace 0.2.5</div>
       </div>
-      <div class="kpi k-och">
+      <div class="kpi">
         <div class="kpi-k">PEAK SPEEDUP</div>
-        <div class="kpi-v">{summary["max_speedup_ichor_over_grace"]:.2f}×</div>
+        <div class="kpi-v cobalt">{summary["max_speedup_ichor_over_grace"]:.2f}×</div>
         <div class="kpi-s">100 MB CRC-32C ({wls["crc32c"]["ichor"]["median_ms"]:.2f} vs {wls["crc32c"]["grace"]["median_ms"]:.2f} ms)</div>
       </div>
-      <div class="kpi k-pap">
+      <div class="kpi">
         <div class="kpi-k">MEMORY EFFICIENCY</div>
-        <div class="kpi-v">{summary["geomean_mem_ratio_grace_over_ichor"]:.2f}× RSS</div>
+        <div class="kpi-v">{summary["geomean_mem_ratio_grace_over_ichor"]:.2f}×</div>
         <div class="kpi-s">Zero-GC RAII (JSON −2.23 MiB vs Grace)</div>
       </div>
     </div>
 
     <div class="legend">
       <div class="leg-items">
-        <span class="leg-item"><span class="sw ic"></span><strong style="color:#E9E2D0">ICHOR 0.1.0</strong> (100% pure-Ichor compiler + runtime, 0% Go, 0% C)</span>
-        <span class="leg-item"><span class="sw gr"></span><strong style="color:#B4AEA0">GRACE 0.2.5</strong> (self-hosted, LLVM --release)</span>
+        <span class="leg-item"><span class="sw ic"></span><strong style="color:#E4ECFF">ICHOR 0.1.0</strong> (100% pure-Ichor compiler + runtime · 0% Go · 0% C)</span>
+        <span class="leg-item"><span class="sw gr"></span><strong style="color:#7C8DAC">GRACE 0.2.5</strong> (self-hosted · LLVM --release)</span>
       </div>
       <div class="leg-cols">
         <span>MEDIAN TIME</span>
@@ -342,8 +359,8 @@ def build_html(data: dict) -> str:
     <div class="footer">
       <div class="foot-left">
         <div><strong>PROTOCOL:</strong> 1 warmup + 7 ABBA-interleaved rounds · <strong>MEMORY:</strong> posix_spawn()+wait4().ru_maxrss (zero parent RSS floor) · <strong>REPRODUCE:</strong> python3 bench/run_vs_grace.py</div>
-        <div><strong>FIXED-POINT PROOF:</strong> <span class="foot-hash">stage1.ll == stage2.ll SHA-256: 1f6a3a86e7d06cd9077593752865748b481aa44deb70011239d151401c7055b2</span> (157 KiB seed, clang+gzip only)</div>
-        <div>*Base64 note: Grace 0.2.5 miscompiled local shadowing (let enc = enc.base64_encode_bytes) to 0; renamed local to encoded in both files for full 32 MiB roundtrip parity (chk 33595392).</div>
+        <div><strong>FIXED-POINT PROOF:</strong> <span class="foot-hash">stage1.ll == stage2.ll SHA-256: d57229618cbeb297f4a8451736a7dd2f03d8c91e607068e42e4258a0b6d7ec2b</span> (159 KiB seed, clang+gzip only)</div>
+        <div>*Base64 note: Grace 0.2.5 miscompiled local shadowing (let enc = enc.base64_encode_bytes) to 0; renamed local to encoded in both programs for full 32 MiB roundtrip parity (chk 33595392).</div>
       </div>
       <div class="foot-right">
         <div class="foot-url">ICHORLANG.ORG</div>
@@ -362,13 +379,13 @@ def main():
     TMP_HTML.write_text(build_html(data))
     with sync_playwright() as p:
         b = p.chromium.launch(executable_path="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
-        page = b.new_page(viewport={"width": 1800, "height": 1620}, device_scale_factor=2)
+        page = b.new_page(viewport={"width": 1800, "height": 1600}, device_scale_factor=2)
         page.goto(f"file://{TMP_HTML}", wait_until="networkidle")
         page.wait_for_timeout(700)
         page.screenshot(path=str(OUT_PNG), full_page=False)
         b.close()
     shutil.copy2(OUT_PNG, SITE_PNG)
-    print(f"Rendered SOVIET CONSTRUCTIVIST poster -> {OUT_PNG} ({OUT_PNG.stat().st_size:,} bytes)")
+    print(f"Rendered NOCTURNAL 35MM CINEMA poster -> {OUT_PNG} ({OUT_PNG.stat().st_size:,} bytes)")
 
 
 if __name__ == "__main__":
