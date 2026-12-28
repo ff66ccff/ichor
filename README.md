@@ -51,8 +51,8 @@ sh bootstrap/build.sh --verify
 Verified bit-for-bit fixed point from the **71 KiB** seed (`bootstrap/ichor_stage0.ll.gz`):
 
 ```text
-  stage1.ll sha256: 539e0f768a2faae26e0f28898da261b72d126c13ad46238d409c811b4193aa7e
-  stage2.ll sha256: 539e0f768a2faae26e0f28898da261b72d126c13ad46238d409c811b4193aa7e
+  stage1.ll sha256: 9a2a703442a92d5b32fb815aa68424b7f4eaefb7edb2bf3cd9da0d7309b207c0
+  stage2.ll sha256: 9a2a703442a92d5b32fb815aa68424b7f4eaefb7edb2bf3cd9da0d7309b207c0
 [ichor bootstrap] FIXED POINT VERIFIED: Stage-1 == Stage-2 (bit-for-bit identical!)
 ```
 
