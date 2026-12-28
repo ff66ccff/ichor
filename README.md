@@ -75,7 +75,7 @@ Verified bit-for-bit fixed point from the **177 KiB** portable IR seed (`bootstr
 Ichor's [official website (`ichorlang.org`)](https://ichorlang.org) is built end-to-end by Ichor:
 
 1. **Static Site Generator in Pure Ichor** ([`site/gen_site.ichor`](site/gen_site.ichor)): Compiled natively by our self-hosted compiler (`build/ichor`) to generate [`site/index.html`](site/index.html) and embed a live SHA-256 fingerprint of its own body.
-2. **Playable 60 FPS Nocturnal Game in Pure Ichor (`NOCTURNE`)** ([`game/nocturne.ichor`](game/nocturne.ichor) → [`site/nocturne.wasm`](site/nocturne.wasm), **4,061 bytes**, `0.001 ms/tick`): Fixed-point vehicle drift physics, spline road curvature, traffic AI, molten-gold Ichor spark collector, and 96-particle midnight rain simulation compiled directly by Ichor's **100% self-hosted zero-dependency Wasm32 emitter**.
+2. **Playable 60 FPS Photorealistic Midnight Game in Pure Ichor (`NOCTURNE`)** ([`game/nocturne.ichor`](game/nocturne.ichor) → [`site/nocturne.wasm`](site/nocturne.wasm), **4,298 bytes**, `0.001 ms/tick`): Fixed-point vehicle physics, sweeping spline road curvature, relaxed chill midnight traffic, magnetic molten-gold Ichor orbs, and 96-particle rain simulation compiled directly by Ichor's **100% self-hosted zero-dependency Wasm32 emitter**.
 
 ```sh
 ./build/ichor build --target wasm32 game/nocturne.ichor -o site/nocturne.wasm
