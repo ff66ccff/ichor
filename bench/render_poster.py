@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Render the strict, obsidian-and-liquid-gold benchmark poster from real JSON telemetry.
+"""Render the ZERO-GRADIENT, Swiss-monolith benchmark comparison poster from real JSON telemetry.
 
-Reads `bench/results_vs_grace.json` verbatim (zero fabricated numbers), embeds the vector
-Ichor Octagon-Drop emblem (`assets/ichor-mark-transparent.svg`), and renders a crisp
-1800x1620 PNG via headless Chrome/Playwright to `bench/ichor_vs_grace.png` and `site/ichor_vs_grace.png`.
+Strict visual craft:
+  - ZERO linear-gradients, ZERO radial-gradients, ZERO neon blur or glow slop.
+  - Pure matte obsidian (#070709), crisp 1px architectural hairlines (#232329),
+    solid matte Ichor gold (#E5B64B) vs flat muted wine-ash (#5E2E3A), bone ink (#F4F2EC).
 """
 
 import json
@@ -16,7 +17,7 @@ RES_PATH = ROOT / "bench/results_vs_grace.json"
 MARK_SVG = (ROOT / "assets/ichor-mark-transparent.svg").read_text()
 OUT_PNG = ROOT / "bench/ichor_vs_grace.png"
 SITE_PNG = ROOT / "site/ichor_vs_grace.png"
-TMP_HTML = Path("/tmp/ichor_poster.html")
+TMP_HTML = Path("/tmp/ichor_poster_flat.html")
 
 ORDER = ["crc32c", "sha256", "churn", "base64", "mapint", "json", "sort", "heap"]
 SHORT_SUB = {
@@ -32,12 +33,10 @@ SHORT_SUB = {
 
 
 def fmt_chk(c: str) -> str:
-    if len(c) > 16:
-        return c[:8] + "…" + c[-6:]
-    return c
+    return c[:8] + "…" + c[-6:] if len(c) > 16 else c
 
 
-def build_html(data: dict) -> str:
+def build_html(data: dict, site_url: str = "yetone.github.io/ichor") -> str:
     meta = data["meta"]
     summary = data["summary"]
     wls = data["workloads"]
@@ -52,12 +51,11 @@ def build_html(data: dict) -> str:
         i_pct = max(2.2, (ic["median_ms"] / mx) * 100.0)
         g_pct = (gr["median_ms"] / mx) * 100.0
 
-        rss_delta = ""
-        if ic["peak_rss_mib"] < gr["peak_rss_mib"] - 0.1:
-            saved = gr["peak_rss_mib"] - ic["peak_rss_mib"]
-            rss_delta = f'<span class="rss-win">−{saved:.2f} MiB</span>'
-        else:
-            rss_delta = '<span class="rss-eq">PARITY</span>'
+        rss_delta = (
+            f'<span class="rss-win">−{gr["peak_rss_mib"] - ic["peak_rss_mib"]:.2f} MiB</span>'
+            if ic["peak_rss_mib"] < gr["peak_rss_mib"] - 0.1
+            else '<span class="rss-eq">RSS PARITY</span>'
+        )
 
         rows_html.append(f"""
         <div class="row">
@@ -68,7 +66,7 @@ def build_html(data: dict) -> str:
               <span class="w-sub">{SHORT_SUB[key]}</span>
             </div>
             <div class="row-right">
-              <span class="chk-pill">CHK {fmt_chk(w["checksum"])} · BIT-EXACT</span>
+              <span class="chk-pill">CHK {fmt_chk(w["checksum"])}</span>
               {rss_delta}
               <span class="sp-badge">{sp:.2f}× FASTER</span>
             </div>
@@ -102,303 +100,252 @@ def build_html(data: dict) -> str:
   * {{ box-sizing: border-box; margin: 0; padding: 0; }}
   html, body {{
     width: 1800px;
-    height: 1620px;
+    height: 1600px;
     overflow: hidden;
-    background: #040406;
-    color: #F0ECF7;
+    background: #070709;
+    color: #F4F2EC;
     font-family: 'Inter', -apple-system, sans-serif;
   }}
   .canvas {{
-    position: relative;
     width: 1800px;
-    height: 1620px;
-    padding: 46px 56px 40px;
-    background:
-      radial-gradient(ellipse 68% 36% at 18% 0%, rgba(244, 193, 77, 0.14), transparent 70%),
-      radial-gradient(ellipse 52% 30% at 88% 8%, rgba(168, 98, 16, 0.10), transparent 70%),
-      radial-gradient(ellipse 70% 40% at 50% 100%, rgba(128, 36, 52, 0.08), transparent 70%),
-      linear-gradient(180deg, #07060C 0%, #050508 55%, #07060B 100%);
+    height: 1600px;
+    padding: 36px 44px;
+    background: #070709;
     display: flex;
     flex-direction: column;
-    justify-content: space-between;
   }}
-  .grid-overlay {{
-    position: absolute; inset: 0; pointer-events: none;
-    background-image:
-      linear-gradient(rgba(244,193,77,0.032) 1px, transparent 1px),
-      linear-gradient(90deg, rgba(244,193,77,0.032) 1px, transparent 1px);
-    background-size: 60px 60px;
+  .frame {{
+    flex: 1;
+    border: 1px solid #26262E;
+    background: #09090C;
+    display: flex;
+    flex-direction: column;
   }}
-  .border-frame {{
-    position: absolute; inset: 16px; border-radius: 22px; pointer-events: none;
-    border: 1px solid rgba(244, 193, 77, 0.24);
-    box-shadow: inset 0 0 60px rgba(244, 193, 77, 0.035);
-  }}
-  .corner {{
-    position: absolute; width: 20px; height: 20px; pointer-events: none;
-    border-color: #F4C14D; border-style: solid; opacity: 0.78;
-  }}
-  .c-tl {{ top: 15px; left: 15px; border-width: 2px 0 0 2px; border-top-left-radius: 22px; }}
-  .c-tr {{ top: 15px; right: 15px; border-width: 2px 2px 0 0; border-top-right-radius: 22px; }}
-  .c-bl {{ bottom: 15px; left: 15px; border-width: 0 0 2px 2px; border-bottom-left-radius: 22px; }}
-  .c-br {{ bottom: 15px; right: 15px; border-width: 0 2px 2px 0; border-bottom-right-radius: 22px; }}
-
   /* Header */
   .header {{
-    position: relative; z-index: 2;
-    display: flex; align-items: center; justify-content: space-between; gap: 28px;
-    padding-bottom: 24px;
-    border-bottom: 1px solid rgba(244, 193, 77, 0.16);
+    display: grid;
+    grid-template-columns: 146px 1fr 510px;
+    border-bottom: 1px solid #26262E;
   }}
-  .hdr-left {{ display: flex; align-items: center; gap: 24px; }}
-  .emblem {{
-    width: 112px; height: 112px; flex-shrink: 0;
-    filter: drop-shadow(0 0 28px rgba(244, 193, 77, 0.30));
+  .mark-box {{
+    display: flex; align-items: center; justify-content: center;
+    border-right: 1px solid #26262E;
+    background: #070709;
+    padding: 18px;
   }}
-  .emblem svg {{ width: 100%; height: 100%; display: block; }}
+  .mark-box svg {{ width: 96px; height: 96px; display: block; }}
+  .title-box {{
+    padding: 26px 34px;
+    border-right: 1px solid #26262E;
+    display: flex; flex-direction: column; justify-content: center;
+  }}
   .eyebrow {{
-    font-family: 'JetBrains Mono', monospace; font-size: 13px; font-weight: 600;
-    letter-spacing: 0.24em; color: #D8A138; text-transform: uppercase; margin-bottom: 6px;
+    font-family: 'JetBrains Mono', monospace; font-size: 12px; font-weight: 600;
+    letter-spacing: 0.22em; color: #E5B64B; text-transform: uppercase; margin-bottom: 8px;
   }}
   .title {{
-    font-family: 'Cinzel', Georgia, serif; font-size: 46px; font-weight: 700;
-    letter-spacing: 0.14em; line-height: 1.04;
-    background: linear-gradient(180deg, #FFFDF4 0%, #F8CF6C 52%, #C47F16 100%);
-    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+    font-family: 'Cinzel', Georgia, serif; font-size: 44px; font-weight: 700;
+    letter-spacing: 0.14em; line-height: 1.05; color: #F4F2EC;
   }}
   .title .vs {{
-    font-family: 'JetBrains Mono', monospace; font-size: 24px; font-weight: 500;
-    letter-spacing: 0.12em; -webkit-text-fill-color: #7D748F; margin: 0 10px;
+    font-family: 'JetBrains Mono', monospace; font-size: 20px; font-weight: 500;
+    letter-spacing: 0.14em; color: #676572; margin: 0 10px;
   }}
-  .title .rival {{
-    -webkit-text-fill-color: #B4A9C4; font-size: 38px;
-  }}
+  .title .rival {{ color: #9C99A6; font-size: 36px; }}
   .subtitle {{
-    margin-top: 8px; font-family: 'JetBrains Mono', monospace; font-size: 13.5px;
-    color: #9A92AA; letter-spacing: 0.04em;
+    margin-top: 9px; font-family: 'JetBrains Mono', monospace; font-size: 13px;
+    color: #888692; letter-spacing: 0.03em;
   }}
-  .hdr-seals {{
-    display: flex; flex-direction: column; align-items: flex-end; gap: 10px;
+  .seal-box {{
+    padding: 24px 30px;
+    background: #0C0C10;
+    display: flex; flex-direction: column; justify-content: center; align-items: flex-end; gap: 10px;
   }}
   .sweep-seal {{
-    padding: 10px 20px; border-radius: 10px;
-    background: linear-gradient(135deg, rgba(246, 206, 107, 0.18), rgba(184, 117, 20, 0.08));
-    border: 1px solid rgba(246, 206, 107, 0.50);
-    font-family: 'JetBrains Mono', monospace; font-size: 15px; font-weight: 700;
-    letter-spacing: 0.14em; color: #FFF3C4;
-    box-shadow: 0 0 28px rgba(244, 193, 77, 0.16);
+    background: #E5B64B; color: #070709;
+    padding: 9px 18px; white-space: nowrap;
+    font-family: 'JetBrains Mono', monospace; font-size: 14px; font-weight: 700;
+    letter-spacing: 0.11em;
   }}
   .host-seal {{
-    font-family: 'JetBrains Mono', monospace; font-size: 12.5px; color: #8D859E;
-    letter-spacing: 0.08em;
+    font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: #8B8996;
+    letter-spacing: 0.05em; text-align: right; white-space: nowrap;
   }}
 
   /* KPI Strip */
   .kpis {{
-    position: relative; z-index: 2;
-    display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px;
-    margin: 22px 0 20px;
+    display: grid; grid-template-columns: repeat(4, 1fr);
+    border-bottom: 1px solid #26262E;
   }}
   .kpi {{
-    background: linear-gradient(180deg, rgba(21,18,29,0.92), rgba(10,9,15,0.96));
-    border: 1px solid rgba(244, 193, 77, 0.16);
-    border-radius: 14px; padding: 18px 22px;
-    position: relative; overflow: hidden;
+    padding: 20px 28px;
+    border-right: 1px solid #26262E;
+    background: #0A0A0D;
   }}
-  .kpi::before {{
-    content: ''; position: absolute; top: 0; left: 0; right: 0; height: 1.5px;
-    background: linear-gradient(90deg, transparent, rgba(246,206,107,0.65), transparent);
-  }}
+  .kpi:last-child {{ border-right: none; }}
   .kpi-k {{
-    font-family: 'JetBrains Mono', monospace; font-size: 11.5px; font-weight: 600;
-    letter-spacing: 0.16em; color: #7C738E; text-transform: uppercase;
+    font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600;
+    letter-spacing: 0.18em; color: #6B6976; text-transform: uppercase;
   }}
   .kpi-v {{
     font-family: 'JetBrains Mono', monospace; font-size: 36px; font-weight: 700;
-    color: #FFF4CA; margin: 5px 0 3px; letter-spacing: -0.02em;
+    color: #E5B64B; margin: 6px 0 3px; letter-spacing: -0.02em;
   }}
-  .kpi-s {{ font-size: 13px; color: #9A92AA; }}
+  .kpi-s {{ font-size: 13px; color: #9694A0; }}
 
-  /* Legend */
-  .legend-bar {{
-    position: relative; z-index: 2;
+  /* Legend Strip */
+  .legend {{
     display: flex; align-items: center; justify-content: space-between;
-    padding: 0 6px 10px;
-    font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #8A829B;
+    padding: 12px 30px;
+    border-bottom: 1px solid #26262E;
+    background: #0D0D11;
+    font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: #8D8B98;
   }}
-  .leg-items {{ display: flex; align-items: center; gap: 26px; }}
+  .leg-items {{ display: flex; align-items: center; gap: 28px; }}
   .leg-item {{ display: inline-flex; align-items: center; gap: 9px; }}
-  .swatch {{ width: 22px; height: 9px; border-radius: 4px; }}
-  .swatch.ichor {{ background: linear-gradient(90deg, #C67C14, #F7CB5F, #FFF1BF); box-shadow: 0 0 12px rgba(244,193,77,0.55); }}
-  .swatch.grace {{ background: linear-gradient(90deg, #332E3E, #8B2D3F); }}
-  .leg-cols {{ display: flex; gap: 38px; padding-right: 4px; letter-spacing: 0.10em; }}
+  .sw {{ width: 18px; height: 9px; display: inline-block; }}
+  .sw.ic {{ background: #E5B64B; }}
+  .sw.gr {{ background: #5E2E3A; }}
+  .leg-cols {{ display: flex; gap: 34px; letter-spacing: 0.12em; color: #6B6976; }}
 
-  /* Benchmark Arena */
+  /* Arena */
   .arena {{
-    position: relative; z-index: 2;
-    background: rgba(13, 12, 19, 0.88);
-    border: 1px solid rgba(244, 193, 77, 0.16);
-    border-radius: 16px;
-    padding: 10px 26px;
     flex: 1;
-    display: flex; flex-direction: column; justify-content: space-evenly;
+    display: flex; flex-direction: column; justify-content: space-between;
   }}
   .row {{
-    padding: 10px 0;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+    padding: 13px 30px;
+    border-bottom: 1px solid #1E1E24;
+    flex: 1;
+    display: flex; flex-direction: column; justify-content: center;
   }}
   .row:last-child {{ border-bottom: none; }}
   .row-top {{
     display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px;
   }}
   .row-title {{ display: flex; align-items: baseline; gap: 12px; }}
-  .row-idx {{
-    font-family: 'JetBrains Mono', monospace; font-size: 12px; font-weight: 700;
-    color: #C99129; letter-spacing: 0.08em;
-  }}
-  .w-name {{ font-size: 16.5px; font-weight: 600; color: #F5F1FC; letter-spacing: 0.01em; }}
-  .w-sub {{ font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #7C748D; }}
+  .row-idx {{ font-family: 'JetBrains Mono', monospace; font-size: 12px; font-weight: 700; color: #9E7C31; }}
+  .w-name {{ font-size: 16px; font-weight: 600; color: #F4F2EC; }}
+  .w-sub {{ font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #6E6C79; }}
   .row-right {{ display: flex; align-items: center; gap: 10px; }}
   .chk-pill {{
-    font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #87A88E;
-    background: rgba(134, 214, 152, 0.07); border: 1px solid rgba(134, 214, 152, 0.22);
-    padding: 3px 9px; border-radius: 5px;
+    font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #5FD38D;
+    background: #0B1710; border: 1px solid #1C3928; padding: 3px 9px;
   }}
   .rss-win {{
-    font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600; color: #8FD4FF;
-    background: rgba(143, 212, 255, 0.08); border: 1px solid rgba(143, 212, 255, 0.24);
-    padding: 3px 8px; border-radius: 5px;
+    font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600; color: #8AC4EE;
+    background: #0B141D; border: 1px solid #1C3449; padding: 3px 8px;
   }}
   .rss-eq {{
-    font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #7F7791;
-    background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.08);
-    padding: 3px 8px; border-radius: 5px;
+    font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #6E6C79;
+    border: 1px solid #24242C; padding: 3px 8px;
   }}
   .sp-badge {{
-    font-family: 'JetBrains Mono', monospace; font-size: 13px; font-weight: 700;
-    color: #08060B;
-    background: linear-gradient(135deg, #FFF0B8 0%, #F3BE47 55%, #D9921E 100%);
-    padding: 4px 12px; border-radius: 6px; min-width: 114px; text-align: center;
-    box-shadow: 0 2px 14px rgba(244, 193, 77, 0.26);
+    font-family: 'JetBrains Mono', monospace; font-size: 12.5px; font-weight: 700;
+    color: #070709; background: #E5B64B;
+    padding: 4px 12px; min-width: 116px; text-align: center;
   }}
   .bars {{ display: flex; flex-direction: column; gap: 6px; }}
   .bar-row {{
     display: grid; grid-template-columns: 92px 1fr 112px 104px;
     align-items: center; gap: 14px;
   }}
-  .lang {{
-    font-family: 'JetBrains Mono', monospace; font-size: 11.5px; letter-spacing: 0.06em;
-  }}
-  .lang.ichor {{ color: #FFE8A3; font-weight: 700; }}
-  .lang.grace {{ color: #7C738F; }}
-  .track {{
-    height: 13px; background: rgba(255, 255, 255, 0.04); border-radius: 6px; overflow: hidden;
-    position: relative;
-  }}
-  .fill {{ height: 100%; border-radius: 6px; }}
-  .fill.ichor {{
-    background: linear-gradient(90deg, #B87210 0%, #F5C249 62%, #FFF3C4 100%);
-    box-shadow: 0 0 18px rgba(244, 193, 77, 0.50);
-  }}
-  .fill.grace {{
-    background: linear-gradient(90deg, #2D2838 0%, #6D2636 65%, #9B3146 100%);
-  }}
+  .lang {{ font-family: 'JetBrains Mono', monospace; font-size: 11.5px; letter-spacing: 0.06em; }}
+  .lang.ichor {{ color: #E5B64B; font-weight: 700; }}
+  .lang.grace {{ color: #6E6C79; }}
+  .track {{ height: 12px; background: #141419; }}
+  .fill {{ height: 100%; }}
+  .fill.ichor {{ background: #E5B64B; }}
+  .fill.grace {{ background: #5E2E3A; }}
   .metric, .rss {{
     font-family: 'JetBrains Mono', monospace; font-size: 13px; text-align: right;
     font-variant-numeric: tabular-nums;
   }}
-  .metric.ichor {{ color: #FFF3C4; font-weight: 700; }}
-  .metric.grace {{ color: #958CA6; }}
-  .rss.ichor {{ color: #CFC6DE; font-weight: 500; }}
-  .rss.grace {{ color: #6F6780; }}
+  .metric.ichor {{ color: #F4F2EC; font-weight: 700; }}
+  .metric.grace {{ color: #8B8996; }}
+  .rss.ichor {{ color: #C2C0CB; }}
+  .rss.grace {{ color: #676572; }}
 
   /* Footer */
   .footer {{
-    position: relative; z-index: 2;
-    margin-top: 18px; padding-top: 16px;
-    border-top: 1px solid rgba(244, 193, 77, 0.14);
+    border-top: 1px solid #26262E;
+    background: #0C0C10;
+    padding: 18px 30px;
     display: flex; align-items: flex-end; justify-content: space-between; gap: 24px;
-    font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: #79718A;
+    font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: #757380;
     line-height: 1.65;
   }}
-  .foot-left strong {{ color: #CBBFDE; font-weight: 600; }}
-  .foot-hash {{ color: #D9A238; }}
+  .foot-left strong {{ color: #C8C6D0; font-weight: 600; }}
+  .foot-hash {{ color: #E5B64B; }}
   .foot-right {{ text-align: right; flex-shrink: 0; }}
-  .foot-url {{ font-size: 14px; font-weight: 700; color: #FCE191; letter-spacing: 0.06em; }}
-  .foot-tag {{ font-size: 11px; color: #8B829E; margin-top: 3px; }}
+  .foot-url {{ font-size: 14px; font-weight: 700; color: #F4F2EC; letter-spacing: 0.05em; }}
+  .foot-tag {{ font-size: 11px; color: #E5B64B; margin-top: 3px; }}
 </style>
 </head>
 <body>
 <div class="canvas">
-  <div class="grid-overlay"></div>
-  <div class="border-frame"></div>
-  <div class="corner c-tl"></div>
-  <div class="corner c-tr"></div>
-  <div class="corner c-bl"></div>
-  <div class="corner c-br"></div>
-
-  <div class="header">
-    <div class="hdr-left">
-      <div class="emblem">{MARK_SVG}</div>
-      <div>
-        <div class="eyebrow">HEAD-TO-HEAD SYSTEMS BENCHMARK TELEMETRY · LOWER IS FASTER</div>
+  <div class="frame">
+    <div class="header">
+      <div class="mark-box">{MARK_SVG}</div>
+      <div class="title-box">
+        <div class="eyebrow">HEAD-TO-HEAD SYSTEMS BENCHMARK · LOWER IS FASTER</div>
         <div class="title">ICHOR 0.1.0 <span class="vs">VS</span> <span class="rival">GRACE 0.2.5</span></div>
         <div class="subtitle">100% Self-Hosted Compiler · Zero GC · Real 2n×2n Octagon DBM · Executable Algebraic Effects</div>
       </div>
+      <div class="seal-box">
+        <div class="sweep-seal">{summary["wins"]} / {summary["total"]} CLEAN SWEEP · {summary["geomean_speedup_ichor_over_grace"]:.2f}× GEOMEAN</div>
+        <div class="host-seal">{meta["cpu"]} · {meta["os"]} · ABBA 7-ROUND MEDIAN</div>
+      </div>
     </div>
-    <div class="hdr-seals">
-      <div class="sweep-seal">{summary["wins"]} / {summary["total"]} CLEAN SWEEP · {summary["geomean_speedup_ichor_over_grace"]:.2f}× GEOMEAN</div>
-      <div class="host-seal">{meta["cpu"]} · {meta["os"]} · ABBA 7-ROUND MEDIAN</div>
-    </div>
-  </div>
 
-  <div class="kpis">
-    <div class="kpi">
-      <div class="kpi-k">WORKLOADS WON</div>
-      <div class="kpi-v">{summary["wins"]} / {summary["total"]}</div>
-      <div class="kpi-s">Bit-exact stdout checksum parity</div>
+    <div class="kpis">
+      <div class="kpi">
+        <div class="kpi-k">WORKLOADS WON</div>
+        <div class="kpi-v">{summary["wins"]} / {summary["total"]}</div>
+        <div class="kpi-s">Bit-exact stdout checksum parity</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-k">GEOMEAN SPEEDUP</div>
+        <div class="kpi-v">{summary["geomean_speedup_ichor_over_grace"]:.2f}×</div>
+        <div class="kpi-s">Faster than self-hosted Grace 0.2.5</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-k">PEAK SPEEDUP</div>
+        <div class="kpi-v">{summary["max_speedup_ichor_over_grace"]:.2f}×</div>
+        <div class="kpi-s">100 MB CRC-32C (20.75 vs 401.19 ms)</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-k">PEAK RSS MEMORY</div>
+        <div class="kpi-v">&le; GRACE</div>
+        <div class="kpi-s">Equal or lower RSS on all 8/8 ({summary["geomean_mem_ratio_grace_over_ichor"]:.2f}×)</div>
+      </div>
     </div>
-    <div class="kpi">
-      <div class="kpi-k">GEOMEAN SPEEDUP</div>
-      <div class="kpi-v">{summary["geomean_speedup_ichor_over_grace"]:.2f}×</div>
-      <div class="kpi-s">Faster than self-hosted Grace 0.2.5</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-k">PEAK SPEEDUP</div>
-      <div class="kpi-v">{summary["max_speedup_ichor_over_grace"]:.2f}×</div>
-      <div class="kpi-s">100 MB CRC-32C (20.75 vs 401.19 ms)</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-k">PEAK RSS MEMORY</div>
-      <div class="kpi-v">&le; GRACE</div>
-      <div class="kpi-s">Equal or lower RSS on all 8/8 ({summary["geomean_mem_ratio_grace_over_ichor"]:.2f}×)</div>
-    </div>
-  </div>
 
-  <div class="legend-bar">
-    <div class="leg-items">
-      <span class="leg-item"><span class="swatch ichor"></span><strong style="color:#FFF2C2">ICHOR 0.1.0</strong> (self-hosted, LLVM ThinLTO, ARMv8 SIMD/Crypto)</span>
-      <span class="leg-item"><span class="swatch grace"></span><strong style="color:#B4A9C4">GRACE 0.2.5</strong> (self-hosted, LLVM --release)</span>
+    <div class="legend">
+      <div class="leg-items">
+        <span class="leg-item"><span class="sw ic"></span><strong style="color:#F4F2EC">ICHOR 0.1.0</strong> (self-hosted, LLVM ThinLTO, ARMv8 SIMD/Crypto)</span>
+        <span class="leg-item"><span class="sw gr"></span><strong style="color:#A6A4B0">GRACE 0.2.5</strong> (self-hosted, LLVM --release)</span>
+      </div>
+      <div class="leg-cols">
+        <span>MEDIAN TIME</span>
+        <span>PEAK RSS</span>
+      </div>
     </div>
-    <div class="leg-cols">
-      <span>MEDIAN TIME</span>
-      <span>PEAK RSS</span>
-    </div>
-  </div>
 
-  <div class="arena">
-    {"".join(rows_html)}
-  </div>
-
-  <div class="footer">
-    <div class="foot-left">
-      <div><strong>Protocol:</strong> 1 warmup + 7 ABBA-interleaved rounds · <strong>Memory:</strong> vfork()+execvp()+wait4().ru_maxrss (zero parent RSS floor) · <strong>Reproduce:</strong> python3 bench/run_vs_grace.py</div>
-      <div><strong>Fixed-Point Proof:</strong> <span class="foot-hash">stage1.ll == stage2.ll SHA-256: 9a2a703442a92d5b32fb815aa68424b7f4eaefb7edb2bf3cd9da0d7309b207c0</span> (71 KiB seed, clang+gzip only)</div>
-      <div>*Base64 note: Grace 0.2.5 miscompiled local shadowing (let enc = enc.base64_encode_bytes) to 0; renamed local to encoded in both files for full 32 MiB roundtrip parity (chk 33595392).</div>
+    <div class="arena">
+      {"".join(rows_html)}
     </div>
-    <div class="foot-right">
-      <div class="foot-url">github.com/yetone/ichor</div>
-      <div class="foot-tag">yetone.github.io/ichor · MIT License</div>
+
+    <div class="footer">
+      <div class="foot-left">
+        <div><strong>Protocol:</strong> 1 warmup + 7 ABBA-interleaved rounds · <strong>Memory:</strong> vfork()+execvp()+wait4().ru_maxrss (zero parent RSS floor) · <strong>Reproduce:</strong> python3 bench/run_vs_grace.py</div>
+        <div><strong>Fixed-Point Proof:</strong> <span class="foot-hash">stage1.ll == stage2.ll SHA-256: 9a2a703442a92d5b32fb815aa68424b7f4eaefb7edb2bf3cd9da0d7309b207c0</span> (71 KiB seed, clang+gzip only)</div>
+        <div>*Base64 note: Grace 0.2.5 miscompiled local shadowing (let enc = enc.base64_encode_bytes) to 0; renamed local to encoded in both files for full 32 MiB roundtrip parity (chk 33595392).</div>
+      </div>
+      <div class="foot-right">
+        <div class="foot-url">github.com/yetone/ichor</div>
+        <div class="foot-tag">{site_url} · MIT License</div>
+      </div>
     </div>
   </div>
 </div>
@@ -412,13 +359,13 @@ def main():
     TMP_HTML.write_text(build_html(data))
     with sync_playwright() as p:
         b = p.chromium.launch(executable_path="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
-        page = b.new_page(viewport={"width": 1800, "height": 1620}, device_scale_factor=2)
+        page = b.new_page(viewport={"width": 1800, "height": 1600}, device_scale_factor=2)
         page.goto(f"file://{TMP_HTML}", wait_until="networkidle")
         page.wait_for_timeout(700)
         page.screenshot(path=str(OUT_PNG), full_page=False)
         b.close()
     shutil.copy2(OUT_PNG, SITE_PNG)
-    print(f"Rendered poster -> {OUT_PNG} ({OUT_PNG.stat().st_size:,} bytes) & {SITE_PNG}")
+    print(f"Rendered ZERO-GRADIENT poster -> {OUT_PNG} ({OUT_PNG.stat().st_size:,} bytes)")
 
 
 if __name__ == "__main__":
