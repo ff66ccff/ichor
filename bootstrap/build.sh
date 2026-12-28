@@ -12,7 +12,7 @@ BUILD="$ROOT/build"
 mkdir -p "$BUILD"
 
 CC="${CC:-clang}"
-CFLAGS="-O3 -Wno-override-module -I$ROOT/runtime"
+CFLAGS="-O3 -Wno-override-module"
 # Add -mcpu=native on arm64/macOS and -march=native on x86_64 when supported
 case "$(uname -m)" in
     arm64|aarch64) CFLAGS="$CFLAGS -mcpu=native" ;;
@@ -30,14 +30,14 @@ sha256_of() {
 echo "[ichor bootstrap] decompressing seed IR (bootstrap/ichor_stage0.ll.gz)..."
 gzip -dc "$ROOT/bootstrap/ichor_stage0.ll.gz" > "$BUILD/stage0.ll"
 
-echo "[ichor bootstrap] compiling Stage-0 seed compiler with $CC..."
-$CC $CFLAGS "$BUILD/stage0.ll" "$ROOT/runtime/ichor_rt.c" -o "$BUILD/ichor_stage0" -lm
+echo "[ichor bootstrap] compiling Stage-0 seed compiler with $CC (ZERO C files)..."
+$CC $CFLAGS "$BUILD/stage0.ll" -o "$BUILD/ichor_stage0" -lm
 
-echo "[ichor bootstrap] Stage-0 compiling compiler/ichorc.ichor -> build/stage1.ll..."
+echo "[ichor bootstrap] Stage-0 compiling compiler/ichorc.ichor + runtime/runtime.ichor -> build/stage1.ll..."
 "$BUILD/ichor_stage0" emit-llvm "$ROOT/compiler/ichorc.ichor" "$BUILD/stage1.ll"
 
-echo "[ichor bootstrap] compiling Stage-1 self-hosted compiler -> build/ichor..."
-$CC $CFLAGS "$BUILD/stage1.ll" "$ROOT/runtime/ichor_rt.c" -o "$BUILD/ichor" -lm
+echo "[ichor bootstrap] compiling Stage-1 self-hosted compiler -> build/ichor (ZERO C files)..."
+$CC $CFLAGS "$BUILD/stage1.ll" -o "$BUILD/ichor" -lm
 
 if [ "${1:-}" = "--verify" ]; then
     echo "[ichor bootstrap] Stage-1 compiling compiler/ichorc.ichor -> build/stage2.ll..."

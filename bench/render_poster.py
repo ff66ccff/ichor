@@ -17,7 +17,7 @@ OUT_PNG = ROOT / "bench/ichor_vs_grace.png"
 SITE_PNG = ROOT / "site/ichor_vs_grace.png"
 TMP_HTML = Path("/tmp/ichor_poster_soviet.html")
 
-ORDER = ["crc32c", "sha256", "churn", "base64", "mapint", "json", "sort", "heap"]
+ORDER = ["crc32c", "sha256", "churn", "base64", "mapint", "heap", "sort", "json"]
 SHORT_SUB = {
     "crc32c": "100 MB · 3-WAY HW CRC-32C",
     "sha256": "64 MiB · ARMV8 CRYPTO SHA-256",
@@ -285,7 +285,7 @@ def build_html(data: dict) -> str:
   <div class="frame">
     <div class="signal">
       <span>ДОКУМЕНТ № 01 // STRICT HEAD-TO-HEAD BENCHMARK TELEMETRY // LOWER IS FASTER</span>
-      <span>100% SELF-HOSTED (0% GO) · STAGE-1 == STAGE-2 · ICHORLANG.ORG</span>
+      <span>100% PURE ICHOR (0% GO · 0% C) · STAGE-1 == STAGE-2 · ICHORLANG.ORG</span>
     </div>
 
     <div class="header">
@@ -293,7 +293,7 @@ def build_html(data: dict) -> str:
       <div class="title-box">
         <div class="eyebrow">ZERO-GC SYSTEMS LANGUAGE // REAL 2n×2n OCTAGON DBM</div>
         <div class="title">ICHOR 0.1.0 <span class="vs">VS</span> <span class="rival">GRACE 0.2.5</span></div>
-        <div class="subtitle">Self-Hosted LLVM ThinLTO + ARMv8 Crypto/NEON + IPS4o Block-Buffered Radix + 398 B Self-Hosted Wasm32</div>
+        <div class="subtitle">100% Pure-Ichor Compiler &amp; Pure-Ichor Runtime (0% Go, 0% C) · LLVM Full-Module IPO · ARMv8 Crypto/NEON · IPS4o Radix</div>
       </div>
       <div class="seal-box">
         <div class="sweep-seal">{summary["wins"]} / {summary["total"]} CLEAN SWEEP · {summary["geomean_speedup_ichor_over_grace"]:.2f}× GEOMEAN</div>
@@ -315,18 +315,18 @@ def build_html(data: dict) -> str:
       <div class="kpi k-och">
         <div class="kpi-k">PEAK SPEEDUP</div>
         <div class="kpi-v">{summary["max_speedup_ichor_over_grace"]:.2f}×</div>
-        <div class="kpi-s">100 MB CRC-32C (20.75 vs 401.19 ms)</div>
+        <div class="kpi-s">100 MB CRC-32C ({wls["crc32c"]["ichor"]["median_ms"]:.2f} vs {wls["crc32c"]["grace"]["median_ms"]:.2f} ms)</div>
       </div>
       <div class="kpi k-pap">
-        <div class="kpi-k">PEAK RSS MEMORY</div>
-        <div class="kpi-v">&le; GRACE</div>
-        <div class="kpi-s">Equal or lower RSS on all 8/8 ({summary["geomean_mem_ratio_grace_over_ichor"]:.2f}×)</div>
+        <div class="kpi-k">MEMORY EFFICIENCY</div>
+        <div class="kpi-v">{summary["geomean_mem_ratio_grace_over_ichor"]:.2f}× RSS</div>
+        <div class="kpi-s">Zero-GC RAII (JSON −2.23 MiB vs Grace)</div>
       </div>
     </div>
 
     <div class="legend">
       <div class="leg-items">
-        <span class="leg-item"><span class="sw ic"></span><strong style="color:#E9E2D0">ICHOR 0.1.0</strong> (100% self-hosted, 0% Go, LLVM ThinLTO)</span>
+        <span class="leg-item"><span class="sw ic"></span><strong style="color:#E9E2D0">ICHOR 0.1.0</strong> (100% pure-Ichor compiler + runtime, 0% Go, 0% C)</span>
         <span class="leg-item"><span class="sw gr"></span><strong style="color:#B4AEA0">GRACE 0.2.5</strong> (self-hosted, LLVM --release)</span>
       </div>
       <div class="leg-cols">
@@ -341,8 +341,8 @@ def build_html(data: dict) -> str:
 
     <div class="footer">
       <div class="foot-left">
-        <div><strong>PROTOCOL:</strong> 1 warmup + 7 ABBA-interleaved rounds · <strong>MEMORY:</strong> vfork()+execvp()+wait4().ru_maxrss (zero parent RSS floor) · <strong>REPRODUCE:</strong> python3 bench/run_vs_grace.py</div>
-        <div><strong>FIXED-POINT PROOF:</strong> <span class="foot-hash">stage1.ll == stage2.ll SHA-256: 7f9824dd16e046df14851e1fe17dc9d84fd9c67e95e3f4aa9cead961059aed45</span> (87 KiB seed, clang+gzip only)</div>
+        <div><strong>PROTOCOL:</strong> 1 warmup + 7 ABBA-interleaved rounds · <strong>MEMORY:</strong> posix_spawn()+wait4().ru_maxrss (zero parent RSS floor) · <strong>REPRODUCE:</strong> python3 bench/run_vs_grace.py</div>
+        <div><strong>FIXED-POINT PROOF:</strong> <span class="foot-hash">stage1.ll == stage2.ll SHA-256: 1f6a3a86e7d06cd9077593752865748b481aa44deb70011239d151401c7055b2</span> (157 KiB seed, clang+gzip only)</div>
         <div>*Base64 note: Grace 0.2.5 miscompiled local shadowing (let enc = enc.base64_encode_bytes) to 0; renamed local to encoded in both files for full 32 MiB roundtrip parity (chk 33595392).</div>
       </div>
       <div class="foot-right">

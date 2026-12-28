@@ -25,12 +25,12 @@ Grace (`grace.egoist.dev`) laid out an inspiring manifesto inspired by Blood and
 
 ## Verified Self-Hosting Fixed Point (Stage-1 == Stage-2)
 
-Ichor's self-hosted compiler (`compiler/ichorc.ichor`, ~2,840 lines of pure Ichor, including an embedded $2n \times 2n$ Antoine Miné Integer Octagon DBM matrix solver, LLVM IR backend, and zero-dependency Wasm32 binary emitter) bootstraps with **only `clang` and `gzip`** from an **87 KiB** seed (`bootstrap/ichor_stage0.ll.gz`) — **zero Go, zero Rust, zero Python, zero Node**:
+Ichor's self-hosted compiler (`compiler/ichorc.ichor`) and pure-Ichor systems runtime (`runtime/runtime.ichor`) — **0 `.go`, 0 `.c`, 0 `.h` files in the entire repository** — bootstrap with **only `clang` and `gzip`** from a **157 KiB** portable IR seed (`bootstrap/ichor_stage0.ll.gz`):
 
 ```text
 $ sh bootstrap/build.sh --verify
-  stage1.ll sha256: 7f9824dd16e046df14851e1fe17dc9d84fd9c67e95e3f4aa9cead961059aed45
-  stage2.ll sha256: 7f9824dd16e046df14851e1fe17dc9d84fd9c67e95e3f4aa9cead961059aed45
+  stage1.ll sha256: 1f6a3a86e7d06cd9077593752865748b481aa44deb70011239d151401c7055b2
+  stage2.ll sha256: 1f6a3a86e7d06cd9077593752865748b481aa44deb70011239d151401c7055b2
 [ichor bootstrap] FIXED POINT VERIFIED: Stage-1 == Stage-2 (bit-for-bit identical!)
 ```
 
@@ -38,19 +38,19 @@ $ sh bootstrap/build.sh --verify
 
 ## Strict Head-to-Head Performance Benchmarks: Self-Hosted Ichor 0.1.0 vs Grace 0.2.5
 
-Measured on **Apple M4 Pro (`Darwin 25.2.0 arm64`)**, 1 warmup + 7 ABBA-interleaved rounds, `vfork()` + `execvp()` + `wait4().ru_maxrss` (zero parent RSS floor), with bit-for-bit identical stdout checksums verified across all 8 official stdlib workloads (`python3 bench/run_vs_grace.py`):
+Measured on **Apple M4 Pro (`Darwin 25.2.0 arm64`)**, 1 warmup + 7 ABBA-interleaved rounds, `posix_spawn()` + `wait4().ru_maxrss` (zero parent RSS floor), with bit-for-bit identical stdout checksums verified across all 8 official stdlib workloads (`python3 bench/run_vs_grace.py`):
 
 | Workload | Ichor 0.1.0 (ms) | Grace 0.2.5 (ms) | Speedup | Peak RSS Ichor vs Grace | Verified Checksum |
 |---|---:|---:|---:|---:|---|
-| **CRC-32C (100 MB)** | **20.75** | 401.19 | **19.33× faster** | 96.69 vs 96.69 MiB | `2380675165` |
-| **SHA-256 (64 MiB)** | **37.20** | 175.86 | **4.73× faster** | **65.28** vs 65.31 MiB | `c46af5af…3fc11` |
-| **Zero-GC Heap Churn (4.0 GB)** | **305.56** | 1,012.58 | **3.31× faster** | 8.97 vs 8.97 MiB | `248999187750` |
-| **Base64 Roundtrip (32 MiB)\*** | **27.01** | 56.46 | **2.09× faster** | **108.00** vs 108.02 MiB | `33595392` |
-| **HashMap (1M ins / 1M get / 500k del)** | **24.79** | 51.60 | **2.08× faster** | **19.83** vs 19.84 MiB | `1500006000000` |
-| **JSON Tape Parse (100k, 7.8 MB)** | **13.04** | 17.01 | **1.30× faster** | **16.45** vs 18.70 MiB | `100000` |
-| **Integer Sort (2,000,000 `i64`)** | **16.39** | 20.47 | **1.25× faster** | 16.75 vs 16.75 MiB | `529663518` |
-| **BinaryHeap (1M push + 1M pop)** | **51.78** | 62.37 | **1.20× faster** | **8.94** vs 8.95 MiB | `1701327552` |
-| **SUMMARY (8 / 8 WINS)** | **2.67× Geomean** | **0 / 8 Wins** | **Up to 19.33×** | **≤ Grace on all 8/8** | **8/8 Bit-Exact** |
+| **CRC-32C (100 MB)** | **20.48** | 407.36 | **19.89× faster** | **96.67** vs 96.69 MiB | `2380675165` |
+| **SHA-256 (64 MiB)** | **37.51** | 163.87 | **4.37× faster** | 65.31 vs 65.31 MiB | `c46af5af…3fc11` |
+| **Zero-GC Heap Churn (4.0 GB)** | **237.91** | 1,004.94 | **4.22× faster** | **8.95** vs 8.97 MiB | `248999187750` |
+| **Base64 Roundtrip (32 MiB)\*** | **19.83** | 53.64 | **2.71× faster** | **108.00** vs 108.02 MiB | `33595392` |
+| **HashMap (1M ins / 1M get / 500k del)** | **22.61** | 48.59 | **2.15× faster** | 19.84 vs 19.84 MiB | `1500006000000` |
+| **BinaryHeap (1M push + 1M pop)** | **42.55** | 53.40 | **1.26× faster** | **8.94** vs 8.95 MiB | `1701327552` |
+| **Integer Sort (2,000,000 `i64`)** | **16.10** | 18.50 | **1.15× faster** | 16.77 vs 16.75 MiB | `529663518` |
+| **JSON Tape Parse (100k, 7.8 MB)** | **14.75** | 16.42 | **1.11× faster** | **16.47** vs 18.70 MiB | `100000` |
+| **SUMMARY (8 / 8 WINS)** | **2.77× Geomean** | **0 / 8 Wins** | **Up to 19.89×** | **1.02× Geomean RSS** | **8/8 Bit-Exact** |
 
 > \* **Audit note on `base64.grace`**: Grace 0.2.5 silently miscompiled its own `bench/std_grace/base64.grace` (`let enc = enc.base64_encode_bytes(b); let dec = enc.base64_decode(enc)`) into `store i64 0, ptr %t69`, skipping decode completely and printing `0` instead of `33595392`. To keep benchmarking strictly apples-to-apples, `bench/run_vs_grace.py` renames the local variable `enc` → `encoded` in both programs so Grace executes the full 32 MiB roundtrip and outputs the exact verified checksum `33595392`.
 

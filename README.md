@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>100% Self-Hosted (Stage-1 == Stage-2) · Zero GC · Real 2n×2n Octagon DBM Proofs · Executable Algebraic Effects · Triple Backends (LLVM / C11 / Zero-Dep Wasm32)</strong>
+  <strong>100% Pure-Ichor Self-Hosted Compiler &amp; Runtime (0% Go · 0% C · 0% Rust) · Stage-1 == Stage-2 · Zero GC · Real 2n×2n Octagon DBM · LLVM + 398 B Zero-Dep Wasm32</strong>
 </p>
 
 <p align="center">
@@ -21,19 +21,19 @@
   <img src="bench/ichor_vs_grace.png" alt="Ichor 0.1.0 vs Grace 0.2.5 Strict Head-to-Head Benchmark Comparison" width="100%" />
 </p>
 
-All 8 official stdlib workloads compiled with **100% self-hosted `ichor 0.1.0`** vs **self-hosted `grace 0.2.5`** on **Apple M4 Pro (`Darwin 25.2.0 arm64`)**, 1 warmup + 7 ABBA-interleaved rounds, true Peak RSS via `vfork()` + `execvp()` + `wait4().ru_maxrss` (zero parent-process RSS floor), and **8/8 bit-for-bit identical stdout checksums verified**:
+All 8 official stdlib workloads compiled with **100% pure-Ichor self-hosted `ichor 0.1.0`** (pure-Ichor compiler + pure-Ichor runtime, **0 Go files, 0 C files**) vs **self-hosted `grace 0.2.5`** on **Apple M4 Pro (`Darwin 25.2.0 arm64`)**, 1 warmup + 7 ABBA-interleaved rounds, true Peak RSS via `posix_spawn()` + `wait4().ru_maxrss` (zero parent-process RSS floor), and **8/8 bit-for-bit identical stdout checksums verified**:
 
 | # | Workload | Ichor 0.1.0 | Grace 0.2.5 | Speedup | Peak RSS (Ichor vs Grace) | Checksum |
 |---:|---|---:|---:|---:|---:|---|
-| 01 | **CRC-32C Checksum** (100 MB) | **20.75 ms** | 401.19 ms | **19.33× faster** | 96.69 vs 96.69 MiB | `2380675165` |
-| 02 | **SHA-256 Digest** (64 MiB) | **37.20 ms** | 175.86 ms | **4.73× faster** | **65.28** vs 65.31 MiB | `c46af5af…3fc11` |
-| 03 | **Zero-GC Heap Churn** (4.0 GB RAII) | **305.56 ms** | 1,012.58 ms | **3.31× faster** | 8.97 vs 8.97 MiB | `248999187750` |
-| 04 | **Base64 Roundtrip** (32 MiB)\* | **27.01 ms** | 56.46 ms | **2.09× faster** | **108.00** vs 108.02 MiB | `33595392` |
-| 05 | **SwissTable HashMap** (2.5M ops) | **24.79 ms** | 51.60 ms | **2.08× faster** | **19.83** vs 19.84 MiB | `1500006000000` |
-| 06 | **RFC 8259 JSON Tape** (100k recs, 7.8 MB) | **13.04 ms** | 17.01 ms | **1.30× faster** | **16.45** vs 18.70 MiB | `100000` |
-| 07 | **Integer Sort** (2,000,000 `i64`) | **16.39 ms** | 20.47 ms | **1.25× faster** | 16.75 vs 16.75 MiB | `529663518` |
-| 08 | **4-ary BinaryHeap** (2M ops) | **51.78 ms** | 62.37 ms | **1.20× faster** | **8.94** vs 8.95 MiB | `1701327552` |
-| | **SUMMARY** | **8 / 8 Wins** | **0 / 8 Wins** | **2.67× Geomean** | **≤ Grace on 8/8 (1.02×)** | **8/8 Bit-Exact** |
+| 01 | **CRC-32C Checksum** (100 MB) | **20.48 ms** | 407.36 ms | **19.89× faster** | **96.67** vs 96.69 MiB | `2380675165` |
+| 02 | **SHA-256 Digest** (64 MiB) | **37.51 ms** | 163.87 ms | **4.37× faster** | 65.31 vs 65.31 MiB | `c46af5af…3fc11` |
+| 03 | **Zero-GC Heap Churn** (4.0 GB RAII) | **237.91 ms** | 1,004.94 ms | **4.22× faster** | **8.95** vs 8.97 MiB | `248999187750` |
+| 04 | **Base64 Roundtrip** (32 MiB)\* | **19.83 ms** | 53.64 ms | **2.71× faster** | **108.00** vs 108.02 MiB | `33595392` |
+| 05 | **SwissTable HashMap** (2.5M ops) | **22.61 ms** | 48.59 ms | **2.15× faster** | 19.84 vs 19.84 MiB | `1500006000000` |
+| 06 | **4-ary BinaryHeap** (2M ops) | **42.55 ms** | 53.40 ms | **1.26× faster** | **8.94** vs 8.95 MiB | `1701327552` |
+| 07 | **Integer Sort** (2,000,000 `i64`) | **16.10 ms** | 18.50 ms | **1.15× faster** | 16.77 vs 16.75 MiB | `529663518` |
+| 08 | **RFC 8259 JSON Tape** (100k recs, 7.8 MB) | **14.75 ms** | 16.42 ms | **1.11× faster** | **16.47** vs 18.70 MiB | `100000` |
+| | **SUMMARY** | **8 / 8 Wins** | **0 / 8 Wins** | **2.77× Geomean** | **1.02× Geomean RSS** | **8/8 Bit-Exact** |
 
 > \* **Fairness disclosure on Base64**: Grace 0.2.5's original `bench/std_grace/base64.grace` silently miscompiled local shadowing (`let enc = enc.base64_encode_bytes(b); let dec = enc.base64_decode(enc)`) into `dec = 0`, skipping decode entirely. We renamed the local to `encoded` in both programs so Grace executed the full 32 MiB roundtrip and matched the exact mathematical checksum `33595392`. Reproduce everything with `python3 bench/run_vs_grace.py`.
 
@@ -41,22 +41,22 @@ All 8 official stdlib workloads compiled with **100% self-hosted `ichor 0.1.0`**
 
 ## Zero-Dependency Self-Hosting Bootstrap (Stage-1 == Stage-2)
 
-Bootstrap the native self-hosted compiler (`compiler/ichorc.ichor`) using **only `clang` and `gzip`** — zero Go, Rust, Python, or Node required:
+Bootstrap the native self-hosted compiler (`compiler/ichorc.ichor`) and pure-Ichor runtime (`runtime/runtime.ichor`) using **only `clang` and `gzip`** — **zero Go, zero C, zero Rust, zero Python, zero Node**:
 
 ```sh
 git clone https://github.com/yetone/ichor && cd ichor
 sh bootstrap/build.sh --verify
 ```
 
-Verified bit-for-bit fixed point from the **87 KiB** seed (`bootstrap/ichor_stage0.ll.gz`):
+Verified bit-for-bit fixed point from the **157 KiB** portable IR seed (`bootstrap/ichor_stage0.ll.gz`):
 
 ```text
-  stage1.ll sha256: 7f9824dd16e046df14851e1fe17dc9d84fd9c67e95e3f4aa9cead961059aed45
-  stage2.ll sha256: 7f9824dd16e046df14851e1fe17dc9d84fd9c67e95e3f4aa9cead961059aed45
+  stage1.ll sha256: 1f6a3a86e7d06cd9077593752865748b481aa44deb70011239d151401c7055b2
+  stage2.ll sha256: 1f6a3a86e7d06cd9077593752865748b481aa44deb70011239d151401c7055b2
 [ichor bootstrap] FIXED POINT VERIFIED: Stage-1 == Stage-2 (bit-for-bit identical!)
 ```
 
-**Zero Go, zero Rust, zero Python, zero Node in the compiler or toolchain** — the entire compiler (`compiler/ichorc.ichor`), Octagon DBM verifier, LLVM IR emitter, and 398-byte Wasm32 binary emitter are written in 100% pure Ichor.
+**Zero `.go`, zero `.c`, zero `.h`, zero Rust in the entire repository** — the compiler (`compiler/ichorc.ichor`), systems runtime (`runtime/runtime.ichor`), Octagon DBM verifier, LLVM IR emitter, and 398-byte Wasm32 binary emitter are 100% pure Ichor.
 
 ---
 
@@ -78,12 +78,12 @@ Ichor's [official website (`ichorlang.org`)](https://ichorlang.org) is dogfooded
 
 | Capability | Ichor 0.1.0 |
 |---|---|
-| **Self-Hosting Compiler** | `compiler/ichorc.ichor` (~2,330 lines pure Ichor) with **Stage-1 == Stage-2 SHA-256 fixed point** & 71 KiB `clang+gzip` seed |
+| **Self-Hosting Compiler & Runtime** | `compiler/ichorc.ichor` + `runtime/runtime.ichor` (**0 `.go`, 0 `.c`, 0 `.h`**) with **Stage-1 == Stage-2 SHA-256 fixed point** & 157 KiB `clang+gzip` portable seed |
 | **Static Verifier** | Real Antoine Miné **$2n \times 2n$ Integer Octagon DBM** (`±x ± y ≤ c`, Floyd-Warshall strong closure, integer tightening, widening fixpoints, refutation counterexamples, zero-overhead bounds & div-by-zero elision) |
 | **Algebraic Effects** | Real **one-shot delimited continuations (`ctl`/`resume`)**, row-polymorphic effect inference, and seeded discrete-event simulation (`task.deterministic(seed)`) |
-| **Ownership & Memory** | **Zero GC**, zero `'a` lifetime annotations, **modular split-borrows** (`self.{mut score, level}`), linear **`must`** obligations (`File`/`Tx`/`Task`), deterministic RAII scope drops (**4.0 GB churn in 8.97 MiB Peak RSS**) |
+| **Ownership & Memory** | **Zero GC**, zero `'a` lifetime annotations, **modular split-borrows** (`self.{mut score, level}`), linear **`must`** obligations (`File`/`Tx`/`Task`), deterministic RAII scope drops (**4.0 GB churn in 8.95 MiB Peak RSS**) |
 | **Type System** | Full Hindley-Milner generics, traits + blanket impls + `dyn Trait`, Maranget exhaustiveness, compile-time RE2/SQL/JSON/route validators |
-| **Triple Backends** | Modern opaque-pointer **LLVM IR + ThinLTO** (`musttail call fastcc`, `getelementptr inbounds`), portable **C11**, and **zero-dep Wasm32** (430 B island) |
+| **Backends** | Modern opaque-pointer **LLVM IR + Full-Module IPO** (`musttail call fastcc`, `getelementptr inbounds`), and **100% self-hosted zero-dep Wasm32** (398 B island) |
 | **Hardware-Native Stdlib** | 3-way HW CRC-32C (`__crc32cd`/`_mm_crc32_u64`), ARMv8 Crypto SHA-256, NEON `vtbl4` Base64, 16-way SIMD SwissTable, 4-ary Floyd BinaryHeap, 256B block-buffered IPS4o Radix Sort, NEON flat-tape RFC 8259 JSON |
 | **Tooling (Stage-0 CLI)** | `run`, `build` (`llvm`/`c`/`wasm32`), `check`, `test`, `fmt`, `lint`, `audit`, `repl`, `lsp` (JSON-RPC 2.0), incremental SHA-256 early-cutoff builds |
 

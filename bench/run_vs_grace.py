@@ -3,7 +3,7 @@
 
 Measures BOTH:
   - Wall-clock runtime (ABBA interleaved rounds, median/min/max ms)
-  - True Peak Memory (vfork() + execvp() + wait4().ru_maxrss with zero parent RSS floor)
+  - True Peak Memory (os.posix_spawn + os.wait4().ru_maxrss with zero parent RSS floor)
 Verifies bit-for-bit identical stdout checksums across every single workload.
 """
 
@@ -13,6 +13,7 @@ import os
 import platform
 import statistics
 import subprocess
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -21,7 +22,6 @@ GRACE = os.environ.get("GRACE_BIN", "/tmp/grace-ref/build/grace")
 GRACE_ROOT = Path(os.environ.get("GRACE_ROOT", "/tmp/grace-ref"))
 OUT_DIR = Path("/tmp/grace_std_bench")
 OUT_DIR.mkdir(parents=True, exist_ok=True)
-MEASURE_BIN = OUT_DIR / "measure"
 CAPTURE_FILE = OUT_DIR / "child_stdout.txt"
 JSON_PAYLOAD = OUT_DIR / "payload.json"
 
@@ -36,21 +36,26 @@ def run_cmd(cmd, cwd=None):
 
 
 def run_measured(cmd, cwd=None):
-    p = subprocess.run(
-        [str(MEASURE_BIN), str(CAPTURE_FILE), *cmd],
-        cwd=cwd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=True,
-    )
-    parts = p.stdout.strip().split()
-    ms = float(parts[0])
-    rss_kib = int(parts[1])
-    rc = int(parts[2])
+    fd = os.open(str(CAPTURE_FILE), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    try:
+        t0 = time.perf_counter_ns()
+        pid = os.posix_spawn(
+            cmd[0],
+            cmd,
+            os.environ,
+            file_actions=[(os.POSIX_SPAWN_DUP2, fd, 1), (os.POSIX_SPAWN_CLOSE, fd)],
+        )
+        _, status, rusage = os.wait4(pid, 0)
+        t1 = time.perf_counter_ns()
+    finally:
+        os.close(fd)
+    ms = (t1 - t0) / 1e6
+    # macOS ru_maxrss is in bytes; Linux ru_maxrss is in KiB
+    rss_kib = int((rusage.ru_maxrss + 1023) // 1024) if platform.system() == "Darwin" else int(rusage.ru_maxrss)
+    rc = os.waitstatus_to_exitcode(status)
     out = CAPTURE_FILE.read_text(errors="replace").strip() if CAPTURE_FILE.exists() else ""
     if rc != 0:
-        raise RuntimeError(f"Binary exited {rc}: {' '.join(cmd)}\nSTDOUT:\n{out}\nSTDERR:\n{p.stderr}")
+        raise RuntimeError(f"Binary exited {rc}: {' '.join(cmd)}\nSTDOUT:\n{out}")
     return ms, rss_kib, out
 
 
@@ -119,7 +124,6 @@ def ensure_json_payload():
 
 
 def main():
-    run_cmd(["clang", "-O2", str(ROOT / "bench/measure.c"), "-o", str(MEASURE_BIN)])
     ensure_json_payload()
 
     i_ver = run_cmd([ICHOR, "--version"])
@@ -174,7 +178,7 @@ def main():
             "cpu": cpu,
             "os": os_info,
             "json_payload_bytes": JSON_PAYLOAD.stat().st_size,
-            "rss_method": "vfork() + execvp() + wait4().ru_maxrss (zero parent floor)",
+            "rss_method": "posix_spawn() + wait4().ru_maxrss (zero parent floor)",
             "methodology": "1 warmup + 7 ABBA-interleaved rounds, bit-exact stdout checksums verified",
         },
         "workloads": {},

@@ -92,15 +92,15 @@ def build_logo_lockup_svg():
   <rect x="410" y="10" width="1020" height="62" fill="{RED}"/>
   <text x="444" y="49" font-family="'IBM Plex Mono', 'JetBrains Mono', 'SF Mono', monospace"
         font-size="18" font-weight="700" letter-spacing="4.5" fill="{CREAM}">
-    СИСТЕМА № 01  //  ICHORLANG.ORG  //  100% SELF-HOSTED  //  0% GO
+    СИСТЕМА № 01  //  ICHORLANG.ORG  //  0% GO  ·  0% C  ·  0% RUST
   </text>
 
   <!-- Right-bottom Archival Cream Specification Band -->
   <rect x="410" y="328" width="1020" height="82" fill="{CREAM}"/>
   <line x1="410" y1="328" x2="1430" y2="328" stroke="{CARBON}" stroke-width="4"/>
-  <text x="444" y="378" font-family="'IBM Plex Mono', 'JetBrains Mono', 'SF Mono', monospace"
-        font-size="18" font-weight="700" letter-spacing="3.2" fill="{CARBON}">
-    STAGE-1 == STAGE-2  ·  OCTAGON DBM  ·  ZERO-GC  ·  LLVM + 398B WASM32
+  <text x="444" y="377" font-family="'IBM Plex Mono', 'JetBrains Mono', 'SF Mono', monospace"
+        font-size="16" font-weight="700" letter-spacing="2.4" fill="{CARBON}">
+    PURE ICHOR COMPILER + RUNTIME  ·  STAGE-1 == STAGE-2  ·  LLVM + 398B WASM32
   </text>
 
   <!-- Constructivist Mark -->
