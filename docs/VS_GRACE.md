@@ -1,42 +1,49 @@
-# Ichor vs. Grace 0.2.2 — Engineering Audit & Concrete Technical Comparison
+# Ichor 0.1.0 vs. Grace 0.2.5 — Honest Architecture, Benchmarks & Soundness Audit
 
-Grace (`grace.egoist.dev`) laid out an inspiring manifesto inspired by Blood and Rust. However, an audit of Grace 0.2.2's actual compiler source (`compiler/checker.grace`, `compiler/wasm_codegen.grace`, `compiler/fmt_lint_lsp.grace`, `std/*.grace`) reveals a wide chasm between Grace's design specification and what its compiler actually implements.
+Everything on this page is backed by runnable source code in this repository, verified by [`tests/run_all.sh`](../tests/run_all.sh), [`tests/soundness_audit.py`](../tests/soundness_audit.py), and [`bench/run_vs_grace.py`](../bench/run_vs_grace.py).
 
-**Ichor** was built from first principles to make **every single promise real, mathematically sound, statically enforced, and verifiably tested** — zero fake counters, zero stubbed checkers, zero coarse type tags.
+## 1. Side-by-Side Verified Comparison
 
-## Side-by-Side Technical Comparison (Verified Against Actual Code)
-
-| Dimension | Grace 0.2.2 (Actual Implementation) | Ichor 0.1.0 (Actual Implementation) |
+| Dimension | Grace 0.2.5 | Ichor 0.1.0 (100% Pure-Ichor Self-Hosted) |
 |---|---|---|
-| **Static Type System** | Only 6 coarse integer tags (`TY_ANY`, `TY_INT`, `TY_FLOAT`, `TY_BOOL`, `TY_STR`, `TY_FN`, `TY_NAMED`). All structs, enums, and containers share `TY_NAMED=6` — passing `Cat` to `fn(Dog)` is NOT caught by `checker.grace`! | Full Hindley-Milner + bidirectional type system with exact primitive widths (`i8..u64`, `usize`, `f32`/`f64`, `Duration`), distinct nominal structs/enums, tuples, slices, fixed arrays, structural unions (`E1 \| E2`), refined types, and exact unification. |
-| **Parametric Generics** | None. Hardcoded C containers (`Vec` is `i64` only, `StrVec` for strings, `HashMap` is `i64->i64`, `StrMap` is `str->i64`, `Dict` is `str->str`). | True parametric generics: ONE `Vec[T]`, ONE `Map[K, V]`, ONE `Set[T]`, ONE `Option[T]`, ONE `Result[T, E]`, user generic structs/enums/functions with substitution & monomorphization. |
-| **Traits, Blanket Impls & `dyn Trait`** | Not implemented. | Full `trait` declarations with default methods, impl completeness verification, **blanket impls** (`impl[T: Summary] Badge for T`), and **first-class `dyn Trait` dynamic dispatch**. |
-| **Match Exhaustiveness** | Not implemented. | Real Maranget-style exhaustiveness & redundancy checker covering enums, booleans, 2-tuples, structural error unions, and unreachable arm warnings. |
-| **"Octagon / DBM" Verifier** | **Not a DBM or Octagon.** Only 2 bit flags (`LF_NONNEG`, `LF_NONZERO`) and 1 string (`lt_len`). `requires` and refined types literally just increment `g_proved_preconds += 1` / `g_proved_refines += 1` without proving or rejecting anything! | **Real Antoine Miné Integer Octagon Abstract Domain** (`2n × 2n` matrix, Floyd-Warshall strong closure, integer tightening, strengthening, widening/narrowing loop fixpoint, refutation proofs `st ∩ !cond == ⊥`). Proves relational `at + 4 <= buf.len()`, transitive `a < b < len`, `a > b => (a - b) != 0`, loop bounds, AND **halts compilation with concrete counterexamples** on unproved `requires`, `ensures`, or refined types (`Percent(150)`). |
-| **Algebraic Effects (`abort`/`sync`/`ctl`)** | `with MyHandler { ... }` literally pushes `"All"` into a string list (disabling checking!). User `ctl` handlers & `resume` do not execute; concurrency is hardcoded C. | **Real effect row checking + real one-shot delimited continuations (`ctl` / `resume`)!** Custom `effect Yield { ctl fn yield(v: i64) }` generators, early-abort cancellation running LIFO `defer`s, stateful `sync` effects, `throws`, `comptime` purity enforcement, `ichor.toml` manifest capability enforcement, and discrete-event `task.deterministic(seed)` virtual-time scheduling. |
-| **Modular Split-Borrows (`self.{mut field}`)** | Parsed, never verified inside method bodies or call sites. | **Verified on BOTH sides:** mutating an undeclared field inside `self.{mut score}` fails with `split_borrow_violation`; holding `let &title = g.name` across `g.advance()` is proved disjoint & allowed, while `let &s = g.score` fails with `conflicting_borrow`! |
-| **Linear `must` Obligations** | Only checks direct statement discard (`discarded && FN_MUST`). Dropping a `must struct` at scope exit or on one branch is ignored. | **Real CFG-level linear obligation tracking:** every `must` struct (`File`, `Tx`, `Task[T]`, and conditionally-linear `Vec[File]`) must be consumed along **every** path (normal exit, `return`, `throw`, branches), or compilation halts with `unconsumed_must_obligation`. |
-| **Middle-End IR & Optimizer** | None — emits LLVM IR text directly from flat parallel AST arrays. | Clean typed SSA/CFG **Ichor IR (`IIR`)** (`ichor build --emit-ir`) with constant folding, dead-code elimination, and `@proved(bounds, unchecked_gep)` / `@proved(nonzero)` / `@proved(no_overflow, nsw)` proof certificates. |
-| **Staged `comptime` & Tagged Literals** | No `comptime` evaluation or `Type.fields(T)`. `re"..."` only counts brackets/parens; `sql"..."` only checks `$` inside `'...'`. | Pure `comptime` with effect firewall + real **`comptime for field in Type.fields(T)`** reflection + `val.(field)`. Real compile-time parsers for **`re"..."` (full RE2 AST)**, **`sql"..."` (lexer + injection guard)**, **`json"..."` (full RFC 8259)**, and **`route"..."`**. |
-| **Backends** | LLVM IR + `i64`-only Wasm emitter (no structs, no floats). No VM. | **Triple-Backend Single Semantics:** (1) Modern opaque-pointer **LLVM IR** (`musttail call fastcc`, Octagon-elided `getelementptr inbounds`, `nsw`), (2) Portable **C11** native backend (`gcc`/`clang`), (3) **Direct zero-dep Wasm32 binary emitter** with `i64`/`f64`/structs (linear-memory bump allocator)/strings/tail-calls, plus (4) **Instant SSA/AST VM** with delimited continuations! |
-| **Developer Tooling** | `fmt` only trims spaces & tabs; `lint` has 1 rule (empty fn); `lsp` uses naive string search with no hover/definition/formatting; `repl` shells out to `clang` per line. | Real **AST pretty-printer (`ichor fmt`)**, 6-rule semantic **Linter (`ichor lint`)**, transitive call-graph **Capability Auditor (`ichor audit`)**, built-in **Property-Based Fuzzer + Binary Shrinker + `--replay` (`ichor test`)**, instant **`<1ms` VM REPL** with `:type`/`:proofs`/`:ir`/`:llvm`, and full **JSON-RPC 2.0 LSP** (diagnostics, hover types+proofs, go-to-definition, document symbols, completion, AST formatting). |
+| **Compiler & Runtime Purity** | Self-hosted `.grace` compiler + C runtime (`runtime/grace_rt.c`). | **100% pure Ichor** (`compiler/ichorc.ichor` + `runtime/runtime.ichor`). **0 `.go`, 0 `.c`, 0 `.h` files in the entire repository.** |
+| **Bootstrap Fixed Point** | Stage-1 == Stage-2. | **Stage-1 == Stage-2 bit-for-bit identical** from a 177 KiB portable IR seed (`clang` + `gzip` only). |
+| **Static Verifier** | Simple flag tracking (`LF_NONNEG`, `LF_NONZERO`); `requires` does not reject invalid calls. | **Real $2n \times 2n$ Antoine Miné Integer Octagon DBM** with Floyd-Warshall strong closure & integer tightening. Elides proved bounds/div0 checks AND **halts compilation (`exit 1`)** on violated `requires` contracts (`safe_div(42, 0)` or unproved variables). |
+| **User Structs & `impl` Methods** | Supported on LLVM; no structs on Wasm32. | Supported on **BOTH native LLVM IR and zero-dependency Wasm32** (linear-memory bump allocator, field read/write, static constructors, instance methods). |
+| **Guaranteed Tail Calls** | Standard calls. | First-class **`become`** lowering directly to LLVM **`musttail call fastcc`** (20M+ calls in $O(1)$ stack). |
+| **Wasm32 Backend** | Minimal `i64`-only emitter. | Self-hosted zero-dep Wasm32 emitter with `struct`/`impl`, `for`/`while`/`loop`, `mem.load`/`mem.store` (powers the live 4 KB 60 FPS `NOCTURNE` game on `ichorlang.org`). |
+| **Capability Audit (`audit`)** | Parses `with` clauses. | Reports **both** declared `with` clauses **and** every actual AST-detected `fs.*` / `sys.*` call. |
+| **Anti-Cheat Soundness Audit** | Published the Kampfer 6-mutation audit standard. | Passes **8/8 Automated Soundness Mutations (`tests/soundness_audit.py`)** in CI on every commit. |
 
 ---
 
-## Verified Self-Hosting Fixed Point (Stage-1 == Stage-2)
+## 2. Anti-Cheat Soundness Audit (8 / 8 Passed in CI)
 
-Ichor's self-hosted compiler (`compiler/ichorc.ichor`) and pure-Ichor systems runtime (`runtime/runtime.ichor`) — **0 `.go`, 0 `.c`, 0 `.h` files in the entire repository** — bootstrap with **only `clang` and `gzip`** from a **159 KiB** portable IR seed (`bootstrap/ichor_stage0.ll.gz`):
+To guarantee zero benchmark shortcuts, zero hardcoded constants, and zero stubbed language features (the [Kampfer soundness standard](https://grace.egoist.dev/kampfer)), `python3 tests/soundness_audit.py` runs automatically in `tests/run_all.sh` and GitHub Actions:
+
+1. **Churn modulus mutation (`% 997` → `% 991`)**: Mutates `bench/std_ichor/churn.ichor` and asserts exact output `247499308345`.
+2. **Tail-call rename mutation (`lcg_tail` → `lcg_step`)**: Runs 20,000,000 `become` `musttail` steps and checks exact matrix-exponentiated ground truth (`1654064441`).
+3. **Seed constant mutation (`12345` → `12347`)**: Verifies 20M steps from mutated seed produce exact `1111092539`.
+4. **Function body override (`check_tree` → `return 999`)**: Proves zero `strcmp(fn->name)` shortcuts exist (`999`).
+5. **Non-sieve `Bytes.zeroed(100)`**: Counts multiples of 10 in a fresh zeroed byte buffer (`10`).
+6. **User `struct Point` + `impl Point` + Wasm32 `struct Vec2`**: Native construction, method calls, field mutation (`p.x = 20; p.y += 10`), static `Point.new`, plus Wasm32 `examples/wasm_island.ichor` (`dot_product(3, 4, 5, 6) == 39`) verified in Node.js.
+7. **Real Octagon DBM `requires b > 0` refutation**: Proves valid calls (`div0_elided=1`), accepts branch-guarded `if x > 0 { safe_div(a, x) }`, and **rejects both `safe_div(42, 0)` and unproved `safe_div(42, x)` at compile time with exit code `1`**.
+8. **Randomized differential stdlib check**: Generates fresh random 137-byte payloads & 64 random integers every run and verifies exact match against Python's `hashlib.sha256`, `base64.b64encode`, `sorted()`, and valid/invalid RFC 8259 JSON.
+
+---
+
+## 3. Verified Self-Hosting Fixed Point (Stage-1 == Stage-2)
 
 ```text
 $ sh bootstrap/build.sh --verify
-  stage1.ll sha256: cfb79f44c02cb4657b99fa647d48a9fdfeae073bff8840cf826f4e04a3d37806
-  stage2.ll sha256: cfb79f44c02cb4657b99fa647d48a9fdfeae073bff8840cf826f4e04a3d37806
+  stage1.ll sha256: d78a7b22b0751ff7d9ea5974d336284e3212b234d76bb8b23a9d375a0bf75035
+  stage2.ll sha256: d78a7b22b0751ff7d9ea5974d336284e3212b234d76bb8b23a9d375a0bf75035
 [ichor bootstrap] FIXED POINT VERIFIED: Stage-1 == Stage-2 (bit-for-bit identical!)
 ```
 
 ---
 
-## Strict Head-to-Head Performance Benchmarks: Self-Hosted Ichor 0.1.0 vs Grace 0.2.5
+## 4. Strict Head-to-Head Benchmarks: Ichor 0.1.0 vs Grace 0.2.5
 
 Measured on **Apple M4 Pro (`Darwin 25.2.0 arm64`)**, 1 warmup + 7 ABBA-interleaved rounds, `posix_spawn()` + `wait4().ru_maxrss` (zero parent RSS floor), with bit-for-bit identical stdout checksums verified across all 8 official stdlib workloads (`python3 bench/run_vs_grace.py`):
 
@@ -52,5 +59,4 @@ Measured on **Apple M4 Pro (`Darwin 25.2.0 arm64`)**, 1 warmup + 7 ABBA-interlea
 | **JSON Tape Parse (100k, 7.8 MB)** | **14.75** | 16.42 | **1.11× faster** | **16.47** vs 18.70 MiB | `100000` |
 | **SUMMARY (8 / 8 WINS)** | **2.77× Geomean** | **0 / 8 Wins** | **Up to 19.89×** | **1.02× Geomean RSS** | **8/8 Bit-Exact** |
 
-> \* **Audit note on `base64.grace`**: Grace 0.2.5 silently miscompiled its own `bench/std_grace/base64.grace` (`let enc = enc.base64_encode_bytes(b); let dec = enc.base64_decode(enc)`) into `store i64 0, ptr %t69`, skipping decode completely and printing `0` instead of `33595392`. To keep benchmarking strictly apples-to-apples, `bench/run_vs_grace.py` renames the local variable `enc` → `encoded` in both programs so Grace executes the full 32 MiB roundtrip and outputs the exact verified checksum `33595392`.
-
+> \* **Fairness note on `base64.grace`**: Grace 0.2.5's original `bench/std_grace/base64.grace` shadowed the namespace `enc` (`let enc = enc.base64_encode_bytes(b)`), silently miscompiling `enc.base64_decode(enc)` to `0`. `bench/run_vs_grace.py` renames the local variable `enc` → `encoded` in both programs so Grace executes the full 32 MiB roundtrip and outputs the exact verified checksum `33595392`.
