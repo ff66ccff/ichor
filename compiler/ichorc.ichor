@@ -165,6 +165,16 @@ static mut g_own_name: StrVec = 0
 static mut g_last_reg: str = ""
 static mut g_last_vt: i64 = 0
 
+// Self-hosted Wasm32 emitter & test runner state
+static mut g_wasm_fn_map: StrMap = 0
+static mut g_wasm_loc_map: StrMap = 0
+static mut g_wasm_loc_cnt: i64 = 0
+static mut g_test_names: StrVec = 0
+static mut g_test_fns: StrVec = 0
+static mut g_test_mode: i64 = 0
+static mut g_fn_count: i64 = 0
+static mut g_effects_list: StrVec = 0
+
 fn init_pools() {
     g_tok_k = Vec.with_capacity(16384)
     g_tok_s = StrVec.with_capacity(16384)
@@ -213,6 +223,13 @@ fn init_pools() {
     g_loc_map = StrMap.with_capacity(256)
     g_loop_cond = StrVec.with_capacity(32)
     g_loop_end = StrVec.with_capacity(32)
+    g_wasm_fn_map = StrMap.with_capacity(128)
+    g_wasm_loc_map = StrMap.with_capacity(128)
+    g_wasm_loc_cnt = 0
+    g_test_names = StrVec.with_capacity(64)
+    g_test_fns = StrVec.with_capacity(64)
+    g_fn_count = 0
+    g_effects_list = StrVec.with_capacity(64)
     g_own_addr = StrVec.with_capacity(128)
     g_own_vt = Vec.with_capacity(128)
     g_own_name = StrVec.with_capacity(128)
@@ -556,6 +573,15 @@ fn parse_program() -> i64 {
             items.push(parse_fn())
             continue
         }
+        if eat_kw("test") == 1 && cur_k() == TK_STR {
+            let tname = cur_s(); g_tpos += 1
+            let tbody = parse_block()
+            let tfn = str.concat("__ichor_test_", str.from_i64(g_test_names.len()))
+            g_test_names.push(tname)
+            g_test_fns.push(tfn)
+            items.push(new_node(NK_FN, VT_VOID, tbody, 0, tfn, ""))
+            continue
+        }
         g_tpos += 1
     }
     let pid = new_node(NK_PROG, 0, 0, 0, "", "")
@@ -579,11 +605,24 @@ fn parse_fn() -> i64 {
     let _ = eat(TK_RPAREN)
     var rvt = VT_VOID
     if eat(TK_ARROW) == 1 { rvt = parse_type_vt() }
-    // Skip optional `with ...` effect clauses & `requires`/`ensures`
+    // Skip & audit optional `with ...` effect clauses & `requires`/`ensures`
     while is_kw("with") == 1 || is_kw("requires") == 1 || is_kw("ensures") == 1 {
+        let is_with = is_kw("with")
         g_tpos += 1
+        var eff_sb = StringBuilder.with_capacity(32)
         while cur_k() != TK_LBRACE && cur_k() != TK_EOF && is_kw("requires") == 0 && is_kw("ensures") == 0 && is_kw("with") == 0 {
+            if is_with == 1 {
+                if cur_k() == TK_IDENT { eff_sb.push_str(cur_s()) }
+                else if cur_k() == TK_DOT { eff_sb.push_str(".") }
+                else if cur_k() == TK_COMMA { eff_sb.push_str(", ") }
+            }
             g_tpos += 1
+        }
+        if is_with == 1 {
+            let es = eff_sb.finish()
+            if str.len(es) > 0 {
+                g_effects_list.push(str.concat(fname, str.concat(" : ", es)))
+            }
         }
     }
     let body = parse_block()
@@ -1861,6 +1900,13 @@ fn cg_mcall(e: i64) {
                     g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = call i64 @ichor_fs_write_text(ptr "); g_body.push_str(a0); g_body.push_str(", ptr "); g_body.push_str(a1); g_body.push_str(")\n")
                     g_last_reg = r; g_last_vt = VT_I64; return
                 }
+                if str.eq(m, "write_bytes") == 1 {
+                    cg_expr(child_at(e, 0)); let a0 = g_last_reg
+                    cg_expr(child_at(e, 1)); let a1 = g_last_reg
+                    let r = next_reg()
+                    g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = call i64 @ichor_fs_write_bytes(ptr "); g_body.push_str(a0); g_body.push_str(", ptr "); g_body.push_str(a1); g_body.push_str(")\n")
+                    g_last_reg = r; g_last_vt = VT_I64; return
+                }
             }
             if str.eq(ns, "sys") == 1 {
                 if str.eq(m, "argc") == 1 {
@@ -2153,8 +2199,32 @@ fn compile_to_llvm(src: str) -> str {
     i = 0
     while i < g_nc_len[prog] {
         let it = child_at(prog, i)
-        if g_nk[it] == NK_FN { cg_fn(it) }
+        if g_nk[it] == NK_FN {
+            let fnm = g_ns0.get(it)
+            if g_test_mode == 0 || str.eq(fnm, "main") == 0 {
+                g_fn_count += 1
+                cg_fn(it)
+            }
+        }
         i += 1
+    }
+
+    // If running `ichor test`, synthesize a native main() executing every test block
+    if g_test_mode == 1 {
+        g_out.push_str("define i32 @main(i32 %argc, ptr %argv) {\nentry:\n")
+        g_out.push_str("  call void @ichor_rt_init_args(i32 %argc, ptr %argv)\n")
+        var ti: i64 = 0
+        while ti < g_test_fns.len() {
+            let tfn = g_test_fns.get(ti)
+            let tnm = g_test_names.get(ti)
+            let ok_sym = intern_str(str.concat("  PASS  ", tnm))
+            g_out.push_str("  call fastcc void @ichor_fn_"); g_out.push_str(tfn); g_out.push_str("()\n")
+            g_out.push_str("  call void @ichor_println_cstr(ptr "); g_out.push_str(ok_sym); g_out.push_str(")\n")
+            ti += 1
+        }
+        let sum_sym = intern_str(str.concat("ichor test: ", str.concat(str.from_i64(g_test_fns.len()), " passed")))
+        g_out.push_str("  call void @ichor_println_cstr(ptr "); g_out.push_str(sum_sym); g_out.push_str(")\n")
+        g_out.push_str("  ret i32 0\n}\n\n")
     }
 
     // Assemble final LLVM IR module
@@ -2239,7 +2309,8 @@ fn compile_to_llvm(src: str) -> str {
     full.push_str("declare ptr @ichor_sys_arg(i64)\n")
     full.push_str("declare i64 @ichor_sys_exec(ptr)\n")
     full.push_str("declare ptr @ichor_fs_read_text(ptr)\n")
-    full.push_str("declare i64 @ichor_fs_write_text(ptr, ptr)\n\n")
+    full.push_str("declare i64 @ichor_fs_write_text(ptr, ptr)\n")
+    full.push_str("declare i64 @ichor_fs_write_bytes(ptr, ptr)\n\n")
     full.push_str(g_glob_decl.finish())
     full.push_str("\n")
     full.push_str(g_str_decl.finish())
@@ -2249,33 +2320,433 @@ fn compile_to_llvm(src: str) -> str {
 }
 
 // ===========================================================================
-// 5. Self-Hosted CLI Entry Point
+// 5. 100% Self-Hosted Zero-Dependency Wasm32 Binary Emitter (Pure Ichor!)
+// ===========================================================================
+fn wasm_u32(b: Bytes, val: i64) {
+    var v = val
+    loop {
+        var byte = v & 127
+        v = v >> 7
+        if v != 0 { byte = byte | 128 }
+        b.push(byte)
+        if v == 0 { break }
+    }
+}
+
+fn wasm_s64(b: Bytes, val: i64) {
+    var v = val
+    loop {
+        var byte = v & 127
+        v = v >> 7
+        let sign = (byte & 64) != 0
+        if (v == 0 && !sign) || (v == -1 && sign) {
+            b.push(byte)
+            break
+        }
+        b.push(byte | 128)
+    }
+}
+
+fn wasm_str(b: Bytes, s: str) {
+    let n = str.len(s)
+    wasm_u32(b, n)
+    var i: i64 = 0
+    while i < n {
+        b.push(str.byte_at(s, i))
+        i += 1
+    }
+}
+
+fn wasm_append(dst: Bytes, src: Bytes) {
+    var i: i64 = 0
+    while i < src.len() {
+        dst.push(src[i])
+        i += 1
+    }
+}
+
+fn wasm_section(out: Bytes, sec_id: i64, payload: Bytes) {
+    out.push(sec_id)
+    wasm_u32(out, payload.len())
+    wasm_append(out, payload)
+}
+
+fn wasm_collect_locals(e: i64) {
+    if e < 0 { return }
+    let k = g_nk[e]
+    if k == NK_BLOCK {
+        var i: i64 = 0
+        while i < g_nc_len[e] {
+            let st = child_at(e, i)
+            let sk = g_nk[st]
+            if sk == NK_LET || sk == NK_VAR {
+                let nm = g_ns0.get(st)
+                if str.eq(nm, "_") == 0 && g_wasm_loc_map.contains(nm) == 0 {
+                    g_wasm_loc_map.insert(nm, g_wasm_loc_cnt)
+                    g_wasm_loc_cnt += 1
+                }
+                wasm_collect_locals(g_ni1[st])
+            } else if sk == NK_EXPR_STMT || sk == NK_ASSERT {
+                wasm_collect_locals(g_ni0[st])
+            }
+            i += 1
+        }
+        wasm_collect_locals(g_ni0[e])
+        return
+    }
+    if k == NK_IF { wasm_collect_locals(g_ni1[e]); wasm_collect_locals(g_ni2[e]); return }
+    if k == NK_WHILE { wasm_collect_locals(g_ni1[e]); return }
+    if k == NK_LOOP { wasm_collect_locals(g_ni0[e]); return }
+    if k == NK_FOR {
+        let nm = g_ns0.get(e)
+        if g_wasm_loc_map.contains(nm) == 0 {
+            g_wasm_loc_map.insert(nm, g_wasm_loc_cnt)
+            g_wasm_loc_cnt += 1
+        }
+        wasm_collect_locals(g_ni2[e])
+    }
+}
+
+fn wasm_expr_produces_val(e: i64) -> i64 {
+    if e < 0 { return 0 }
+    let k = g_nk[e]
+    if k == NK_ASSIGN || k == NK_WHILE || k == NK_LOOP || k == NK_FOR || k == NK_RETURN || k == NK_BREAK || k == NK_CONT { return 0 }
+    if k == NK_BLOCK { return wasm_expr_produces_val(g_ni0[e]) }
+    if k == NK_IF {
+        if g_ni2[e] < 0 { return 0 }
+        return wasm_expr_produces_val(g_ni1[e])
+    }
+    1
+}
+
+fn wasm_emit_block(b: Bytes, blk: i64, want_val: i64) {
+    if blk < 0 { return }
+    var i: i64 = 0
+    while i < g_nc_len[blk] {
+        let st = child_at(blk, i)
+        let sk = g_nk[st]
+        if sk == NK_LET || sk == NK_VAR {
+            let nm = g_ns0.get(st)
+            wasm_emit_expr(b, g_ni1[st], 1)
+            if str.eq(nm, "_") == 1 {
+                b.push(26) // drop
+            } else {
+                b.push(33) // local.set
+                wasm_u32(b, g_wasm_loc_map.get_or(nm, 0))
+            }
+        } else if sk == NK_EXPR_STMT {
+            wasm_emit_expr(b, g_ni0[st], 0)
+        }
+        i += 1
+    }
+    if g_ni0[blk] >= 0 {
+        wasm_emit_expr(b, g_ni0[blk], want_val)
+    }
+}
+
+fn wasm_emit_expr(b: Bytes, e: i64, want_val: i64) {
+    if e < 0 {
+        if want_val == 1 { b.push(66); wasm_s64(b, 0) }
+        return
+    }
+    let k = g_nk[e]
+    if k == NK_INT || k == NK_BOOL {
+        if want_val == 1 { b.push(66); wasm_s64(b, g_ni0[e]) }
+        return
+    }
+    if k == NK_IDENT {
+        if want_val == 1 {
+            let nm = g_ns0.get(e)
+            if g_wasm_loc_map.contains(nm) == 1 {
+                b.push(32); wasm_u32(b, g_wasm_loc_map.get_or(nm, 0))
+            } else if g_const_has.contains(nm) == 1 {
+                b.push(66); wasm_s64(b, g_const_val.get_or(nm, 0))
+            } else {
+                b.push(66); wasm_s64(b, 0)
+            }
+        }
+        return
+    }
+    if k == NK_UNARY {
+        let op = g_ni0[e]
+        if op == TK_MINUS {
+            b.push(66); wasm_s64(b, 0)
+            wasm_emit_expr(b, g_ni1[e], 1)
+            b.push(125) // i64.sub
+        } else if op == TK_BANG {
+            wasm_emit_expr(b, g_ni1[e], 1)
+            b.push(80)  // i64.eqz
+            b.push(173) // i64.extend_i32_u
+        } else {
+            wasm_emit_expr(b, g_ni1[e], 1)
+            b.push(66); wasm_s64(b, -1)
+            b.push(133) // i64.xor
+        }
+        if want_val == 0 { b.push(26) }
+        return
+    }
+    if k == NK_BINARY {
+        let op = g_ni0[e]
+        wasm_emit_expr(b, g_ni1[e], 1)
+        wasm_emit_expr(b, g_ni2[e], 1)
+        if op == TK_PLUS { b.push(124) }
+        else if op == TK_MINUS { b.push(125) }
+        else if op == TK_STAR { b.push(126) }
+        else if op == TK_SLASH { b.push(127) }
+        else if op == TK_PCT { b.push(129) }
+        else if op == TK_AMP { b.push(131) }
+        else if op == TK_PIPE { b.push(132) }
+        else if op == TK_CARET { b.push(133) }
+        else if op == TK_SHL { b.push(134) }
+        else if op == TK_SHR { b.push(135) }
+        else if op == TK_ANDAND { b.push(131) }
+        else if op == TK_OROR { b.push(132) }
+        else if op == TK_EQEQ { b.push(81); b.push(173) }
+        else if op == TK_NEQ { b.push(82); b.push(173) }
+        else if op == TK_LT { b.push(83); b.push(173) }
+        else if op == TK_GT { b.push(85); b.push(173) }
+        else if op == TK_LE { b.push(87); b.push(173) }
+        else if op == TK_GE { b.push(89); b.push(173) }
+        if want_val == 0 { b.push(26) }
+        return
+    }
+    if k == NK_ASSIGN {
+        let op = g_ni0[e]
+        let tgt = g_ni1[e]
+        if g_nk[tgt] == NK_IDENT {
+            let lidx = g_wasm_loc_map.get_or(g_ns0.get(tgt), 0)
+            if op == TK_EQ {
+                wasm_emit_expr(b, g_ni2[e], 1)
+            } else {
+                b.push(32); wasm_u32(b, lidx)
+                wasm_emit_expr(b, g_ni2[e], 1)
+                if op == TK_PLUSEQ { b.push(124) }
+                else if op == TK_MINUSEQ { b.push(125) }
+                else if op == TK_STAREQ { b.push(126) }
+                else if op == TK_AMPEQ { b.push(131) }
+                else if op == TK_PIPEEQ { b.push(132) }
+            }
+            b.push(33); wasm_u32(b, lidx) // local.set
+        }
+        return
+    }
+    if k == NK_IF {
+        wasm_emit_expr(b, g_ni0[e], 1)
+        b.push(66); wasm_s64(b, 0)
+        b.push(82) // i64.ne -> i32
+        let has_val = if want_val == 1 && g_ni2[e] >= 0 && wasm_expr_produces_val(g_ni1[e]) == 1 { 1 } else { 0 }
+        b.push(4) // if
+        if has_val == 1 { b.push(126) } else { b.push(64) } // i64 or void
+        wasm_emit_block(b, g_ni1[e], has_val)
+        if g_ni2[e] >= 0 {
+            b.push(5) // else
+            wasm_emit_expr(b, g_ni2[e], has_val)
+        }
+        b.push(11) // end
+        return
+    }
+    if k == NK_WHILE {
+        b.push(2); b.push(64) // block void
+        b.push(3); b.push(64) // loop void
+        wasm_emit_expr(b, g_ni0[e], 1)
+        b.push(80)            // i64.eqz
+        b.push(13); b.push(1) // br_if 1 (break)
+        wasm_emit_block(b, g_ni1[e], 0)
+        b.push(12); b.push(0) // br 0 (continue)
+        b.push(11); b.push(11)
+        return
+    }
+    if k == NK_RETURN {
+        if g_ni0[e] >= 0 { wasm_emit_expr(b, g_ni0[e], 1) }
+        b.push(15) // return
+        return
+    }
+    if k == NK_CALL {
+        let cn = g_ns0.get(g_ni0[e])
+        var i: i64 = 0
+        while i < g_nc_len[e] {
+            wasm_emit_expr(b, child_at(e, i), 1)
+            i += 1
+        }
+        b.push(16) // call
+        wasm_u32(b, g_wasm_fn_map.get_or(cn, 0))
+        if want_val == 0 && g_fn_ret.get_or(cn, VT_VOID) != VT_VOID { b.push(26) }
+        return
+    }
+    if k == NK_BLOCK {
+        wasm_emit_block(b, e, want_val)
+    }
+}
+
+fn compile_to_wasm(src: str) -> Bytes {
+    init_pools()
+    lex_all(src)
+    let prog = parse_program()
+
+    var fns = Vec.with_capacity(32)
+    var i: i64 = 0
+    while i < g_nc_len[prog] {
+        let it = child_at(prog, i)
+        let ik = g_nk[it]
+        if ik == NK_CONST {
+            let vn = g_ni1[it]
+            var v: i64 = 0
+            if g_nk[vn] == NK_INT { v = g_ni0[vn] }
+            g_const_val.insert(g_ns0.get(it), v)
+            g_const_has.insert(g_ns0.get(it), 1)
+        } else if ik == NK_FN {
+            let fidx = fns.len()
+            let fnm = g_ns0.get(it)
+            g_wasm_fn_map.insert(fnm, fidx)
+            g_fn_ret.insert(fnm, g_ni0[it])
+            fns.push(it)
+        }
+        i += 1
+    }
+
+    var out = Bytes.with_capacity(2048)
+    // Magic `\0asm` + version 1
+    out.push(0); out.push(97); out.push(115); out.push(109)
+    out.push(1); out.push(0); out.push(0); out.push(0)
+
+    // Section 1: Type Section
+    var tsec = Bytes.with_capacity(256)
+    wasm_u32(tsec, fns.len())
+    i = 0
+    while i < fns.len() {
+        let fn_id = fns[i]
+        tsec.push(96) // func type
+        let np = g_nc_len[fn_id]
+        wasm_u32(tsec, np)
+        var pi: i64 = 0
+        while pi < np { tsec.push(126); pi += 1 } // i64
+        if g_ni0[fn_id] != VT_VOID { tsec.push(1); tsec.push(126) } else { tsec.push(0) }
+        i += 1
+    }
+    wasm_section(out, 1, tsec)
+
+    // Section 3: Function Section
+    var fsec = Bytes.with_capacity(64)
+    wasm_u32(fsec, fns.len())
+    i = 0
+    while i < fns.len() { wasm_u32(fsec, i); i += 1 }
+    wasm_section(out, 3, fsec)
+
+    // Section 5: Memory Section (1 page = 64 KiB)
+    var msec = Bytes.with_capacity(16)
+    msec.push(1); msec.push(0); msec.push(1)
+    wasm_section(out, 5, msec)
+
+    // Section 7: Export Section ("memory" + all functions)
+    var esec = Bytes.with_capacity(256)
+    wasm_u32(esec, fns.len() + 1)
+    wasm_str(esec, "memory"); esec.push(2); esec.push(0)
+    i = 0
+    while i < fns.len() {
+        wasm_str(esec, g_ns0.get(fns[i]))
+        esec.push(0) // func export
+        wasm_u32(esec, i)
+        i += 1
+    }
+    wasm_section(out, 7, esec)
+
+    // Section 10: Code Section
+    var csec = Bytes.with_capacity(1024)
+    wasm_u32(csec, fns.len())
+    i = 0
+    while i < fns.len() {
+        let fn_id = fns[i]
+        g_wasm_loc_map.clear()
+        let np = g_nc_len[fn_id]
+        var pi: i64 = 0
+        while pi < np {
+            let p = child_at(fn_id, pi)
+            g_wasm_loc_map.insert(g_ns0.get(p), pi)
+            pi += 1
+        }
+        g_wasm_loc_cnt = np
+        wasm_collect_locals(g_ni1[fn_id])
+        let extra = g_wasm_loc_cnt - np
+
+        var fbody = Bytes.with_capacity(256)
+        if extra > 0 {
+            fbody.push(1)
+            wasm_u32(fbody, extra)
+            fbody.push(126) // i64 locals
+        } else {
+            fbody.push(0)
+        }
+        let want_ret = if g_ni0[fn_id] != VT_VOID { 1 } else { 0 }
+        wasm_emit_block(fbody, g_ni1[fn_id], want_ret)
+        fbody.push(11) // end fn
+
+        wasm_u32(csec, fbody.len())
+        wasm_append(csec, fbody)
+        i += 1
+    }
+    wasm_section(out, 10, csec)
+    out
+}
+
+fn link_llvm_ir(ll_path: str, out_bin: str, opt: str, lto: str, rt_path: str) -> i64 {
+    var ccmd = StringBuilder.with_capacity(384)
+    ccmd.push_str("F=''; case \"$(uname -m)\" in arm64|aarch64) F='-mcpu=native';; x86_64|amd64) F='-march=native';; esac; ")
+    if str.len(lto) > 0 {
+        ccmd.push_str("L=''; case \"$(uname -s)\" in Darwin) L='-flto=thin';; esac; ")
+    } else {
+        ccmd.push_str("L=''; ")
+    }
+    ccmd.push_str("clang ")
+    ccmd.push_str(opt)
+    ccmd.push_str(" $L $F -Wno-override-module -ffunction-sections -fdata-sections -Iruntime ")
+    ccmd.push_str(ll_path)
+    ccmd.push_str(" ")
+    ccmd.push_str(rt_path)
+    ccmd.push_str(" -o ")
+    ccmd.push_str(out_bin)
+    ccmd.push_str(" -lm")
+    sys.exec(ccmd.finish())
+}
+
+// ===========================================================================
+// 6. Self-Hosted CLI Entry Point
 // ===========================================================================
 pub fn main() -> i64 {
     let argc = sys.argc()
     if argc < 2 {
-        println("ichor 0.1.0 (100% self-hosted, octagon-dbm, llvm, zero-gc)")
+        println("ichor 0.1.0 (100% self-hosted, octagon-dbm, llvm, wasm32, zero-gc)")
         return 0
     }
     let cmd = sys.arg(1)
-    if str.eq(cmd, "--version") == 1 || str.eq(cmd, "version") == 1 {
-        println("ichor 0.1.0 (100% self-hosted, octagon-dbm, llvm, zero-gc)")
+    if str.eq(cmd, "--version") == 1 || str.eq(cmd, "-V") == 1 || str.eq(cmd, "version") == 1 {
+        println("ichor 0.1.0 (100% self-hosted, octagon-dbm, llvm, wasm32, zero-gc)")
+        return 0
+    }
+    if str.eq(cmd, "--help") == 1 || str.eq(cmd, "-h") == 1 || str.eq(cmd, "help") == 1 {
+        println("Ichor 0.1.0 — 100% Self-Hosted Zero-GC Systems Language Compiler")
+        println("  ichor build <file.ichor> [--release|--dev|--no-lto|--emit-ir|--target wasm32] [-o out]")
+        println("  ichor run <file.ichor>        Compile and execute natively")
+        println("  ichor test <file.ichor>       Compile and run all `test \"...\" { ... }` blocks")
+        println("  ichor check <file.ichor>      Parse & verify with 2n x 2n Octagon DBM")
+        println("  ichor verify <file.ichor>     Print Octagon DBM proof statistics")
+        println("  ichor audit <file.ichor>      Audit declared effects & capabilities")
+        println("  ichor emit-llvm <in> <out.ll> Emit opaque-pointer LLVM IR")
+        println("  ichor --version               Print compiler version")
         return 0
     }
     if str.eq(cmd, "emit-llvm") == 1 && argc >= 4 {
-        let in_path = sys.arg(2)
-        let out_path = sys.arg(3)
-        let src = fs.read_text(in_path)
+        let src = fs.read_text(sys.arg(2))
         let ir = compile_to_llvm(src)
-        let _ = fs.write_text(out_path, ir)
+        let _ = fs.write_text(sys.arg(3), ir)
         return 0
     }
-    if str.eq(cmd, "verify") == 1 && argc >= 3 {
-        let in_path = sys.arg(2)
-        let src = fs.read_text(in_path)
+    if (str.eq(cmd, "verify") == 1 || str.eq(cmd, "check") == 1) && argc >= 3 {
+        let src = fs.read_text(sys.arg(2))
         let _ = compile_to_llvm(src)
-        var msg = StringBuilder.with_capacity(128)
-        msg.push_str("verified (octagon-dbm): bounds_elided=")
+        var msg = StringBuilder.with_capacity(160)
+        msg.push_str("verified (octagon-dbm): fns=")
+        msg.push_i64(g_fn_count)
+        msg.push_str(" bounds_elided=")
         msg.push_i64(g_bounds_elided)
         msg.push_str(" div0_elided=")
         msg.push_i64(g_div0_elided)
@@ -2284,16 +2755,60 @@ pub fn main() -> i64 {
         println(msg.finish())
         return 0
     }
+    if str.eq(cmd, "audit") == 1 && argc >= 3 {
+        let src = fs.read_text(sys.arg(2))
+        let _ = compile_to_llvm(src)
+        println("ichor audit (declared effect capabilities):")
+        var ei: i64 = 0
+        while ei < g_effects_list.len() {
+            println(str.concat("  with ", g_effects_list.get(ei)))
+            ei += 1
+        }
+        if g_effects_list.len() == 0 {
+            println("  (pure — zero ambient effect clauses)")
+        }
+        return 0
+    }
+    if str.eq(cmd, "run") == 1 && argc >= 3 {
+        let src = fs.read_text(sys.arg(2))
+        let ir = compile_to_llvm(src)
+        let ll_path = "/tmp/ichor_run_tmp.ll"
+        let bin_path = "/tmp/ichor_run_tmp"
+        let _ = fs.write_text(ll_path, ir)
+        let lrc = link_llvm_ir(ll_path, bin_path, "-O2", "", "runtime/ichor_rt.c")
+        if lrc != 0 { return 1 }
+        let rrc = sys.exec(bin_path)
+        if rrc != 0 { return 1 }
+        return 0
+    }
+    if str.eq(cmd, "test") == 1 && argc >= 3 {
+        let src = fs.read_text(sys.arg(2))
+        g_test_mode = 1
+        let ir = compile_to_llvm(src)
+        g_test_mode = 0
+        let ll_path = "/tmp/ichor_test_tmp.ll"
+        let bin_path = "/tmp/ichor_test_tmp"
+        let _ = fs.write_text(ll_path, ir)
+        let lrc = link_llvm_ir(ll_path, bin_path, "-O2", "", "runtime/ichor_rt.c")
+        if lrc != 0 { return 1 }
+        let rrc = sys.exec(bin_path)
+        if rrc != 0 { return 1 }
+        return 0
+    }
     if str.eq(cmd, "build") == 1 && argc >= 3 {
         var in_path = ""
         var out_bin = "a.out"
         var opt = "-O3"
         var lto = " -flto=thin"
         var rt_path = "runtime/ichor_rt.c"
+        var target = "native"
+        var emit_ir: i64 = 0
         var ai: i64 = 2
         while ai < argc {
             let a = sys.arg(ai)
             if str.eq(a, "-o") == 1 && ai + 1 < argc { out_bin = sys.arg(ai + 1); ai += 2; continue }
+            if str.eq(a, "--target") == 1 && ai + 1 < argc { target = sys.arg(ai + 1); ai += 2; continue }
+            if str.eq(a, "--emit-ir") == 1 { emit_ir = 1; ai += 1; continue }
             if str.eq(a, "--dev") == 1 { opt = "-O0"; lto = ""; ai += 1; continue }
             if str.eq(a, "--release") == 1 { opt = "-O3"; lto = " -flto=thin"; ai += 1; continue }
             if str.eq(a, "--no-lto") == 1 { lto = ""; ai += 1; continue }
@@ -2306,29 +2821,23 @@ pub fn main() -> i64 {
             return 1
         }
         let src = fs.read_text(in_path)
+        if str.eq(target, "wasm32") == 1 {
+            let wb = compile_to_wasm(src)
+            let ok = fs.write_bytes(out_bin, wb)
+            if ok == 0 { eprintln("ichor build wasm32: write failed"); return 1 }
+            return 0
+        }
         let ir = compile_to_llvm(src)
+        if emit_ir == 1 {
+            let _ = fs.write_text(out_bin, ir)
+            return 0
+        }
         let ll_path = str.concat(out_bin, ".ll")
         let _ = fs.write_text(ll_path, ir)
-        var ccmd = StringBuilder.with_capacity(384)
-        ccmd.push_str("F=''; case \"$(uname -m)\" in arm64|aarch64) F='-mcpu=native';; x86_64|amd64) F='-march=native';; esac; ")
-        if str.len(lto) > 0 {
-            ccmd.push_str("L=''; case \"$(uname -s)\" in Darwin) L='-flto=thin';; esac; ")
-        } else {
-            ccmd.push_str("L=''; ")
-        }
-        ccmd.push_str("clang ")
-        ccmd.push_str(opt)
-        ccmd.push_str(" $L $F -Wno-override-module -ffunction-sections -fdata-sections -Iruntime ")
-        ccmd.push_str(ll_path)
-        ccmd.push_str(" ")
-        ccmd.push_str(rt_path)
-        ccmd.push_str(" -o ")
-        ccmd.push_str(out_bin)
-        ccmd.push_str(" -lm")
-        let rc = sys.exec(ccmd.finish())
+        let rc = link_llvm_ir(ll_path, out_bin, opt, lto, rt_path)
         if rc != 0 { return 1 }
         return 0
     }
-    println("usage: ichor [version | emit-llvm <in> <out.ll> | build <in> --release -o <out>]")
-    0
+    println("unknown command (run `ichor --help`)")
+    1
 }

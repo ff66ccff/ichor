@@ -25,12 +25,12 @@ Grace (`grace.egoist.dev`) laid out an inspiring manifesto inspired by Blood and
 
 ## Verified Self-Hosting Fixed Point (Stage-1 == Stage-2)
 
-Ichor's self-hosted compiler (`compiler/ichorc.ichor`, ~2,330 lines of pure Ichor, including an embedded $2n \times 2n$ Antoine Miné Integer Octagon DBM matrix solver) bootstraps with **only `clang` and `gzip`** from a **71 KiB** seed (`bootstrap/ichor_stage0.ll.gz`):
+Ichor's self-hosted compiler (`compiler/ichorc.ichor`, ~2,840 lines of pure Ichor, including an embedded $2n \times 2n$ Antoine Miné Integer Octagon DBM matrix solver, LLVM IR backend, and zero-dependency Wasm32 binary emitter) bootstraps with **only `clang` and `gzip`** from an **87 KiB** seed (`bootstrap/ichor_stage0.ll.gz`) — **zero Go, zero Rust, zero Python, zero Node**:
 
 ```text
 $ sh bootstrap/build.sh --verify
-  stage1.ll sha256: 9a2a703442a92d5b32fb815aa68424b7f4eaefb7edb2bf3cd9da0d7309b207c0
-  stage2.ll sha256: 9a2a703442a92d5b32fb815aa68424b7f4eaefb7edb2bf3cd9da0d7309b207c0
+  stage1.ll sha256: 7f9824dd16e046df14851e1fe17dc9d84fd9c67e95e3f4aa9cead961059aed45
+  stage2.ll sha256: 7f9824dd16e046df14851e1fe17dc9d84fd9c67e95e3f4aa9cead961059aed45
 [ichor bootstrap] FIXED POINT VERIFIED: Stage-1 == Stage-2 (bit-for-bit identical!)
 ```
 

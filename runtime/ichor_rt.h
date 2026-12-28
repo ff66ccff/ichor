@@ -239,6 +239,7 @@ int64_t ichor_sys_exec(const char *cmd);
 void ichor_sys_exit(int64_t code);
 const char *ichor_fs_read_text(const char *path);
 int64_t ichor_fs_write_text(const char *path, const char *content);
+int64_t ichor_fs_write_bytes(const char *path, IchorBytes *b);
 int64_t ichor_fs_exists(const char *path);
 
 // ---------------------------------------------------------------------------

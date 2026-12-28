@@ -1808,6 +1808,16 @@ int64_t ichor_fs_write_text(const char *path, const char *content) {
     return wr == n ? 1 : 0;
 }
 
+int64_t ichor_fs_write_bytes(const char *path, IchorBytes *b) {
+    if (!path || !b) return 0;
+    FILE *f = fopen(path, "wb");
+    if (!f) return 0;
+    size_t n = b->len > 0 ? (size_t)b->len : 0;
+    size_t wr = n > 0 ? fwrite(b->data, 1, n, f) : 0;
+    fclose(f);
+    return wr == n ? 1 : 0;
+}
+
 int64_t ichor_fs_exists(const char *path) {
     struct stat st;
     return (path && stat(path, &st) == 0) ? 1 : 0;

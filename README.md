@@ -48,13 +48,15 @@ git clone https://github.com/yetone/ichor && cd ichor
 sh bootstrap/build.sh --verify
 ```
 
-Verified bit-for-bit fixed point from the **71 KiB** seed (`bootstrap/ichor_stage0.ll.gz`):
+Verified bit-for-bit fixed point from the **87 KiB** seed (`bootstrap/ichor_stage0.ll.gz`):
 
 ```text
-  stage1.ll sha256: 9a2a703442a92d5b32fb815aa68424b7f4eaefb7edb2bf3cd9da0d7309b207c0
-  stage2.ll sha256: 9a2a703442a92d5b32fb815aa68424b7f4eaefb7edb2bf3cd9da0d7309b207c0
+  stage1.ll sha256: 7f9824dd16e046df14851e1fe17dc9d84fd9c67e95e3f4aa9cead961059aed45
+  stage2.ll sha256: 7f9824dd16e046df14851e1fe17dc9d84fd9c67e95e3f4aa9cead961059aed45
 [ichor bootstrap] FIXED POINT VERIFIED: Stage-1 == Stage-2 (bit-for-bit identical!)
 ```
+
+**Zero Go, zero Rust, zero Python, zero Node in the compiler or toolchain** — the entire compiler (`compiler/ichorc.ichor`), Octagon DBM verifier, LLVM IR emitter, and 398-byte Wasm32 binary emitter are written in 100% pure Ichor.
 
 ---
 
@@ -63,7 +65,7 @@ Verified bit-for-bit fixed point from the **71 KiB** seed (`bootstrap/ichor_stag
 Ichor's [official website](https://yetone.github.io/ichor/) is dogfooded end-to-end by Ichor:
 
 1. **Static Site Generator in Pure Ichor** ([`site/gen_site.ichor`](site/gen_site.ichor)): Compiled natively by our self-hosted compiler (`build/ichor`) to generate [`site/index.html`](site/index.html) and embed a live ARMv8 hardware SHA-256 fingerprint of its own body.
-2. **430-Byte Zero-Dependency Wasm32 Island** ([`site/island.ichor`](site/island.ichor) → [`site/island.wasm`](site/island.wasm)): Compiled directly by Ichor's zero-dep Wasm32 backend in **838 µs**, running 4 live exported functions (`collatz_steps`, `fib_iter`, `prime_count`, `oct_prove_bounds`) natively in visitors' browsers.
+2. **398-Byte Zero-Dependency Wasm32 Island** ([`site/island.ichor`](site/island.ichor) → [`site/island.wasm`](site/island.wasm)): Compiled directly by Ichor's **100% self-hosted Wasm32 backend** (zero Go, zero LLVM), running 4 live exported functions (`collatz_steps`, `fib_iter`, `prime_count`, `oct_prove_bounds`) natively in visitors' browsers.
 
 ```sh
 ./build/ichor build --release site/gen_site.ichor -o build/gen_site
@@ -87,18 +89,20 @@ Ichor's [official website](https://yetone.github.io/ichor/) is dogfooded end-to-
 
 ---
 
-## Quick Start (Full Stage-0 + Self-Hosted Toolchains)
+## Quick Start (100% Self-Hosted — Only `clang` + `gzip` Needed)
 
 ```sh
-# 1. Zero-dependency self-hosted compiler (requires only clang + gzip)
+# 1. Bootstrap & verify Stage-1 == Stage-2 bit-for-bit fixed point
 sh bootstrap/build.sh --verify
-./build/ichor build --release examples/01_octagon_proofs.ichor -o build/demo
 
-# 2. Full Stage-0 toolchain (VM + Octagon refutation proofs + Wasm32 + LSP + tests)
-go test ./...
-go build -o build/ichor-stage0 ./cmd/ichor
-./build/ichor-stage0 run examples/02_effects_continuations.ichor
-./build/ichor-stage0 build --target wasm32 site/island.ichor -o site/island.wasm
+# 2. Run the full native self-hosted test suite (Octagon DBM + musttail + Wasm32 + stdlib)
+sh tests/run_all.sh
+
+# 3. Compile native executables, run tests, verify Octagon proofs, or emit Wasm32 directly
+./build/ichor build --release bench/std_ichor/sort.ichor -o build/sort
+./build/ichor build --target wasm32 site/island.ichor -o site/island.wasm
+./build/ichor check tests/selfhost_suite.ichor
+./build/ichor test tests/selfhost_suite.ichor
 ```
 
 ## License

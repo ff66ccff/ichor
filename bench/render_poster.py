@@ -339,7 +339,7 @@ def build_html(data: dict, site_url: str = "yetone.github.io/ichor") -> str:
     <div class="footer">
       <div class="foot-left">
         <div><strong>Protocol:</strong> 1 warmup + 7 ABBA-interleaved rounds · <strong>Memory:</strong> vfork()+execvp()+wait4().ru_maxrss (zero parent RSS floor) · <strong>Reproduce:</strong> python3 bench/run_vs_grace.py</div>
-        <div><strong>Fixed-Point Proof:</strong> <span class="foot-hash">stage1.ll == stage2.ll SHA-256: 9a2a703442a92d5b32fb815aa68424b7f4eaefb7edb2bf3cd9da0d7309b207c0</span> (71 KiB seed, clang+gzip only)</div>
+        <div><strong>Fixed-Point Proof:</strong> <span class="foot-hash">stage1.ll == stage2.ll SHA-256: 7f9824dd16e046df14851e1fe17dc9d84fd9c67e95e3f4aa9cead961059aed45</span> (87 KiB seed, clang+gzip only, 0% Go/Rust)</div>
         <div>*Base64 note: Grace 0.2.5 miscompiled local shadowing (let enc = enc.base64_encode_bytes) to 0; renamed local to encoded in both files for full 32 MiB roundtrip parity (chk 33595392).</div>
       </div>
       <div class="foot-right">
