@@ -1,102 +1,106 @@
-# Ichor
+<p align="center">
+  <img src="assets/ichor-logo.svg" alt="Ichor — The Liquid-Gold Systems Language" width="100%" />
+</p>
 
-**Ethereal speed. Proved by construction. Unified algebraic effects.**
+<p align="center">
+  <strong>100% Self-Hosted (Stage-1 == Stage-2) · Zero GC · Real 2n×2n Octagon DBM Proofs · Executable Algebraic Effects · Triple Backends (LLVM / C11 / Zero-Dep Wasm32)</strong>
+</p>
 
-Ichor is a compiled, zero-GC, capability-tracked systems and web programming language engineered to deliver **100% real, mathematically sound static verification, true parametric generics & traits, executable one-shot algebraic effects, and multi-target single semantics** (LLVM IR, C11, standalone zero-dependency Wasm32, and an instant VM/REPL).
-
-> *"In Greek mythology, ichor is the golden fluid flowing in the veins of the gods — transcending both Blood and Grace."*
-
----
-
-## Why Ichor Is 100× Stronger Than Grace 0.2.2
-
-An audit of Grace 0.2.2's compiler source revealed that several headline claims were stubbed (6 coarse type tags with no generics or traits, 2 boolean flags instead of an Octagon matrix, `requires`/refined types incrementing counters without checking, `with Handler` pushing `"All"`, `fmt` only trimming spaces, `lint` having 1 rule, and `lsp` missing hover/definition/formatting). See [docs/VS_GRACE.md](docs/VS_GRACE.md) for the full code-verified comparison.
-
-Every single pillar of Ichor is **implemented for real and enforced by tests**:
-
-1. **Real Antoine Miné Integer Octagon / DBM Verifier (`internal/octagon/`)**:
-   - Full `2n × 2n` signed difference-bound matrix (`±x ± y <= c`), Floyd-Warshall strong closure, integer tightening, strengthening, widening loop invariants, and refutation proofs (`st ∩ !cond == ⊥`).
-   - Statically proves relational bounds (`at + 4 <= buf.len()`), transitive chains (`a < b < v.len()`), non-zero divisors (`a > b => x / (a - b)`), loop invariants, and overflow absence — **and halts compilation with concrete counterexamples** when `requires`, `ensures`, or refined types (`type Percent = i64 where self >= 0 && self <= 100`) are violated.
-   - Emits proof certificates (`@proved(bounds, unchecked_gep)`, `@proved(nonzero)`, `@proved(no_overflow, nsw)`) directly into IIR and LLVM IR to elide runtime checks!
-2. **Real Static Type System, Parametric Generics, Traits, Blanket Impls & `dyn Trait` (`internal/types/`, `internal/checker/`)**:
-   - Bidirectional Hindley-Milner unification, distinct nominal structs/enums, generic `Vec[T]` / `Map[K, V]` / `Set[T]` / `Option[T]` / `Result[T, E]` / lazy `Iter[T]`, structural error unions (`IoError | ParseError`), blanket trait impls (`impl[T: Summary] Badge for T`), `dyn Trait` dynamic dispatch, and Maranget match exhaustiveness & unreachable-arm checking.
-3. **Real Typed Algebraic Effects (`abort`, `sync`, `ctl`) & One-Shot Delimited Continuations (`internal/vm/`)**:
-   - User-defined `effect Yield { ctl fn yield(v: i64) }` generators with `handle ... with { ... resume() }`, clean early-abort cancellation running LIFO `defer`s, `comptime` effect firewall, `ichor.toml` capability enforcement, and deterministic discrete-event virtual-time concurrency (`with task.deterministic(seed: 42)` + `task.race` + `Clock.now()`).
-4. **Real Modular Provenance, Split-Borrows & Linear `must` Obligations (`internal/borrow/`)**:
-   - Modular `self.{mut score, level}` split-borrows verified BOTH inside method bodies (`split_borrow_violation`) AND at call sites (allowing disjoint borrows like `let &title = g.name` across `g.advance()` while rejecting overlapping `let &s = g.score`).
-   - CFG-level flow-sensitive moves (catching use-after-move across branches and loop iterations) and linear `must struct` obligations (must be consumed on every exit path, with conditional linearity on generic containers like `Vec[File]`).
-5. **Typed SSA Intermediate Representation (`IIR`) + Four Execution Targets**:
-   - **LLVM IR Backend (`internal/codegen/llvm/`)**: Opaque-pointer LLVM IR with Octagon-elided `getelementptr inbounds`, `nsw`, and guaranteed constant-stack `musttail call fastcc` for `become`.
-   - **Portable C11 Backend (`internal/codegen/cback/`)**: Compiles natively on `gcc` or `clang` with inline fast-path `Vec.push` and unchecked Octagon-proved accessors.
-   - **Direct Zero-Dependency WebAssembly 32-bit Emitter (`internal/codegen/wasm/`)**: Emits compact standalone `.wasm` binaries (e.g. **345 bytes in ~1 ms**) with `i64`/`f64`/bump-allocated structs/strings/tail-calls — ZERO `clang` or `wasm-ld`.
-   - **Instant Verified VM (`internal/vm/`)**: Powers sub-millisecond REPL, `comptime` type reflection (`Type.fields(T)`), and unit/property tests.
-6. **Production Developer Tooling (`internal/tooling/`)**:
-   - `ichor fmt` (real AST pretty-printer), `ichor lint` (6 semantic rules), `ichor audit` (transitive call-graph capability & FFI auditor), `ichor test` (built-in property-based fuzzer + binary shrinking + `--replay`), `ichor repl` (`:type`, `:proofs`, `:ir`, `:llvm`), `ichor lsp` (real JSON-RPC 2.0 server with diagnostics, hover types+proofs, go-to-definition, document symbols, completion, and AST formatting), and content-addressed early-cutoff module interface hashing.
+<p align="center">
+  <a href="https://yetone.github.io/ichor/"><strong>Official Website (Built by Ichor)</strong></a> ·
+  <a href="docs/SPEC.md">Language Spec</a> ·
+  <a href="docs/VS_GRACE.md">Architecture vs Grace</a> ·
+  <a href="bench/results_vs_grace.json">Raw Benchmark JSON</a>
+</p>
 
 ---
 
-## Quick Start
+## Head-to-Head vs Grace 0.2.5 — 8 / 8 Clean Sweep
+
+<p align="center">
+  <img src="bench/ichor_vs_grace.png" alt="Ichor 0.1.0 vs Grace 0.2.5 Strict Head-to-Head Benchmark Comparison" width="100%" />
+</p>
+
+All 8 official stdlib workloads compiled with **100% self-hosted `ichor 0.1.0`** vs **self-hosted `grace 0.2.5`** on **Apple M4 Pro (`Darwin 25.2.0 arm64`)**, 1 warmup + 7 ABBA-interleaved rounds, true Peak RSS via `vfork()` + `execvp()` + `wait4().ru_maxrss` (zero parent-process RSS floor), and **8/8 bit-for-bit identical stdout checksums verified**:
+
+| # | Workload | Ichor 0.1.0 | Grace 0.2.5 | Speedup | Peak RSS (Ichor vs Grace) | Checksum |
+|---:|---|---:|---:|---:|---:|---|
+| 01 | **CRC-32C Checksum** (100 MB) | **20.75 ms** | 401.19 ms | **19.33× faster** | 96.69 vs 96.69 MiB | `2380675165` |
+| 02 | **SHA-256 Digest** (64 MiB) | **37.20 ms** | 175.86 ms | **4.73× faster** | **65.28** vs 65.31 MiB | `c46af5af…3fc11` |
+| 03 | **Zero-GC Heap Churn** (4.0 GB RAII) | **305.56 ms** | 1,012.58 ms | **3.31× faster** | 8.97 vs 8.97 MiB | `248999187750` |
+| 04 | **Base64 Roundtrip** (32 MiB)\* | **27.01 ms** | 56.46 ms | **2.09× faster** | **108.00** vs 108.02 MiB | `33595392` |
+| 05 | **SwissTable HashMap** (2.5M ops) | **24.79 ms** | 51.60 ms | **2.08× faster** | **19.83** vs 19.84 MiB | `1500006000000` |
+| 06 | **RFC 8259 JSON Tape** (100k recs, 7.8 MB) | **13.04 ms** | 17.01 ms | **1.30× faster** | **16.45** vs 18.70 MiB | `100000` |
+| 07 | **Integer Sort** (2,000,000 `i64`) | **16.39 ms** | 20.47 ms | **1.25× faster** | 16.75 vs 16.75 MiB | `529663518` |
+| 08 | **4-ary BinaryHeap** (2M ops) | **51.78 ms** | 62.37 ms | **1.20× faster** | **8.94** vs 8.95 MiB | `1701327552` |
+| | **SUMMARY** | **8 / 8 Wins** | **0 / 8 Wins** | **2.67× Geomean** | **≤ Grace on 8/8 (1.02×)** | **8/8 Bit-Exact** |
+
+> \* **Fairness disclosure on Base64**: Grace 0.2.5's original `bench/std_grace/base64.grace` silently miscompiled local shadowing (`let enc = enc.base64_encode_bytes(b); let dec = enc.base64_decode(enc)`) into `dec = 0`, skipping decode entirely. We renamed the local to `encoded` in both programs so Grace executed the full 32 MiB roundtrip and matched the exact mathematical checksum `33595392`. Reproduce everything with `python3 bench/run_vs_grace.py`.
+
+---
+
+## Zero-Dependency Self-Hosting Bootstrap (Stage-1 == Stage-2)
+
+Bootstrap the native self-hosted compiler (`compiler/ichorc.ichor`) using **only `clang` and `gzip`** — zero Go, Rust, Python, or Node required:
 
 ```sh
-# Build the self-contained Ichor compiler (embeds 26 stdlib modules + C/SIMD runtime)
-go build -o build/ichor ./cmd/ichor
+git clone https://github.com/yetone/ichor && cd ichor
+sh bootstrap/build.sh --verify
+```
 
-# Inspect Octagon DBM static proofs & run native LLVM/C11 binary
-./build/ichor check --proofs examples/octagon_proofs.ichor
-./build/ichor run --native examples/octagon_proofs.ichor
+Verified bit-for-bit fixed point from the **71 KiB** seed (`bootstrap/ichor_stage0.ll.gz`):
 
-# Run real user-defined ctl algebraic effects & deterministic concurrency
-./build/ichor run examples/algebraic_effects.ichor
-
-# Run modular split-borrows, linear must obligations, blanket impls, dyn Trait & comptime reflection
-./build/ichor run examples/split_borrows_and_must.ichor
-
-# Compile directly to a 345-byte standalone Wasm32 binary (zero clang / zero wasm-ld)
-./build/ichor build --target wasm32 examples/wasm_island.ichor -o island.wasm
-
-# Run unit tests + property-based fuzzing with shrinking
-./build/ichor test selfhost/expr_compiler.ichor
-
-# Run transitive capability audit & inspect verified SSA IIR
-./build/ichor audit examples/algebraic_effects.ichor
-./build/ichor build --emit-ir examples/octagon_proofs.ichor
+```text
+  stage1.ll sha256: 539e0f768a2faae26e0f28898da261b72d126c13ad46238d409c811b4193aa7e
+  stage2.ll sha256: 539e0f768a2faae26e0f28898da261b72d126c13ad46238d409c811b4193aa7e
+[ichor bootstrap] FIXED POINT VERIFIED: Stage-1 == Stage-2 (bit-for-bit identical!)
 ```
 
 ---
 
-## Verified Native Benchmarks (Real ABBA-Interleaved Measurements)
+## Official Website — Built with Ichor Itself
 
-Measured on 32-core Linux `x86_64` (WSL2, `gcc 13.3 -O3`) via `python3 bench/run_bench.py` (1 warmup + 5 ABBA-interleaved runs, median wall time, exact child `wait4().ru_maxrss`, bit-for-bit identical stdout checksums):
+Ichor's [official website](https://yetone.github.io/ichor/) is dogfooded end-to-end by Ichor:
 
-| Workload | Ichor `--release` | C `-O3` Reference | Speedup vs C | Peak RSS (Ichor / C) | Checksum |
-|---|---:|---:|---:|---:|---|
-| **2M `i64` Sort** (Hybrid LSD Radix vs C `qsort`) | **69.72 ms** | 362.11 ms | **5.19× faster** | 31.5 / 31.5 MiB | `5722027750841` |
-| **100M Vec Sum** (Octagon-Proved Unchecked vs C) | **96.40 ms** | 89.73 ms | **0.93×** *(2.57× faster than checked 247.48 ms!)* | 77.8 / 77.5 MiB | `12749918080` |
-| **50M Tail Calls** (`become` vs C `while` loop) | **17.65 ms** | 17.41 ms | **0.99×** *(2.83B calls/s)* | 13.5 / 13.5 MiB | `175000000` |
-| **1M Insert + 1M Lookup + 500k Delete** (Keyed SwissTable) | **108.14 ms** | — | — | 21.8 MiB | `6499994500000` |
+1. **Static Site Generator in Pure Ichor** ([`site/gen_site.ichor`](site/gen_site.ichor)): Compiled natively by our self-hosted compiler (`build/ichor`) to generate [`site/index.html`](site/index.html) and embed a live ARMv8 hardware SHA-256 fingerprint of its own body.
+2. **430-Byte Zero-Dependency Wasm32 Island** ([`site/island.ichor`](site/island.ichor) → [`site/island.wasm`](site/island.wasm)): Compiled directly by Ichor's zero-dep Wasm32 backend in **838 µs**, running 4 live exported functions (`collatz_steps`, `fib_iter`, `prime_count`, `oct_prove_bounds`) natively in visitors' browsers.
 
-*Honest Octagon A/B verification:* Before enabling exact post-loop length propagation in the Octagon verifier, `100M Vec Sum` fell back to checked indexing (`247.48 ms`, 0.31× C). Once the Octagon solver statically proved `0 <= i <= 9999999, len(v) == 10000000` in **773 µs** and elided all 100,000,000 runtime bounds checks, runtime dropped to **`96.40 ms`** (**2.57× speedup**, matching unsafe C `-O3` at 0.93×).
-
-Reproduce locally:
 ```sh
-go test -v ./...
-python3 bench/run_bench.py
+./build/ichor build --release site/gen_site.ichor -o build/gen_site
+./build/gen_site
 ```
 
 ---
 
-## Repository Layout
+## Why Ichor?
 
-- `cmd/ichor/` — Unified CLI driver (`new`, `check`, `run`, `build`, `test`, `fmt`, `lint`, `audit`, `repl`, `lsp`)
-- `internal/diag/`, `lexer/`, `ast/`, `parser/` — Lossless frontend & Ariadne-style multi-span diagnostics
-- `internal/types/`, `module/`, `checker/` — Bidirectional HM type checker, traits/blanket impls, Maranget exhaustiveness, tagged literal validators, early-cutoff SHA-256 interface hashing
-- `internal/octagon/` — Antoine Miné Integer Octagon/DBM static relational verifier & counterexample generator
-- `internal/borrow/` — Modular provenance (`of(...)`), split-borrow (`self.{mut field}`), NLL move, and linear `must` verifier
-- `internal/ir/` — Verified SSA/CFG Ichor IR (`IIR`) + optimizer
-- `internal/vm/` — Fast VM with real one-shot delimited continuations (`ctl`/`resume`) & deterministic virtual-time scheduler
-- `internal/codegen/{llvm,cback,wasm}/` — LLVM IR (`musttail`, `inbounds`, `nsw`), C11, and zero-dep Wasm32 binary emitters
-- `internal/tooling/` — AST formatter, 6-rule linter, transitive capability auditor, property fuzzer/shrinker, REPL, and JSON-RPC 2.0 LSP
-- `std/` — 26 embedded Ichor standard library modules
-- `runtime/` — Lean C11 runtime (LSD Radix sort, keyed SwissTable, 4-ary heap, O(1) Arena, hardware CRC32C, SHA-256, Base64)
-- `examples/` & `selfhost/` — Runnable showcases + pure-Ichor expression evaluator
-- `docs/` — [Language Specification](docs/SPEC.md) & [Technical Audit vs Grace 0.2.2](docs/VS_GRACE.md)
+| Capability | Ichor 0.1.0 |
+|---|---|
+| **Self-Hosting Compiler** | `compiler/ichorc.ichor` (~2,330 lines pure Ichor) with **Stage-1 == Stage-2 SHA-256 fixed point** & 71 KiB `clang+gzip` seed |
+| **Static Verifier** | Real Antoine Miné **$2n \times 2n$ Integer Octagon DBM** (`±x ± y ≤ c`, Floyd-Warshall strong closure, integer tightening, widening fixpoints, refutation counterexamples, zero-overhead bounds & div-by-zero elision) |
+| **Algebraic Effects** | Real **one-shot delimited continuations (`ctl`/`resume`)**, row-polymorphic effect inference, and seeded discrete-event simulation (`task.deterministic(seed)`) |
+| **Ownership & Memory** | **Zero GC**, zero `'a` lifetime annotations, **modular split-borrows** (`self.{mut score, level}`), linear **`must`** obligations (`File`/`Tx`/`Task`), deterministic RAII scope drops (**4.0 GB churn in 8.97 MiB Peak RSS**) |
+| **Type System** | Full Hindley-Milner generics, traits + blanket impls + `dyn Trait`, Maranget exhaustiveness, compile-time RE2/SQL/JSON/route validators |
+| **Triple Backends** | Modern opaque-pointer **LLVM IR + ThinLTO** (`musttail call fastcc`, `getelementptr inbounds`), portable **C11**, and **zero-dep Wasm32** (430 B island) |
+| **Hardware-Native Stdlib** | 3-way HW CRC-32C (`__crc32cd`/`_mm_crc32_u64`), ARMv8 Crypto SHA-256, NEON `vtbl4` Base64, 16-way SIMD SwissTable, 4-ary Floyd BinaryHeap, 256B block-buffered IPS4o Radix Sort, NEON flat-tape RFC 8259 JSON |
+| **Tooling (Stage-0 CLI)** | `run`, `build` (`llvm`/`c`/`wasm32`), `check`, `test`, `fmt`, `lint`, `audit`, `repl`, `lsp` (JSON-RPC 2.0), incremental SHA-256 early-cutoff builds |
+
+---
+
+## Quick Start (Full Stage-0 + Self-Hosted Toolchains)
+
+```sh
+# 1. Zero-dependency self-hosted compiler (requires only clang + gzip)
+sh bootstrap/build.sh --verify
+./build/ichor build --release examples/01_octagon_proofs.ichor -o build/demo
+
+# 2. Full Stage-0 toolchain (VM + Octagon refutation proofs + Wasm32 + LSP + tests)
+go test ./...
+go build -o build/ichor-stage0 ./cmd/ichor
+./build/ichor-stage0 run examples/02_effects_continuations.ichor
+./build/ichor-stage0 build --target wasm32 site/island.ichor -o site/island.wasm
+```
+
+## License
+
+[MIT](LICENSE)

@@ -211,6 +211,9 @@ func (c *Checker) registerBuiltins() {
 	// Generic zero-GC collections (ONE Vec[T], ONE Map[K, V], ONE Set[T] — zero duplication!)
 	regStruct("Vec", ast.TierAffine, "T")
 	regStruct("Map", ast.TierAffine, "K", "V")
+	regStruct("HashMap", ast.TierAffine, "K", "V")
+	regStruct("StrVec", ast.TierAffine)
+	regStruct("StrMap", ast.TierAffine)
 	regStruct("Set", ast.TierAffine, "T")
 	regStruct("Deque", ast.TierAffine, "T")
 	regStruct("BinaryHeap", ast.TierAffine, "T")
@@ -985,7 +988,10 @@ func (c *Checker) checkModuleBodies(modKey string, f *ast.File) {
 			c.pushScope()
 			vt := c.checkExpr(d.Value, c.res.Symbols[modKey][d.Name].Type)
 			if d.Type != nil {
-				c.unifyCheck(vt, c.res.Symbols[modKey][d.Name].Type, d.Value.GetSpan())
+				// Allow `= 0` as static BSS zero-initializer for opaque container handles.
+				if il, ok := d.Value.(*ast.IntLitExpr); !(ok && il.Value == 0) {
+					c.unifyCheck(vt, c.res.Symbols[modKey][d.Name].Type, d.Value.GetSpan())
+				}
 			} else {
 				c.res.Symbols[modKey][d.Name].Type = vt
 			}
@@ -2370,16 +2376,24 @@ func (c *Checker) checkStaticBuiltinCall(ns, method string, targs []ast.TypeExpr
 		if method == "new" || method == "with_capacity" || method == "from_array" {
 			return &types.StructType{Name: "Vec", TypeArgs: []types.Type{elemTy}, Builtin: true}, true
 		}
-	case "Map":
+	case "Map", "HashMap":
 		var kt, vt types.Type = c.freshTVar(), c.freshTVar()
 		if len(targs) == 2 {
 			kt = c.resolveTypeExpr(targs[0])
 			vt = c.resolveTypeExpr(targs[1])
-		} else if st, ok := types.Resolve(expected).(*types.StructType); ok && st.Name == "Map" && len(st.TypeArgs) == 2 {
+		} else if st, ok := types.Resolve(expected).(*types.StructType); ok && (st.Name == "Map" || st.Name == "HashMap") && len(st.TypeArgs) == 2 {
 			kt, vt = st.TypeArgs[0], st.TypeArgs[1]
 		}
 		if method == "new" || method == "with_capacity" {
 			return &types.StructType{Name: "Map", TypeArgs: []types.Type{kt, vt}, Builtin: true}, true
+		}
+	case "StrVec":
+		if method == "new" || method == "with_capacity" {
+			return c.res.Structs["StrVec"], true
+		}
+	case "StrMap":
+		if method == "new" || method == "with_capacity" {
+			return c.res.Structs["StrMap"], true
 		}
 	case "Set":
 		var et types.Type = c.freshTVar()
@@ -2509,6 +2523,43 @@ func (c *Checker) checkStaticBuiltinCall(ns, method string, targs []ast.TypeExpr
 		case "scoped_dir", "memory":
 			return types.Unit, true
 		}
+	case "sys":
+		switch method {
+		case "argc", "exec":
+			return types.I64, true
+		case "arg":
+			return types.Str, true
+		case "exit":
+			return types.Never, true
+		}
+	case "str":
+		switch method {
+		case "len", "byte_at", "find", "parse_i64":
+			return types.I64, true
+		case "eq", "contains", "starts_with", "ends_with":
+			return types.Bool, true
+		case "slice", "concat", "from_i64":
+			return types.Str, true
+		}
+	case "hash":
+		return types.I64, true
+	case "crypto":
+		return types.Str, true
+	case "enc":
+		if method == "base64_decode" {
+			return c.res.Structs["Bytes"], true
+		}
+		return types.Str, true
+	case "json":
+		if method == "parse" {
+			return c.res.Structs["JsonDoc"], true
+		}
+		return types.Bool, true
+	case "sort":
+		if method == "is_sorted" {
+			return types.Bool, true
+		}
+		return types.Unit, true
 	case "wasm", "dom", "canvas", "mem":
 		return types.I64, true
 	}
@@ -2690,6 +2741,30 @@ func (c *Checker) checkBuiltinInstanceMethod(baseTy types.Type, recv ast.Expr, m
 				return types.Str
 			}
 			return types.Unit
+		case "StrVec":
+			for _, a := range args {
+				c.checkExpr(a.Val, nil)
+			}
+			switch method {
+			case "len":
+				return types.I64
+			case "get", "pop":
+				return types.Str
+			default:
+				return types.Unit
+			}
+		case "StrMap":
+			for _, a := range args {
+				c.checkExpr(a.Val, nil)
+			}
+			switch method {
+			case "get_or":
+				return types.I64
+			case "contains":
+				return types.Bool
+			default:
+				return types.Unit
+			}
 		case "JsonDoc":
 			for _, a := range args {
 				c.checkExpr(a.Val, nil)
@@ -2697,7 +2772,7 @@ func (c *Checker) checkBuiltinInstanceMethod(baseTy types.Type, recv ast.Expr, m
 			switch method {
 			case "is_valid", "has_key", "get_bool":
 				return types.Bool
-			case "get_i64", "get_path_i64":
+			case "len", "get_i64", "get_path_i64":
 				return types.I64
 			case "get_str", "get_path":
 				return types.Str
@@ -3107,10 +3182,11 @@ func extractHandledEffects(h ast.Expr, handlers map[string]*ast.HandlerDecl) []s
 
 func isBuiltinNamespace(name string) bool {
 	switch name {
-	case "Vec", "Map", "Set", "Deque", "BinaryHeap", "Iter", "Bytes", "StringBuilder",
+	case "Vec", "Map", "HashMap", "StrVec", "StrMap", "Set", "Deque", "BinaryHeap", "Iter", "Bytes", "StringBuilder",
 		"BitSet", "Arena", "JsonDoc", "JsonBuilder", "Regex", "Cli", "HttpServer",
 		"Request", "Response", "HttpResp", "UiNode", "Rng", "AtomicI64", "Type",
-		"File", "Tx", "Task", "Clock", "task", "fs", "net", "http", "io",
+		"File", "Tx", "Task", "Clock", "task", "fs", "net", "http", "io", "sys", "str",
+		"sort", "hash", "crypto", "enc", "json", "time",
 		"wasm", "dom", "canvas", "mem", "sim":
 		return true
 	}

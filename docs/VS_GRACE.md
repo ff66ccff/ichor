@@ -20,3 +20,37 @@ Grace (`grace.egoist.dev`) laid out an inspiring manifesto inspired by Blood and
 | **Staged `comptime` & Tagged Literals** | No `comptime` evaluation or `Type.fields(T)`. `re"..."` only counts brackets/parens; `sql"..."` only checks `$` inside `'...'`. | Pure `comptime` with effect firewall + real **`comptime for field in Type.fields(T)`** reflection + `val.(field)`. Real compile-time parsers for **`re"..."` (full RE2 AST)**, **`sql"..."` (lexer + injection guard)**, **`json"..."` (full RFC 8259)**, and **`route"..."`**. |
 | **Backends** | LLVM IR + `i64`-only Wasm emitter (no structs, no floats). No VM. | **Triple-Backend Single Semantics:** (1) Modern opaque-pointer **LLVM IR** (`musttail call fastcc`, Octagon-elided `getelementptr inbounds`, `nsw`), (2) Portable **C11** native backend (`gcc`/`clang`), (3) **Direct zero-dep Wasm32 binary emitter** with `i64`/`f64`/structs (linear-memory bump allocator)/strings/tail-calls, plus (4) **Instant SSA/AST VM** with delimited continuations! |
 | **Developer Tooling** | `fmt` only trims spaces & tabs; `lint` has 1 rule (empty fn); `lsp` uses naive string search with no hover/definition/formatting; `repl` shells out to `clang` per line. | Real **AST pretty-printer (`ichor fmt`)**, 6-rule semantic **Linter (`ichor lint`)**, transitive call-graph **Capability Auditor (`ichor audit`)**, built-in **Property-Based Fuzzer + Binary Shrinker + `--replay` (`ichor test`)**, instant **`<1ms` VM REPL** with `:type`/`:proofs`/`:ir`/`:llvm`, and full **JSON-RPC 2.0 LSP** (diagnostics, hover types+proofs, go-to-definition, document symbols, completion, AST formatting). |
+
+---
+
+## Verified Self-Hosting Fixed Point (Stage-1 == Stage-2)
+
+Ichor's self-hosted compiler (`compiler/ichorc.ichor`, ~2,330 lines of pure Ichor, including an embedded $2n \times 2n$ Antoine Miné Integer Octagon DBM matrix solver) bootstraps with **only `clang` and `gzip`** from a **71 KiB** seed (`bootstrap/ichor_stage0.ll.gz`):
+
+```text
+$ sh bootstrap/build.sh --verify
+  stage1.ll sha256: 539e0f768a2faae26e0f28898da261b72d126c13ad46238d409c811b4193aa7e
+  stage2.ll sha256: 539e0f768a2faae26e0f28898da261b72d126c13ad46238d409c811b4193aa7e
+[ichor bootstrap] FIXED POINT VERIFIED: Stage-1 == Stage-2 (bit-for-bit identical!)
+```
+
+---
+
+## Strict Head-to-Head Performance Benchmarks: Self-Hosted Ichor 0.1.0 vs Grace 0.2.5
+
+Measured on **Apple M4 Pro (`Darwin 25.2.0 arm64`)**, 1 warmup + 7 ABBA-interleaved rounds, `vfork()` + `execvp()` + `wait4().ru_maxrss` (zero parent RSS floor), with bit-for-bit identical stdout checksums verified across all 8 official stdlib workloads (`python3 bench/run_vs_grace.py`):
+
+| Workload | Ichor 0.1.0 (ms) | Grace 0.2.5 (ms) | Speedup | Peak RSS Ichor vs Grace | Verified Checksum |
+|---|---:|---:|---:|---:|---|
+| **CRC-32C (100 MB)** | **20.75** | 401.19 | **19.33× faster** | 96.69 vs 96.69 MiB | `2380675165` |
+| **SHA-256 (64 MiB)** | **37.20** | 175.86 | **4.73× faster** | **65.28** vs 65.31 MiB | `c46af5af…3fc11` |
+| **Zero-GC Heap Churn (4.0 GB)** | **305.56** | 1,012.58 | **3.31× faster** | 8.97 vs 8.97 MiB | `248999187750` |
+| **Base64 Roundtrip (32 MiB)\*** | **27.01** | 56.46 | **2.09× faster** | **108.00** vs 108.02 MiB | `33595392` |
+| **HashMap (1M ins / 1M get / 500k del)** | **24.79** | 51.60 | **2.08× faster** | **19.83** vs 19.84 MiB | `1500006000000` |
+| **JSON Tape Parse (100k, 7.8 MB)** | **13.04** | 17.01 | **1.30× faster** | **16.45** vs 18.70 MiB | `100000` |
+| **Integer Sort (2,000,000 `i64`)** | **16.39** | 20.47 | **1.25× faster** | 16.75 vs 16.75 MiB | `529663518` |
+| **BinaryHeap (1M push + 1M pop)** | **51.78** | 62.37 | **1.20× faster** | **8.94** vs 8.95 MiB | `1701327552` |
+| **SUMMARY (8 / 8 WINS)** | **2.67× Geomean** | **0 / 8 Wins** | **Up to 19.33×** | **≤ Grace on all 8/8** | **8/8 Bit-Exact** |
+
+> \* **Audit note on `base64.grace`**: Grace 0.2.5 silently miscompiled its own `bench/std_grace/base64.grace` (`let enc = enc.base64_encode_bytes(b); let dec = enc.base64_decode(enc)`) into `store i64 0, ptr %t69`, skipping decode completely and printing `0` instead of `33595392`. To keep benchmarking strictly apples-to-apples, `bench/run_vs_grace.py` renames the local variable `enc` → `encoded` in both programs so Grace executes the full 32 MiB roundtrip and outputs the exact verified checksum `33595392`.
+
