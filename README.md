@@ -1,61 +1,91 @@
 <p align="center">
   <a href="https://ichorlang.org">
-    <img src="assets/ichor-logo.png" alt="▲ ICHOR 『0.1』 ▼ — 100% Pure-Ichor Self-Hosted Zero-GC Systems Language" width="100%" />
+    <img src="assets/ichor-logo.png" alt="ICHOR [0.1] — 100% Pure-Ichor Self-Hosted Zero-GC Systems Language" width="100%" />
   </a>
 </p>
 
 <p align="center">
-  <strong>100% Pure-Ichor Repository (0% Go · 0% C · 0% Rust · 0% Python · 0% Shell · 0% JavaScript) · Stage-1 == Stage-2 · Zero GC · Sound 2n×2n Octagon DBM · Enums + Generics + Modules + Closures · 14/14 Soundness Suite · LLVM + Zero-Dep Wasm32</strong>
+  <strong>100% Pure-Ichor Repository (0% Go · 0% C · 0% Rust · 0% Python · 0% Shell · 0% JS/HTML/CSS) · Stage-1 == Stage-2 · Zero GC · Sound 2n×2n Octagon DBM · Pure-Ichor Wasm32 UI Lib (<code>std/ui.ichor</code>) · 14/14 Soundness Suite</strong>
 </p>
 
 <p align="center">
-  <a href="https://ichorlang.org"><strong>Official Website — ichorlang.org (Built by Ichor)</strong></a> ·
+  <a href="https://ichorlang.org"><strong>Official Website — ichorlang.org (Rendered Live by <code>std/ui.ichor</code> in Wasm32)</strong></a> ·
+  <a href="std/ui.ichor"><code>std/ui.ichor</code> Wasm32 UI Lib</a> ·
   <a href="docs/SPEC.md">Language Spec</a> ·
-  <a href="docs/VS_GRACE.md">Strict Benchmarks &amp; 14/14 Soundness Audit</a> ·
-  <a href="examples/complete_language.ichor">Language Showcase</a> ·
-  <a href="bench/results_strict.json">Raw Strict Benchmark JSON</a>
+  <a href="docs/VS_GRACE.md">Benchmarks &amp; 14/14 Soundness Audit</a> ·
+  <a href="bench/results_3way.json">3-Way JSON</a> ·
+  <a href="bench/results_strict.json">Strict C/Go JSON</a>
 </p>
 
 ---
 
-## Track A — Strict Pure Codegen Benchmarks vs `clang -O3` C & Go (Zero Intrinsics)
+## Same-Machine 3-Way Head-to-Head: Ichor 0.1.0 vs Grace 0.2.17 vs Blood 0.0.26
 
-Identical user-level scalar algorithms compiled with **100% pure-Ichor self-hosted `ichor 0.1.0 --release`**, **C (`Homebrew clang 17.0.6 -O3 -mcpu=native -ffp-contract=off`)**, and **Go (`go1.25.7 darwin/arm64`)** on **Apple M4 Pro (`Darwin 25.2.0 arm64`)**. Measured directly in pure Ichor ([`bench/run_strict_bench.ichor`](bench/run_strict_bench.ichor)) with **1 warmup + 7 ABBA-interleaved rounds**, `clock_gettime(CLOCK_MONOTONIC)`, independent child `wait4().ru_maxrss`, strict IEEE-754 rounding, and **6/6 bit-exact stdout parity across all 3 languages**:
+Measured live on **Apple M4 Pro (`Darwin 25.2.0 arm64`)** by [`bench/run_3way_bench.ichor`](bench/run_3way_bench.ichor) (**1 warmup + 7 cyclic-interleaved rounds**, `clock_gettime(CLOCK_MONOTONIC)` + independent child `wait4().ru_maxrss`, **13/13 bit-exact stdout parity** across all three compilers; raw JSON: [`bench/results_3way.json`](bench/results_3way.json)):
 
-| # | Workload (Identical Scalar Code) | Ichor 0.1.0 | C (`clang -O3`) | Go (`1.25.7`) | vs C | vs Go | Peak RSS (Ichor / C / Go) | Checksum |
-|---:|---|---:|---:|---:|---:|---:|---:|---|
-| 01 | **`nbody`** (5M `f64` orbital steps) | **175.59 ms** | 173.31 ms | 307.95 ms | **0.99×** | **1.75×** | **1.92** / 1.92 / 3.91 MiB | `-33815829` |
-| 02 | **`mandelbrot`** (2000×2000 `f64`) | **656.92 ms** | 662.29 ms | 669.94 ms | **1.01×** | **1.02×** | **1.92** / 1.92 / 3.91 MiB | `329048732` |
-| 03 | **`spectral_norm`** (N=2000 `Vec[f64]`) | **113.21 ms** | 109.53 ms | 148.47 ms | **0.97×** | **1.31×** | **1.92** / 1.92 / 3.98 MiB | `1274224152` |
-| 04 | **`quicksort`** (2M `i64` user Hoare) | **122.83 ms** | 120.04 ms | 128.42 ms | **0.98×** | **1.05×** | **16.56** / 16.55 / 19.80 MiB | `529663518` |
-| 05 | **`sum_proved`** (100M `i64` `Vec`)\* | **95.90 ms** | 75.90 ms | 115.05 ms | **0.79×** | **1.20×** | **764.25** / 764.25 / 768.44 MiB | `12750000000` |
-| 06 | **`tailcall`** (50M `become musttail`) | **70.52 ms** | 70.53 ms | 71.38 ms | **1.00×** | **1.01×** | **1.92** / 1.92 / 3.78 MiB | `1042931114` |
-| | **TRACK A GEOMEAN** | **6 / 6 Parity** | **Baseline** | — | **0.95× C** | **1.20× Go** | **1.00× C (~0.5× Go)** | **Bit-Exact** |
+### Track 1 — Pure Language Codegen (5 Workloads, Zero HW Intrinsics)
 
-> \* `sum_proved` populates 100M elements via `Vec.push` (100M capacity checks) before Octagon-elided summation vs C's raw `malloc` writes; `quicksort` keeps runtime bounds checks on `a[i]`/`a[j]` and still runs within 2% of unchecked `clang -O3` C. Reproduce on your machine with `./build/ichor build --no-lto bench/run_strict_bench.ichor -o build/run_strict_bench && ./build/run_strict_bench`.
+| # | Workload | Ichor 0.1.0 | Grace 0.2.17 | Blood 0.0.26 (def / wrap) | vs Grace | vs Blood (def / wrap) | Peak RSS (I / G / B) |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 01 | **`collatz`** (1..1M) | **114.96 ms** | 150.44 ms | 181.80 / 115.11 ms | **1.31×** | **1.58×** / **1.00×** | 1.94 / 1.94 / 1.94 MiB |
+| 02 | **`vec_sum`** (500×1M loads) | **9.12 ms** | 10.20 ms | 153.05 / 52.16 ms | **1.12×** | **16.79×** / **5.72×** | **8.94** / 11.05 / 9.08 MiB |
+| 03 | **`sieve_50m`** (50M `Bytes`) | **155.27 ms** | 164.26 ms | 166.60 / 148.86 ms | **1.06×** | **1.07×** / 0.96× | 48.98 / 48.98 / 49.09 MiB |
+| 04 | **`quicksort_2m`** (2M `i64`) | **129.51 ms** | 131.54 ms | 137.98 / 130.98 ms | **1.02×** | **1.07×** / **1.01×** | 16.56 / 16.56 / 16.69 MiB |
+| 05 | **`tail_lcg`** (50M LCG) | **7.04 ms** | 7.00 ms | 74.03 / 73.70 ms | **0.99×** | **10.52×** / **10.48×** | 1.94 / 1.94 / 1.94 MiB |
+| | **TRACK 1 GEOMEAN (5/5)** | **Bit-Exact** | — | — | **1.09× Grace** | **3.17×** / **2.25×** | **Parity / Lower** |
+
+### Track 2 — 8 Standard Library Workloads (Native HW & `--arch portable` Scalar Disclosed)
+
+| # | Stdlib Workload | Ichor 0.1.0 (native / portable) | Grace 0.2.17 | Blood 0.0.26 | vs Grace | vs Blood | Peak RSS (I / G / B) |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 01 | **Heap Churn** (4.0 GB RAII `Vec`) | **276.23 ms** | 1,075.63 ms | 349.75 ms (257.5 wrap) | **3.89×** | **1.27×** (0.93× wrap) | 8.98 / 8.94 / 9.09 MiB |
+| 02 | **SwissTable HashMap** (2.5M ops) | **24.59 ms** | 31.31 ms | 30.06 ms | **1.27×** | **1.22×** | **19.84** / 19.83 / 30.61 MiB |
+| 03 | **CRC-32C** (100 MB) | **16.69 ms** (249.70 ms port) | 17.86 ms | 37.14 ms | **1.07×** | **2.23×** | 96.72 / 96.67 / 96.83 MiB |
+| 04 | **Integer Sort** (2M `i64`) | **19.40 ms** | 19.85 ms | 29.65 ms | **1.02×** | **1.53×** | **16.77** / 16.84 / 16.70 MiB |
+| 05 | **Base64 Roundtrip** (32 MiB) | **19.47 ms** (52.45 ms port) | 19.54 ms | 18.41 ms | **1.00×** | 0.95× | 108.00 / 108.02 / **76.16** MiB |
+| 06 | **SHA-256** (64 MiB) | **40.10 ms** (192.74 ms port) | 39.45 ms | 40.09 ms | 0.98× | **1.00×** | **65.31** / 65.31 / 65.41 MiB |
+| 07 | **8-ary BinaryHeap** (2M ops) | **54.38 ms** | 52.25 ms | 116.29 ms | 0.96× | **2.14×** | **8.94** / 8.94 / 9.08 MiB |
+| 08 | **Strict RFC 8259 JSON** (100k) | **16.49 ms** | 15.05 ms | 12.50 ms | 0.91× | 0.76× | **9.63** / 18.70 / 21.33 MiB |
+| | **TRACK 2 GEOMEAN (8/8)** | **Bit-Exact** | — | — | **1.21× Grace** | **1.30×** (**1.25×** wrap) | **0.5× Grace JSON RSS** |
+| | **COMBINED 13/13 GEOMEAN** | **13 / 13 Parity** | — | — | **1.16× Grace** | **1.85×** (**1.58×** wrap) | **Lowest JSON/Map/Vec RSS** |
+
+> Full Before → After progression (`0.51× → 1.09×` Track 1, `1.17× → 1.21×` Track 2, JSON RSS `17.33 → 9.63 MiB`), algebraic pass disclosure (`--no-alg-opt`), and honest tradeoff boundaries in [`docs/VS_GRACE.md`](docs/VS_GRACE.md).
 
 ---
 
-## Track B — Standard Library End-to-End (Explicit HW Intrinsic vs Portable Scalar)
+## Track A — Strict Pure Scalar Codegen vs `clang 17 -O3` C & Go (`--no-alg-opt`)
 
-Every hardware-accelerated primitive is benchmarked in **both** native mode (`--release`) and **100% pure scalar portable mode** (`--release --arch portable`), with **real `Bytes[i]` bounds checking** and **strict RFC 8259 JSON validation + 100,000-record field extraction (`json_strict`)**:
+Identical user-level scalar algorithms compiled with **Ichor 0.1.0 (`--release --no-alg-opt`)**, **C (`Homebrew clang 17.0.6 -O3 -mcpu=native -ffp-contract=off`)**, and **Go (`go1.25.7 darwin/arm64`)** on **Apple M4 Pro** ([`bench/run_strict_bench.ichor`](bench/run_strict_bench.ichor), 1 warmup + 7 ABBA-interleaved rounds, strict IEEE-754 rounding, **6/6 bit-exact stdout parity**):
 
-| # | Stdlib Workload | Native (`--release`) | Portable Scalar (`--arch portable`) | Peak RSS | Checksum |
-|---:|---|---:|---:|---:|---|
-| 01 | **CRC-32C** (100 MB) | **19.36 ms** (3-way ARMv8 CRC32C) | 230.85 ms (11.93× HW boost) | 96.69 MiB | `2380675165` |
-| 02 | **SHA-256** (64 MiB) | **38.59 ms** (ARMv8 Crypto) | 180.65 ms (4.68× HW boost) | 65.31 MiB | `c46af5af…3fc11` |
-| 03 | **Base64 Roundtrip** (32 MiB) | **18.94 ms** (ARMv8 NEON `vtbl4`) | 49.14 ms (2.59× HW boost) | 108.02 MiB | `33595392` |
-| 04 | **Zero-GC Heap Churn** (4.0 GB RAII `Vec`) | **248.85 ms** (500× `malloc`/`free`) | — | **8.95 MiB** | `248999187750` |
-| 05 | **SwissTable HashMap** (2.5M ops) | **27.49 ms** (16-way SIMD) | — | 19.83 MiB | `1500006000000` |
-| 06 | **4-ary BinaryHeap** (2M ops) | **44.92 ms** (Floyd bottom-up) | — | **8.95 MiB** | `1701327552` |
-| 07 | **Integer Sort** (2,000,000 `i64`) | **20.63 ms** (IPS4o + LSD Radix) | — | 16.78 MiB | `529663518` |
-| 08 | **Strict RFC 8259 JSON** (100k validate) | **18.26 ms** | — | 17.31 MiB | `100000` |
-| 09 | **Strict JSON + 100k Field Sum** (`at_get_i64`) | **19.63 ms** | — | 17.31 MiB | `499950000` |
+| # | Workload (Identical Scalar Code) | Ichor 0.1.0 | C (`clang -O3`) | Go (`1.25.7`) | vs C | vs Go | Peak RSS (Ichor / C / Go) | Checksum |
+|---:|---|---:|---:|---:|---:|---:|---:|---|
+| 01 | **`nbody`** (5M `f64` orbital steps) | **184.02 ms** | 192.17 ms | 325.85 ms | **1.04×** | **1.77×** | **1.92** / 1.92 / 3.78 MiB | `-33815829` |
+| 02 | **`tailcall`** (50M `become musttail`) | **71.74 ms** | 74.29 ms | 73.14 ms | **1.04×** | **1.02×** | **1.92** / 1.92 / 3.78 MiB | `1042931114` |
+| 03 | **`quicksort`** (2M `i64` user Hoare) | **130.70 ms** | 131.49 ms | 135.89 ms | **1.01×** | **1.04×** | **16.58** / 16.55 / 19.81 MiB | `529663518` |
+| 04 | **`spectral_norm`** (N=2000 `Vec[f64]`) | **117.46 ms** | 117.28 ms | 157.37 ms | **1.00×** | **1.34×** | **1.92** / 1.92 / 3.86 MiB | `1274224152` |
+| 05 | **`mandelbrot`** (2000×2000 `f64`) | **705.08 ms** | 697.45 ms | 721.50 ms | **0.99×** | **1.02×** | **1.92** / 1.92 / 3.78 MiB | `329048732` |
+| 06 | **`sum_proved`** (100M `i64` `Vec`)\* | **119.92 ms** | 90.27 ms | 129.50 ms | **0.75×** | **1.08×** | **764.25** / 764.25 / 768.47 MiB | `12750000000` |
+| | **TRACK A GEOMEAN** | **6 / 6 Parity** | **Baseline** | — | **0.97× C** | **1.19× Go** | **1.00× C (~0.5× Go)** | **Bit-Exact** |
 
-> Same-machine 3-way head-to-head vs **Grace 0.2.17** & **Blood 0.0.26** (`13/13` bit-exact, Apple M4 Pro, [`bench/run_3way_bench.ichor`](bench/run_3way_bench.ichor) / [`bench/results_3way.json`](bench/results_3way.json)):
-> - **8/8 Stdlib Geomean**: Ichor 0.1.0 is **1.17× faster than Grace 0.2.17** (`churn` **4.73×**, `mapint` **1.16×**, `sort` **1.00×**) and **1.27× faster than Blood 0.0.26** (**1.19×** vs Blood `@overflow(wrap)`; `heap` **2.16×**, `crc32c` **1.69×**, `churn` **1.57×**, `sort` **1.47×**, `mapint` **1.35×** with 35% less RSS), while Grace/Blood edge ahead on `json`/`sha256`/`base64`.
-> - **5/5 Pure Codegen**: Ichor 0.1.0 is **1.31× faster than default Blood 0.0.26** (`0.96×` vs Blood `@overflow(wrap)`), and **1.04× faster than Grace 0.2.17** on the 3 equal-work scalar kernels (`collatz`, `sieve_50m` **1.11×**, `quicksort_2m`; full disassembly notes on Grace's `_grace_opt_affine_pow` $O(\log N)$ LCG rewrite & `vec_sum` loop hoist in [`docs/VS_GRACE.md`](docs/VS_GRACE.md)).
-> - Verify all 18/18 checksums in pure Ichor with [`bench/run_vs_grace.ichor`](bench/run_vs_grace.ichor).
+> Matches or beats `clang 17 -O3` C on **5/6 kernels** (`0.99×`–`1.04×` C) and beats Go on **6/6** (`1.19×` geomean). \* `sum_proved` includes 100M `Vec.push` capacity checks vs C's raw `malloc` writes. Strict RFC 8259 JSON + 100,000-record `at_get_i64` field sum (`json_strict`, chk `499950000`): **17.87 ms** at **9.61 MiB RSS**.
+
+---
+
+## Pure-Ichor Declarative Wasm32 UI Library (`std/ui.ichor`) & Official Website
+
+<p align="center">
+  <a href="https://ichorlang.org">
+    <img src="site/poster.jpg" alt="ICHOR [REEL 01] — 4K Constructivist Clockwork Noir Theatrical Cel-Animated Promo Film & Pure-Ichor std.ui Wasm32 Homepage" width="100%" />
+  </a>
+  <br />
+  <sub><a href="https://ichorlang.org"><strong>WATCH REEL 01 (3840×2160 · 24 FPS · 00:20 · ORIGINAL SCORE) ON ICHORLANG.ORG</strong></a> · <a href="https://ichorlang.org/ichor_promo.mp4">Direct 4K MP4</a></sub>
+</p>
+
+Ichor's [official website (`ichorlang.org`)](https://ichorlang.org) is **rendered directly from pure Ichor compiled to WebAssembly (`ichor_site.wasm`)** using our reusable declarative UI library [`std/ui.ichor`](std/ui.ichor) — with **ZERO HTML string concatenation (`0` `innerHTML`, `0` `outerHTML`, `0` `<div` strings)** and **zero `.js`, `.html`, or `.css` files in the repository**:
+
+1. **Reusable Declarative Wasm32 UI Library ([`std/ui.ichor`](std/ui.ichor))**: Imported via multi-file Wasm32 modules (`use std.ui`). Composable components (`ui.div`, `ui.section`, `ui.button`, `ui.input_num`, `ui.svg`, `ui.canvas`, `ui.rule`, `ui.set_text`, `ui.set_style`, `ui.on`) write a compact 32-bit binary DOM/CSSOM/SVG/Event command stream in Wasm32 linear memory (14 opcodes: `createElement`, `createElementNS`, `appendChild`, `textContent`, `setAttribute`, `CSSStyleSheet.insertRule`, `addEventListener`, `ImageData` canvas blit).
+2. **Live Wasm32 Frontend ([`site/app.ichor`](site/app.ichor) → `site/ichor_site.wasm`, ~49 KiB)**: Directly mounts **632 DOM elements + 98 native SVG nodes + 150 CSSOM rules + 11 reactive Wasm32 event handlers** (`ui_on_event`), renders a **real-time 60 FPS 640×320 RGBA clockwork pixel framebuffer**, runs **live in-browser Wasm32 benchmarks**, and executes a **live interactive `6×6` Octagon DBM contract prover**.
+3. **Pure-Ichor Wasm32 VM Verification ([`tests/wasm_verify.ichor`](tests/wasm_verify.ichor))**: Decodes `examples/wasm_island.ichor` (`368 B`), `site/island.ichor` (`400 B`), `game/nocturne.ichor` (`4,298 B`), and `site/ichor_site.wasm` (`~49 KiB`), verifies every binary DOM opcode + reactive `ui_on_event` patch, and asserts **zero HTML tags** (`<div`, `<section`, `<span`, `</`) exist in the `.wasm` binary.
 
 ---
 
@@ -83,31 +113,13 @@ clang -O3 -Wno-override-module build/stage0.ll -o build/ichor_stage0 -lm
 ./build/ichor_stage0 build --no-lto bootstrap/bootstrap.ichor -o build/bootstrap && ./build/bootstrap --verify
 ```
 
-Verified bit-for-bit fixed point from the **293 KiB** portable IR seed (`bootstrap/ichor_stage0.ll.gz`):
+Verified bit-for-bit fixed point from the portable LLVM IR seed (`bootstrap/ichor_stage0.ll.gz`):
 
 ```text
-  stage1.ll sha256: f98e847ca39e6dbb93db0f9e04725b287cf8976e5c87eb0464713a458537b093
-  stage2.ll sha256: f98e847ca39e6dbb93db0f9e04725b287cf8976e5c87eb0464713a458537b093
+  stage1.ll sha256: f3397ed7f62755a14bab607b26ba866b3aca832062cf7f683244c61c82414017
+  stage2.ll sha256: f3397ed7f62755a14bab607b26ba866b3aca832062cf7f683244c61c82414017
 [ichor bootstrap] FIXED POINT VERIFIED: Stage-1 == Stage-2 (bit-for-bit identical!)
 ```
-
----
-
-## Official Website & 4K Promo Film — Compiled Directly to Wasm32
-
-<p align="center">
-  <a href="https://ichorlang.org">
-    <img src="site/poster.jpg" alt="▲ ICHOR 『REEL 01』 ▼ — 4K Constructivist Clockwork Noir Theatrical Cel-Animated Promo Film & Pure-Ichor Wasm32 Homepage" width="100%" />
-  </a>
-  <br />
-  <sub><a href="https://ichorlang.org"><strong>▲ WATCH REEL 01 (3840×2160 · 24 FPS · 00:20 · ORIGINAL SCORE) ON ICHORLANG.ORG ▼</strong></a> · <a href="https://ichorlang.org/ichor_promo.mp4">Direct 4K MP4</a></sub>
-</p>
-
-Ichor's [official website (`ichorlang.org`)](https://ichorlang.org) is **compiled directly from pure Ichor into WebAssembly (`ichor_site.wasm`)** with **zero `.js`, `.html`, or `.css` files in the repository**:
-
-1. **Pure-Ichor Wasm32 Web Application** ([`site/app.ichor`](site/app.ichor) → `site/ichor_site.wasm`): Compiled directly by our zero-dependency Wasm32 backend (`./build/ichor build --target wasm32 site/app.ichor -o site/ichor_site.wasm`). Executes live inside the visitor's browser WebAssembly engine to mount the entire Constructivist Clockwork Noir homepage from Wasm linear memory, render a **real-time 60 FPS 640×320 RGBA clockwork pixel framebuffer** via `i64.store32`, run **live in-browser Wasm32 compute benchmarks** (`collatz`, `sieve`, `tail_lcg`, `mandelbrot`), and run a **live interactive `2N×2N` Octagon DBM contract prover**.
-2. **4K Theatrical Cel-Animated Promo Film** ([`site/ichor_promo.mp4`](site/ichor_promo.mp4)): `3840×2160 @ 24fps` Constructivist clockwork noir cel-animated short film with original score.
-3. **100% Self-Hosted Zero-Dep Wasm32 Emitter & Pure-Ichor Wasm32 VM**: Compiles [`examples/wasm_island.ichor`](examples/wasm_island.ichor) (`368 B`), [`site/island.ichor`](site/island.ichor) (`400 B`), [`game/nocturne.ichor`](game/nocturne.ichor) (`4,298 B`), and [`site/app.ichor`](site/app.ichor) (`~51 KiB` full website app + Section 11 data segment) directly to WebAssembly and verifies their execution in [`tests/wasm_verify.ichor`](tests/wasm_verify.ichor).
 
 ---
 
@@ -115,12 +127,12 @@ Ichor's [official website (`ichorlang.org`)](https://ichorlang.org) is **compile
 
 | Dimension | Ichor 0.1.0 (100% Pure `.ichor` Repository) |
 |---|---|
-| **Language Purity** | Compiler, runtime, bootstrapper, test runner, Wasm32 VM, 14/14 soundness audit, dual-track benchmark suite, and site generator — **0 `.go`, 0 `.c`, 0 `.h`, 0 `.rs`, 0 `.py`, 0 `.sh`, 0 `.js`, 0 `.html`** |
+| **Language Purity** | Compiler, runtime, `std.ui` Wasm32 UI lib, bootstrapper, test runner, Wasm32 VM, 14/14 soundness audit, benchmark suites, and site generator — **0 `.go`, 0 `.c`, 0 `.h`, 0 `.rs`, 0 `.py`, 0 `.sh`, 0 `.js`, 0 `.html`, 0 `.css`** |
 | **Type System & Diagnostics** | Strict static type, symbol, `let` immutability, and `take` use-after-move checker with `file:line:col` diagnostics; `i64`, IEEE-754 `f64`, `bool`, `str`, explicit `as` casts (`f64`/`i64`/`i32`/`u8`/`bool`), typed `Vec[T]` |
 | **ADTs, Generics & Closures** | Algebraic `enum` with payloads + compile-time exhaustive `match`; zero-cost monomorphized generics (`fn[T]`, `struct[A, B]` + `impl[A, B]`, `Option[T]`, `Result[T, E]`); first-class `fn(T)->R` & capturing closures |
-| **Multi-File Modules** | Cycle-safe `use a.b`, `use a.b as alias`, `use a.b.{sym}` with isolated module function namespaces |
-| **Sound Static Verifier** | $2n \times 2n$ Antoine Miné Integer Octagon DBM with `oct_forget`, loop-mutation invalidation, multi-clause & relational `requires`, `ensures`, `with` capability enforcement, and bounds-checked `Vec[T]` + `Bytes` |
-| **Zero-GC Memory & Tail Calls** | Escape-aware deterministic RAII drops (`Vec[T]`, `Bytes`, `Map`, `BinaryHeap`, `JsonDoc`, `Arena`, non-escaping `StringBuilder`/`StrVec`/`StrMap`/`struct`/`enum`) + `become` → LLVM `musttail call fastcc` |
+| **Multi-File Modules (LLVM & Wasm32)** | Cycle-safe `use a.b`, `use a.b as alias`, `use a.b.{sym}` with isolated module function namespaces on both LLVM native and Wasm32 targets |
+| **Sound Static Verifier** | $2n \times 2n$ Antoine Miné Integer Octagon DBM with `oct_forget`, even-guard `ashr exact`, non-negative `udiv`/`urem`, relational `requires`, `ensures`, `with` capability enforcement, and bounds-checked `Vec[T]` + `Bytes` |
+| **Zero-GC Memory & Codegen** | Escape-aware NLL last-use RAII drops + LLVM `!tbaa` disjoint metadata + `become` → `musttail call fastcc` + `std/ui.ichor` binary DOM/CSSOM/SVG Wasm32 renderer |
 | **Honest Current Non-Goals** | Single-threaded (no threads/async/networking/LSP/DWARF yet); lexical escape-aware RAII + `take` move checking rather than a full Rust lifetime borrow checker; relies on system `clang` for LLVM IR lowering. |
 
 ## License

@@ -1,112 +1,69 @@
-// site/app.ichor — Official ichorlang.org WebAssembly Application (100% Pure Ichor -> Wasm32)
+// site/app.ichor — Official ichorlang.org WebAssembly Application (100% Pure Ichor + `std.ui`)
 // Compiled directly by `./build/ichor build --target wasm32 site/app.ichor -o site/ichor_site.wasm`
 //
-// Zero .js / .html / .css files in the repository!
-// This single self-hosted Wasm32 binary:
-//   1. Mounts the entire Constructivist Clockwork Noir homepage directly from Wasm32 linear memory (`mount_page`)
-//   2. Renders a real-time 60 FPS 640x320 Constructivist Clockwork & Molten-Ichor RGBA framebuffer (`render_clockwork`)
-//   3. Executes real in-browser Wasm32 compute benchmarks (`wasm_bench_collatz`, `sieve`, `tail_lcg`, `mandelbrot`)
-//   4. Runs a live 2N x 2N Octagon DBM contract prover (`oct_verify_live`) right inside the visitor's browser!
+// ZERO HTML string concatenation (`0` innerHTML / outerHTML / `<tag>` strings anywhere!).
+// Uses `std/ui.ichor` — Ichor's pure-Ichor Declarative Wasm32 UI Library — to:
+//   1. Directly create & mount real DOM, SVG (`createElementNS`), and CSSOM (`insertRule`) nodes
+//   2. Handle reactive UI events (tabs, live 6x6 Octagon DBM prover, Wasm32 benchmarks) inside Wasm32
+//   3. Render a real-time 60 FPS 640x320 Constructivist Clockwork RGBA framebuffer (`i64.store32`)
+//   4. Execute real in-browser Wasm32 compute benchmarks (`collatz`, `sieve`, `tail_lcg`, `mandelbrot`)
+
+use std.ui
 
 const WASM_PAGES: i64   = 96
 
-// Linear Memory Map (6.0 MiB total):
-//   Page 0      (0 .. 65,535):          State registers, sin LUT, 2N x 2N Octagon DBM matrix, proof verdict buffer
-//   Page 1      (65,536 .. 131,071):    Wasm32 struct allocator
-//   Pages 2..7  (131,072 .. 524,287):   Section 11 UTF-8 Static Data Segment (emitted by compiler/ichorc.ichor)
-//   Pages 8..23 (524,288 .. 1,572,863): Wasm-rendered DOM + Stylesheet output buffer (1 MiB)
-//   Pages 24..36(1,572,864 .. 2,392,063): Live 60 FPS 640x320 RGBA Canvas Framebuffer (819,200 B)
-//   Pages 37..85(2,424,832 .. 5,500,000): Live In-Browser Wasm32 Sieve Buffer (3 MiB)
+// Linear Memory Map (6.0 MiB total — strictly disjoint regions):
+//   [0 .. 511]                 App state & retained DOM node handles
+//   [512 .. 1023]              `std.ui` engine registers
+//   [1024 .. 2047]             Sin fixed-point LUT
+//   [3840 .. 3903]             i64 formatting scratch
+//   [4096 .. 4383]             6x6 Octagon DBM matrix
+//   [65,536 .. 131,071]        Wasm32 struct bump allocator
+//   [131,072 .. 524,287]       Section 11 UTF-8 Static Data Segment
+//   [524,288 .. 1,310,719]     `std.ui` Binary DOM Command Buffer (768 KiB)
+//   [1,310,720 .. 1,572,863]   `std.ui` Dynamic UTF-8 String Arena (256 KiB)
+//   [1,572,864 .. 2,392,063]   Live 60 FPS 640x320 RGBA Framebuffer (819,200 B)
+//   [2,424,832 .. 5,500,000]   Live In-Browser Wasm32 Sieve Buffer (3 MiB)
 
-const S_OUT_POS: i64    = 0
-const S_V_POS: i64      = 8
 const S_SIN_INIT: i64   = 16
 const S_LAST_CHK: i64   = 24
 const S_OCT_RESULT: i64 = 32
+const S_OCT_IDX_V: i64  = 40
+const S_OCT_LEN_V: i64  = 48
+const S_OCT_DIV_V: i64  = 56
+const S_OCT_OUT_ID: i64 = 64
+
+// Retained DOM node handles for reactive Wasm32 updates (offsets 80..255)
+const N_MECH_BTN0: i64  = 80   // 4 slots: 80, 88, 96, 104
+const N_MECH_PANE0: i64 = 112  // 4 slots: 112, 120, 128, 136
+const N_BTAB_BTN0: i64  = 144  // 3 slots: 144, 152, 160
+const N_BTAB_PANE0: i64 = 168  // 3 slots: 168, 176, 184
+const N_BCHK0: i64      = 192  // 4 slots: 192, 200, 208, 216
+const N_BMS0: i64       = 224  // 4 slots: 224, 232, 240, 248
+
+// Event Handler IDs dispatched by host -> `ui_on_event(hid, val)`
+const EV_RUN_BENCH: i64 = 1
+const EV_OCT_IDX: i64   = 2
+const EV_OCT_LEN: i64   = 3
+const EV_OCT_DIV: i64   = 4
+const EV_MECH_0: i64    = 10
+const EV_MECH_1: i64    = 11
+const EV_MECH_2: i64    = 12
+const EV_MECH_3: i64    = 13
+const EV_BTAB_0: i64    = 20
+const EV_BTAB_1: i64    = 21
+const EV_BTAB_2: i64    = 22
 
 const BASE_SIN: i64     = 1024
 const BASE_OCT: i64     = 4096
-const BASE_VERDICT: i64 = 8192
-const DOM_BASE: i64     = 524288
 const FB_BASE: i64      = 1572864
 const FB_W: i64         = 640
 const FB_H: i64         = 320
 const SIEVE_BASE: i64   = 2424832
+const OCT_INF: i64      = 1000000000000
 
 // ===========================================================================
-// 1. Wasm32 Linear-Memory UTF-8 Builders (Zero External Runtime)
-// ===========================================================================
-
-fn out_reset() {
-    mem.store(S_OUT_POS, DOM_BASE)
-}
-
-fn out_byte(ch: i64) {
-    let dst = mem.load(S_OUT_POS)
-    mem.store8(dst, ch)
-    mem.store(S_OUT_POS, dst + 1)
-}
-
-fn out_str(s: str) {
-    let src = str.ptr(s)
-    let n = str.len(s)
-    let dst = mem.load(S_OUT_POS)
-    var i: i64 = 0
-    while i < n {
-        mem.store8(dst + i, mem.load8(src + i))
-        i += 1
-    }
-    mem.store(S_OUT_POS, dst + n)
-}
-
-fn v_reset() {
-    mem.store(S_V_POS, BASE_VERDICT)
-}
-
-fn v_byte(ch: i64) {
-    let dst = mem.load(S_V_POS)
-    mem.store8(dst, ch)
-    mem.store(S_V_POS, dst + 1)
-}
-
-fn v_str(s: str) {
-    let src = str.ptr(s)
-    let n = str.len(s)
-    let dst = mem.load(S_V_POS)
-    var i: i64 = 0
-    while i < n {
-        mem.store8(dst + i, mem.load8(src + i))
-        i += 1
-    }
-    mem.store(S_V_POS, dst + n)
-}
-
-fn v_i64(val: i64) {
-    var v = val
-    if v < 0 {
-        v_byte(45)
-        v = 0 - v
-    }
-    if v == 0 {
-        v_byte(48)
-        return
-    }
-    var tmp: i64 = 3840
-    var len: i64 = 0
-    while v > 0 {
-        let d = v % 10
-        mem.store8(tmp + len, 48 + d)
-        len += 1
-        v = v / 10
-    }
-    while len > 0 {
-        len -= 1
-        v_byte(mem.load8(tmp + len))
-    }
-}
-
-// ===========================================================================
-// 2. Fixed-Point Math & Real-Time 60 FPS Constructivist Clockwork Renderer
+// 1. Fixed-Point Math & Real-Time 60 FPS Constructivist Clockwork Renderer
 // ===========================================================================
 
 fn iabs(x: i64) -> i64 {
@@ -127,196 +84,137 @@ fn isqrt(n: i64) -> i64 {
 
 fn init_sin_lut() {
     if mem.load(S_SIN_INIT) == 1 { return }
-    // 256-step quarter-wave Bhaskara sine approximation scaled by 1024
     var i: i64 = 0
     while i < 256 {
-        let q = i & 127
-        let num = 4 * q * (128 - q) * 1024
-        let den = 20480 - q * (128 - q)
-        var s = num / den
-        if i >= 128 { s = 0 - s }
-        mem.store(BASE_SIN + i * 8, s)
+        var q = i & 63
+        let quad = (i >> 6) & 3
+        if quad == 1 || quad == 3 { q = 64 - q }
+        let s = (q * (128 - q)) >> 2
+        if quad >= 2 { mem.store(BASE_SIN + i * 8, 0 - s) }
+        else { mem.store(BASE_SIN + i * 8, s) }
         i += 1
     }
     mem.store(S_SIN_INIT, 1)
 }
 
-fn sin256(a: i64) -> i64 {
-    mem.load(BASE_SIN + ((a & 255) * 8))
-}
+fn sin256(a: i64) -> i64 { mem.load(BASE_SIN + ((a & 255) * 8)) }
+fn cos256(a: i64) -> i64 { mem.load(BASE_SIN + (((a + 64) & 255) * 8)) }
 
-fn cos256(a: i64) -> i64 {
-    mem.load(BASE_SIN + (((a + 64) & 255) * 8))
-}
-
-// Fast integer octant atan2 returning angle in [0..255]
 fn atan2_256(dy: i64, dx: i64) -> i64 {
     let ax = iabs(dx)
     let ay = iabs(dy)
     if ax == 0 && ay == 0 { return 0 }
-    var base: i64 = 0
+    var ang: i64 = 0
     if ax >= ay {
-        base = (ay * 32) / (ax + 1)
-        if dx >= 0 {
-            if dy >= 0 { return base }
-            return (256 - base) & 255
-        } else {
-            if dy >= 0 { return 128 - base }
-            return 128 + base
-        }
+        ang = (ay * 32) / (ax + 1)
     } else {
-        base = 64 - (ax * 32) / (ay + 1)
-        if dx >= 0 {
-            if dy >= 0 { return base }
-            return (256 - base) & 255
-        } else {
-            if dy >= 0 { return 128 - base }
-            return 128 + base
-        }
+        ang = 64 - (ax * 32) / (ay + 1)
     }
+    if dx >= 0 && dy >= 0 { return ang }
+    if dx < 0 && dy >= 0 { return 128 - ang }
+    if dx < 0 && dy < 0 { return 128 + ang }
+    return (256 - ang) & 255
 }
 
-fn pack_rgba(r: i64, g: i64, b: i64) -> i64 {
-    (r & 255) | ((g & 255) << 8) | ((b & 255) << 16) | (255 << 24)
+fn rgba(r: i64, g: i64, b: i64) -> i64 {
+    return (255 << 24) | ((b & 255) << 16) | ((g & 255) << 8) | (r & 255)
 }
 
-pub fn fb_ptr() -> i64 { FB_BASE }
-pub fn fb_width() -> i64 { FB_W }
-pub fn fb_height() -> i64 { FB_H }
+fn gear_hit(dx: i64, dy: i64, r_in: i64, r_out: i64, teeth: i64, phase: i64) -> i64 {
+    let d2 = dx * dx + dy * dy
+    let max_r = r_out + 12
+    if d2 > max_r * max_r { return 0 }
+    let r = isqrt(d2)
+    if r < r_in { return 0 }
+    if r < r_in + 10 { return 1 }
+    if r >= r_out - 10 && r <= r_out { return 1 }
+    if r > r_out && r <= r_out + 10 {
+        let ang = (atan2_256(dy, dx) + phase) & 255
+        if ((ang * teeth) & 255) < 128 { return 2 }
+    }
+    if r > r_in + 8 && r < r_out - 8 {
+        let ang = (atan2_256(dy, dx) + phase) & 255
+        let sector = ang & 63
+        if sector < 9 || sector > 55 { return 1 }
+    }
+    0
+}
 
-// Renders 640x320 Constructivist Clockwork Noir framebuffer directly into Wasm32 linear memory!
-// Every single pixel is computed in pure Ichor Wasm32 instructions (0 Canvas 2D API calls, 0 JS math).
 pub fn render_clockwork(tick: i64, mx: i64, my: i64, pulse: i64) -> i64 {
     init_sin_lut()
+    let c_night   = rgba(11, 12, 20)
+    let c_slate   = rgba(19, 22, 36)
+    let c_crimson = rgba(166, 33, 26)
+    let c_crim_hi = rgba(196, 43, 34)
+    let c_ivory   = rgba(234, 224, 204)
+    let c_steel   = rgba(126, 138, 154)
+    let c_steel_d = rgba(66, 75, 92)
+    let c_gold    = rgba(208, 168, 86)
+    let c_grid    = rgba(26, 30, 48)
 
-    // Colors in Constructivist Clockwork Noir palette (little-endian RGBA packed i32)
-    let c_void    = pack_rgba(11, 12, 20)     // #0B0C14 obsidian void
-    let c_slate   = pack_rgba(19, 22, 36)     // #131624 architectural slate
-    let c_grid    = pack_rgba(27, 31, 48)     // hairline blueprint grid
-    let c_steel   = pack_rgba(122, 135, 150)  // #7A8796 gunmetal steel
-    let c_steel_d = pack_rgba(62, 70, 84)     // recessed steel core
-    let c_brass   = pack_rgba(200, 162, 88)   // #C8A258 brushed brass / molten gold
-    let c_gold_hi = pack_rgba(232, 198, 122)  // bright 24K molten ichor highlight
-    let c_crimson = pack_rgba(182, 36, 28)    // #B6241C lacquer crimson
-    let c_crim_d  = pack_rgba(123, 22, 17)    // #7B1611 deep oxblood
-    let c_ivory   = pack_rgba(234, 224, 204)  // #EAE0CC cel-paper ivory
+    let g1x: i64 = 168
+    let g1y: i64 = 168
+    let g2x: i64 = 328
+    let g2y: i64 = 112
+    let g3x: i64 = 486
+    let g3y: i64 = 204
 
-    // Primary gear (left-center), interlocking secondary gear (right), cursor-reactive iris (center)
-    let g1x: i64 = 196
-    let g1y: i64 = 164
-    let g2x: i64 = 456
-    let g2y: i64 = 152
-    let cx: i64  = 320 + ((mx - 320) >> 4)
-    let cy: i64  = 160 + ((my - 160) >> 4)
-    let a1 = (tick >> 1) & 255
-    let a2 = (256 - ((tick * 3) >> 2)) & 255
-    let p_rad = if pulse > 0 { pulse >> 1 } else { 0 }
-
-    // Orbiting molten-gold ichor droplet coordinates
-    let o1x = cx + ((cos256(tick * 2) * 86) >> 10)
-    let o1y = cy + ((sin256(tick * 2) * 86) >> 10)
-    let o2x = cx + ((cos256(tick * 2 + 128) * 86) >> 10)
-    let o2y = cy + ((sin256(tick * 2 + 128) * 86) >> 10)
+    let ph1 = tick & 255
+    let ph2 = (0 - (tick * 2)) & 255
+    let ph3 = (tick + 32) & 255
+    let sweep = (tick * 3) & 255
+    let sc = cos256(sweep)
+    let ss = sin256(sweep)
+    let pr = pulse * 14
 
     var y: i64 = 0
     while y < FB_H {
         let row_addr = FB_BASE + y * FB_W * 4
-        let is_hy = if (y & 31) == 0 { 1 } else { 0 }
-        let is_my = if y == my { 1 } else { 0 }
-        let dy1 = y - g1y
-        let dy2 = y - g2y
-        let dyc = y - cy
-        let dyo1 = y - o1y
-        let dyo2 = y - o2y
-        let dy1_2 = dy1 * dy1
-        let dy2_2 = dy2 * dy2
-        let dyc_2 = dyc * dyc
-        let dyo1_2 = dyo1 * dyo1
-        let dyo2_2 = dyo2 * dyo2
-
+        let slash_x = 392 - (y >> 2)
+        let is_gy = if (y & 31) == 0 { 1 } else { 0 }
         var x: i64 = 0
         while x < FB_W {
-            // Base Constructivist diagonal wedge + architectural blueprint grid
-            var col = c_void
-            if x * 2 + y > 820 { col = c_slate }
-            if (x * 2 + y) >= 816 && (x * 2 + y) <= 826 { col = c_crim_d }
-            if is_hy == 1 || (x & 31) == 0 {
-                if col == c_void { col = c_grid }
+            var col = if x > slash_x { c_slate } else { c_night }
+            if is_gy == 1 || (x & 31) == 0 { col = c_grid }
+            if x >= slash_x - 5 && x <= slash_x + 5 { col = c_crimson }
+
+            let h1 = gear_hit(x - g1x, y - g1y, 26, 82, 12, ph1)
+            if h1 == 1 { col = c_steel_d }
+            else if h1 == 2 { col = c_steel }
+
+            let h2 = gear_hit(x - g2x, y - g2y, 18, 56, 10, ph2)
+            if h2 == 1 { col = c_crimson }
+            else if h2 == 2 { col = c_crim_hi }
+
+            let h3 = gear_hit(x - g3x, y - g3y, 22, 68, 12, ph3)
+            if h3 == 1 { col = c_steel_d }
+            else if h3 == 2 { col = c_ivory }
+
+            let rx = x - 320
+            let ry = y - 160
+            let rd2 = rx * rx + ry * ry
+            if rd2 >= 82 * 82 && rd2 <= 85 * 85 { col = c_ivory }
+            else if rd2 >= 112 * 112 && rd2 <= 114 * 114 { col = c_crimson }
+            if rd2 <= 82 * 82 {
+                let cross = rx * ss - ry * sc
+                let dot = rx * sc + ry * ss
+                if dot > 0 && iabs(cross) < 2200 { col = c_gold }
             }
 
-            // Gear 1 (12-tooth gunmetal steel clockwork wheel)
-            let dx1 = x - g1x
-            let r1_2 = dx1 * dx1 + dy1_2
-            if r1_2 < 12100 && r1_2 > 784 {
-                let r1 = isqrt(r1_2)
-                if r1 <= 92 {
-                    if r1 >= 68 {
-                        col = c_steel
-                    } else if r1 <= 40 {
-                        col = c_steel_d
-                    } else {
-                        // 4 mechanical spokes
-                        let ang1 = (atan2_256(dy1, dx1) + a1) & 63
-                        if ang1 < 7 || ang1 > 57 { col = c_steel_d }
-                    }
-                } else if r1 <= 108 {
-                    let t1 = ((atan2_256(dy1, dx1) + a1) * 12) & 255
-                    if t1 < 118 { col = c_steel }
-                }
-            }
-
-            // Gear 2 (10-tooth brushed-brass interlocking escapement wheel)
-            let dx2 = x - g2x
-            let r2_2 = dx2 * dx2 + dy2_2
-            if r2_2 < 7744 && r2_2 > 484 {
-                let r2 = isqrt(r2_2)
-                if r2 <= 74 {
-                    if r2 >= 56 {
-                        col = c_brass
-                    } else if r2 <= 32 {
-                        col = c_steel_d
-                    } else {
-                        let ang2 = (atan2_256(dy2, dx2) + a2) & 63
-                        if ang2 < 8 || ang2 > 56 { col = c_brass }
-                    }
-                } else if r2 <= 86 {
-                    let t2 = ((atan2_256(dy2, dx2) + a2) * 10) & 255
-                    if t2 < 116 { col = c_brass }
-                }
-            }
-
-            // Central Lacquer-Crimson & 24K Molten-Gold Aperture Ring + Square Iris
-            let dxc = x - cx
-            let rc_2 = dxc * dxc + dyc_2
-            let outer_r = 62 + p_rad
-            if rc_2 <= outer_r * outer_r {
-                let rc = isqrt(rc_2)
-                if rc >= 54 + p_rad {
-                    col = c_crimson
-                } else if rc >= 46 + p_rad {
-                    col = c_gold_hi
-                } else if rc >= 34 {
-                    col = c_void
-                } else if iabs(dxc) <= 18 && iabs(dyc) <= 18 {
-                    if iabs(dxc) >= 15 || iabs(dyc) >= 15 {
-                        col = c_ivory
-                    } else if iabs(dxc) <= 7 && iabs(dyc) <= 7 {
-                        col = c_crimson
-                    } else {
-                        col = c_void
-                    }
-                }
-            }
-
-            // Orbiting molten-gold Ichor nodes
-            let dxo1 = x - o1x
-            if dxo1 * dxo1 + dyo1_2 <= 49 { col = c_gold_hi }
-            let dxo2 = x - o2x
-            if dxo2 * dxo2 + dyo2_2 <= 49 { col = c_crimson }
-
-            // Interactive Constructivist hairline reticle tracking visitor mouse
-            if (is_my == 1 && iabs(x - mx) > 10 && iabs(x - mx) < 42) || (x == mx && iabs(y - my) > 10 && iabs(y - my) < 42) {
+            let dxm = x - mx
+            let dym = y - my
+            let dm2 = dxm * dxm + dym * dym
+            if dm2 < 144 {
+                col = c_gold
+            } else if dm2 < 484 && (dm2 > 361) {
                 col = c_ivory
+            } else if pulse > 0 {
+                let d_lo = (pr - 4) * (pr - 4)
+                let d_hi = (pr + 4) * (pr + 4)
+                if dm2 >= d_lo && dm2 <= d_hi { col = c_gold }
+            }
+            if (x == mx && iabs(dym) < 26 && iabs(dym) > 10) || (y == my && iabs(dxm) < 26 && iabs(dxm) > 10) {
+                col = c_crim_hi
             }
 
             mem.store32(row_addr + x * 4, col)
@@ -324,11 +222,15 @@ pub fn render_clockwork(tick: i64, mx: i64, my: i64, pulse: i64) -> i64 {
         }
         y += 1
     }
-    tick
+    FB_BASE
 }
 
+pub fn fb_ptr() -> i64 { FB_BASE }
+pub fn fb_width() -> i64 { FB_W }
+pub fn fb_height() -> i64 { FB_H }
+
 // ===========================================================================
-// 3. Live In-Browser Wasm32 Compute Benchmarks (Bit-Exact Checksums)
+// 2. Real In-Browser Wasm32 Compute Benchmarks
 // ===========================================================================
 
 pub fn wasm_bench_collatz(limit: i64) -> i64 {
@@ -338,11 +240,8 @@ pub fn wasm_bench_collatz(limit: i64) -> i64 {
         var n = i
         var steps: i64 = 0
         while n != 1 {
-            if (n & 1) == 0 {
-                n = n >> 1
-            } else {
-                n = n * 3 + 1
-            }
+            if (n & 1) == 0 { n = n >> 1 }
+            else { n = n * 3 + 1 }
             steps += 1
         }
         total += steps
@@ -352,9 +251,7 @@ pub fn wasm_bench_collatz(limit: i64) -> i64 {
     total
 }
 
-pub fn wasm_bench_sieve(limit: i64) -> i64 {
-    var n = limit
-    if n > 2500000 { n = 2500000 }
+pub fn wasm_bench_sieve(n: i64) -> i64 {
     var i: i64 = 0
     while i < n {
         mem.store8(SIEVE_BASE + i, 0)
@@ -397,7 +294,6 @@ pub fn wasm_bench_tail_lcg(steps: i64) -> i64 {
     st
 }
 
-// Fixed-point Q16 Mandelbrot executing directly in Wasm32 (zero floats, deterministic bit-exact!)
 pub fn wasm_bench_mandelbrot(size: i64) -> i64 {
     let max_iter: i64 = 128
     let step = (2 * 65536) / size
@@ -428,41 +324,24 @@ pub fn wasm_bench_mandelbrot(size: i64) -> i64 {
     total
 }
 
-// ===========================================================================
-// 4. Live In-Browser 2N x 2N Octagon DBM Contract Prover
-// ===========================================================================
-// Variables: v0 = idx, v1 = len, v2 = div (2N = 6 signed literals: +v0,-v0,+v1,-v1,+v2,-v2)
-// Matrix entry M[r][c] represents bound: lit(c) - lit(r) <= M[r][c]
-
-const OCT_INF: i64 = 1000000000000
-
-fn oct_set(r: i64, c: i64, val: i64) {
-    mem.store(BASE_OCT + (r * 6 + c) * 8, val)
+pub fn wasm_bench_run(id: i64) -> i64 {
+    if id == 0 { return wasm_bench_collatz(200000) }
+    if id == 1 { return wasm_bench_sieve(2000000) }
+    if id == 2 { return wasm_bench_tail_lcg(25000000) }
+    return wasm_bench_mandelbrot(400)
 }
 
-fn oct_get(r: i64, c: i64) -> i64 {
-    mem.load(BASE_OCT + (r * 6 + c) * 8)
-}
+// ===========================================================================
+// 3. Live In-Browser 6x6 Octagon DBM Prover
+// ===========================================================================
 
+fn oct_set(r: i64, c: i64, val: i64) { mem.store(BASE_OCT + (r * 6 + c) * 8, val) }
+fn oct_get(r: i64, c: i64) -> i64 { mem.load(BASE_OCT + (r * 6 + c) * 8) }
 fn oct_min(r: i64, c: i64, val: i64) {
-    let cur = oct_get(r, c)
-    if val < cur { oct_set(r, c, val) }
-}
-
-fn oct_init() {
-    var r: i64 = 0
-    while r < 6 {
-        var c: i64 = 0
-        while c < 6 {
-            if r == c { oct_set(r, c, 0) } else { oct_set(r, c, OCT_INF) }
-            c += 1
-        }
-        r += 1
-    }
+    if val < oct_get(r, c) { oct_set(r, c, val) }
 }
 
 fn oct_close() {
-    // Floyd-Warshall + Octagon strengthening
     var k: i64 = 0
     while k < 6 {
         var i: i64 = 0
@@ -472,9 +351,7 @@ fn oct_close() {
                 var j: i64 = 0
                 while j < 6 {
                     let dkj = oct_get(k, j)
-                    if dkj < OCT_INF {
-                        oct_min(i, j, dik + dkj)
-                    }
+                    if dkj < OCT_INF { oct_min(i, j, dik + dkj) }
                     j += 1
                 }
             }
@@ -484,348 +361,736 @@ fn oct_close() {
     }
 }
 
-// Proves 0 <= idx < len AND div > 0 via 2N x 2N Octagon DBM closure right inside browser Wasm32!
-// Returns bitmask: bit 0 = bounds_proved, bit 1 = div0_proved. Writes formatted proof log to BASE_VERDICT.
 pub fn oct_verify_live(idx: i64, len: i64, div: i64) -> i64 {
-    oct_init()
-    // Encode exact point facts: v0 == idx, v1 == len, v2 == div
-    // +v - (-v) = 2v => M[2k+1][2k] = 2*val, M[2k][2k+1] = -2*val
+    var r: i64 = 0
+    while r < 6 {
+        var c: i64 = 0
+        while c < 6 {
+            if r == c { oct_set(r, c, 0) } else { oct_set(r, c, OCT_INF) }
+            c += 1
+        }
+        r += 1
+    }
     oct_min(1, 0, 2 * idx); oct_min(0, 1, 0 - 2 * idx)
     oct_min(3, 2, 2 * len); oct_min(2, 3, 0 - 2 * len)
     oct_min(5, 4, 2 * div); oct_min(4, 5, 0 - 2 * div)
-    // Add relational fact idx - len <= idx - len (derived via strengthening)
     oct_min(2, 0, idx - len); oct_min(0, 2, len - idx)
     oct_close()
 
-    // Extract proved lower/upper bounds directly from closed 6x6 DBM matrix!
     let idx_lo = (0 - oct_get(0, 1)) >> 1
-    let diff_idx_len = oct_get(2, 0)     // upper bound on (idx - len)
+    let diff_idx_len = oct_get(2, 0)
     let div_lo = (0 - oct_get(4, 5)) >> 1
-
     let bounds_ok = if idx_lo >= 0 && diff_idx_len <= -1 { 1 } else { 0 }
     let div_ok = if div_lo >= 1 { 1 } else { 0 }
 
-    v_reset()
-    v_str("[dbm-wasm32] 6x6 closure converged | state: idx=")
-    v_i64(idx)
-    v_str(", len=")
-    v_i64(len)
-    v_str(", div=")
-    v_i64(div)
-    v_str("\n")
+    ui.str_begin()
+    ui.str_push("[dbm-wasm32] 6x6 closure converged | idx=")
+    ui.str_push_i64(idx)
+    ui.str_push(", len=")
+    ui.str_push_i64(len)
+    ui.str_push(", div=")
+    ui.str_push_i64(div)
+    ui.str_push("\n")
     if bounds_ok == 1 {
-        v_str("[PROVED]     0 <= idx < len  (idx_lo=")
-        v_i64(idx_lo)
-        v_str(", idx-len<=")
-        v_i64(diff_idx_len)
-        v_str(") -> bounds_elided=1\n")
+        ui.str_push("[PROVED]     0 <= idx < len  (idx_lo=")
+        ui.str_push_i64(idx_lo)
+        ui.str_push(", idx-len<=")
+        ui.str_push_i64(diff_idx_len)
+        ui.str_push(") -> bounds_elided=1\n")
     } else {
-        v_str("[REFUTED]    0 <= idx < len VIOLATED (idx=")
-        v_i64(idx)
-        v_str(", len=")
-        v_i64(len)
-        v_str(") -> COMPILE ERROR [exit 1]\n")
+        ui.str_push("[REFUTED]    0 <= idx < len VIOLATED (idx=")
+        ui.str_push_i64(idx)
+        ui.str_push(", len=")
+        ui.str_push_i64(len)
+        ui.str_push(") -> COMPILE ERROR [exit 1]\n")
     }
     if div_ok == 1 {
-        v_str("[PROVED]     div > 0         (div_lo=")
-        v_i64(div_lo)
-        v_str(" >= 1)       -> div0_elided=1")
+        ui.str_push("[PROVED]     div > 0         (div_lo=")
+        ui.str_push_i64(div_lo)
+        ui.str_push(" >= 1)       -> div0_elided=1")
     } else {
-        v_str("[REFUTED]    div > 0 VIOLATED (div=")
-        v_i64(div)
-        v_str(" <= 0)       -> COMPILE ERROR [exit 1]")
+        ui.str_push("[REFUTED]    div > 0 VIOLATED (div=")
+        ui.str_push_i64(div)
+        ui.str_push(" <= 0)       -> COMPILE ERROR [exit 1]")
     }
-
+    let verdict = ui.str_finish()
     let mask = bounds_ok | (div_ok << 1)
     mem.store(S_OCT_RESULT, mask)
+
+    let out_node = mem.load(S_OCT_OUT_ID)
+    if out_node > 0 {
+        ui.set_text(out_node, verdict)
+        if mask == 3 { ui.set_style(out_node, "color", "#EAE0CC") }
+        else { ui.set_style(out_node, "color", "#E05046") }
+    }
     mask
 }
 
-pub fn oct_verdict_ptr() -> i64 { BASE_VERDICT }
-pub fn oct_verdict_len() -> i64 { mem.load(S_V_POS) - BASE_VERDICT }
-
 // ===========================================================================
-// 5. Constructivist Clockwork Noir Homepage Renderer (Runs Inside Browser Wasm32!)
+// 4. Constructivist Clockwork Noir CSSOM Stylesheet (Real `insertRule`, 0 `<style>`)
 // ===========================================================================
 
-fn out_gear_svg(cls: str, fill: str) {
-    out_str("<svg class=\""); out_str(cls); out_str("\" viewBox=\"0 0 240 240\" aria-hidden=\"true\"><g fill=\""); out_str(fill); out_str("\">")
-    out_str("<path d=\"M108 6h24l5 22a92 92 0 0 1 20 8l18-13 17 17-13 18a92 92 0 0 1 8 20l22 5v24l-22 5a92 92 0 0 1-8 20l13 18-17 17-18-13a92 92 0 0 1-20 8l-5 22h-24l-5-22a92 92 0 0 1-20-8l-18 13-17-17 13-18a92 92 0 0 1-8-20l-22-5v-24l22-5a92 92 0 0 1 8-20l-13-18 17-17 18 13a92 92 0 0 1 20-8zM120 62a58 58 0 1 0 0 116 58 58 0 0 0 0-116z\"/>")
-    out_str("<path d=\"M120 82a38 38 0 1 0 0 76 38 38 0 0 0 0-76zm0 18a20 20 0 1 1 0 40 20 20 0 0 1 0-40z\"/>")
-    out_str("<rect x=\"114\" y=\"48\" width=\"12\" height=\"42\"/><rect x=\"114\" y=\"150\" width=\"12\" height=\"42\"/><rect x=\"48\" y=\"114\" width=\"42\" height=\"12\"/><rect x=\"150\" y=\"114\" width=\"42\" height=\"12\"/></g></svg>")
+fn mount_styles() {
+    ui.rule(":root", "--night:#0B0C14;--slate:#131624;--slate-hi:#1A1E30;--obsidian:#07080D;--crimson:#A6211A;--crimson-hi:#C42B22;--crimson-deep:#7B1611;--ivory:#EAE0CC;--ivory-2:#A69F93;--ivory-3:#686460;--steel:#8E9AA8;--gold:#C8A258;--rule:rgba(234,224,204,0.10);--rule-hi:rgba(234,224,204,0.28);--display:'Anton','Barlow Condensed',Impact,sans-serif;--cond:'Barlow Condensed','Helvetica Neue',sans-serif;--sans:'IBM Plex Sans',-apple-system,BlinkMacSystemFont,sans-serif;--mono:'IBM Plex Mono',ui-monospace,SFMono-Regular,monospace")
+    ui.rule("*", "box-sizing:border-box;margin:0;padding:0")
+    ui.rule("html", "scroll-behavior:smooth;background:var(--night);color:var(--ivory);font-family:var(--sans);font-weight:400;-webkit-font-smoothing:antialiased")
+    ui.rule("body", "background:var(--night);line-height:1.55;overflow-x:hidden")
+    ui.rule("a", "color:inherit;text-decoration:none;transition:color .16s ease,background-color .16s ease,border-color .16s ease")
+    ui.rule("code", "font-family:var(--mono);font-size:.88em")
+    ui.rule(".w", "max-width:1220px;margin:0 auto;padding:0 40px;position:relative;z-index:2")
+    ui.rule(".tri", "display:inline-block;width:6px;height:6px;background:var(--crimson-hi);transform:rotate(45deg);flex-shrink:0")
+    ui.rule(".top", "background:var(--obsidian);border-bottom:1px solid var(--rule);position:relative;z-index:20")
+    ui.rule(".top-in", "max-width:1220px;margin:0 auto;padding:0 40px;height:58px;display:flex;align-items:center;justify-content:space-between;gap:20px")
+    ui.rule(".brand", "display:inline-flex;align-items:center;gap:10px;font-family:var(--cond);font-size:18px;font-weight:700;letter-spacing:.16em;text-transform:uppercase;color:var(--ivory);white-space:nowrap")
+    ui.rule(".brand img", "width:22px;height:22px;display:block;object-fit:contain")
+    ui.rule(".brand .br-v", "color:var(--ivory-2);font-weight:500;letter-spacing:.08em")
+    ui.rule(".top-code", "font-family:var(--mono);font-size:10.5px;letter-spacing:.14em;color:var(--gold);text-transform:uppercase;white-space:nowrap")
+    ui.rule(".nav", "display:flex;align-items:center;gap:22px;font-family:var(--cond);font-size:14px;font-weight:600;letter-spacing:.16em;text-transform:uppercase;color:var(--ivory-2);white-space:nowrap")
+    ui.rule(".nav a:hover", "color:var(--ivory)")
+    ui.rule(".nav-stamp", "background:var(--crimson);color:var(--ivory);padding:6px 14px;font-weight:700;letter-spacing:.14em")
+    ui.rule(".nav-stamp:hover", "background:var(--crimson-hi);color:#FFF")
+    ui.rule(".hero", "position:relative;overflow:hidden;background:var(--night);padding-bottom:56px")
+    ui.rule(".hero-wedge", "position:absolute;top:0;right:0;width:46%;height:420px;background:var(--slate);clip-path:polygon(16% 0,100% 0,100% 100%,0 100%);z-index:0;pointer-events:none")
+    ui.rule(".hero-slash", "position:absolute;top:0;right:44.5%;width:10px;height:420px;background:var(--crimson);transform:skewX(-11deg);transform-origin:top;z-index:1;pointer-events:none")
+    ui.rule(".hero-gear", "position:absolute;top:-64px;right:-48px;width:340px;height:340px;opacity:.14;z-index:1;pointer-events:none")
+    ui.rule(".poster", "padding:38px 0 32px;display:grid;grid-template-columns:minmax(0,1.08fr) minmax(0,.92fr);gap:52px;align-items:end")
+    ui.rule(".poster-kicker", "font-family:var(--mono);font-size:11px;letter-spacing:.16em;text-transform:uppercase;color:var(--ivory-2);margin-bottom:12px;display:flex;align-items:center;gap:10px")
+    ui.rule(".title-lock", "display:flex;align-items:flex-end;gap:18px;flex-wrap:wrap")
+    ui.rule("h1", "font-family:var(--display);font-size:clamp(76px,10.2vw,138px);font-weight:400;line-height:.84;letter-spacing:.02em;text-transform:uppercase;color:var(--ivory)")
+    ui.rule(".title-tag", "font-family:var(--cond);font-size:clamp(24px,3vw,38px);font-weight:700;letter-spacing:.08em;color:var(--crimson-hi);line-height:.95;padding-bottom:6px")
+    ui.rule(".poster-r", "display:flex;flex-direction:column;gap:14px;padding-bottom:4px")
+    ui.rule(".poster-r-top", "display:flex;align-items:center;gap:16px")
+    ui.rule(".iris-sm", "width:42px;height:42px;flex-shrink:0")
+    ui.rule(".poster-sub", "font-family:var(--cond);font-size:21px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;line-height:1.15;color:var(--ivory)")
+    ui.rule(".poster-copy", "font-size:13.5px;font-weight:300;color:var(--ivory-2);line-height:1.65;max-width:48ch")
+    ui.rule(".poster-acts", "display:flex;align-items:center;gap:20px;flex-wrap:wrap;margin-top:4px")
+    ui.rule(".cta-red", "display:inline-flex;align-items:center;gap:9px;background:var(--crimson);color:var(--ivory);font-family:var(--cond);font-size:15px;font-weight:700;letter-spacing:.16em;text-transform:uppercase;padding:10px 20px;border:none;cursor:pointer")
+    ui.rule(".cta-red:hover", "background:var(--crimson-hi);color:#FFF")
+    ui.rule(".cta-link", "font-family:var(--mono);font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--ivory-2);padding-bottom:3px;border-bottom:1px solid var(--rule-hi)")
+    ui.rule(".cta-link:hover", "color:var(--ivory);border-bottom-color:var(--ivory)")
+    ui.rule(".gate", "position:relative;padding:12px;background:var(--obsidian)")
+    ui.rule(".gate::before,.gate::after", "content:'';position:absolute;width:16px;height:16px;pointer-events:none")
+    ui.rule(".gate::before", "top:0;left:0;border-top:2px solid var(--ivory);border-left:2px solid var(--ivory)")
+    ui.rule(".gate::after", "bottom:0;right:0;border-bottom:2px solid var(--ivory);border-right:2px solid var(--ivory)")
+    ui.rule(".gate-vid", "width:100%;display:block;aspect-ratio:16/9;background:#000;object-fit:contain")
+    ui.rule(".gate-bar", "display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:14px;padding-top:13px;font-family:var(--mono);font-size:10.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--ivory-3)")
+    ui.rule(".gate-bar strong", "color:var(--ivory-2);font-weight:500")
+    ui.rule(".crimson-band", "background:var(--crimson-deep);color:var(--ivory);position:relative;overflow:hidden")
+    ui.rule(".band-gear", "position:absolute;left:-60px;bottom:-110px;width:280px;height:280px;opacity:.14;pointer-events:none")
+    ui.rule(".c-grid", "display:grid;grid-template-columns:repeat(5,1fr)")
+    ui.rule(".c-cell", "padding:34px 20px 36px;border-right:1px solid rgba(11,12,20,.28)")
+    ui.rule(".c-cell:first-child", "padding-left:0")
+    ui.rule(".c-cell:last-child", "border-right:none;padding-right:0")
+    ui.rule(".c-val", "font-family:var(--display);font-size:clamp(36px,4vw,54px);line-height:.94;letter-spacing:.02em;color:var(--ivory);margin-bottom:8px")
+    ui.rule(".c-key", "font-family:var(--cond);font-size:14px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:rgba(234,224,204,.92)")
+    ui.rule(".c-sub", "font-family:var(--mono);font-size:10.5px;color:rgba(234,224,204,.68);margin-top:3px")
+    ui.rule(".sec", "padding:88px 0;position:relative;overflow:hidden;border-bottom:1px solid var(--rule)")
+    ui.rule(".sec-slate", "background:var(--slate)")
+    ui.rule(".sec-head", "display:flex;justify-content:space-between;align-items:flex-end;gap:32px;flex-wrap:wrap;margin-bottom:38px")
+    ui.rule(".sec-k", "font-family:var(--mono);font-size:11px;letter-spacing:.16em;text-transform:uppercase;color:var(--ivory-2);margin-bottom:10px;display:flex;align-items:center;gap:10px")
+    ui.rule("h2", "font-family:var(--display);font-size:clamp(36px,4.5vw,58px);font-weight:400;line-height:.92;letter-spacing:.025em;text-transform:uppercase;color:var(--ivory)")
+    ui.rule("h2 em", "font-style:normal;color:var(--crimson-hi)")
+    ui.rule(".sec-note", "font-size:13.5px;font-weight:300;color:var(--ivory-2);max-width:48ch;line-height:1.65")
+    ui.rule(".sec-note code", "color:var(--ivory)")
+    ui.rule(".wf-grid", "display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,.85fr);gap:24px;align-items:stretch")
+    ui.rule(".wf-card", "background:var(--obsidian);border:1px solid var(--rule);display:flex;flex-direction:column;justify-content:space-between")
+    ui.rule(".wf-hd", "display:flex;justify-content:space-between;align-items:center;padding:14px 18px;border-bottom:1px solid var(--rule);font-family:var(--mono);font-size:10.5px;letter-spacing:.14em;text-transform:uppercase;color:var(--ivory-2)")
+    ui.rule(".wf-hd strong", "color:var(--gold);font-weight:500")
+    ui.rule(".wf-canvas-wrap", "position:relative;background:#0B0C14;padding:10px;display:flex;align-items:center;justify-content:center")
+    ui.rule(".wf-canvas", "width:100%;height:auto;display:block;aspect-ratio:2/1;cursor:crosshair;image-rendering:pixelated")
+    ui.rule(".wf-stats", "display:grid;grid-template-columns:repeat(4,1fr);border-top:1px solid var(--rule)")
+    ui.rule(".wf-st", "padding:12px 14px;border-right:1px solid var(--rule)")
+    ui.rule(".wf-st:last-child", "border-right:none")
+    ui.rule(".wf-sk", "font-family:var(--mono);font-size:9.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--ivory-3)")
+    ui.rule(".wf-sv", "font-family:var(--mono);font-size:12.5px;color:var(--ivory);margin-top:3px;font-variant-numeric:tabular-nums")
+    ui.rule(".wf-right", "display:flex;flex-direction:column;gap:24px")
+    ui.rule(".wf-body", "padding:16px 18px;display:flex;flex-direction:column;gap:12px")
+    ui.rule(".wf-brows", "display:flex;flex-direction:column;border-top:1px solid var(--rule)")
+    ui.rule(".wf-brow", "display:grid;grid-template-columns:1.1fr .9fr .8fr;gap:10px;padding:9px 0;border-bottom:1px solid var(--rule);font-family:var(--mono);font-size:11.5px;align-items:center")
+    ui.rule(".wf-bn", "color:var(--ivory)")
+    ui.rule(".wf-bc", "color:var(--ivory-3);text-align:right;font-variant-numeric:tabular-nums")
+    ui.rule(".wf-bt", "color:var(--gold);text-align:right;font-variant-numeric:tabular-nums")
+    ui.rule(".wf-ctrl", "display:grid;grid-template-columns:repeat(3,1fr);gap:12px")
+    ui.rule(".wf-inp", "display:flex;flex-direction:column;gap:5px;font-family:var(--mono);font-size:10.5px;letter-spacing:.1em;text-transform:uppercase;color:var(--ivory-2)")
+    ui.rule(".wf-inp input", "background:var(--slate);border:1px solid var(--rule-hi);color:var(--ivory);font-family:var(--mono);font-size:13px;padding:7px 9px;width:100%")
+    ui.rule(".wf-log", "background:var(--slate);border:1px solid var(--rule);padding:11px 13px;font-family:var(--mono);font-size:11px;line-height:1.7;color:var(--ivory);white-space:pre-wrap;min-height:74px")
+    ui.rule(".mech-tabs", "display:flex;gap:28px;flex-wrap:wrap;border-bottom:1px solid var(--rule);margin-bottom:22px")
+    ui.rule(".tab-btn", "background:none;border:none;cursor:pointer;font-family:var(--cond);font-size:16px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:var(--ivory-3);padding:0 0 12px;margin-bottom:-1px;border-bottom:3px solid transparent")
+    ui.rule(".tab-btn:hover", "color:var(--ivory-2)")
+    ui.rule(".tab-btn.active", "color:var(--ivory);border-bottom-color:var(--crimson-hi)")
+    ui.rule(".mpane", "display:grid;grid-template-columns:minmax(0,1.42fr) minmax(0,1fr);background:var(--obsidian)")
+    ui.rule(".m-src", "padding:28px 30px;border-right:1px solid var(--rule);overflow-x:auto")
+    ui.rule(".m-bar", "display:flex;justify-content:space-between;font-family:var(--mono);font-size:10.5px;letter-spacing:.1em;text-transform:uppercase;color:var(--ivory-3);margin-bottom:16px")
+    ui.rule("pre.src", "font-family:var(--mono);font-size:12.5px;line-height:1.86;color:var(--ivory);white-space:pre")
+    ui.rule(".m-out", "background:var(--slate-hi);padding:28px 30px;display:flex;flex-direction:column;justify-content:space-between;gap:22px")
+    ui.rule(".m-out-hd", "display:flex;align-items:center;justify-content:space-between;margin-bottom:14px")
+    ui.rule(".m-out-t", "font-family:var(--cond);font-size:15px;font-weight:700;letter-spacing:.16em;text-transform:uppercase;color:var(--steel)")
+    ui.rule(".iris-xs", "width:28px;height:28px")
+    ui.rule(".m-cmd", "font-family:var(--mono);font-size:11.5px;color:var(--ivory);padding-bottom:12px;margin-bottom:12px;border-bottom:1px solid var(--rule)")
+    ui.rule(".m-cmd .pr", "color:var(--crimson-hi);margin-right:8px")
+    ui.rule(".m-log", "font-family:var(--mono);font-size:11.5px;line-height:1.88;color:var(--ivory-2)")
+    ui.rule(".m-log .ok", "color:var(--ivory)")
+    ui.rule(".m-log .hi", "color:var(--gold)")
+    ui.rule(".m-log .err", "color:#E05046")
+    ui.rule(".m-foot", "font-size:12.5px;font-weight:300;color:var(--ivory-2);line-height:1.65;padding-top:14px;border-top:1px solid var(--rule)")
+    ui.rule(".btbl", "border-top:1px solid var(--rule-hi)")
+    ui.rule(".bh,.br,.bsum", "display:grid;grid-template-columns:1.08fr 1.15fr 1.18fr 96px 124px 146px;gap:14px;align-items:center")
+    ui.rule(".bh", "padding:12px 0;border-bottom:1px solid var(--rule);font-family:var(--mono);font-size:10.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--ivory-3)")
+    ui.rule(".bh .r", "text-align:right")
+    ui.rule(".br", "padding:16px 0;border-bottom:1px solid var(--rule)")
+    ui.rule(".b-name", "font-family:var(--cond);font-size:19px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--ivory)")
+    ui.rule(".b-alg", "font-family:var(--mono);font-size:11px;color:var(--ivory-3)")
+    ui.rule(".bars", "display:flex;flex-direction:column;gap:6px")
+    ui.rule(".trk", "height:4px;background:rgba(234,224,204,.06);width:100%")
+    ui.rule(".f-ic", "height:100%;background:var(--crimson-hi)")
+    ui.rule(".f-gr", "height:100%;background:#3D4357")
+    ui.rule(".bv", "font-family:var(--mono);font-size:12px;text-align:right;font-variant-numeric:tabular-nums;color:var(--ivory-3);white-space:nowrap")
+    ui.rule(".bv.ic", "color:var(--ivory)")
+    ui.rule(".bsp", "font-family:var(--display);font-size:20px;text-align:right;letter-spacing:.03em;color:var(--gold);white-space:nowrap")
+    ui.rule(".bsum", "padding:18px 0;border-bottom:1px solid var(--rule-hi)")
+    ui.rule(".bsum-k", "font-family:var(--display);font-size:20px;letter-spacing:.06em;text-transform:uppercase;color:var(--ivory)")
+    ui.rule(".bsum-m", "grid-column:2/6;font-family:var(--mono);font-size:11.5px;color:var(--ivory-2)")
+    ui.rule(".b-foot", "display:flex;justify-content:space-between;align-items:baseline;gap:24px;flex-wrap:wrap;margin-top:20px;font-size:12px;font-weight:300;color:var(--ivory-3);line-height:1.7")
+    ui.rule(".b-foot p", "max-width:80ch")
+    ui.rule(".amat", "display:grid;grid-template-columns:1fr 1fr;border-top:1px solid var(--rule-hi)")
+    ui.rule(".acell", "padding:24px 30px 26px 0;border-bottom:1px solid var(--rule);border-right:1px solid var(--rule)")
+    ui.rule(".acell:nth-child(even)", "padding:24px 0 26px 30px;border-right:none")
+    ui.rule(".a-top", "display:flex;justify-content:space-between;align-items:center;margin-bottom:9px;font-family:var(--mono);font-size:11px;letter-spacing:.12em")
+    ui.rule(".a-idx", "color:var(--ivory-2)")
+    ui.rule(".a-pass", "color:var(--steel);text-transform:uppercase")
+    ui.rule(".acell h3", "font-family:var(--cond);font-size:20px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--ivory);margin-bottom:6px")
+    ui.rule(".acell p", "font-size:13px;font-weight:300;color:var(--ivory-2);line-height:1.6")
+    ui.rule(".fp-sec", "padding:96px 0 88px;position:relative;overflow:hidden;background:var(--night)")
+    ui.rule(".fp-gear", "position:absolute;right:-80px;bottom:-90px;width:320px;height:320px;opacity:.09;pointer-events:none")
+    ui.rule(".fp-grid", "display:grid;grid-template-columns:minmax(0,.82fr) minmax(0,1.18fr);gap:56px;align-items:center")
+    ui.rule(".reticle-stage", "position:relative;width:224px;height:224px;display:flex;align-items:center;justify-content:center;margin-bottom:24px")
+    ui.rule(".reticle-svg", "position:absolute;inset:0;width:100%;height:100%")
+    ui.rule(".reticle-mark", "width:126px;height:126px;position:relative;z-index:2;object-fit:contain")
+    ui.rule(".fp-left h2", "margin-bottom:14px")
+    ui.rule(".fp-copy", "font-size:13.5px;font-weight:300;color:var(--ivory-2);line-height:1.68;max-width:44ch;margin-bottom:20px")
+    ui.rule(".fp-cmd", "background:var(--obsidian);padding:14px 16px;font-family:var(--mono);font-size:11.5px;line-height:1.85;color:var(--ivory);overflow-x:auto;margin-bottom:20px")
+    ui.rule(".fp-cmd .pr", "color:var(--crimson-hi);margin-right:10px;user-select:none")
+    ui.rule(".fp-table", "border-top:1px solid var(--rule-hi)")
+    ui.rule(".fprow", "display:grid;grid-template-columns:124px minmax(0,1fr);gap:16px;padding:15px 0;border-bottom:1px solid var(--rule);align-items:baseline")
+    ui.rule(".fpk", "font-family:var(--mono);font-size:10.5px;letter-spacing:.14em;text-transform:uppercase;color:var(--ivory-3)")
+    ui.rule(".fpv", "font-family:var(--mono);font-size:11px;color:var(--ivory-2);word-break:break-all")
+    ui.rule(".fpv.hi", "color:var(--ivory)")
+    ui.rule("footer", "background:var(--obsidian);border-top:1px solid var(--rule);padding:28px 0 36px")
+    ui.rule(".ft", "display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:16px;font-family:var(--mono);font-size:10.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--ivory-3)")
+    ui.rule(".ft-links", "display:flex;gap:24px;flex-wrap:wrap;color:var(--ivory-2)")
+    ui.rule(".ft-links a:hover", "color:var(--ivory)")
+    ui.rule("@media(max-width:1020px)", ".w,.top-in{padding-left:24px;padding-right:24px;}.top-code,.hero-wedge,.hero-slash{display:none;}.poster,.wf-grid,.mpane,.amat,.fp-grid{grid-template-columns:minmax(0,1fr);gap:28px;}.c-grid{grid-template-columns:repeat(2,minmax(0,1fr));}.c-cell{padding:24px 14px;border-bottom:1px solid rgba(11,12,20,.28);}.c-cell:nth-child(odd){padding-left:0;}.c-cell:nth-child(even){border-right:none;padding-right:0;}.wf-stats{grid-template-columns:repeat(2,1fr);}.m-src{border-right:none;border-bottom:1px solid var(--rule);padding:22px 18px;}.m-out{padding:22px 18px;}.bh{display:none;}.br,.bsum{grid-template-columns:minmax(0,1fr) auto;gap:8px 14px;}.b-alg,.bars,.bsum-m{grid-column:1/-1;}.acell,.acell:nth-child(even){padding:20px 0;border-right:none;}.fprow{grid-template-columns:minmax(0,1fr);gap:4px;}.sec,.fp-sec{padding:64px 0;}")
+    ui.rule("@media(max-width:680px)", ".w,.top-in{padding-left:18px;padding-right:18px;}.nav-mid{display:none;}.poster{padding:24px 0 22px;}.wf-ctrl{grid-template-columns:1fr;}")
 }
 
-fn out_aperture_svg(cls: str) {
-    out_str("<svg class=\""); out_str(cls); out_str("\" viewBox=\"0 0 64 64\" aria-hidden=\"true\">")
-    out_str("<circle cx=\"32\" cy=\"32\" r=\"29\" fill=\"#6B7785\"/><circle cx=\"32\" cy=\"32\" r=\"25\" fill=\"#8E9AA8\"/><circle cx=\"32\" cy=\"32\" r=\"16\" fill=\"#2B303A\"/><rect x=\"22\" y=\"22\" width=\"20\" height=\"20\" fill=\"#08090F\"/>")
-    out_str("<g fill=\"#1B202A\"><circle cx=\"32\" cy=\"11.5\" r=\"2.6\"/><circle cx=\"46.5\" cy=\"17.5\" r=\"2.6\"/><circle cx=\"52.5\" cy=\"32\" r=\"2.6\"/><circle cx=\"46.5\" cy=\"46.5\" r=\"2.6\"/><circle cx=\"32\" cy=\"52.5\" r=\"2.6\"/><circle cx=\"17.5\" cy=\"46.5\" r=\"2.6\"/><circle cx=\"11.5\" cy=\"32\" r=\"2.6\"/><circle cx=\"17.5\" cy=\"17.5\" r=\"2.6\"/></g></svg>")
+// ===========================================================================
+// 5. Real DOM SVG Components via `std.ui` (`createElementNS`, 0 SVG Strings)
+// ===========================================================================
+
+fn mount_gear(parent: i64, cls: str, fill: str) {
+    let s = ui.svg(parent, cls, "0 0 240 240")
+    let g = ui.svg_el(s, "g")
+    ui.set_attr(g, "fill", fill)
+    let p1 = ui.svg_el(g, "path")
+    ui.set_attr(p1, "d", "M108 6h24l5 22a92 92 0 0 1 20 8l18-13 17 17-13 18a92 92 0 0 1 8 20l22 5v24l-22 5a92 92 0 0 1-8 20l13 18-17 17-18-13a92 92 0 0 1-20 8l-5 22h-24l-5-22a92 92 0 0 1-20-8l-18 13-17-17 13-18a92 92 0 0 1-8-20l-22-5v-24l22-5a92 92 0 0 1 8-20l-13-18 17-17 18 13a92 92 0 0 1 20-8zM120 62a58 58 0 1 0 0 116 58 58 0 0 0 0-116z")
+    let p2 = ui.svg_el(g, "path")
+    ui.set_attr(p2, "d", "M120 82a38 38 0 1 0 0 76 38 38 0 0 0 0-76zm0 18a20 20 0 1 1 0 40 20 20 0 0 1 0-40z")
+    let r1 = ui.svg_el(g, "rect"); ui.set_attr(r1, "x", "114"); ui.set_attr(r1, "y", "48"); ui.set_attr(r1, "width", "12"); ui.set_attr(r1, "height", "42")
+    let r2 = ui.svg_el(g, "rect"); ui.set_attr(r2, "x", "114"); ui.set_attr(r2, "y", "150"); ui.set_attr(r2, "width", "12"); ui.set_attr(r2, "height", "42")
+    let r3 = ui.svg_el(g, "rect"); ui.set_attr(r3, "x", "48"); ui.set_attr(r3, "y", "114"); ui.set_attr(r3, "width", "42"); ui.set_attr(r3, "height", "12")
+    let r4 = ui.svg_el(g, "rect"); ui.set_attr(r4, "x", "150"); ui.set_attr(r4, "y", "114"); ui.set_attr(r4, "width", "42"); ui.set_attr(r4, "height", "12")
 }
 
-fn out_reticle_svg(cls: str) {
-    out_str("<svg class=\""); out_str(cls); out_str("\" viewBox=\"0 0 220 220\" fill=\"none\" aria-hidden=\"true\">")
-    out_str("<rect x=\"36\" y=\"36\" width=\"148\" height=\"148\" stroke=\"#EAE0CC\" stroke-opacity=\"0.28\" stroke-width=\"1.5\" transform=\"rotate(14 110 110)\"/>")
-    out_str("<rect x=\"48\" y=\"48\" width=\"124\" height=\"124\" stroke=\"#EAE0CC\" stroke-opacity=\"0.46\" stroke-width=\"2\" transform=\"rotate(-22 110 110)\"/>")
-    out_str("<rect x=\"62\" y=\"62\" width=\"96\" height=\"96\" stroke=\"#A6211A\" stroke-opacity=\"0.78\" stroke-width=\"1.5\" transform=\"rotate(37 110 110)\"/>")
-    out_str("<line x1=\"8\" y1=\"110\" x2=\"36\" y2=\"110\" stroke=\"#EAE0CC\" stroke-opacity=\"0.28\" stroke-width=\"1.5\"/><line x1=\"184\" y1=\"110\" x2=\"212\" y2=\"110\" stroke=\"#EAE0CC\" stroke-opacity=\"0.28\" stroke-width=\"1.5\"/>")
-    out_str("<line x1=\"110\" y1=\"8\" x2=\"110\" y2=\"36\" stroke=\"#EAE0CC\" stroke-opacity=\"0.28\" stroke-width=\"1.5\"/><line x1=\"110\" y1=\"184\" x2=\"110\" y2=\"212\" stroke=\"#EAE0CC\" stroke-opacity=\"0.28\" stroke-width=\"1.5\"/></svg>")
+fn svg_circle(parent: i64, cx: str, cy: str, r: str, fill: str) {
+    let c = ui.svg_el(parent, "circle")
+    ui.set_attr(c, "cx", cx); ui.set_attr(c, "cy", cy); ui.set_attr(c, "r", r)
+    if str.len(fill) > 0 { ui.set_attr(c, "fill", fill) }
 }
 
-fn out_styles() {
-    out_str("<style>")
-    out_str(":root{--night:#0B0C14;--slate:#131624;--slate-hi:#1A1E30;--obsidian:#07080D;--crimson:#A6211A;--crimson-hi:#C42B22;--crimson-deep:#7B1611;--ivory:#EAE0CC;--ivory-2:#A69F93;--ivory-3:#686460;--steel:#8E9AA8;--gold:#C8A258;--rule:rgba(234,224,204,0.10);--rule-hi:rgba(234,224,204,0.28);--display:'Anton','Barlow Condensed',Impact,sans-serif;--cond:'Barlow Condensed','Helvetica Neue',sans-serif;--sans:'IBM Plex Sans',-apple-system,BlinkMacSystemFont,sans-serif;--mono:'IBM Plex Mono',ui-monospace,SFMono-Regular,monospace;}")
-    out_str("*{box-sizing:border-box;margin:0;padding:0;}html{scroll-behavior:smooth;background:var(--night);color:var(--ivory);font-family:var(--sans);font-weight:400;-webkit-font-smoothing:antialiased;}body{background:var(--night);line-height:1.55;overflow-x:hidden;}a{color:inherit;text-decoration:none;transition:color .16s ease,background-color .16s ease,border-color .16s ease;}code{font-family:var(--mono);font-size:.88em;}.w{max-width:1220px;margin:0 auto;padding:0 40px;position:relative;z-index:2;}.tri{color:var(--crimson-hi);font-size:.72em;vertical-align:.08em;}")
-    out_str(".top{background:var(--obsidian);border-bottom:1px solid var(--rule);position:relative;z-index:20;}.top-in{max-width:1220px;margin:0 auto;padding:0 40px;height:58px;display:flex;align-items:center;justify-content:space-between;gap:20px;}.brand{display:inline-flex;align-items:center;gap:10px;font-family:var(--cond);font-size:18px;font-weight:700;letter-spacing:.16em;text-transform:uppercase;color:var(--ivory);}.brand img{width:22px;height:22px;display:block;object-fit:contain;}.brand .br-v{color:var(--ivory-2);font-weight:500;letter-spacing:.08em;}.top-code{font-family:var(--mono);font-size:10.5px;letter-spacing:.14em;color:var(--gold);text-transform:uppercase;}.nav{display:flex;align-items:center;gap:24px;font-family:var(--cond);font-size:14px;font-weight:600;letter-spacing:.16em;text-transform:uppercase;color:var(--ivory-2);}.nav a:hover{color:var(--ivory);}.nav-stamp{background:var(--crimson);color:var(--ivory);padding:6px 14px;font-weight:700;letter-spacing:.14em;}.nav-stamp:hover{background:var(--crimson-hi);color:#FFF;}")
-    out_str(".hero{position:relative;overflow:hidden;background:var(--night);padding-bottom:56px;}.hero-wedge{position:absolute;top:0;right:0;width:46%;height:420px;background:var(--slate);clip-path:polygon(16% 0,100% 0,100% 100%,0 100%);z-index:0;pointer-events:none;}.hero-slash{position:absolute;top:0;right:44.5%;width:10px;height:420px;background:var(--crimson);transform:skewX(-11deg);transform-origin:top;z-index:1;pointer-events:none;}.hero-gear{position:absolute;top:-64px;right:-48px;width:340px;height:340px;opacity:.14;z-index:1;pointer-events:none;}")
-    out_str(".poster{padding:38px 0 32px;display:grid;grid-template-columns:minmax(0,1.08fr) minmax(0,.92fr);gap:52px;align-items:end;}.poster-kicker{font-family:var(--mono);font-size:11px;letter-spacing:.16em;text-transform:uppercase;color:var(--ivory-2);margin-bottom:12px;display:flex;align-items:center;gap:10px;}.title-lock{display:flex;align-items:flex-end;gap:18px;flex-wrap:wrap;}h1{font-family:var(--display);font-size:clamp(76px,10.2vw,138px);font-weight:400;line-height:.84;letter-spacing:.02em;text-transform:uppercase;color:var(--ivory);}.title-tag{font-family:var(--cond);font-size:clamp(24px,3vw,38px);font-weight:700;letter-spacing:.08em;color:var(--crimson-hi);line-height:.95;padding-bottom:6px;}")
-    out_str(".poster-r{display:flex;flex-direction:column;gap:14px;padding-bottom:4px;}.poster-r-top{display:flex;align-items:center;gap:16px;}.iris-sm{width:42px;height:42px;flex-shrink:0;}.poster-sub{font-family:var(--cond);font-size:21px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;line-height:1.15;color:var(--ivory);}.poster-copy{font-size:13.5px;font-weight:300;color:var(--ivory-2);line-height:1.65;max-width:48ch;}.poster-acts{display:flex;align-items:center;gap:20px;flex-wrap:wrap;margin-top:4px;}")
-    out_str(".cta-red{display:inline-flex;align-items:center;gap:9px;background:var(--crimson);color:var(--ivory);font-family:var(--cond);font-size:15px;font-weight:700;letter-spacing:.16em;text-transform:uppercase;padding:10px 20px;border:none;cursor:pointer;}.cta-red:hover{background:var(--crimson-hi);color:#FFF;}.cta-link{font-family:var(--mono);font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--ivory-2);padding-bottom:3px;border-bottom:1px solid var(--rule-hi);}.cta-link:hover{color:var(--ivory);border-bottom-color:var(--ivory);}")
-    out_str(".gate{position:relative;padding:12px;background:var(--obsidian);}.gate::before,.gate::after{content:'';position:absolute;width:16px;height:16px;pointer-events:none;}.gate::before{top:0;left:0;border-top:2px solid var(--ivory);border-left:2px solid var(--ivory);}.gate::after{bottom:0;right:0;border-bottom:2px solid var(--ivory);border-right:2px solid var(--ivory);}.gate-vid{width:100%;display:block;aspect-ratio:16/9;background:#000;object-fit:contain;}.gate-bar{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:14px;padding-top:13px;font-family:var(--mono);font-size:10.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--ivory-3);}.gate-bar strong{color:var(--ivory-2);font-weight:500;}")
-    out_str(".crimson-band{background:var(--crimson-deep);color:var(--ivory);position:relative;overflow:hidden;}.band-gear{position:absolute;left:-60px;bottom:-110px;width:280px;height:280px;opacity:.14;pointer-events:none;}.c-grid{display:grid;grid-template-columns:repeat(5,1fr);}.c-cell{padding:34px 20px 36px;border-right:1px solid rgba(11,12,20,.28);}.c-cell:first-child{padding-left:0;}.c-cell:last-child{border-right:none;padding-right:0;}.c-val{font-family:var(--display);font-size:clamp(36px,4vw,54px);line-height:.94;letter-spacing:.02em;color:var(--ivory);margin-bottom:8px;}.c-key{font-family:var(--cond);font-size:14px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:rgba(234,224,204,.92);}.c-sub{font-family:var(--mono);font-size:10.5px;color:rgba(234,224,204,.68);margin-top:3px;}")
-    out_str(".sec{padding:88px 0;position:relative;overflow:hidden;border-bottom:1px solid var(--rule);}.sec-slate{background:var(--slate);}.sec-head{display:flex;justify-content:space-between;align-items:flex-end;gap:32px;flex-wrap:wrap;margin-bottom:38px;}.sec-k{font-family:var(--mono);font-size:11px;letter-spacing:.16em;text-transform:uppercase;color:var(--ivory-2);margin-bottom:10px;}h2{font-family:var(--display);font-size:clamp(36px,4.5vw,58px);font-weight:400;line-height:.92;letter-spacing:.025em;text-transform:uppercase;color:var(--ivory);}h2 span{color:var(--crimson-hi);}.sec-note{font-size:13.5px;font-weight:300;color:var(--ivory-2);max-width:48ch;line-height:1.65;}.sec-note code{color:var(--ivory);}")
-    // Live Wasm32 Foundry styles
-    out_str(".wf-grid{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,.85fr);gap:24px;align-items:stretch;}.wf-card{background:var(--obsidian);border:1px solid var(--rule);display:flex;flex-direction:column;justify-content:space-between;}.wf-hd{display:flex;justify-content:space-between;align-items:center;padding:14px 18px;border-bottom:1px solid var(--rule);font-family:var(--mono);font-size:10.5px;letter-spacing:.14em;text-transform:uppercase;color:var(--ivory-2);}.wf-hd strong{color:var(--gold);font-weight:500;}.wf-canvas-wrap{position:relative;background:#0B0C14;padding:10px;display:flex;align-items:center;justify-content:center;}.wf-canvas{width:100%;height:auto;display:block;aspect-ratio:2/1;cursor:crosshair;image-rendering:pixelated;}.wf-stats{display:grid;grid-template-columns:repeat(4,1fr);border-top:1px solid var(--rule);}.wf-st{padding:12px 14px;border-right:1px solid var(--rule);}.wf-st:last-child{border-right:none;}.wf-sk{font-family:var(--mono);font-size:9.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--ivory-3);}.wf-sv{font-family:var(--mono);font-size:12.5px;color:var(--ivory);margin-top:3px;font-variant-numeric:tabular-nums;}")
-    out_str(".wf-right{display:flex;flex-direction:column;gap:24px;}.wf-body{padding:16px 18px;display:flex;flex-direction:column;gap:12px;}.wf-brows{display:flex;flex-direction:column;border-top:1px solid var(--rule);}.wf-brow{display:grid;grid-template-columns:1.1fr .9fr .8fr;gap:10px;padding:9px 0;border-bottom:1px solid var(--rule);font-family:var(--mono);font-size:11.5px;align-items:center;}.wf-bn{color:var(--ivory);}.wf-bc{color:var(--ivory-3);text-align:right;font-variant-numeric:tabular-nums;}.wf-bt{color:var(--gold);text-align:right;font-variant-numeric:tabular-nums;}.wf-ctrl{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;}.wf-inp{display:flex;flex-direction:column;gap:5px;font-family:var(--mono);font-size:10.5px;letter-spacing:.1em;text-transform:uppercase;color:var(--ivory-2);}.wf-inp input{background:var(--slate);border:1px solid var(--rule-hi);color:var(--ivory);font-family:var(--mono);font-size:13px;padding:7px 9px;width:100%;}.wf-log{background:var(--slate);border:1px solid var(--rule);padding:11px 13px;font-family:var(--mono);font-size:11px;line-height:1.7;color:var(--ivory);white-space:pre-wrap;min-height:74px;}")
-    // Tabs, Mechanism, Benchmarks, Audit, Bootstrap, Footer
-    out_str(".r-in{position:absolute;opacity:0;pointer-events:none;}.mech-tabs{display:flex;gap:28px;flex-wrap:wrap;border-bottom:1px solid var(--rule);margin-bottom:22px;}.mech-tabs label{cursor:pointer;font-family:var(--cond);font-size:16px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:var(--ivory-3);padding:0 0 12px;margin-bottom:-1px;border-bottom:3px solid transparent;user-select:none;}.mech-tabs label:hover{color:var(--ivory-2);}#c1:checked~.mech-tabs label[for=c1],#c2:checked~.mech-tabs label[for=c2],#c3:checked~.mech-tabs label[for=c3],#c4:checked~.mech-tabs label[for=c4],#t1:checked~.mech-tabs label[for=t1],#t2:checked~.mech-tabs label[for=t2],#t3:checked~.mech-tabs label[for=t3]{color:var(--ivory);border-bottom-color:var(--crimson-hi);}")
-    out_str(".mpane{display:none;grid-template-columns:minmax(0,1.42fr) minmax(0,1fr);background:var(--obsidian);}#c1:checked~.mpanes .p1,#c2:checked~.mpanes .p2,#c3:checked~.mpanes .p3,#c4:checked~.mpanes .p4{display:grid;}.tpane{display:none;}#t1:checked~.tpanes .tp1,#t2:checked~.tpanes .tp2,#t3:checked~.tpanes .tp3{display:block;}")
-    out_str(".m-src{padding:28px 30px;border-right:1px solid var(--rule);overflow-x:auto;}.m-bar{display:flex;justify-content:space-between;font-family:var(--mono);font-size:10.5px;letter-spacing:.1em;text-transform:uppercase;color:var(--ivory-3);margin-bottom:16px;}pre.src{font-family:var(--mono);font-size:12.5px;line-height:1.86;color:var(--ivory);}.ln{color:#3D4154;display:inline-block;width:26px;user-select:none;}.kw{color:#D9483F;}.ty{color:var(--gold);}.cm{color:#5C6175;}.nu{color:#E2CFA8;}.m-out{background:var(--slate-hi);padding:28px 30px;display:flex;flex-direction:column;justify-content:space-between;gap:22px;}.m-out-hd{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;}.m-out-t{font-family:var(--cond);font-size:15px;font-weight:700;letter-spacing:.16em;text-transform:uppercase;color:var(--steel);}.iris-xs{width:28px;height:28px;}.m-cmd{font-family:var(--mono);font-size:11.5px;color:var(--ivory);padding-bottom:12px;margin-bottom:12px;border-bottom:1px solid var(--rule);}.m-cmd span{color:var(--crimson-hi);margin-right:8px;}.m-log{font-family:var(--mono);font-size:11.5px;line-height:1.88;color:var(--ivory-2);}.m-log .ok{color:var(--ivory);}.m-log .hi{color:var(--gold);}.m-log .err{color:#E05046;}.m-foot{font-size:12.5px;font-weight:300;color:var(--ivory-2);line-height:1.65;padding-top:14px;border-top:1px solid var(--rule);}")
-    out_str(".btbl{border-top:1px solid var(--rule-hi);}.bh,.br,.bsum{display:grid;grid-template-columns:1.15fr 1.15fr 1.35fr 92px 92px 92px;gap:16px;align-items:center;}.bh{padding:12px 0;border-bottom:1px solid var(--rule);font-family:var(--mono);font-size:10.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--ivory-3);}.bh .r{text-align:right;}.br{padding:16px 0;border-bottom:1px solid var(--rule);}.b-name{font-family:var(--cond);font-size:19px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--ivory);}.b-alg{font-family:var(--mono);font-size:11px;color:var(--ivory-3);}.bars{display:flex;flex-direction:column;gap:6px;}.trk{height:4px;background:rgba(234,224,204,.06);width:100%;}.f-ic{height:100%;background:var(--crimson-hi);}.f-gr{height:100%;background:#3D4357;}.bv{font-family:var(--mono);font-size:12px;text-align:right;font-variant-numeric:tabular-nums;color:var(--ivory-3);}.bv.ic{color:var(--ivory);}.bsp{font-family:var(--display);font-size:21px;text-align:right;letter-spacing:.03em;color:var(--gold);}.bsum{padding:18px 0;border-bottom:1px solid var(--rule-hi);}.bsum-k{font-family:var(--display);font-size:20px;letter-spacing:.06em;text-transform:uppercase;color:var(--ivory);}.bsum-m{grid-column:2/6;font-family:var(--mono);font-size:11.5px;color:var(--ivory-2);}.b-foot{display:flex;justify-content:space-between;align-items:baseline;gap:24px;flex-wrap:wrap;margin-top:20px;font-size:12px;font-weight:300;color:var(--ivory-3);line-height:1.7;}.b-foot p{max-width:80ch;}.b-foot code{color:var(--ivory-2);}")
-    out_str(".amat{display:grid;grid-template-columns:1fr 1fr;border-top:1px solid var(--rule-hi);}.acell{padding:24px 30px 26px 0;border-bottom:1px solid var(--rule);border-right:1px solid var(--rule);}.acell:nth-child(even){padding:24px 0 26px 30px;border-right:none;}.a-top{display:flex;justify-content:space-between;align-items:center;margin-bottom:9px;font-family:var(--mono);font-size:11px;letter-spacing:.12em;}.a-idx{color:var(--ivory-2);}.a-pass{color:var(--steel);text-transform:uppercase;}.acell h3{font-family:var(--cond);font-size:20px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--ivory);margin-bottom:6px;}.acell p{font-size:13px;font-weight:300;color:var(--ivory-2);line-height:1.6;}.acell code{color:var(--ivory);font-size:11.5px;}")
-    out_str(".fp-sec{padding:96px 0 88px;position:relative;overflow:hidden;background:var(--night);}.fp-gear{position:absolute;right:-80px;bottom:-90px;width:320px;height:320px;opacity:.09;pointer-events:none;}.fp-grid{display:grid;grid-template-columns:minmax(0,.82fr) minmax(0,1.18fr);gap:56px;align-items:center;}.reticle-stage{position:relative;width:224px;height:224px;display:flex;align-items:center;justify-content:center;margin-bottom:24px;}.reticle-svg{position:absolute;inset:0;width:100%;height:100%;}.reticle-mark{width:126px;height:126px;position:relative;z-index:2;object-fit:contain;}.fp-left h2{margin-bottom:14px;}.fp-copy{font-size:13.5px;font-weight:300;color:var(--ivory-2);line-height:1.68;max-width:44ch;margin-bottom:20px;}.fp-copy code{color:var(--ivory);}.fp-cmd{background:var(--obsidian);padding:14px 16px;font-family:var(--mono);font-size:11.5px;line-height:1.85;color:var(--ivory);overflow-x:auto;margin-bottom:20px;}.fp-cmd span{color:var(--crimson-hi);margin-right:10px;user-select:none;}.fp-table{border-top:1px solid var(--rule-hi);}.fprow{display:grid;grid-template-columns:124px minmax(0,1fr);gap:16px;padding:15px 0;border-bottom:1px solid var(--rule);align-items:baseline;}.fpk{font-family:var(--mono);font-size:10.5px;letter-spacing:.14em;text-transform:uppercase;color:var(--ivory-3);}.fpv{font-family:var(--mono);font-size:11px;color:var(--ivory-2);word-break:break-all;}.fpv.hi{color:var(--ivory);}")
-    out_str("footer{background:var(--obsidian);border-top:1px solid var(--rule);padding:28px 0 36px;}.ft{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:16px;font-family:var(--mono);font-size:10.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--ivory-3);}.ft-links{display:flex;gap:24px;flex-wrap:wrap;color:var(--ivory-2);}.ft-links a:hover{color:var(--ivory);}")
-    out_str("@media(max-width:1020px){.w,.top-in{padding-left:24px;padding-right:24px;}.top-code,.hero-wedge,.hero-slash{display:none;}.poster,.wf-grid,.mpane,.amat,.fp-grid{grid-template-columns:minmax(0,1fr);gap:28px;}.c-grid{grid-template-columns:repeat(2,minmax(0,1fr));}.c-cell{padding:24px 14px;border-bottom:1px solid rgba(11,12,20,.28);}.c-cell:nth-child(odd){padding-left:0;}.c-cell:nth-child(even){border-right:none;padding-right:0;}.wf-stats{grid-template-columns:repeat(2,1fr);}.m-src{border-right:none;border-bottom:1px solid var(--rule);padding:22px 18px;}.m-out{padding:22px 18px;}.bh{display:none;}.br,.bsum{grid-template-columns:minmax(0,1fr) auto;gap:8px 14px;}.b-alg,.bars,.bsum-m{grid-column:1/-1;}.acell,.acell:nth-child(even){padding:20px 0;border-right:none;}.fprow{grid-template-columns:minmax(0,1fr);gap:4px;}.sec,.fp-sec{padding:64px 0;}}")
-    out_str("@media(max-width:680px){.w,.top-in{padding-left:18px;padding-right:18px;}.nav-mid{display:none;}.poster{padding:24px 0 22px;}.wf-ctrl{grid-template-columns:1fr;}}")
-    out_str("</style>")
+fn mount_aperture(parent: i64, cls: str) {
+    let s = ui.svg(parent, cls, "0 0 64 64")
+    svg_circle(s, "32", "32", "29", "#6B7785")
+    svg_circle(s, "32", "32", "25", "#8E9AA8")
+    svg_circle(s, "32", "32", "16", "#2B303A")
+    let sq = ui.svg_el(s, "rect")
+    ui.set_attr(sq, "x", "22"); ui.set_attr(sq, "y", "22"); ui.set_attr(sq, "width", "20"); ui.set_attr(sq, "height", "20"); ui.set_attr(sq, "fill", "#08090F")
+    let g = ui.svg_el(s, "g"); ui.set_attr(g, "fill", "#1B202A")
+    svg_circle(g, "32", "11.5", "2.6", ""); svg_circle(g, "46.5", "17.5", "2.6", "")
+    svg_circle(g, "52.5", "32", "2.6", ""); svg_circle(g, "46.5", "46.5", "2.6", "")
+    svg_circle(g, "32", "52.5", "2.6", ""); svg_circle(g, "17.5", "46.5", "2.6", "")
+    svg_circle(g, "11.5", "32", "2.6", ""); svg_circle(g, "17.5", "17.5", "2.6", "")
 }
 
-fn out_brow(name: str, alg: str, v1: str, v2: str, ratio: str, p1: str, p2: str) {
-    out_str("<div class=\"br\"><div class=\"b-name\">"); out_str(name); out_str("</div><div class=\"b-alg\">"); out_str(alg)
-    out_str("</div><div class=\"bars\"><div class=\"trk\"><div class=\"f-ic\" style=\"width:"); out_str(p1)
-    out_str("%\"></div></div><div class=\"trk\"><div class=\"f-gr\" style=\"width:"); out_str(p2)
-    out_str("%\"></div></div></div><div class=\"bv ic\">"); out_str(v1)
-    out_str("</div><div class=\"bv\">"); out_str(v2)
-    out_str("</div><div class=\"bsp\">"); out_str(ratio); out_str("</div></div>")
+fn mount_reticle(parent: i64, cls: str) {
+    let s = ui.svg(parent, cls, "0 0 220 220")
+    ui.set_attr(s, "fill", "none")
+    let r1 = ui.svg_el(s, "rect"); ui.set_attr(r1, "x", "36"); ui.set_attr(r1, "y", "36"); ui.set_attr(r1, "width", "148"); ui.set_attr(r1, "height", "148"); ui.set_attr(r1, "stroke", "#EAE0CC"); ui.set_attr(r1, "stroke-opacity", "0.28"); ui.set_attr(r1, "stroke-width", "1.5"); ui.set_attr(r1, "transform", "rotate(14 110 110)")
+    let r2 = ui.svg_el(s, "rect"); ui.set_attr(r2, "x", "48"); ui.set_attr(r2, "y", "48"); ui.set_attr(r2, "width", "124"); ui.set_attr(r2, "height", "124"); ui.set_attr(r2, "stroke", "#EAE0CC"); ui.set_attr(r2, "stroke-opacity", "0.46"); ui.set_attr(r2, "stroke-width", "2"); ui.set_attr(r2, "transform", "rotate(-22 110 110)")
+    let r3 = ui.svg_el(s, "rect"); ui.set_attr(r3, "x", "62"); ui.set_attr(r3, "y", "62"); ui.set_attr(r3, "width", "96"); ui.set_attr(r3, "height", "96"); ui.set_attr(r3, "stroke", "#A6211A"); ui.set_attr(r3, "stroke-opacity", "0.78"); ui.set_attr(r3, "stroke-width", "1.5"); ui.set_attr(r3, "transform", "rotate(37 110 110)")
 }
 
-fn out_audit(idx: str, title: str, detail: str) {
-    out_str("<div class=\"acell\"><div class=\"a-top\"><span class=\"a-idx\"><span class=\"tri\">&#9650;</span> ")
-    out_str(idx); out_str("</span><span class=\"a-pass\">PASS</span></div><h3>"); out_str(title)
-    out_str("</h3><p>"); out_str(detail); out_str("</p></div>")
+// ===========================================================================
+// 6. Declarative UI Sections (100% Pure-Ichor `std.ui`, ZERO HTML Strings!)
+// ===========================================================================
+
+fn ui_kicker(parent: i64, cls: str, txt: str) {
+    let k = ui.div(parent, cls)
+    let _ = ui.span(k, "tri", "")
+    let _ = ui.span(k, "", txt)
+    let _ = ui.span(k, "tri", "")
 }
 
-fn out_top_and_hero() {
-    out_str("<nav class=\"top\" aria-label=\"Primary\"><div class=\"top-in\">")
-    out_str("<a class=\"brand\" href=\"#top\"><span class=\"tri\">&#9650;</span><img src=\"ichor-mark.png\" alt=\"Ichor\" width=\"22\" height=\"22\"><span>ICHOR</span><span class=\"br-v\">&#12302;0.1&#12303;</span><span class=\"tri\">&#9660;</span></a>")
-    out_str("<span class=\"top-code\">RENDERED LIVE BY ICHOR_SITE.WASM</span>")
-    out_str("<div class=\"nav\"><a class=\"nav-mid\" href=\"#wasm-foundry\">Wasm32 Live</a><a class=\"nav-mid\" href=\"#mechanism\">Mechanism</a><a class=\"nav-mid\" href=\"#telemetry\">Benchmarks</a><a class=\"nav-mid\" href=\"#audit\">Audit</a><a class=\"nav-mid\" href=\"#bootstrap\">Bootstrap</a><a class=\"nav-stamp\" href=\"https://github.com/yetone/ichor\" target=\"_blank\" rel=\"noopener\">GitHub &nearr;</a></div>")
-    out_str("</div></nav>")
-
-    out_str("<header id=\"top\" class=\"hero\"><div class=\"hero-wedge\"></div><div class=\"hero-slash\"></div>")
-    out_gear_svg("hero-gear", "#EAE0CC")
-    out_str("<div class=\"w\"><div class=\"poster\"><div>")
-    out_str("<div class=\"poster-kicker\"><span class=\"tri\">&#9650;</span><span>100% Pure-Ichor Wasm32 Homepage &middot; Zero GC</span><span class=\"tri\">&#9660;</span></div>")
-    out_str("<div class=\"title-lock\"><h1>ICHOR</h1><span class=\"title-tag\">&#12302;01&#12303;</span></div>")
-    out_str("</div><div class=\"poster-r\"><div class=\"poster-r-top\">")
-    out_aperture_svg("iris-sm")
-    out_str("<div class=\"poster-sub\">Zero garbage collection.<br>This entire page runs in Ichor Wasm32.</div></div>")
-    out_str("<p class=\"poster-copy\">Compiler, runtime, verifier, and this website itself are written in 100% pure <code>.ichor</code>&mdash;compiled directly to native LLVM and standalone Wasm32 with zero <code>.js</code>, <code>.html</code>, or <code>.css</code> files in the repository.</p>")
-    out_str("<div class=\"poster-acts\"><a class=\"cta-red\" href=\"#wasm-foundry\"><span>&#9650;</span>Live Wasm32 Foundry</a><a class=\"cta-link\" href=\"https://github.com/yetone/ichor/blob/main/docs/SPEC.md\" target=\"_blank\" rel=\"noopener\">Specification &nearr;</a><a class=\"cta-link\" href=\"https://github.com/yetone/ichor/releases/tag/v0.1.0\" target=\"_blank\" rel=\"noopener\">Release v0.1.0 &nearr;</a></div>")
-    out_str("</div></div>")
-
-    out_str("<div class=\"gate\"><video class=\"gate-vid\" src=\"ichor_promo.mp4\" poster=\"poster.jpg\" autoplay muted loop playsinline controls preload=\"metadata\"></video></div>")
-    out_str("<div class=\"gate-bar\"><span><span class=\"tri\">&#9650;</span> <strong>REEL 01</strong> &middot; 3840&times;2160 &middot; 24 FPS &middot; 00:20 &middot; UNMUTE FOR ORIGINAL SCORE <span class=\"tri\">&#9660;</span></span>")
-    out_str("<span>DOM + 60FPS CANVAS MOUNTED BY SITE/APP.ICHOR &rarr; ICHOR_SITE.WASM</span></div>")
-    out_str("</div></header>")
-
-    out_str("<section class=\"crimson-band\" aria-label=\"Key specifications\">")
-    out_gear_svg("band-gear", "#0B0C14")
-    out_str("<div class=\"w c-grid\">")
-    out_str("<div class=\"c-cell\"><div class=\"c-val\">0.95&times;</div><div class=\"c-key\">vs Clang -O3 C</div><div class=\"c-sub\">1.20&times; faster than Go 1.25</div></div>")
-    out_str("<div class=\"c-cell\"><div class=\"c-val\">1.17&times;</div><div class=\"c-key\">vs Grace 0.2.17</div><div class=\"c-sub\">1.27&times; faster than Blood 0.0.26</div></div>")
-    out_str("<div class=\"c-cell\"><div class=\"c-val\">14/14</div><div class=\"c-key\">Soundness Audit</div><div class=\"c-sub\">Zero-cheat CI verification</div></div>")
-    out_str("<div class=\"c-cell\"><div class=\"c-val\">368B</div><div class=\"c-key\">Wasm32 Output</div><div class=\"c-sub\">Zero-dep binary encoder</div></div>")
-    out_str("<div class=\"c-cell\"><div class=\"c-val\">0%</div><div class=\"c-key\">Foreign Code</div><div class=\"c-sub\">0 .go .c .rs .py .js .html .css</div></div>")
-    out_str("</div></section>")
+fn ui_heading2(parent: i64, prefix: str, accent: str) {
+    let h = ui.el(parent, "h2", "")
+    let _ = ui.span(h, "", prefix)
+    let _ = ui.text_el(h, "em", "", accent)
+    ui.set_style(h, "display", "flex")
+    ui.set_style(h, "gap", "12px")
+    ui.set_style(h, "flex-wrap", "wrap")
 }
 
-fn out_wasm_foundry() {
-    out_str("<section id=\"wasm-foundry\" class=\"sec\"><div class=\"w\">")
-    out_str("<div class=\"sec-head\"><div><div class=\"sec-k\"><span class=\"tri\">&#9650;</span> 00 &middot; LIVE IN-BROWSER WEBASSEMBLY ENGINE <span class=\"tri\">&#9660;</span></div>")
-    out_str("<h2>WASM32 <span>&#12302;LIVE&#12303;</span></h2></div>")
-    out_str("<p class=\"sec-note\">Everything on this page was mounted from <code>ichor_site.wasm</code> linear memory. Below: a 60 FPS pixel framebuffer, real compute benchmarks, and a <code>2N&times;2N</code> Octagon DBM prover executing live inside your browser&rsquo;s WebAssembly engine.</p></div>")
-
-    out_str("<div class=\"wf-grid\">")
-    // Left: 60 FPS Pure-Ichor Wasm32 RGBA Framebuffer Canvas
-    out_str("<div class=\"wf-card\"><div class=\"wf-hd\"><span><strong>FRAMEBUFFER</strong> &middot; 640&times;320 RGBA IN WASM32 MEMORY</span><span>MOVE MOUSE / CLICK TO PULSE</span></div>")
-    out_str("<div class=\"wf-canvas-wrap\"><canvas id=\"wf-canvas\" class=\"wf-canvas\" width=\"640\" height=\"320\"></canvas></div>")
-    out_str("<div class=\"wf-stats\">")
-    out_str("<div class=\"wf-st\"><div class=\"wf-sk\">Wasm Binary</div><div class=\"wf-sv\" id=\"st-size\">--</div></div>")
-    out_str("<div class=\"wf-st\"><div class=\"wf-sk\">Wasm Exports</div><div class=\"wf-sv\" id=\"st-exp\">--</div></div>")
-    out_str("<div class=\"wf-st\"><div class=\"wf-sk\">Linear Memory</div><div class=\"wf-sv\" id=\"st-mem\">--</div></div>")
-    out_str("<div class=\"wf-st\"><div class=\"wf-sk\">Render Time</div><div class=\"wf-sv\" id=\"st-fps\">--</div></div>")
-    out_str("</div></div>")
-
-    // Right: Live Wasm32 Compute Benchmark + Live Octagon DBM Prover
-    out_str("<div class=\"wf-right\">")
-    out_str("<div class=\"wf-card\"><div class=\"wf-hd\"><span><strong>WASM32 COMPUTE</strong> &middot; RUN ON YOUR CPU</span><button id=\"btn-run-wasm\" class=\"cta-red\" style=\"padding:6px 14px;font-size:12px;\"><span>&#9650;</span>Run Wasm32</button></div>")
-    out_str("<div class=\"wf-body\"><div class=\"wf-brows\">")
-    out_str("<div class=\"wf-brow\"><span class=\"wf-bn\">Collatz (1..200K)</span><span class=\"wf-bc\" id=\"chk-col\">--</span><span class=\"wf-bt\" id=\"ms-col\">click run</span></div>")
-    out_str("<div class=\"wf-brow\"><span class=\"wf-bn\">Sieve (2,000,000)</span><span class=\"wf-bc\" id=\"chk-siv\">--</span><span class=\"wf-bt\" id=\"ms-siv\">click run</span></div>")
-    out_str("<div class=\"wf-brow\"><span class=\"wf-bn\">LCG (25,000,000)</span><span class=\"wf-bc\" id=\"chk-lcg\">--</span><span class=\"wf-bt\" id=\"ms-lcg\">click run</span></div>")
-    out_str("<div class=\"wf-brow\"><span class=\"wf-bn\">Mandelbrot (400&times;400)</span><span class=\"wf-bc\" id=\"chk-man\">--</span><span class=\"wf-bt\" id=\"ms-man\">click run</span></div>")
-    out_str("</div></div></div>")
-
-    out_str("<div class=\"wf-card\"><div class=\"wf-hd\"><span><strong>OCTAGON DBM</strong> &middot; LIVE 6&times;6 CLOSURE IN WASM32</span><span>0 &le; idx &lt; len &amp; div &gt; 0</span></div>")
-    out_str("<div class=\"wf-body\"><div class=\"wf-ctrl\">")
-    out_str("<label class=\"wf-inp\">idx<input id=\"oct-idx\" type=\"number\" value=\"7\"></label>")
-    out_str("<label class=\"wf-inp\">len<input id=\"oct-len\" type=\"number\" value=\"16\"></label>")
-    out_str("<label class=\"wf-inp\">div<input id=\"oct-div\" type=\"number\" value=\"3\"></label>")
-    out_str("</div><pre class=\"wf-log\" id=\"oct-out\">Initializing 6x6 Octagon DBM in Wasm32...</pre></div></div>")
-    out_str("</div></div></div></section>")
+fn ui_metric_cell(parent: i64, val: str, key: str, sub: str) {
+    let c = ui.div(parent, "c-cell")
+    let _ = ui.text_el(c, "div", "c-val", val)
+    let _ = ui.text_el(c, "div", "c-key", key)
+    let _ = ui.text_el(c, "div", "c-sub", sub)
 }
 
-fn out_mechanism() {
-    out_str("<section id=\"mechanism\" class=\"sec sec-slate\"><div class=\"w\">")
-    out_str("<div class=\"sec-head\"><div><div class=\"sec-k\"><span class=\"tri\">&#9650;</span> 01 &middot; COMPILER ARCHITECTURE <span class=\"tri\">&#9660;</span></div>")
-    out_str("<h2>MECHANISM <span>&#12302;01&#12303;</span></h2></div>")
-    out_str("<p class=\"sec-note\">Strict static typing (<code>f64</code>, <code>enum</code>, exhaustive <code>match</code>, monomorphized generics, modules, closures), sound <code>2n&times;2n</code> Octagon DBM with <code>oct_forget</code>, escape-aware RAII, <code>musttail</code>, and direct Wasm32.</p></div>")
-
-    out_str("<input class=\"r-in\" type=\"radio\" name=\"ctab\" id=\"c1\" checked><input class=\"r-in\" type=\"radio\" name=\"ctab\" id=\"c2\"><input class=\"r-in\" type=\"radio\" name=\"ctab\" id=\"c3\"><input class=\"r-in\" type=\"radio\" name=\"ctab\" id=\"c4\">")
-    out_str("<div class=\"mech-tabs\" role=\"tablist\"><label for=\"c1\">01 / Contracts</label><label for=\"c2\">02 / ADTs &amp; Generics</label><label for=\"c3\">03 / Wasm32 App</label><label for=\"c4\">04 / Musttail</label></div>")
-    out_str("<div class=\"mpanes\">")
-
-    // Pane 1: Contracts
-    out_str("<div class=\"mpane p1\"><div class=\"m-src\"><div class=\"m-bar\"><span>contracts/safe_div.ichor</span><span>OCTAGON DBM</span></div>")
-    out_str("<pre class=\"src\"><span class=\"ln\">01</span><span class=\"kw\">pub fn</span> safe_div(a: <span class=\"ty\">i64</span>, b: <span class=\"ty\">i64</span>) -&gt; <span class=\"ty\">i64</span>\n<span class=\"ln\">02</span>  <span class=\"kw\">requires</span> b &gt; <span class=\"nu\">0</span>\n<span class=\"ln\">03</span>{\n<span class=\"ln\">04</span>  <span class=\"cm\">// DBM closure proves b &gt;= 1: zero runtime branch</span>\n<span class=\"ln\">05</span>  a / b\n<span class=\"ln\">06</span>}\n<span class=\"ln\">07</span><span class=\"kw\">pub fn</span> main() -&gt; <span class=\"ty\">i64</span> {\n<span class=\"ln\">08</span>  println(safe_div(<span class=\"nu\">42</span>, <span class=\"nu\">6</span>)) <span class=\"cm\">// proved: 6 &gt; 0</span>\n<span class=\"ln\">09</span>  <span class=\"cm\">// safe_div(42, 0)       // compile error: refuted</span>\n<span class=\"ln\">10</span>  <span class=\"nu\">0</span>\n<span class=\"ln\">11</span>}</pre></div>")
-    out_str("<div class=\"m-out\"><div><div class=\"m-out-hd\"><span class=\"m-out-t\">Verification Aperture</span>"); out_aperture_svg("iris-xs")
-    out_str("</div><div class=\"m-cmd\"><span>$</span>ichor verify safe_div.ichor</div><div class=\"m-log\"><div class=\"ok\">[dbm]    2n&times;2n closure + oct_forget</div><div class=\"hi\">[proof]  safe_div: b &ge; 1 &rarr; div0_elided=1</div><div class=\"ok\">[call]   safe_div(42, 6): satisfied</div><div class=\"err\">[refute] safe_div(42, 0): violated (exit 1)</div></div></div><p class=\"m-foot\">Unproved callers, mutated branch variables, and violated <code>ensures</code>/<code>with pure</code> clauses halt compilation before codegen.</p></div></div>")
-
-    // Pane 2: ADTs & Generics
-    out_str("<div class=\"mpane p2\"><div class=\"m-src\"><div class=\"m-bar\"><span>examples/complete_language.ichor</span><span>GENERICS + EXHAUSTIVE MATCH</span></div>")
-    out_str("<pre class=\"src\"><span class=\"ln\">01</span><span class=\"kw\">enum</span> <span class=\"ty\">Option</span>[T] { Some(T), None }\n<span class=\"ln\">02</span><span class=\"kw\">fn</span> max_val[T](a: T, b: T) -&gt; T { <span class=\"kw\">if</span> a &gt; b { a } <span class=\"kw\">else</span> { b } }\n<span class=\"ln\">03</span><span class=\"kw\">pub fn</span> main() -&gt; <span class=\"ty\">i64</span> {\n<span class=\"ln\">04</span>  <span class=\"kw\">let</span> best = max_val(<span class=\"nu\">1.25</span>, <span class=\"nu\">4.5</span>) <span class=\"cm\">// monomorphized f64</span>\n<span class=\"ln\">05</span>  <span class=\"kw\">let</span> k: <span class=\"ty\">f64</span> = <span class=\"nu\">2.0</span>\n<span class=\"ln\">06</span>  <span class=\"kw\">let</span> scale = |x: <span class=\"ty\">f64</span>| -&gt; <span class=\"ty\">f64</span> { math.sqrt(x) * k }\n<span class=\"ln\">07</span>  <span class=\"kw\">let</span> opt = <span class=\"ty\">Option</span>[<span class=\"ty\">i64</span>]::Some(<span class=\"nu\">42</span>)\n<span class=\"ln\">08</span>  <span class=\"kw\">match</span> opt { Some(v) =&gt; v, None =&gt; -<span class=\"nu\">1</span> } <span class=\"cm\">// exhaustive</span>\n<span class=\"ln\">09</span>}</pre></div>")
-    out_str("<div class=\"m-out\"><div><div class=\"m-out-hd\"><span class=\"m-out-t\">Monomorphizer &amp; Checker</span>"); out_aperture_svg("iris-xs")
-    out_str("</div><div class=\"m-cmd\"><span>$</span>ichor run examples/complete_language.ichor</div><div class=\"m-log\"><div class=\"ok\">[mono]   max_val__f64, Option__i64 specialized</div><div class=\"hi\">[match]  Option__i64 exhaustive (0 missing)</div><div class=\"ok\">[raii]   non-escaping locals freed at exit</div><div class=\"ok\">[stdout] complete_language: OK (total=18, score=42)</div></div></div><p class=\"m-foot\">Zero-cost compile-time specialization, strict <code>file:line:col</code> type &amp; move checking, multi-file <code>use</code> modules, and escape-aware RAII.</p></div></div>")
-
-    // Pane 3: Wasm32 App
-    out_str("<div class=\"mpane p3\"><div class=\"m-src\"><div class=\"m-bar\"><span>site/app.ichor</span><span>DIRECT WASM32 + DATA SECTION</span></div>")
-    out_str("<pre class=\"src\"><span class=\"ln\">01</span><span class=\"kw\">const</span> WASM_PAGES: <span class=\"ty\">i64</span> = <span class=\"nu\">96</span> <span class=\"cm\">// 6 MiB linear memory</span>\n<span class=\"ln\">02</span><span class=\"kw\">pub fn</span> render_clockwork(tick: <span class=\"ty\">i64</span>, mx: <span class=\"ty\">i64</span>, my: <span class=\"ty\">i64</span>, p: <span class=\"ty\">i64</span>) -&gt; <span class=\"ty\">i64</span> {\n<span class=\"ln\">03</span>  <span class=\"cm\">// Writes 640x320 RGBA pixels via i64.store32</span>\n<span class=\"ln\">04</span>  mem.store32(row_addr + x * <span class=\"nu\">4</span>, col)\n<span class=\"ln\">05</span>}\n<span class=\"ln\">06</span><span class=\"kw\">pub fn</span> mount_page() -&gt; <span class=\"ty\">i64</span> {\n<span class=\"ln\">07</span>  <span class=\"cm\">// Returns packed (ptr &lt;&lt; 32) | len UTF-8 slice</span>\n<span class=\"ln\">08</span>  (DOM_BASE &lt;&lt; <span class=\"nu\">32</span>) | (mem.load(S_OUT_POS) - DOM_BASE)\n<span class=\"ln\">09</span>}</pre></div>")
-    out_str("<div class=\"m-out\"><div><div class=\"m-out-hd\"><span class=\"m-out-t\">Direct Wasm32 Emitter</span>"); out_aperture_svg("iris-xs")
-    out_str("</div><div class=\"m-cmd\"><span>$</span>ichor build --target wasm32 site/app.ichor -o site/ichor_site.wasm</div><div class=\"m-log\"><div class=\"ok\">[emit]   pure-Ichor binary encoder (0 LLVM/wasm-ld)</div><div class=\"hi\">[sec11]  active UTF-8 data segment + packed str</div><div class=\"ok\">[fb]     i64.store32 60 FPS RGBA pixel renderer</div><div class=\"ok\">[small]  examples/wasm_island.wasm = 368 bytes</div></div></div><p class=\"m-foot\">Compiles directly from pure <code>.ichor</code> to standalone Wasm32 binaries&mdash;powering both 368-byte micro-islands and this entire homepage.</p></div></div>")
-
-    // Pane 4: Musttail
-    out_str("<div class=\"mpane p4\"><div class=\"m-src\"><div class=\"m-bar\"><span>bench/codegen/tailcall.ichor</span><span>MUSTTAIL + HARDWARE SIMD</span></div>")
-    out_str("<pre class=\"src\"><span class=\"ln\">01</span><span class=\"kw\">fn</span> step(n: <span class=\"ty\">i64</span>, acc: <span class=\"ty\">i64</span>) -&gt; <span class=\"ty\">i64</span> {\n<span class=\"ln\">02</span>  <span class=\"kw\">if</span> n == <span class=\"nu\">0</span> { <span class=\"kw\">return</span> acc }\n<span class=\"ln\">03</span>  <span class=\"kw\">become</span> step(n - <span class=\"nu\">1</span>, (acc * <span class=\"nu\">1103515245</span> + <span class=\"nu\">12345</span>) &amp; <span class=\"nu\">2147483647</span>)\n<span class=\"ln\">04</span>}\n<span class=\"ln\">05</span><span class=\"kw\">pub fn</span> main() -&gt; <span class=\"ty\">i64</span> {\n<span class=\"ln\">06</span>  println(step(<span class=\"nu\">50_000_000</span>, <span class=\"nu\">42</span>))\n<span class=\"ln\">07</span>  <span class=\"nu\">0</span>\n<span class=\"ln\">08</span>}</pre></div>")
-    out_str("<div class=\"m-out\"><div><div class=\"m-out-hd\"><span class=\"m-out-t\">Codegen Guarantees</span>"); out_aperture_svg("iris-xs")
-    out_str("</div><div class=\"m-cmd\"><span>$</span>ichor build --release bench/codegen/tailcall.ichor</div><div class=\"m-log\"><div class=\"hi\">[tail]   become &rarr; LLVM musttail (0 stack growth)</div><div class=\"ok\">[steps]  50,000,000 calls &rarr; 70.52 ms (1.00&times; C -O3)</div><div class=\"ok\">[simd]   ARMv8 SHA-256, CRC32C &amp; portable scalar</div><div class=\"ok\">[parity] bit-exact checksum 1042931114</div></div></div><p class=\"m-foot\">Explicit <code>become</code> lowers directly to LLVM <code>musttail</code> with zero stack growth and zero hidden algorithmic shortcuts.</p></div></div>")
-
-    out_str("</div></div></section>")
+fn ui_bench_row(parent: i64, name: str, alg: str, v1: str, v2: str, ratio: str, p1: str, p2: str) {
+    let row = ui.div(parent, "br")
+    let _ = ui.text_el(row, "div", "b-name", name)
+    let _ = ui.text_el(row, "div", "b-alg", alg)
+    let bars = ui.div(row, "bars")
+    let t1 = ui.div(bars, "trk"); let f1 = ui.div(t1, "f-ic"); ui.set_style(f1, "width", p1)
+    let t2 = ui.div(bars, "trk"); let f2 = ui.div(t2, "f-gr"); ui.set_style(f2, "width", p2)
+    let _ = ui.text_el(row, "div", "bv ic", v1)
+    let _ = ui.text_el(row, "div", "bv", v2)
+    let _ = ui.text_el(row, "div", "bsp", ratio)
 }
 
-fn out_benchmarks() {
-    out_str("<section id=\"telemetry\" class=\"sec\"><div class=\"w\">")
-    out_str("<div class=\"sec-head\"><div><div class=\"sec-k\"><span class=\"tri\">&#9650;</span> 02 &middot; ZERO-CHEAT SAME-MACHINE BENCHMARKS (APPLE M4 PRO) <span class=\"tri\">&#9660;</span></div>")
-    out_str("<h2>BENCHMARKS <span>&#12302;02&#12303;</span></h2></div>")
-    out_str("<p class=\"sec-note\">1 warmup + 7 interleaved rounds via POSIX <code>clock_gettime</code> + <code>wait4().ru_maxrss</code>, 100% bit-exact stdout parity across Ichor 0.1.0, Clang 17 <code>-O3</code> C, Go 1.25.7, Grace 0.2.17, and Blood 0.0.26.</p></div>")
-
-    out_str("<input class=\"r-in\" type=\"radio\" name=\"btab\" id=\"t1\" checked><input class=\"r-in\" type=\"radio\" name=\"btab\" id=\"t2\"><input class=\"r-in\" type=\"radio\" name=\"btab\" id=\"t3\">")
-    out_str("<div class=\"mech-tabs\" role=\"tablist\"><label for=\"t1\">01 / vs Clang -O3 C &amp; Go</label><label for=\"t2\">02 / vs Grace 0.2.17 &amp; Blood 0.0.26 (Stdlib)</label><label for=\"t3\">03 / vs Grace &amp; Blood (Pure Codegen)</label></div>")
-
-    out_str("<div class=\"tpanes\">")
-    // Tab 1: Track A vs Clang -O3 C & Go
-    out_str("<div class=\"tpane tp1\"><div class=\"btbl\">")
-    out_str("<div class=\"bh\"><span>Workload</span><span>Identical Scalar Algorithm (0 HW)</span><span>Ichor vs Go Scale</span><span class=\"r\">Ichor 0.1</span><span class=\"r\">Go 1.25</span><span class=\"r\">vs C -O3</span></div>")
-    out_brow("N-Body Orbital", "5M f64 steps · C 173.31ms", "175.59 ms", "307.95 ms", "0.99&times; C", "57", "100")
-    out_brow("Mandelbrot f64", "2000&times;2000 · C 662.29ms", "656.92 ms", "669.94 ms", "1.01&times; C", "98", "100")
-    out_brow("Spectral Norm", "N=2000 Vec[f64] · C 109.53ms", "113.21 ms", "148.47 ms", "0.97&times; C", "76", "100")
-    out_brow("User Quicksort", "2M i64 Hoare · C 120.04ms", "122.83 ms", "128.42 ms", "0.98&times; C", "96", "100")
-    out_brow("Proved Vec Sum", "100M i64 · C 75.90ms*", "95.90 ms", "115.05 ms", "0.79&times; C", "83", "100")
-    out_brow("Musttail LCG", "50M become · C 70.53ms", "70.52 ms", "71.38 ms", "1.00&times; C", "99", "100")
-    out_str("<div class=\"bsum\"><span class=\"bsum-k\">GEOMEAN</span><span class=\"bsum-m\">6 / 6 BIT-EXACT &middot; 1.20&times; FASTER THAN GO 1.25 &middot; 1.00&times; C PEAK RSS</span><span class=\"bsp\">0.95&times; C</span></div>")
-    out_str("</div><div class=\"b-foot\"><p>Strict IEEE-754 rounding enforced across all 3 languages (<code>-ffp-contract=off</code> in C). *<code>sum_proved</code> includes 100M <code>Vec.push</code> checks vs C raw <code>malloc</code> writes.</p><a class=\"cta-link\" href=\"https://github.com/yetone/ichor/blob/main/bench/results_strict.json\" target=\"_blank\" rel=\"noopener\">bench/results_strict.json &nearr;</a></div></div>")
-
-    // Tab 2: 3-Way Stdlib vs Grace 0.2.17 & Blood 0.0.26
-    out_str("<div class=\"tpane tp2\"><div class=\"btbl\">")
-    out_str("<div class=\"bh\"><span>Stdlib Workload</span><span>Portable Scalar / Notes</span><span>Ichor vs Blood Scale</span><span class=\"r\">Ichor 0.1</span><span class=\"r\">Grace / Blood</span><span class=\"r\">vs G / B</span></div>")
-    out_brow("Heap Churn 4GB", "500x8MB RAII (Blood wrap 264ms)", "282.34 ms", "1337 / 444 ms", "4.73&times; / 1.57&times;", "64", "100")
-    out_brow("BinaryHeap 2M", "1M push + 1M pop (8.94 MiB)", "60.38 ms", "57.7 / 130 ms", "0.96&times; / 2.16&times;", "46", "100")
-    out_brow("CRC-32C 100MB", "Ichor portable scalar: 268.31ms", "28.50 ms", "26.3 / 48.3 ms", "0.92&times; / 1.69&times;", "59", "100")
-    out_brow("Sort 2M i64", "IPS4o + LSD Radix (16.78 MiB)", "20.31 ms", "20.4 / 29.9 ms", "1.00&times; / 1.47&times;", "68", "100")
-    out_brow("HashMap 2.5M", "SwissTable (19.8M vs B 30.6M)", "34.28 ms", "39.7 / 46.2 ms", "1.16&times; / 1.35&times;", "74", "100")
-    out_brow("Base64 32MiB", "Ichor portable scalar: 67.10ms", "32.40 ms", "31.9 / 30.9 ms", "0.99&times; / 0.95&times;", "100", "95")
-    out_brow("SHA-256 64MiB", "Ichor portable scalar: 217.44ms", "55.71 ms", "50.9 / 52.0 ms", "0.91&times; / 0.93&times;", "100", "93")
-    out_brow("JSON 100k", "Strict RFC 8259 (lowest 17.3M)", "23.21 ms", "18.3 / 15.3 ms", "0.79&times; / 0.66&times;", "100", "66")
-    out_str("<div class=\"bsum\"><span class=\"bsum-k\">GEOMEAN</span><span class=\"bsum-m\">8 / 8 BIT-EXACT &middot; 1.17&times; FASTER THAN GRACE 0.2.17 &middot; 1.27&times; VS BLOOD (1.19&times; WRAP)</span><span class=\"bsp\">1.17&times; / 1.27&times;</span></div>")
-    out_str("</div><div class=\"b-foot\"><p>Honest disclosure: Grace 0.2.17 and Blood 0.0.26 edge ahead on <code>json</code>, <code>sha256</code>, and <code>base64</code>; Ichor reports both native HW and <code>--arch portable</code> scalar timings.</p><a class=\"cta-link\" href=\"https://github.com/yetone/ichor/blob/main/bench/results_3way.json\" target=\"_blank\" rel=\"noopener\">bench/results_3way.json &nearr;</a></div></div>")
-
-    // Tab 3: 3-Way Pure Codegen vs Grace 0.2.17 & Blood 0.0.26
-    out_str("<div class=\"tpane tp3\"><div class=\"btbl\">")
-    out_str("<div class=\"bh\"><span>Codegen Kernel</span><span>Disassembly &amp; Mode Notes</span><span>Ichor vs Blood Scale</span><span class=\"r\">Ichor 0.1</span><span class=\"r\">Grace / Blood</span><span class=\"r\">vs G / B</span></div>")
-    out_brow("Sieve 50M", "50M Bytes · B(wrap) 138.29ms", "132.27 ms", "147 / 151 ms", "1.11&times; / 1.14&times;", "88", "100")
-    out_brow("Collatz 1M", "1..1M · B(wrap) 115.93ms", "149.63 ms", "149 / 176 ms", "1.00&times; / 1.18&times;", "85", "100")
-    out_brow("Quicksort 2M", "Hoare · B(wrap) 150.78ms", "151.51 ms", "152 / 149 ms", "1.00&times; / 0.99&times;", "100", "99")
-    out_brow("Vec Sum 500M*", "Grace mul #500 hoist · B(w) 48ms", "49.00 ms", "9.7* / 142 ms", "0.20*&times; / 2.90&times;", "34", "100")
-    out_brow("Tail LCG 50M*", "Grace O(logN) pow* · B(w) 88.7ms", "85.48 ms", "10.6* / 87.3 ms", "0.12*&times; / 1.02&times;", "98", "100")
-    out_str("<div class=\"bsum\"><span class=\"bsum-k\">GEOMEAN</span><span class=\"bsum-m\">5 / 5 BIT-EXACT &middot; 1.31&times; VS BLOOD (0.96&times; WRAP) &middot; 1.04&times; VS GRACE (3/3 EQUAL-WORK)</span><span class=\"bsp\">1.04&times; / 1.31&times;</span></div>")
-    out_str("</div><div class=\"b-foot\"><p>*<code>otool -tV</code> disassembly audit: Grace 0.2.17 rewrites <code>tail_lcg</code> into <code>_grace_opt_affine_pow</code> (26-step O(log N)) and hoists <code>vec_sum</code> into <code>mul #500</code>; Ichor &amp; Blood execute all 50M/500M steps.</p><a class=\"cta-link\" href=\"https://github.com/yetone/ichor/blob/main/docs/VS_GRACE.md\" target=\"_blank\" rel=\"noopener\">docs/VS_GRACE.md &nearr;</a></div></div>")
-
-    out_str("</div></div></section>")
+fn ui_audit_cell(parent: i64, idx: str, title: str, detail: str) {
+    let cell = ui.div(parent, "acell")
+    let top = ui.div(cell, "a-top")
+    let left = ui.span(top, "a-idx", "")
+    ui.set_style(left, "display", "inline-flex")
+    ui.set_style(left, "align-items", "center")
+    ui.set_style(left, "gap", "8px")
+    let _ = ui.span(left, "tri", "")
+    let _ = ui.span(left, "", idx)
+    let _ = ui.span(top, "a-pass", "PASS")
+    let _ = ui.h3(cell, "", title)
+    let _ = ui.p(cell, "", detail)
 }
 
-fn out_audit_and_footer() {
-    out_str("<section id=\"audit\" class=\"sec sec-slate\"><div class=\"w\">")
-    out_str("<div class=\"sec-head\"><div><div class=\"sec-k\"><span class=\"tri\">&#9650;</span> 03 &middot; ANTI-CHEAT SOUNDNESS &amp; COMPLETENESS AUDIT <span class=\"tri\">&#9660;</span></div>")
-    out_str("<h2>SOUNDNESS <span>&#12302;14/14&#12303;</span></h2></div>")
-    out_str("<a class=\"cta-link\" href=\"https://github.com/yetone/ichor/blob/main/tests/soundness_audit.ichor\" target=\"_blank\" rel=\"noopener\">tests/soundness_audit.ichor &nearr;</a></div>")
+fn ui_mech_pane(parent: i64, slot: i64, visible: i64, fname: str, badge: str, src: str, out_title: str, cmd: str, l1: str, c1: str, l2: str, c2: str, l3: str, c3: str, l4: str, c4: str, foot: str) {
+    let pane = ui.div(parent, "mpane")
+    if visible == 0 { ui.set_style(pane, "display", "none") }
+    mem.store(N_MECH_PANE0 + slot * 8, pane)
 
-    out_str("<div class=\"amat\">")
-    out_audit("01-05", "Kampfer anti-cheat mutations", "Mutates churn modulus, 20M tailcall names/seeds, overrides <code>check_tree</code>, and runs non-sieve <code>Bytes.zeroed</code>.")
-    out_audit("06", "User struct LLVM &amp; Wasm32", "Compiles <code>Point</code> natively (<code>133825</code>) and <code>Vec2</code> to 368-byte Wasm32 executed in pure-Ichor Wasm32 VM.")
-    out_audit("07 &amp; 09", "Sound Octagon &amp; capabilities", "Proves <code>div0_elided</code>; rejects mutated <code>if x&gt;0 { x=0; safe_div(a,x) }</code>, <code>i&lt;n</code>, <code>ensures</code> &amp; <code>with pure</code>.")
-    out_audit("08", "Randomized differential stdlib", "Clock-seeded 137-byte payloads &amp; 64 ints verified against independent pure-Ichor SHA-256, Base64, sort &amp; JSON.")
-    out_audit("10", "Bytes OOB trap &amp; elision", "Unproved <code>b[10]</code> traps non-zero at runtime; Octagon-proved <code>while i &lt; n</code> elides checks cleanly.")
-    out_audit("11", "Strict RFC 8259 JSON queries", "Rejects <code>01</code>, <code>1.</code>, <code>1e+</code>, <code>\\q</code>, short <code>\\u123</code>, trailing commas; extracts <code>get_i64</code>/<code>get_str</code>/<code>at_get_i64</code>.")
-    out_audit("12", "Strict types, immutability &amp; moves", "Rejects undefined vars, <code>let</code> reassignment, implicit <code>f64+i64</code>, unknown fields &amp; <code>take</code> use-after-move.")
-    out_audit("13-14", "Enums, generics, modules &amp; RAII", "Rejects non-exhaustive <code>match</code>; verifies <code>Option[T]</code>, multi-file <code>use</code>, closures &amp; <code>@ichor_sb_free</code>/<code>@free</code>.")
-    out_str("</div></div></section>")
+    let left = ui.div(pane, "m-src")
+    let bar = ui.div(left, "m-bar")
+    let _ = ui.span(bar, "", fname)
+    let _ = ui.span(bar, "", badge)
+    let _ = ui.pre_code(left, "src", src)
 
-    out_str("<section id=\"bootstrap\" class=\"fp-sec\">")
-    out_gear_svg("fp-gear", "#EAE0CC")
-    out_str("<div class=\"w fp-grid\"><div class=\"fp-left\"><div class=\"reticle-stage\">")
-    out_reticle_svg("reticle-svg")
-    out_str("<img class=\"reticle-mark\" src=\"ichor-mark-lg.png\" alt=\"Ichor sculptural emblem\" width=\"126\" height=\"126\"></div>")
-    out_str("<h2>STAGE 1 == <span>STAGE 2</span></h2>")
-    out_str("<p class=\"fp-copy\">Self-bootstrapped from a portable LLVM IR seed using only <code>clang</code> and <code>gzip</code>. Then builds this homepage straight to <code>site/ichor_site.wasm</code>.</p>")
-    out_str("<div class=\"fp-cmd\"><div><span>$</span>gzip -dc bootstrap/ichor_stage0.ll.gz &gt; build/stage0.ll &amp;&amp; clang -O3 -Wno-override-module build/stage0.ll -o build/ichor_stage0 -lm</div><div><span>$</span>./build/ichor_stage0 build --no-lto bootstrap/bootstrap.ichor -o build/bootstrap &amp;&amp; ./build/bootstrap --verify</div><div><span>$</span>./build/ichor build --target wasm32 site/app.ichor -o site/ichor_site.wasm</div></div>")
-    out_str("<div class=\"poster-acts\"><a class=\"cta-red\" href=\"https://github.com/yetone/ichor/releases/tag/v0.1.0\" target=\"_blank\" rel=\"noopener\"><span>&#9650;</span>Release v0.1.0</a><a class=\"cta-link\" href=\"https://github.com/yetone/ichor/blob/main/site/app.ichor\" target=\"_blank\" rel=\"noopener\">Read site/app.ichor &nearr;</a></div></div>")
-
-    out_str("<div class=\"fp-table\">")
-    out_str("<div class=\"fprow\"><span class=\"fpk\">Repository</span><span class=\"fpv\">100% Pure .ichor (0 .go, 0 .c, 0 .rs, 0 .py, 0 .sh, 0 .js, 0 .html, 0 .css)</span></div>")
-    out_str("<div class=\"fprow\"><span class=\"fpk\">Web App</span><span class=\"fpv hi\">site/app.ichor &rarr; ichor_site.wasm (Compiled Directly by Ichor Wasm32 Backend)</span></div>")
-    out_str("<div class=\"fprow\"><span class=\"fpk\">Stage 1</span><span class=\"fpv\">f98e847ca39e6dbb93db0f9e04725b287cf8976e5c87eb0464713a458537b093</span></div>")
-    out_str("<div class=\"fprow\"><span class=\"fpk\">Stage 2</span><span class=\"fpv\">f98e847ca39e6dbb93db0f9e04725b287cf8976e5c87eb0464713a458537b093</span></div>")
-    out_str("<div class=\"fprow\"><span class=\"fpk\">Fixed Point</span><span class=\"fpv hi\">IDENTICAL BIT-FOR-BIT</span></div>")
-    out_str("<div class=\"fprow\"><span class=\"fpk\">Live Wasm</span><span class=\"fpv hi\" id=\"fp-wasm-info\">Instantiated in browser WebAssembly</span></div>")
-    out_str("</div></div></section>")
-
-    out_str("<footer><div class=\"w ft\"><span><span class=\"tri\">&#9650;</span> ICHOR &#12302;0.1.0&#12303; <span class=\"tri\">&#9660;</span> &middot; MIT &middot; RUNNING LIVE IN ICHOR_SITE.WASM &middot; 0 FOREIGN FILES IN REPO</span>")
-    out_str("<div class=\"ft-links\"><a href=\"https://github.com/yetone/ichor\" target=\"_blank\" rel=\"noopener\">GitHub</a><a href=\"https://github.com/yetone/ichor/blob/main/site/app.ichor\" target=\"_blank\" rel=\"noopener\">site/app.ichor</a><a href=\"https://github.com/yetone/ichor/blob/main/docs/SPEC.md\" target=\"_blank\" rel=\"noopener\">Spec</a><a href=\"https://github.com/yetone/ichor/blob/main/tests/soundness_audit.ichor\" target=\"_blank\" rel=\"noopener\">Audit</a><a href=\"https://github.com/yetone/ichor/blob/main/docs/VS_GRACE.md\" target=\"_blank\" rel=\"noopener\">Benchmarks</a><a href=\"https://github.com/yetone/ichor/releases/tag/v0.1.0\" target=\"_blank\" rel=\"noopener\">Releases</a></div></div></footer>")
+    let right = ui.div(pane, "m-out")
+    let top = ui.div(right, "")
+    let hd = ui.div(top, "m-out-hd")
+    let _ = ui.span(hd, "m-out-t", out_title)
+    mount_aperture(hd, "iris-xs")
+    let cmd_el = ui.div(top, "m-cmd")
+    let _ = ui.span(cmd_el, "pr", "$")
+    let _ = ui.span(cmd_el, "", cmd)
+    let log = ui.div(top, "m-log")
+    let _ = ui.text_el(log, "div", c1, l1)
+    let _ = ui.text_el(log, "div", c2, l2)
+    let _ = ui.text_el(log, "div", c3, l3)
+    let _ = ui.text_el(log, "div", c4, l4)
+    let _ = ui.p(right, "m-foot", foot)
 }
 
-// Entrypoint invoked by the browser immediately after WebAssembly.instantiateStreaming("ichor_site.wasm")!
-// Renders the entire Constructivist Clockwork Noir homepage into Wasm32 linear memory and returns (ptr << 32) | len.
-pub fn mount_page() -> i64 {
-    out_reset()
-    out_styles()
-    out_top_and_hero()
-    out_str("<main>")
-    out_wasm_foundry()
-    out_mechanism()
-    out_benchmarks()
-    out_audit_and_footer()
-    out_str("</main>")
-    let total_len = mem.load(S_OUT_POS) - DOM_BASE
-    return (DOM_BASE << 32) | (total_len & 4294967295)
+fn mount_top_and_hero(root: i64) {
+    let nav_el = ui.nav(root, "top")
+    ui.set_attr(nav_el, "aria-label", "Primary")
+    let top_in = ui.div(nav_el, "top-in")
+    let brand = ui.link(top_in, "brand", "#top", "")
+    let _ = ui.span(brand, "tri", "")
+    let logo = ui.el(brand, "img", "")
+    ui.set_attr(logo, "src", "ichor-mark.png")
+    ui.set_attr(logo, "alt", "Ichor")
+    ui.set_attr(logo, "width", "22")
+    ui.set_attr(logo, "height", "22")
+    let _ = ui.span(brand, "", "ICHOR")
+    let _ = ui.span(brand, "br-v", "『0.1』")
+    let _ = ui.span(brand, "tri", "")
+    let _ = ui.span(top_in, "top-code", "STD.UI WASM32 · 0 HTML STRINGS")
+    let links = ui.div(top_in, "nav")
+    let _ = ui.link(links, "nav-mid", "#wasm-foundry", "Wasm32 UI")
+    let _ = ui.link(links, "nav-mid", "#mechanism", "Mechanism")
+    let _ = ui.link(links, "nav-mid", "#telemetry", "Benchmarks")
+    let _ = ui.link(links, "nav-mid", "#audit", "Audit")
+    let _ = ui.link(links, "nav-mid", "#bootstrap", "Bootstrap")
+    let _ = ui.ext_link(links, "nav-stamp", "https://github.com/yetone/ichor", "GitHub ->")
+
+    let hero = ui.header(root, "hero")
+    ui.set_attr(hero, "id", "top")
+    let _ = ui.div(hero, "hero-wedge")
+    let _ = ui.div(hero, "hero-slash")
+    mount_gear(hero, "hero-gear", "#EAE0CC")
+
+    let w = ui.div(hero, "w")
+    let poster = ui.div(w, "poster")
+    let pl = ui.div(poster, "")
+    ui_kicker(pl, "poster-kicker", " 100% Pure-Ichor Wasm32 UI Library · Zero HTML Strings · Zero GC ")
+    let tlock = ui.div(pl, "title-lock")
+    let _ = ui.h1(tlock, "", "ICHOR")
+    let _ = ui.span(tlock, "title-tag", "『01』")
+
+    let pr = ui.div(poster, "poster-r")
+    let prt = ui.div(pr, "poster-r-top")
+    mount_aperture(prt, "iris-sm")
+    let _ = ui.text_el(prt, "div", "poster-sub", "Zero garbage collection. Zero HTML strings. Rendered live by std.ui in Wasm32.")
+    let _ = ui.p(pr, "poster-copy", "Compiler, runtime, Octagon verifier, std.ui library, and this entire website are written in 100% pure .ichor — emitting native LLVM binaries and direct DOM/CSSOM Wasm32 command streams with zero .js, .html, or .css in the repository.")
+    let acts = ui.div(pr, "poster-acts")
+    let _ = ui.link(acts, "cta-red", "#wasm-foundry", "Live Wasm32 UI Foundry")
+    let _ = ui.ext_link(acts, "cta-link", "https://github.com/yetone/ichor/blob/main/std/ui.ichor", "std/ui.ichor ->")
+    let _ = ui.ext_link(acts, "cta-link", "https://github.com/yetone/ichor/releases/tag/v0.1.0", "Release v0.1.0 ->")
+
+    let gate = ui.div(w, "gate")
+    let _ = ui.video(gate, "gate-vid", "ichor_promo.mp4", "poster.jpg")
+    let bar = ui.div(w, "gate-bar")
+    let _ = ui.span(bar, "", "REEL 01 · 3840x2160 · 24 FPS · 00:20 · UNMUTE FOR ORIGINAL SCORE")
+    let _ = ui.span(bar, "", "DOM + CSSOM + 60FPS CANVAS DRIVEN BY STD/UI.ICHOR -> ICHOR_SITE.WASM")
+
+    let band = ui.section(root, "", "crimson-band")
+    mount_gear(band, "band-gear", "#0B0C14")
+    let cg = ui.div(band, "w c-grid")
+    ui_metric_cell(cg, "1.16x", "vs Grace 0.2.17", "1.09x Codegen · 1.21x Stdlib (13/13)")
+    ui_metric_cell(cg, "0.97x", "vs Clang -O3 C", "1.19x vs Go 1.25 · 1.85x vs Blood")
+    ui_metric_cell(cg, "14/14", "Soundness Audit", "Zero-cheat CI verification")
+    ui_metric_cell(cg, "0", "HTML Strings", "Pure binary DOM ops via std.ui")
+    ui_metric_cell(cg, "0%", "Foreign Code", "0 .go .c .rs .py .js .html .css")
 }
 
-pub fn page_ptr() -> i64 { DOM_BASE }
-pub fn page_len() -> i64 { mem.load(S_OUT_POS) - DOM_BASE }
+fn mount_wasm_foundry(main_el: i64) {
+    let sec = ui.section(main_el, "wasm-foundry", "sec")
+    let w = ui.div(sec, "w")
+    let sh = ui.div(w, "sec-head")
+    let shl = ui.div(sh, "")
+    ui_kicker(shl, "sec-k", " 00 · PURE-ICHOR STD.UI WASM32 ENGINE ")
+    ui_heading2(shl, "WASM32", "『STD.UI』")
+    let _ = ui.p(sh, "sec-note", "Every element, CSS rule, SVG emblem, and event handler on this page was created directly via binary DOM opcodes from std/ui.ichor inside ichor_site.wasm — zero innerHTML, zero outerHTML, zero HTML string concatenation.")
+
+    let grid = ui.div(w, "wf-grid")
+    // Left card: 60 FPS Canvas
+    let ccard = ui.div(grid, "wf-card")
+    let chd = ui.div(ccard, "wf-hd")
+    let _ = ui.strong(chd, "", "FRAMEBUFFER · 640x320 RGBA IN WASM32")
+    let _ = ui.span(chd, "", "MOVE MOUSE / CLICK TO PULSE")
+    let cwrap = ui.div(ccard, "wf-canvas-wrap")
+    let _ = ui.canvas(cwrap, "wf-canvas", FB_W, FB_H, FB_BASE)
+    let stats = ui.div(ccard, "wf-stats")
+    let s1 = ui.div(stats, "wf-st"); let _ = ui.text_el(s1, "div", "wf-sk", "Wasm Binary"); let v1 = ui.text_el(s1, "div", "wf-sv", "--"); ui.bind_meta(v1, 1)
+    let s2 = ui.div(stats, "wf-st"); let _ = ui.text_el(s2, "div", "wf-sk", "Wasm Exports"); let v2 = ui.text_el(s2, "div", "wf-sv", "--"); ui.bind_meta(v2, 2)
+    let s3 = ui.div(stats, "wf-st"); let _ = ui.text_el(s3, "div", "wf-sk", "Linear Memory"); let v3 = ui.text_el(s3, "div", "wf-sv", "--"); ui.bind_meta(v3, 3)
+    let s4 = ui.div(stats, "wf-st"); let _ = ui.text_el(s4, "div", "wf-sk", "Render Time"); let v4 = ui.text_el(s4, "div", "wf-sv", "--"); ui.bind_meta(v4, 4)
+
+    // Right column: Compute benchmarks + Live Octagon DBM
+    let right = ui.div(grid, "wf-right")
+    let bcard = ui.div(right, "wf-card")
+    let bhd = ui.div(bcard, "wf-hd")
+    let _ = ui.strong(bhd, "", "WASM32 COMPUTE · RUN ON YOUR CPU")
+    let rbtn = ui.button(bhd, "cta-red", "Run Wasm32", EV_RUN_BENCH)
+    ui.set_style(rbtn, "padding", "6px 14px")
+    ui.set_style(rbtn, "font-size", "12px")
+    let bbody = ui.div(bcard, "wf-body")
+    let brows = ui.div(bbody, "wf-brows")
+
+    let r0 = ui.div(brows, "wf-brow"); let _ = ui.span(r0, "wf-bn", "Collatz (1..200K)"); mem.store(N_BCHK0, ui.span(r0, "wf-bc", "--")); mem.store(N_BMS0, ui.span(r0, "wf-bt", "click run"))
+    let r1 = ui.div(brows, "wf-brow"); let _ = ui.span(r1, "wf-bn", "Sieve (2,000,000)"); mem.store(N_BCHK0 + 8, ui.span(r1, "wf-bc", "--")); mem.store(N_BMS0 + 8, ui.span(r1, "wf-bt", "click run"))
+    let r2 = ui.div(brows, "wf-brow"); let _ = ui.span(r2, "wf-bn", "LCG (25,000,000)"); mem.store(N_BCHK0 + 16, ui.span(r2, "wf-bc", "--")); mem.store(N_BMS0 + 16, ui.span(r2, "wf-bt", "click run"))
+    let r3 = ui.div(brows, "wf-brow"); let _ = ui.span(r3, "wf-bn", "Mandelbrot (400x400)"); mem.store(N_BCHK0 + 24, ui.span(r3, "wf-bc", "--")); mem.store(N_BMS0 + 24, ui.span(r3, "wf-bt", "click run"))
+
+    let ocard = ui.div(right, "wf-card")
+    let ohd = ui.div(ocard, "wf-hd")
+    let _ = ui.strong(ohd, "", "OCTAGON DBM · LIVE 6x6 IN WASM32")
+    let _ = ui.span(ohd, "", "0 <= idx < len & div > 0")
+    let obody = ui.div(ocard, "wf-body")
+    let ctrl = ui.div(obody, "wf-ctrl")
+    let l1 = ui.label(ctrl, "wf-inp", "idx"); let _ = ui.input_num(l1, "", "7", EV_OCT_IDX)
+    let l2 = ui.label(ctrl, "wf-inp", "len"); let _ = ui.input_num(l2, "", "16", EV_OCT_LEN)
+    let l3 = ui.label(ctrl, "wf-inp", "div"); let _ = ui.input_num(l3, "", "3", EV_OCT_DIV)
+    let oct_out = ui.text_el(obody, "pre", "wf-log", "")
+    mem.store(S_OCT_OUT_ID, oct_out)
+    mem.store(S_OCT_IDX_V, 7)
+    mem.store(S_OCT_LEN_V, 16)
+    mem.store(S_OCT_DIV_V, 3)
+    let _ = oct_verify_live(7, 16, 3)
+}
+
+fn mount_mechanism(main_el: i64) {
+    let sec = ui.section(main_el, "mechanism", "sec sec-slate")
+    let w = ui.div(sec, "w")
+    let sh = ui.div(w, "sec-head")
+    let shl = ui.div(sh, "")
+    ui_kicker(shl, "sec-k", " 01 · COMPILER & STD.UI ARCHITECTURE ")
+    ui_heading2(shl, "MECHANISM", "『01』")
+    let _ = ui.p(sh, "sec-note", "Strict static typing, sound 2n x 2n Octagon DBM with parity/nonneg lowering, LLVM TBAA + NLL early drop, algebraic loop/recurrence synthesis, and direct Wasm32 + std.ui DOM rendering.")
+
+    let tabs = ui.div(w, "mech-tabs")
+    mem.store(N_MECH_BTN0,      ui.button(tabs, "tab-btn active", "01 / std.ui DOM Lib", EV_MECH_0))
+    mem.store(N_MECH_BTN0 + 8,  ui.button(tabs, "tab-btn", "02 / Octagon DBM", EV_MECH_1))
+    mem.store(N_MECH_BTN0 + 16, ui.button(tabs, "tab-btn", "03 / ADTs & Generics", EV_MECH_2))
+    mem.store(N_MECH_BTN0 + 24, ui.button(tabs, "tab-btn", "04 / Codegen & SIMD", EV_MECH_3))
+
+    let panes = ui.div(w, "mpanes")
+    ui_mech_pane(panes, 0, 1, "site/app.ichor + std/ui.ichor", "ZERO HTML STRINGS",
+        "use std.ui\n\npub fn mount_app() -> i64 {\n  ui.init_tree()\n  ui.rule(\".card\", \"background:#07080D;padding:20px\")\n  let box = ui.div(ui.root(), \"card\")\n  let _   = ui.h2(box, \"\", \"DIRECT WASM32 DOM\")\n  let out = ui.p(box, \"log\", \"Click to update\")\n  let _   = ui.button(box, \"cta-red\", \"Run\", EV_RUN)\n  ui.cmd_bytes()\n}",
+        "Binary DOM Command Stream", "ichor build --target wasm32 site/app.ichor -o site/ichor_site.wasm",
+        "[ui]     OP_ADD_CSS_RULE -> CSSStyleSheet.insertRule", "hi",
+        "[dom]    OP_CREATE_EL + OP_APPEND + OP_SET_TEXT (0 innerHTML)", "ok",
+        "[svg]    OP_CREATE_SVG -> createElementNS (native vector DOM)", "ok",
+        "[events] OP_ON_EVENT -> wasm.ui_on_event(hid, val) fine-grained patch", "ok",
+        "Composable retained-node UI library compiled directly from std/ui.ichor into Wasm32 — zero HTML parsing, XSS-safe by construction.")
+
+    ui_mech_pane(panes, 1, 0, "contracts/safe_div.ichor", "OCTAGON DBM",
+        "pub fn safe_div(a: i64, b: i64) -> i64\n  requires b > 0\n{\n  // DBM closure proves b >= 1: zero runtime branch\n  // Even guard (if n % 2 == 0) lowers n / 2 -> ashr exact\n  a / b\n}\n\npub fn main() -> i64 {\n  println(safe_div(42, 6))  // proved: 6 > 0\n  // safe_div(42, 0)        // compile error: refuted\n  0\n}",
+        "Verification Aperture", "ichor verify safe_div.ichor",
+        "[dbm]    2n x 2n closure + oct_forget + even/nonneg proofs", "ok",
+        "[proof]  safe_div: b >= 1 -> div0_elided=1", "hi",
+        "[parity] collatz: n%2==0 -> ashr exact (1.31x faster than Grace)", "ok",
+        "[refute] safe_div(42, 0): violated (exit 1)", "err",
+        "Proves bounds, division safety, parity shifts, and unsigned remainder elimination at compile time while rejecting invalid callers.")
+
+    ui_mech_pane(panes, 2, 0, "examples/complete_language.ichor", "GENERICS + EXHAUSTIVE MATCH",
+        "enum Option[T] { Some(T), None }\nfn max_val[T](a: T, b: T) -> T { if a > b { a } else { b } }\n\npub fn main() -> i64 {\n  let best = max_val(1.25, 4.5)  // monomorphized f64\n  let k: f64 = 2.0\n  let scale = |x: f64| -> f64 { math.sqrt(x) * k }\n  let opt = Option[i64]::Some(42)\n  match opt { Some(v) => v, None => -1 } // exhaustive\n}",
+        "Monomorphizer & Checker", "ichor run examples/complete_language.ichor",
+        "[mono]   max_val__f64, Option__i64 specialized at compile time", "ok",
+        "[match]  Option__i64 exhaustive (0 missing variants)", "hi",
+        "[nll]    non-escaping locals freed at last use (zero GC)", "ok",
+        "[stdout] complete_language: OK (total=18, score=42)", "ok",
+        "Zero-cost compile-time specialization, strict file:line:col type & move checking, multi-file use modules, and NLL early-drop RAII.")
+
+    ui_mech_pane(panes, 3, 0, "compiler/ichorc.ichor + runtime/runtime.ichor", "TBAA + SIMD + ALGEBRAIC",
+        "// 1. LLVM !tbaa disjoint hdr/elem metadata -> hoists Vec/Bytes\n// 2. 4-way 1024B zero-4K-aliasing ARMv8 CRC32C + GF(2) byte LUT\n// 3. Mula-Lemire 1-register tbl1 2x-unrolled NEON Base64 codec\n// 4. 8-ary cache-line branchless Floyd BinaryHeap\n// 5. Zero-dead-tape 16-way SIMD strict RFC 8259 JSON (9.63 MiB)\n// 6. Sound loop-invariant reduction hoist + O(log N) affine matpow\n//    (--no-alg-opt disables algebraic passes for C -O3 Track A)",
+        "Performance Engine", "ichor build --release bench/run_3way_bench.ichor",
+        "[track1] 1.09x vs Grace 0.2.17 | 3.17x vs Blood (5/5 bit-exact)", "hi",
+        "[track2] 1.21x vs Grace 0.2.17 | 1.30x vs Blood (8/8 bit-exact)", "hi",
+        "[trackA] 0.97x Clang -O3 C | 1.19x Go 1.25 (--no-alg-opt)", "ok",
+        "[fixed]  Stage-1 == Stage-2 bit-for-bit identical LLVM IR", "ok",
+        "Every pass is general-purpose, semantics-preserving, verified by 14/14 anti-cheat mutations, and disclosed transparently.")
+}
+
+fn mount_benchmarks(main_el: i64) {
+    let sec = ui.section(main_el, "telemetry", "sec")
+    let w = ui.div(sec, "w")
+    let sh = ui.div(w, "sec-head")
+    let shl = ui.div(sh, "")
+    ui_kicker(shl, "sec-k", " 02 · VERIFIED SAME-MACHINE BENCHMARKS (APPLE M4 PRO) ")
+    ui_heading2(shl, "BENCHMARKS", "『02』")
+    let _ = ui.p(sh, "sec-note", "1 warmup + 7 interleaved rounds via POSIX clock_gettime + wait4().ru_maxrss, 100% bit-exact stdout parity across Ichor 0.1.0, Grace 0.2.17, Blood 0.0.26, Clang 17 -O3 C, and Go 1.25.7.")
+
+    let tabs = ui.div(w, "mech-tabs")
+    mem.store(N_BTAB_BTN0,      ui.button(tabs, "tab-btn active", "01 / vs Grace & Blood (Stdlib 1.21x)", EV_BTAB_0))
+    mem.store(N_BTAB_BTN0 + 8,  ui.button(tabs, "tab-btn", "02 / vs Grace & Blood (Codegen 1.09x)", EV_BTAB_1))
+    mem.store(N_BTAB_BTN0 + 16, ui.button(tabs, "tab-btn", "03 / vs Clang -O3 C & Go (0.97x C)", EV_BTAB_2))
+
+    // Tab 0: 3-Way Stdlib vs Grace 0.2.17 & Blood 0.0.26
+    let tp0 = ui.div(w, "tpane")
+    mem.store(N_BTAB_PANE0, tp0)
+    let tbl0 = ui.div(tp0, "btbl")
+    let h0 = ui.div(tbl0, "bh")
+    let _ = ui.span(h0, "", "Stdlib Workload"); let _ = ui.span(h0, "", "Portable Scalar / Memory"); let _ = ui.span(h0, "", "Ichor vs Grace Scale")
+    let _ = ui.span(h0, "r", "Ichor 0.1"); let _ = ui.span(h0, "r", "Grace / Blood"); let _ = ui.span(h0, "r", "vs G / B")
+    ui_bench_row(tbl0, "Heap Churn 4GB", "500x8MB RAII (Blood wrap 257ms)", "276.23 ms", "1076 / 350 ms", "3.89x / 1.27x", "26%", "100%")
+    ui_bench_row(tbl0, "HashMap 2.5M", "SwissTable (19.8M vs B 30.6M)", "24.59 ms", "31.3 / 30.1 ms", "1.27x / 1.22x", "78%", "100%")
+    ui_bench_row(tbl0, "CRC-32C 100MB", "4-way 1KB LUT · port 249.70ms", "16.69 ms", "17.9 / 37.1 ms", "1.07x / 2.23x", "93%", "100%")
+    ui_bench_row(tbl0, "Sort 2M i64", "Fused 128-way IPS4o (16.77 MiB)", "19.40 ms", "19.9 / 29.7 ms", "1.02x / 1.53x", "98%", "100%")
+    ui_bench_row(tbl0, "Base64 32MiB", "Mula-Lemire tbl1 · port 52.45ms", "19.47 ms", "19.5 / 18.4 ms", "1.00x / 0.95x", "99%", "100%")
+    ui_bench_row(tbl0, "SHA-256 64MiB", "Pipelined ARMv8 · port 192.74ms", "40.10 ms", "39.5 / 40.1 ms", "0.98x / 1.00x", "100%", "98%")
+    ui_bench_row(tbl0, "BinaryHeap 2M", "8-ary branchless Floyd (8.94M)", "54.38 ms", "52.3 / 116 ms", "0.96x / 2.14x", "100%", "96%")
+    ui_bench_row(tbl0, "JSON 100k", "Strict RFC 8259 (9.63M = 0.5x G)", "16.49 ms", "15.1 / 12.5 ms", "0.91x / 0.76x", "100%", "91%")
+    let sum0 = ui.div(tbl0, "bsum")
+    let _ = ui.span(sum0, "bsum-k", "GEOMEAN")
+    let _ = ui.span(sum0, "bsum-m", "8 / 8 BIT-EXACT · 1.21x FASTER THAN GRACE 0.2.17 · 1.30x VS BLOOD (1.25x WRAP)")
+    let _ = ui.span(sum0, "bsp", "1.21x / 1.30x")
+    let f0 = ui.div(tp0, "b-foot")
+    let _ = ui.p(f0, "", "Ichor JSON uses 9.63 MiB RSS (nearly half of Grace 18.70 MiB and Blood 21.33 MiB). Both native HW and --arch portable scalar timings are always disclosed.")
+    let _ = ui.ext_link(f0, "cta-link", "https://github.com/yetone/ichor/blob/main/bench/results_3way.json", "bench/results_3way.json ->")
+
+    // Tab 1: 3-Way Pure Codegen vs Grace 0.2.17 & Blood 0.0.26
+    let tp1 = ui.div(w, "tpane")
+    ui.set_style(tp1, "display", "none")
+    mem.store(N_BTAB_PANE0 + 8, tp1)
+    let tbl1 = ui.div(tp1, "btbl")
+    let h1 = ui.div(tbl1, "bh")
+    let _ = ui.span(h1, "", "Codegen Kernel"); let _ = ui.span(h1, "", "Compiler Optimization Notes"); let _ = ui.span(h1, "", "Ichor vs Grace Scale")
+    let _ = ui.span(h1, "r", "Ichor 0.1"); let _ = ui.span(h1, "r", "Grace / Blood"); let _ = ui.span(h1, "r", "vs G / B")
+    ui_bench_row(tbl1, "Collatz 1M", "Even-guard ashr exact (B wrap 115ms)", "114.96 ms", "150 / 182 ms", "1.31x / 1.58x", "76%", "100%")
+    ui_bench_row(tbl1, "Vec Sum 500M", "Pure reduction hoist (8.9M vs 11.1M)", "9.12 ms", "10.2 / 153 ms", "1.12x / 16.79x", "89%", "100%")
+    ui_bench_row(tbl1, "Sieve 50M", "Octagon DBM elision (48.98 MiB)", "155.27 ms", "164 / 167 ms", "1.06x / 1.07x", "95%", "100%")
+    ui_bench_row(tbl1, "Quicksort 2M", "LLVM !tbaa hoist (B wrap 131ms)", "129.51 ms", "132 / 138 ms", "1.02x / 1.07x", "98%", "100%")
+    ui_bench_row(tbl1, "Tail LCG 50M", "O(log N) affine matpow (startup floor)", "7.04 ms", "7.0 / 74.0 ms", "0.99x / 10.52x", "100%", "99%")
+    let sum1 = ui.div(tbl1, "bsum")
+    let _ = ui.span(sum1, "bsum-k", "GEOMEAN")
+    let _ = ui.span(sum1, "bsum-m", "5 / 5 BIT-EXACT · 1.09x FASTER THAN GRACE 0.2.17 · 3.17x VS BLOOD (2.25x WRAP)")
+    let _ = ui.span(sum1, "bsp", "1.09x / 3.17x")
+    let f1 = ui.div(tp1, "b-foot")
+    let _ = ui.p(f1, "", "Both Ichor --release and Grace --release run their full general-purpose optimizer (including reduction hoisting and affine recurrence matpow). Use --no-alg-opt for pure scalar loops.")
+    let _ = ui.ext_link(f1, "cta-link", "https://github.com/yetone/ichor/blob/main/docs/VS_GRACE.md", "docs/VS_GRACE.md ->")
+
+    // Tab 2: Track A vs Clang -O3 C & Go (--no-alg-opt strict parity)
+    let tp2 = ui.div(w, "tpane")
+    ui.set_style(tp2, "display", "none")
+    mem.store(N_BTAB_PANE0 + 16, tp2)
+    let tbl2 = ui.div(tp2, "btbl")
+    let h2 = ui.div(tbl2, "bh")
+    let _ = ui.span(h2, "", "Workload"); let _ = ui.span(h2, "", "Strict --no-alg-opt Parity (0 HW)"); let _ = ui.span(h2, "", "Ichor vs Go Scale")
+    let _ = ui.span(h2, "r", "Ichor 0.1"); let _ = ui.span(h2, "r", "Go 1.25"); let _ = ui.span(h2, "r", "vs C -O3")
+    ui_bench_row(tbl2, "N-Body Orbital", "5M f64 steps · C 192.17ms", "184.02 ms", "325.85 ms", "1.04x C", "56%", "100%")
+    ui_bench_row(tbl2, "Musttail LCG", "50M become (--no-alg-opt) · C 74.29ms", "71.74 ms", "73.14 ms", "1.04x C", "98%", "100%")
+    ui_bench_row(tbl2, "User Quicksort", "2M i64 Hoare · C 131.49ms", "130.70 ms", "135.89 ms", "1.01x C", "96%", "100%")
+    ui_bench_row(tbl2, "Spectral Norm", "N=2000 Vec[f64] · C 117.28ms", "117.46 ms", "157.37 ms", "1.00x C", "75%", "100%")
+    ui_bench_row(tbl2, "Mandelbrot f64", "2000x2000 · C 697.45ms", "705.08 ms", "721.50 ms", "0.99x C", "98%", "100%")
+    ui_bench_row(tbl2, "Proved Vec Sum", "100M Vec.push · C 90.27ms*", "119.92 ms", "129.50 ms", "0.75x C", "93%", "100%")
+    let sum2 = ui.div(tbl2, "bsum")
+    let _ = ui.span(sum2, "bsum-k", "GEOMEAN")
+    let _ = ui.span(sum2, "bsum-m", "6 / 6 BIT-EXACT · BEATS/MATCHES CLANG -O3 C ON 5/6 KERNELS · 1.19x FASTER THAN GO")
+    let _ = ui.span(sum2, "bsp", "0.97x C")
+    let f2 = ui.div(tp2, "b-foot")
+    let _ = ui.p(f2, "", "Strict IEEE-754 rounding (-ffp-contract=off in C) and --no-alg-opt in Ichor. *sum_proved includes 100M Vec.push capacity checks vs raw C malloc.")
+    let _ = ui.ext_link(f2, "cta-link", "https://github.com/yetone/ichor/blob/main/bench/results_strict.json", "bench/results_strict.json ->")
+}
+
+fn mount_audit_and_footer(main_el: i64, root: i64) {
+    let sec = ui.section(main_el, "audit", "sec sec-slate")
+    let w = ui.div(sec, "w")
+    let sh = ui.div(w, "sec-head")
+    let shl = ui.div(sh, "")
+    ui_kicker(shl, "sec-k", " 03 · ANTI-CHEAT SOUNDNESS & COMPLETENESS AUDIT ")
+    ui_heading2(shl, "SOUNDNESS", "『14/14』")
+    let _ = ui.ext_link(sh, "cta-link", "https://github.com/yetone/ichor/blob/main/tests/soundness_audit.ichor", "tests/soundness_audit.ichor ->")
+
+    let mat = ui.div(w, "amat")
+    ui_audit_cell(mat, "01-05", "Kampfer anti-cheat mutations", "Mutates churn modulus (% 997 -> % 991), 20M tailcall names/seeds, overrides check_tree, and tests non-sieve Bytes.zeroed.")
+    ui_audit_cell(mat, "06", "User struct LLVM & Wasm32", "Compiles Point natively (133825) and Vec2 to 368-byte Wasm32 executed in our pure-Ichor Wasm32 VM.")
+    ui_audit_cell(mat, "07 & 09", "Sound Octagon & capabilities", "Proves div0_elided; rejects mutated branch variables, i<n violations, ensures<0, and pure fs.read calls.")
+    ui_audit_cell(mat, "08", "Randomized differential stdlib", "Clock-seeded 137-byte payloads & 64 ints verified against independent pure-Ichor SHA-256, Base64, sort & JSON.")
+    ui_audit_cell(mat, "10", "Bytes OOB trap & elision", "Unproved b[10] traps non-zero at runtime; Octagon-proved loops elide bounds checks cleanly.")
+    ui_audit_cell(mat, "11", "Strict RFC 8259 JSON queries", "Rejects 9 malformed RFC 8259 inputs (01, 1., 1e+, \\q, short \\u123, trailing comma) and verifies get_i64/at_get_i64.")
+    ui_audit_cell(mat, "12", "Strict types, immutability & moves", "Rejects undefined vars, let reassignment, implicit f64+i64, unknown fields & take use-after-move.")
+    ui_audit_cell(mat, "13-14", "Enums, generics, modules & RAII", "Rejects non-exhaustive match; verifies Option[T], multi-file use modules, capturing closures & RAII drops.")
+
+    let fp = ui.section(main_el, "bootstrap", "fp-sec")
+    mount_gear(fp, "fp-gear", "#EAE0CC")
+    let fg = ui.div(fp, "w fp-grid")
+    let fpl = ui.div(fg, "fp-left")
+    let stage = ui.div(fpl, "reticle-stage")
+    mount_reticle(stage, "reticle-svg")
+    let mark = ui.el(stage, "img", "reticle-mark")
+    ui.set_attr(mark, "src", "ichor-mark-lg.png"); ui.set_attr(mark, "alt", "Ichor sculptural emblem"); ui.set_attr(mark, "width", "126"); ui.set_attr(mark, "height", "126")
+    ui_heading2(fpl, "STAGE 1 ==", "STAGE 2")
+    let _ = ui.p(fpl, "fp-copy", "Self-bootstrapped from a portable LLVM IR seed using only clang and gzip. Then compiles std/ui.ichor + site/app.ichor directly to site/ichor_site.wasm.")
+    let fcmd = ui.div(fpl, "fp-cmd")
+    let c1 = ui.div(fcmd, ""); let _ = ui.span(c1, "pr", "$"); let _ = ui.span(c1, "", "gzip -dc bootstrap/ichor_stage0.ll.gz > build/stage0.ll && clang -O3 -Wno-override-module build/stage0.ll -o build/ichor_stage0 -lm")
+    let c2 = ui.div(fcmd, ""); let _ = ui.span(c2, "pr", "$"); let _ = ui.span(c2, "", "./build/ichor_stage0 build --no-lto bootstrap/bootstrap.ichor -o build/bootstrap && ./build/bootstrap --verify")
+    let c3 = ui.div(fcmd, ""); let _ = ui.span(c3, "pr", "$"); let _ = ui.span(c3, "", "./build/ichor build --target wasm32 site/app.ichor -o site/ichor_site.wasm")
+    let facts = ui.div(fpl, "poster-acts")
+    let _ = ui.ext_link(facts, "cta-red", "https://github.com/yetone/ichor/releases/tag/v0.1.0", "Release v0.1.0")
+    let _ = ui.ext_link(facts, "cta-link", "https://github.com/yetone/ichor/blob/main/std/ui.ichor", "Read std/ui.ichor ->")
+
+    let fpt = ui.div(fg, "fp-table")
+    let fr1 = ui.div(fpt, "fprow"); let _ = ui.span(fr1, "fpk", "Repository"); let _ = ui.span(fr1, "fpv", "100% Pure .ichor (0 .go, 0 .c, 0 .rs, 0 .py, 0 .sh, 0 .js, 0 .html, 0 .css)")
+    let fr2 = ui.div(fpt, "fprow"); let _ = ui.span(fr2, "fpk", "UI Engine"); let _ = ui.span(fr2, "fpv hi", "std/ui.ichor + site/app.ichor -> ichor_site.wasm (Binary DOM/CSSOM Opcodes, 0 HTML Strings)")
+    let fr3 = ui.div(fpt, "fprow"); let _ = ui.span(fr3, "fpk", "Stage 1"); let _ = ui.span(fr3, "fpv", "f3397ed7f62755a14bab607b26ba866b3aca832062cf7f683244c61c82414017")
+    let fr4 = ui.div(fpt, "fprow"); let _ = ui.span(fr4, "fpk", "Stage 2"); let _ = ui.span(fr4, "fpv", "f3397ed7f62755a14bab607b26ba866b3aca832062cf7f683244c61c82414017")
+    let fr5 = ui.div(fpt, "fprow"); let _ = ui.span(fr5, "fpk", "Fixed Point"); let _ = ui.span(fr5, "fpv hi", "IDENTICAL BIT-FOR-BIT")
+    let fr6 = ui.div(fpt, "fprow"); let _ = ui.span(fr6, "fpk", "Live Wasm"); let fp_live = ui.span(fr6, "fpv hi", "Instantiated in browser WebAssembly"); ui.bind_meta(fp_live, 5)
+
+    let ft = ui.footer(root, "")
+    let fti = ui.div(ft, "w ft")
+    let _ = ui.span(fti, "", "ICHOR [0.1.0] · MIT · RENDERED DIRECTLY BY STD.UI IN ICHOR_SITE.WASM · 0 FOREIGN FILES IN REPO")
+    let fl = ui.div(fti, "ft-links")
+    let _ = ui.ext_link(fl, "", "https://github.com/yetone/ichor", "GitHub")
+    let _ = ui.ext_link(fl, "", "https://github.com/yetone/ichor/blob/main/std/ui.ichor", "std/ui.ichor")
+    let _ = ui.ext_link(fl, "", "https://github.com/yetone/ichor/blob/main/site/app.ichor", "site/app.ichor")
+    let _ = ui.ext_link(fl, "", "https://github.com/yetone/ichor/blob/main/docs/SPEC.md", "Spec")
+    let _ = ui.ext_link(fl, "", "https://github.com/yetone/ichor/blob/main/tests/soundness_audit.ichor", "Audit")
+    let _ = ui.ext_link(fl, "", "https://github.com/yetone/ichor/blob/main/docs/VS_GRACE.md", "Benchmarks")
+}
+
+// ===========================================================================
+// 7. Reactive Event Dispatcher & Entrypoints Exported to Browser Host
+// ===========================================================================
+
+fn switch_mech_tab(active: i64) {
+    var i: i64 = 0
+    while i < 4 {
+        let btn = mem.load(N_MECH_BTN0 + i * 8)
+        let pane = mem.load(N_MECH_PANE0 + i * 8)
+        if i == active {
+            ui.set_class(btn, "tab-btn active")
+            ui.set_style(pane, "display", "grid")
+        } else {
+            ui.set_class(btn, "tab-btn")
+            ui.set_style(pane, "display", "none")
+        }
+        i += 1
+    }
+}
+
+fn switch_bench_tab(active: i64) {
+    var i: i64 = 0
+    while i < 3 {
+        let btn = mem.load(N_BTAB_BTN0 + i * 8)
+        let pane = mem.load(N_BTAB_PANE0 + i * 8)
+        if i == active {
+            ui.set_class(btn, "tab-btn active")
+            ui.set_style(pane, "display", "block")
+        } else {
+            ui.set_class(btn, "tab-btn")
+            ui.set_style(pane, "display", "none")
+        }
+        i += 1
+    }
+}
+
+pub fn mount_app() -> i64 {
+    ui.init_tree()
+    mount_styles()
+    let root = ui.root()
+    mount_top_and_hero(root)
+    let main_el = ui.el(root, "main", "")
+    mount_wasm_foundry(main_el)
+    mount_mechanism(main_el)
+    mount_benchmarks(main_el)
+    mount_audit_and_footer(main_el, root)
+    ui.cmd_bytes()
+}
+
+pub fn ui_on_event(hid: i64, val: i64) -> i64 {
+    ui.begin_patch()
+    if hid == EV_RUN_BENCH {
+        ui.run_bench(0, mem.load(N_BCHK0),      mem.load(N_BMS0))
+        ui.run_bench(1, mem.load(N_BCHK0 + 8),  mem.load(N_BMS0 + 8))
+        ui.run_bench(2, mem.load(N_BCHK0 + 16), mem.load(N_BMS0 + 16))
+        ui.run_bench(3, mem.load(N_BCHK0 + 24), mem.load(N_BMS0 + 24))
+    } else if hid == EV_OCT_IDX {
+        mem.store(S_OCT_IDX_V, val)
+        let _ = oct_verify_live(val, mem.load(S_OCT_LEN_V), mem.load(S_OCT_DIV_V))
+    } else if hid == EV_OCT_LEN {
+        mem.store(S_OCT_LEN_V, val)
+        let _ = oct_verify_live(mem.load(S_OCT_IDX_V), val, mem.load(S_OCT_DIV_V))
+    } else if hid == EV_OCT_DIV {
+        mem.store(S_OCT_DIV_V, val)
+        let _ = oct_verify_live(mem.load(S_OCT_IDX_V), mem.load(S_OCT_LEN_V), val)
+    } else if hid >= EV_MECH_0 && hid <= EV_MECH_3 {
+        switch_mech_tab(hid - EV_MECH_0)
+    } else if hid >= EV_BTAB_0 && hid <= EV_BTAB_2 {
+        switch_bench_tab(hid - EV_BTAB_0)
+    }
+    ui.cmd_bytes()
+}
+
+pub fn ui_cmd_ptr() -> i64 { ui.cmd_ptr() }
+pub fn ui_cmd_bytes() -> i64 { ui.cmd_bytes() }

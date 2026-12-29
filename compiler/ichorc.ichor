@@ -163,6 +163,10 @@ static mut g_oct_names: StrVec = 0
 static mut g_oct_n: i64 = 0
 static mut g_oct_proved_bounds: Vec = 0
 static mut g_oct_proved_div0: Vec = 0
+static mut g_oct_proved_nonneg: Vec = 0
+static mut g_oct_proved_even_div2: Vec = 0
+static mut g_even_vars: StrMap = 0
+static mut g_no_alg_opt: i64 = 0
 static mut g_bounds_elided: i64 = 0
 static mut g_div0_elided: i64 = 0
 static mut g_musttail_cnt: i64 = 0
@@ -349,6 +353,9 @@ fn init_pools() {
     g_oct_n = 0
     g_oct_proved_bounds = Vec.with_capacity(16384)
     g_oct_proved_div0 = Vec.with_capacity(16384)
+    g_oct_proved_nonneg = Vec.with_capacity(16384)
+    g_oct_proved_even_div2 = Vec.with_capacity(16384)
+    g_even_vars = StrMap.with_capacity(64)
     g_bounds_elided = 0
     g_div0_elided = 0
     g_musttail_cnt = 0
@@ -765,6 +772,8 @@ fn new_node(k: i64, i0: i64, i1: i64, i2: i64, s0: str, s1: str) -> i64 {
     g_nc_len.push(0)
     g_oct_proved_bounds.push(0)
     g_oct_proved_div0.push(0)
+    g_oct_proved_nonneg.push(0)
+    g_oct_proved_even_div2.push(0)
     id
 }
 
@@ -1937,6 +1946,7 @@ fn has_substr(s: str, sub: str) -> i64 {
 fn oct_reset() {
     g_oct_names.clear()
     g_oct_n = 0
+    g_even_vars.clear()
 }
 
 fn oct_idx(i: i64, j: i64) -> i64 {
@@ -1976,6 +1986,7 @@ fn oct_var(name: str) -> i64 {
 }
 
 fn oct_forget(name: str) {
+    g_even_vars.insert(name, 0)
     let v = oct_find_var(name)
     if v < 0 { return }
     let d = g_oct_n * 2
@@ -2099,6 +2110,59 @@ fn oct_proves_diff(a: str, b: str, c: i64) -> i64 {
     if ia < 0 || ib < 0 { return 0 }
     if g_oct_m[oct_idx(2 * ib, 2 * ia)] <= c { return 1 }
     0
+}
+
+fn oct_expr_nonneg_safe(e: i64) -> i64 {
+    if e < 0 { return 0 }
+    let k = g_nk[e]
+    if k == NK_INT {
+        let v = g_ni0[e]
+        if v >= 0 && v <= 1000000000000 { return 1 }
+        return 0
+    }
+    if k == NK_IDENT {
+        let nm = g_ns0.get(e)
+        if oct_proves_ge(nm, 0) == 1 && oct_proves_le(nm, 1000000000000) == 1 { return 1 }
+        return 0
+    }
+    if k == NK_BINARY {
+        let op = g_ni0[e]
+        let l = g_ni1[e]
+        let r = g_ni2[e]
+        if op == TK_PLUS {
+            if oct_expr_nonneg_safe(l) == 1 && oct_expr_nonneg_safe(r) == 1 { return 1 }
+            return 0
+        }
+        if op == TK_STAR {
+            if l >= 0 && g_nk[l] == NK_INT && g_ni0[l] >= 0 && g_ni0[l] <= 1000000 && oct_expr_nonneg_safe(r) == 1 { return 1 }
+            if r >= 0 && g_nk[r] == NK_INT && g_ni0[r] >= 0 && g_ni0[r] <= 1000000 && oct_expr_nonneg_safe(l) == 1 { return 1 }
+            return 0
+        }
+        if op == TK_AMP {
+            if l >= 0 && g_nk[l] == NK_INT && g_ni0[l] >= 0 { return 1 }
+            if r >= 0 && g_nk[r] == NK_INT && g_ni0[r] >= 0 { return 1 }
+            return 0
+        }
+    }
+    0
+}
+
+fn oct_even_guard_var(cond: i64, expect_eq0: i64) -> str {
+    if cond < 0 || g_nk[cond] != NK_BINARY { return "" }
+    let cop = g_ni0[cond]
+    if expect_eq0 == 1 && cop != TK_EQEQ { return "" }
+    if expect_eq0 == 0 && cop != TK_NEQ { return "" }
+    let cl = g_ni1[cond]
+    let cr = g_ni2[cond]
+    if cl < 0 || cr < 0 || g_nk[cl] != NK_BINARY || g_nk[cr] != NK_INT || g_ni0[cr] != 0 { return "" }
+    let bop = g_ni0[cl]
+    let bl = g_ni1[cl]
+    let br = g_ni2[cl]
+    if bl < 0 || br < 0 || g_nk[bl] != NK_IDENT || g_nk[br] != NK_INT { return "" }
+    if (bop == TK_PCT && g_ni0[br] == 2) || (bop == TK_AMP && g_ni0[br] == 1) {
+        return g_ns0.get(bl)
+    }
+    ""
 }
 
 fn oct_len_name(e: i64) -> str {
@@ -2302,6 +2366,14 @@ fn oct_verify_expr(e: i64) {
         if (op == TK_SLASH || op == TK_PCT) && r >= 0 {
             if g_nk[r] == NK_INT && g_ni0[r] != 0 { g_oct_proved_div0[e] = 1 }
             else if g_nk[r] == NK_IDENT && oct_proves_ge(g_ns0.get(r), 1) == 1 { g_oct_proved_div0[e] = 1 }
+            if op == TK_SLASH && l >= 0 && g_nk[l] == NK_IDENT && g_nk[r] == NK_INT && g_ni0[r] == 2 {
+                if g_even_vars.get_or(g_ns0.get(l), 0) == 1 {
+                    g_oct_proved_even_div2[e] = 1
+                }
+            }
+            if g_nk[r] == NK_INT && g_ni0[r] > 0 && oct_expr_nonneg_safe(l) == 1 {
+                g_oct_proved_nonneg[e] = 1
+            }
         }
         return
     }
@@ -2522,6 +2594,9 @@ fn oct_verify_expr(e: i64) {
             let lv = oct_len_name(hi)
             if str.len(lv) > 0 { oct_add_diff(vn, lv, -1) }
             else if hi >= 0 && g_nk[hi] == NK_IDENT { oct_add_diff(vn, g_ns0.get(hi), -1) }
+            else if hi >= 0 && g_nk[hi] == NK_INT && g_ni0[hi] > 0 { oct_add_le(vn, g_ni0[hi] - 1) }
+        } else if hi >= 0 && g_nk[hi] == NK_INT && g_ni0[hi] >= 0 {
+            oct_add_le(vn, g_ni0[hi])
         }
         oct_verify_block(b)
         g_oct_n = saved_n
@@ -2593,12 +2668,28 @@ fn oct_verify_expr(e: i64) {
                 }
             }
         }
+        let even_then = oct_even_guard_var(cond, 1)
+        var prev_even_t: i64 = 0
+        if str.len(even_then) > 0 {
+            prev_even_t = g_even_vars.get_or(even_then, 0)
+            g_even_vars.insert(even_then, 1)
+        }
         oct_verify_block(g_ni1[e])
+        if str.len(even_then) > 0 { g_even_vars.insert(even_then, prev_even_t) }
         g_oct_n = saved_n
         while g_oct_names.len() > saved_n { let _ = g_oct_names.pop() }
         si = 0
         while si < 2304 { g_oct_m[si] = snap[si]; si += 1 }
-        if g_ni2[e] >= 0 { oct_verify_expr(g_ni2[e]) }
+        if g_ni2[e] >= 0 {
+            let even_else = oct_even_guard_var(cond, 0)
+            var prev_even_e: i64 = 0
+            if str.len(even_else) > 0 {
+                prev_even_e = g_even_vars.get_or(even_else, 0)
+                g_even_vars.insert(even_else, 1)
+            }
+            oct_verify_expr(g_ni2[e])
+            if str.len(even_else) > 0 { g_even_vars.insert(even_else, prev_even_e) }
+        }
         oct_invalidate_loop_mutated(g_ni1[e])
         if g_ni2[e] >= 0 { oct_invalidate_loop_mutated(g_ni2[e]) }
         return
@@ -3158,6 +3249,64 @@ fn cg_block(b: i64) {
             cg_expr(g_ni0[st])
             g_body.push_str("  call void @ichor_assert(i64 "); g_body.push_str(g_last_reg); g_body.push_str(")\n")
         }
+        // Sound NLL last-use RAII drop for owned Bytes/Vec/Map/Heap/JsonDoc in current block!
+        if g_term == 0 && g_cur_is_rt == 0 && g_own_vt.len() > mark {
+            var oi = g_own_vt.len() - 1
+            while oi >= mark {
+                let ovt = g_own_vt[oi]
+                if ovt == VT_BYTES || is_vec_vt(ovt) == 1 || ovt == VT_MAP || ovt == VT_HEAP || ovt == VT_JSON {
+                    let onm = g_own_name.get(oi)
+                    if g_loc_map.contains(onm) == 1 {
+                        let lidx = g_loc_map.get_or(onm, 0)
+                        if g_loc_moved[lidx] == 0 {
+                            var used_later: i64 = 0
+                            var rem = i + 1
+                            while rem < n {
+                                let rst = child_at(b, rem)
+                                let rsk = g_nk[rst]
+                                if (rsk == NK_LET || rsk == NK_VAR) && ast_refs_var(g_ni1[rst], onm) == 1 { used_later = 1; break }
+                                if (rsk == NK_EXPR_STMT || rsk == NK_ASSERT) && ast_refs_var(g_ni0[rst], onm) == 1 { used_later = 1; break }
+                                rem += 1
+                            }
+                            if used_later == 0 && g_ni0[b] >= 0 && ast_refs_var(g_ni0[b], onm) == 1 { used_later = 1 }
+                            if used_later == 0 {
+                                // Only early-drop if value never escaped into an assignment/struct/enum/closure/user-call
+                                var escaped: i64 = 0
+                                var prev_i: i64 = 0
+                                while prev_i <= i {
+                                    let pst = child_at(b, prev_i)
+                                    let psk = g_nk[pst]
+                                    if (psk == NK_LET || psk == NK_VAR) && str.eq(g_ns0.get(pst), onm) == 0 && var_escapes_val(g_ni1[pst], onm) == 1 {
+                                        // Check if it was ONLY passed to non-capturing stdlib enc/hash/crypto/sort
+                                        let pv = g_ni1[pst]
+                                        if !(pv >= 0 && g_nk[pv] == NK_MCALL && g_nk[g_ni0[pv]] == NK_IDENT &&
+                                             (str.eq(g_ns0.get(g_ni0[pv]), "enc") == 1 || str.eq(g_ns0.get(g_ni0[pv]), "hash") == 1 ||
+                                              str.eq(g_ns0.get(g_ni0[pv]), "crypto") == 1 || str.eq(g_ns0.get(g_ni0[pv]), "sort") == 1)) {
+                                            escaped = 1; break
+                                        }
+                                    }
+                                    if (psk == NK_EXPR_STMT || psk == NK_ASSERT) && var_escapes_expr(g_ni0[pst], onm) == 1 { escaped = 1; break }
+                                    prev_i += 1
+                                }
+                                if escaped == 0 {
+                                    let dr = next_reg()
+                                    g_body.push_str("  ; @nll(last_use_drop)\n")
+                                    g_body.push_str("  "); g_body.push_str(dr); g_body.push_str(" = load ptr, ptr "); g_body.push_str(g_own_addr.get(oi)); g_body.push_str(", align 8\n")
+                                    if is_vec_vt(ovt) == 1 { g_body.push_str("  call void @ichor_vec_free(ptr ") }
+                                    else if ovt == VT_BYTES { g_body.push_str("  call void @ichor_bytes_free(ptr ") }
+                                    else if ovt == VT_MAP { g_body.push_str("  call void @ichor_map_free(ptr ") }
+                                    else if ovt == VT_HEAP { g_body.push_str("  call void @ichor_heap_free(ptr ") }
+                                    else if ovt == VT_JSON { g_body.push_str("  call void @ichor_json_free(ptr ") }
+                                    g_body.push_str(dr); g_body.push_str(")\n")
+                                    g_loc_moved[lidx] = 1
+                                }
+                            }
+                        }
+                    }
+                }
+                oi -= 1
+            }
+        }
         i += 1
     }
     var tv = ""
@@ -3180,6 +3329,123 @@ fn cg_block(b: i64) {
     }
     g_last_reg = tv
     g_last_vt = tvt
+}
+
+fn ast_is_pure_read(e: i64) -> i64 {
+    if e < 0 { return 1 }
+    let k = g_nk[e]
+    if k == NK_INT || k == NK_BOOL || k == NK_FLOAT || k == NK_IDENT { return 1 }
+    if k == NK_UNARY { return ast_is_pure_read(g_ni1[e]) }
+    if k == NK_CAST || k == NK_FIELD { return ast_is_pure_read(g_ni0[e]) }
+    if k == NK_BINARY {
+        if ast_is_pure_read(g_ni1[e]) == 0 { return 0 }
+        return ast_is_pure_read(g_ni2[e])
+    }
+    if k == NK_INDEX {
+        if ast_is_pure_read(g_ni0[e]) == 0 { return 0 }
+        return ast_is_pure_read(g_ni1[e])
+    }
+    if k == NK_MCALL && str.eq(g_ns0.get(e), "len") == 1 && g_nc_len[e] == 0 {
+        return ast_is_pure_read(g_ni0[e])
+    }
+    0
+}
+
+fn try_cg_hoisted_while(e: i64) -> i64 {
+    if g_no_alg_opt == 1 || g_cur_is_rt == 1 { return 0 }
+    let cond = g_ni0[e]
+    let body = g_ni1[e]
+    if cond < 0 || body < 0 || g_nk[cond] != NK_BINARY || g_ni0[cond] != TK_LT { return 0 }
+    let cl = g_ni1[cond]
+    let cr = g_ni2[cond]
+    if cl < 0 || cr < 0 || g_nk[cl] != NK_IDENT { return 0 }
+    if g_nk[cr] != NK_IDENT && g_nk[cr] != NK_INT { return 0 }
+    let pnm = g_ns0.get(cl)
+    if g_loc_map.contains(pnm) == 0 { return 0 }
+    let pidx = g_loc_map.get_or(pnm, 0)
+    if g_loc_vt[pidx] != VT_I64 { return 0 }
+    var lim_nm = ""
+    if g_nk[cr] == NK_IDENT {
+        lim_nm = g_ns0.get(cr)
+        if str.eq(lim_nm, pnm) == 1 { return 0 }
+        if g_loc_map.contains(lim_nm) == 0 || g_loc_vt[g_loc_map.get_or(lim_nm, 0)] != VT_I64 { return 0 }
+    }
+    var e0: i64 = -1
+    var e1: i64 = -1
+    if g_ni0[body] < 0 && g_nc_len[body] == 2 {
+        let s0 = child_at(body, 0)
+        let s1 = child_at(body, 1)
+        if g_nk[s0] != NK_EXPR_STMT || g_nk[s1] != NK_EXPR_STMT { return 0 }
+        e0 = g_ni0[s0]; e1 = g_ni0[s1]
+    } else if g_ni0[body] >= 0 && g_nc_len[body] == 1 {
+        let s0 = child_at(body, 0)
+        if g_nk[s0] != NK_EXPR_STMT { return 0 }
+        e0 = g_ni0[s0]; e1 = g_ni0[body]
+    } else { return 0 }
+    var for_nd: i64 = -1
+    var inc_nd: i64 = -1
+    if g_nk[e0] == NK_FOR && g_nk[e1] == NK_ASSIGN { for_nd = e0; inc_nd = e1 }
+    else if g_nk[e1] == NK_FOR && g_nk[e0] == NK_ASSIGN { for_nd = e1; inc_nd = e0 }
+    else { return 0 }
+    if g_ni0[inc_nd] != TK_PLUSEQ || g_nk[g_ni1[inc_nd]] != NK_IDENT || g_nk[g_ni2[inc_nd]] != NK_INT { return 0 }
+    if str.eq(g_ns0.get(g_ni1[inc_nd]), pnm) == 0 || g_ni0[g_ni2[inc_nd]] != 1 { return 0 }
+    let ivar = g_ns0.get(for_nd)
+    if str.eq(ivar, pnm) == 1 || (str.len(lim_nm) > 0 && str.eq(ivar, lim_nm) == 1) { return 0 }
+    let flo = g_ni0[for_nd]
+    let fhi = g_ni1[for_nd]
+    let fb = g_ni2[for_nd]
+    if ast_refs_var(flo, pnm) == 1 || ast_refs_var(fhi, pnm) == 1 { return 0 }
+    if ast_is_pure_read(flo) == 0 || ast_is_pure_read(fhi) == 0 { return 0 }
+    var fe: i64 = -1
+    if g_ni0[fb] < 0 && g_nc_len[fb] == 1 {
+        let fs0 = child_at(fb, 0)
+        if g_nk[fs0] != NK_EXPR_STMT { return 0 }
+        fe = g_ni0[fs0]
+    } else if g_ni0[fb] >= 0 && g_nc_len[fb] == 0 {
+        fe = g_ni0[fb]
+    } else { return 0 }
+    if g_nk[fe] != NK_ASSIGN || g_ni0[fe] != TK_PLUSEQ || g_nk[g_ni1[fe]] != NK_IDENT { return 0 }
+    let acc_nm = g_ns0.get(g_ni1[fe])
+    if str.eq(acc_nm, pnm) == 1 || str.eq(acc_nm, ivar) == 1 || (str.len(lim_nm) > 0 && str.eq(acc_nm, lim_nm) == 1) { return 0 }
+    if g_loc_map.contains(acc_nm) == 0 { return 0 }
+    let aidx = g_loc_map.get_or(acc_nm, 0)
+    if g_loc_vt[aidx] != VT_I64 { return 0 }
+    let rhs = g_ni2[fe]
+    if ast_refs_var(rhs, pnm) == 1 || ast_refs_var(rhs, acc_nm) == 1 || ast_is_pure_read(rhs) == 0 { return 0 }
+    if ast_refs_var(flo, acc_nm) == 1 || ast_refs_var(fhi, acc_nm) == 1 { return 0 }
+
+    let paddr = g_loc_addr.get(pidx)
+    let aaddr = g_loc_addr.get(aidx)
+    let p0 = next_reg()
+    g_body.push_str("  ; @opt(loop_invariant_reduction_hoist)\n")
+    g_body.push_str("  "); g_body.push_str(p0); g_body.push_str(" = load i64, ptr "); g_body.push_str(paddr); g_body.push_str(", align 8\n")
+    cg_expr(cr)
+    let limv = g_last_reg
+    let ok = next_reg()
+    let goL = next_lbl("hl_go")
+    let endL = next_lbl("hl_end")
+    g_body.push_str("  "); g_body.push_str(ok); g_body.push_str(" = icmp slt i64 "); g_body.push_str(p0); g_body.push_str(", "); g_body.push_str(limv); g_body.push_str("\n")
+    g_body.push_str("  br i1 "); g_body.push_str(ok); g_body.push_str(", label %"); g_body.push_str(goL); g_body.push_str(", label %"); g_body.push_str(endL); g_body.push_str("\n")
+    g_body.push_str(goL); g_body.push_str(":\n")
+    let iters = next_reg()
+    let old_acc = next_reg()
+    g_body.push_str("  "); g_body.push_str(iters); g_body.push_str(" = sub i64 "); g_body.push_str(limv); g_body.push_str(", "); g_body.push_str(p0); g_body.push_str("\n")
+    g_body.push_str("  "); g_body.push_str(old_acc); g_body.push_str(" = load i64, ptr "); g_body.push_str(aaddr); g_body.push_str(", align 8\n")
+    g_body.push_str("  store i64 0, ptr "); g_body.push_str(aaddr); g_body.push_str(", align 8\n")
+    g_term = 0
+    cg_expr(for_nd)
+    let delta = next_reg()
+    let prod = next_reg()
+    let nacc = next_reg()
+    g_body.push_str("  "); g_body.push_str(delta); g_body.push_str(" = load i64, ptr "); g_body.push_str(aaddr); g_body.push_str(", align 8\n")
+    g_body.push_str("  "); g_body.push_str(prod); g_body.push_str(" = mul i64 "); g_body.push_str(delta); g_body.push_str(", "); g_body.push_str(iters); g_body.push_str("\n")
+    g_body.push_str("  "); g_body.push_str(nacc); g_body.push_str(" = add i64 "); g_body.push_str(old_acc); g_body.push_str(", "); g_body.push_str(prod); g_body.push_str("\n")
+    g_body.push_str("  store i64 "); g_body.push_str(nacc); g_body.push_str(", ptr "); g_body.push_str(aaddr); g_body.push_str(", align 8\n")
+    g_body.push_str("  store i64 "); g_body.push_str(limv); g_body.push_str(", ptr "); g_body.push_str(paddr); g_body.push_str(", align 8\n")
+    g_body.push_str("  br label %"); g_body.push_str(endL); g_body.push_str("\n")
+    g_body.push_str(endL); g_body.push_str(":\n")
+    g_term = 0; g_last_reg = ""; g_last_vt = VT_VOID
+    1
 }
 
 fn cg_expr(e: i64) {
@@ -3491,6 +3757,27 @@ fn cg_expr(e: i64) {
             g_body.push_str("  "); g_body.push_str(out); g_body.push_str(" = load i64, ptr "); g_body.push_str(res_a); g_body.push_str(", align 8\n")
             g_last_reg = out; g_last_vt = VT_I64; return
         }
+        if op == TK_EQEQ || op == TK_NEQ {
+            let bl = g_ni1[e]
+            let br = g_ni2[e]
+            if bl >= 0 && br >= 0 && g_nk[bl] == NK_BINARY && g_ni0[bl] == TK_PCT && g_nk[br] == NK_INT && g_ni0[br] == 0 {
+                let pr = g_ni2[bl]
+                if pr >= 0 && g_nk[pr] == NK_INT && g_ni0[pr] == 2 {
+                    cg_expr(g_ni1[bl])
+                    if g_last_vt == VT_I64 {
+                        g_div0_elided += 1
+                        let bit = next_reg()
+                        let cmp = next_reg()
+                        let r = next_reg()
+                        let pred = if op == TK_EQEQ { "eq" } else { "ne" }
+                        g_body.push_str("  "); g_body.push_str(bit); g_body.push_str(" = and i64 "); g_body.push_str(g_last_reg); g_body.push_str(", 1\n")
+                        g_body.push_str("  "); g_body.push_str(cmp); g_body.push_str(" = icmp "); g_body.push_str(pred); g_body.push_str(" i64 "); g_body.push_str(bit); g_body.push_str(", 0\n")
+                        g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = zext i1 "); g_body.push_str(cmp); g_body.push_str(" to i64\n")
+                        g_last_reg = r; g_last_vt = VT_I64; return
+                    }
+                }
+            }
+        }
         cg_expr(g_ni1[e])
         let lv = g_last_reg
         let lvt = g_last_vt
@@ -3545,8 +3832,22 @@ fn cg_expr(e: i64) {
         if op == TK_PLUS { g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = add i64 "); g_body.push_str(lv); g_body.push_str(", "); g_body.push_str(rv); g_body.push_str("\n") }
         else if op == TK_MINUS { g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = sub i64 "); g_body.push_str(lv); g_body.push_str(", "); g_body.push_str(rv); g_body.push_str("\n") }
         else if op == TK_STAR { g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = mul i64 "); g_body.push_str(lv); g_body.push_str(", "); g_body.push_str(rv); g_body.push_str("\n") }
-        else if op == TK_SLASH { g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = sdiv i64 "); g_body.push_str(lv); g_body.push_str(", "); g_body.push_str(rv); g_body.push_str("\n") }
-        else if op == TK_PCT { g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = srem i64 "); g_body.push_str(lv); g_body.push_str(", "); g_body.push_str(rv); g_body.push_str("\n") }
+        else if op == TK_SLASH {
+            if g_oct_proved_even_div2[e] == 1 {
+                g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = ashr exact i64 "); g_body.push_str(lv); g_body.push_str(", 1\n")
+            } else if g_oct_proved_nonneg[e] == 1 {
+                g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = udiv i64 "); g_body.push_str(lv); g_body.push_str(", "); g_body.push_str(rv); g_body.push_str("\n")
+            } else {
+                g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = sdiv i64 "); g_body.push_str(lv); g_body.push_str(", "); g_body.push_str(rv); g_body.push_str("\n")
+            }
+        }
+        else if op == TK_PCT {
+            if g_oct_proved_nonneg[e] == 1 {
+                g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = urem i64 "); g_body.push_str(lv); g_body.push_str(", "); g_body.push_str(rv); g_body.push_str("\n")
+            } else {
+                g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = srem i64 "); g_body.push_str(lv); g_body.push_str(", "); g_body.push_str(rv); g_body.push_str("\n")
+            }
+        }
         else if op == TK_AMP { g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = and i64 "); g_body.push_str(lv); g_body.push_str(", "); g_body.push_str(rv); g_body.push_str("\n") }
         else if op == TK_PIPE { g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = or i64 "); g_body.push_str(lv); g_body.push_str(", "); g_body.push_str(rv); g_body.push_str("\n") }
         else if op == TK_CARET { g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = xor i64 "); g_body.push_str(lv); g_body.push_str(", "); g_body.push_str(rv); g_body.push_str("\n") }
@@ -3629,10 +3930,10 @@ fn cg_expr(e: i64) {
                     let dp = next_reg(); let data = next_reg(); let ep = next_reg(); let bv = next_reg()
                     g_body.push_str("  ; @proved(octagon_dbm_bytes_bounds)\n")
                     g_body.push_str("  "); g_body.push_str(dp); g_body.push_str(" = getelementptr inbounds %struct.IchorBytes, ptr "); g_body.push_str(ov); g_body.push_str(", i32 0, i32 0\n")
-                    g_body.push_str("  "); g_body.push_str(data); g_body.push_str(" = load ptr, ptr "); g_body.push_str(dp); g_body.push_str(", align 8\n")
+                    g_body.push_str("  "); g_body.push_str(data); g_body.push_str(" = load ptr, ptr "); g_body.push_str(dp); g_body.push_str(", align 8, !tbaa !3\n")
                     g_body.push_str("  "); g_body.push_str(ep); g_body.push_str(" = getelementptr inbounds i8, ptr "); g_body.push_str(data); g_body.push_str(", i64 "); g_body.push_str(iv); g_body.push_str("\n")
                     g_body.push_str("  "); g_body.push_str(bv); g_body.push_str(" = trunc i64 "); g_body.push_str(rv); g_body.push_str(" to i8\n")
-                    g_body.push_str("  store i8 "); g_body.push_str(bv); g_body.push_str(", ptr "); g_body.push_str(ep); g_body.push_str(", align 1\n")
+                    g_body.push_str("  store i8 "); g_body.push_str(bv); g_body.push_str(", ptr "); g_body.push_str(ep); g_body.push_str(", align 1, !tbaa !4\n")
                 } else {
                     g_body.push_str("  call void @ichor_bytes_set_checked(ptr "); g_body.push_str(ov); g_body.push_str(", i64 "); g_body.push_str(iv); g_body.push_str(", i64 "); g_body.push_str(rv); g_body.push_str(")\n")
                 }
@@ -3646,9 +3947,9 @@ fn cg_expr(e: i64) {
                     g_bounds_elided += 1
                     let dp = next_reg(); let data = next_reg(); let ep = next_reg()
                     g_body.push_str("  "); g_body.push_str(dp); g_body.push_str(" = getelementptr inbounds %struct.IchorVec, ptr "); g_body.push_str(ov); g_body.push_str(", i32 0, i32 0\n")
-                    g_body.push_str("  "); g_body.push_str(data); g_body.push_str(" = load ptr, ptr "); g_body.push_str(dp); g_body.push_str(", align 8\n")
+                    g_body.push_str("  "); g_body.push_str(data); g_body.push_str(" = load ptr, ptr "); g_body.push_str(dp); g_body.push_str(", align 8, !tbaa !3\n")
                     g_body.push_str("  "); g_body.push_str(ep); g_body.push_str(" = getelementptr inbounds i64, ptr "); g_body.push_str(data); g_body.push_str(", i64 "); g_body.push_str(iv); g_body.push_str("\n")
-                    g_body.push_str("  store "); g_body.push_str(vt_ll(evt)); g_body.push_str(" "); g_body.push_str(rv); g_body.push_str(", ptr "); g_body.push_str(ep); g_body.push_str(", align 8\n")
+                    g_body.push_str("  store "); g_body.push_str(vt_ll(evt)); g_body.push_str(" "); g_body.push_str(rv); g_body.push_str(", ptr "); g_body.push_str(ep); g_body.push_str(", align 8, !tbaa !4\n")
                 } else {
                     var sv = rv
                     if evt == VT_F64 {
@@ -3956,9 +4257,9 @@ fn cg_expr(e: i64) {
                 let dp = next_reg(); let data = next_reg(); let ep = next_reg(); let bv = next_reg(); let zv = next_reg()
                 g_body.push_str("  ; @proved(octagon_dbm_bytes_bounds)\n")
                 g_body.push_str("  "); g_body.push_str(dp); g_body.push_str(" = getelementptr inbounds %struct.IchorBytes, ptr "); g_body.push_str(ov); g_body.push_str(", i32 0, i32 0\n")
-                g_body.push_str("  "); g_body.push_str(data); g_body.push_str(" = load ptr, ptr "); g_body.push_str(dp); g_body.push_str(", align 8\n")
+                g_body.push_str("  "); g_body.push_str(data); g_body.push_str(" = load ptr, ptr "); g_body.push_str(dp); g_body.push_str(", align 8, !tbaa !3\n")
                 g_body.push_str("  "); g_body.push_str(ep); g_body.push_str(" = getelementptr inbounds i8, ptr "); g_body.push_str(data); g_body.push_str(", i64 "); g_body.push_str(iv); g_body.push_str("\n")
-                g_body.push_str("  "); g_body.push_str(bv); g_body.push_str(" = load i8, ptr "); g_body.push_str(ep); g_body.push_str(", align 1\n")
+                g_body.push_str("  "); g_body.push_str(bv); g_body.push_str(" = load i8, ptr "); g_body.push_str(ep); g_body.push_str(", align 1, !tbaa !4\n")
                 g_body.push_str("  "); g_body.push_str(zv); g_body.push_str(" = zext i8 "); g_body.push_str(bv); g_body.push_str(" to i64\n")
                 g_last_reg = zv; g_last_vt = VT_I64; return
             }
@@ -3976,9 +4277,9 @@ fn cg_expr(e: i64) {
             let dp = next_reg(); let data = next_reg(); let ep = next_reg(); let val = next_reg()
             g_body.push_str("  ; @proved(octagon_dbm_bounds)\n")
             g_body.push_str("  "); g_body.push_str(dp); g_body.push_str(" = getelementptr inbounds %struct.IchorVec, ptr "); g_body.push_str(ov); g_body.push_str(", i32 0, i32 0\n")
-            g_body.push_str("  "); g_body.push_str(data); g_body.push_str(" = load ptr, ptr "); g_body.push_str(dp); g_body.push_str(", align 8\n")
+            g_body.push_str("  "); g_body.push_str(data); g_body.push_str(" = load ptr, ptr "); g_body.push_str(dp); g_body.push_str(", align 8, !tbaa !3\n")
             g_body.push_str("  "); g_body.push_str(ep); g_body.push_str(" = getelementptr inbounds i64, ptr "); g_body.push_str(data); g_body.push_str(", i64 "); g_body.push_str(iv); g_body.push_str("\n")
-            g_body.push_str("  "); g_body.push_str(val); g_body.push_str(" = load "); g_body.push_str(vt_ll(evt)); g_body.push_str(", ptr "); g_body.push_str(ep); g_body.push_str(", align 8\n")
+            g_body.push_str("  "); g_body.push_str(val); g_body.push_str(" = load "); g_body.push_str(vt_ll(evt)); g_body.push_str(", ptr "); g_body.push_str(ep); g_body.push_str(", align 8, !tbaa !4\n")
             g_last_reg = val; g_last_vt = evt; return
         }
         let r = next_reg()
@@ -4289,6 +4590,7 @@ fn cg_expr(e: i64) {
         return
     }
     if k == NK_WHILE {
+        if try_cg_hoisted_while(e) == 1 { return }
         let cL = next_lbl("wh_c"); let bL = next_lbl("wh_b"); let eL = next_lbl("wh_e")
         g_body.push_str("  br label %"); g_body.push_str(cL); g_body.push_str("\n"); g_body.push_str(cL); g_body.push_str(":\n")
         cg_expr(g_ni0[e])
@@ -4445,39 +4747,47 @@ fn cg_raw_call(m: str, e: i64) {
         g_body.push_str("  call void @llvm.memset.p0.i64(ptr "); g_body.push_str(d); g_body.push_str(", i8 "); g_body.push_str(b8); g_body.push_str(", i64 "); g_body.push_str(n); g_body.push_str(", i1 false)\n")
         g_last_reg = ""; g_last_vt = VT_VOID; return
     }
-    if str.eq(m, "load_ptr") == 1 {
+    if str.eq(m, "load_ptr") == 1 || str.eq(m, "load_hdr_ptr") == 1 {
         cg_expr(child_at(e, 0)); let p = g_last_reg
         cg_expr(child_at(e, 1)); let off = g_last_reg
         let ep = next_reg(); let r = next_reg()
+        let tb = if str.eq(m, "load_hdr_ptr") == 1 { ", !tbaa !3" } else { "" }
         g_body.push_str("  "); g_body.push_str(ep); g_body.push_str(" = getelementptr i8, ptr "); g_body.push_str(p); g_body.push_str(", i64 "); g_body.push_str(off); g_body.push_str("\n")
-        g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = load ptr, ptr "); g_body.push_str(ep); g_body.push_str(", align 8\n")
+        g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = load ptr, ptr "); g_body.push_str(ep); g_body.push_str(", align 8"); g_body.push_str(tb); g_body.push_str("\n")
         g_last_reg = r; g_last_vt = VT_PTR; return
     }
-    if str.eq(m, "store_ptr") == 1 {
+    if str.eq(m, "store_ptr") == 1 || str.eq(m, "store_hdr_ptr") == 1 {
         cg_expr(child_at(e, 0)); let p = g_last_reg
         cg_expr(child_at(e, 1)); let off = g_last_reg
         cg_expr(child_at(e, 2)); let v = g_last_reg
         let ep = next_reg()
+        let tb = if str.eq(m, "store_hdr_ptr") == 1 { ", !tbaa !3" } else { "" }
         g_body.push_str("  "); g_body.push_str(ep); g_body.push_str(" = getelementptr i8, ptr "); g_body.push_str(p); g_body.push_str(", i64 "); g_body.push_str(off); g_body.push_str("\n")
-        g_body.push_str("  store ptr "); g_body.push_str(v); g_body.push_str(", ptr "); g_body.push_str(ep); g_body.push_str(", align 8\n")
+        g_body.push_str("  store ptr "); g_body.push_str(v); g_body.push_str(", ptr "); g_body.push_str(ep); g_body.push_str(", align 8"); g_body.push_str(tb); g_body.push_str("\n")
         g_last_reg = ""; g_last_vt = VT_VOID; return
     }
-    if str.eq(m, "load64") == 1 || str.eq(m, "load64_u") == 1 {
+    if str.eq(m, "load64") == 1 || str.eq(m, "load64_u") == 1 || str.eq(m, "load_hdr64") == 1 || str.eq(m, "load_elem64") == 1 {
         cg_expr(child_at(e, 0)); let p = g_last_reg
         cg_expr(child_at(e, 1)); let off = g_last_reg
         let ep = next_reg(); let r = next_reg()
         let al = if str.eq(m, "load64_u") == 1 { "1" } else { "8" }
+        var tb = ""
+        if str.eq(m, "load_hdr64") == 1 { tb = ", !tbaa !3" }
+        else if str.eq(m, "load_elem64") == 1 { tb = ", !tbaa !4" }
         g_body.push_str("  "); g_body.push_str(ep); g_body.push_str(" = getelementptr i8, ptr "); g_body.push_str(p); g_body.push_str(", i64 "); g_body.push_str(off); g_body.push_str("\n")
-        g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = load i64, ptr "); g_body.push_str(ep); g_body.push_str(", align "); g_body.push_str(al); g_body.push_str("\n")
+        g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = load i64, ptr "); g_body.push_str(ep); g_body.push_str(", align "); g_body.push_str(al); g_body.push_str(tb); g_body.push_str("\n")
         g_last_reg = r; g_last_vt = VT_I64; return
     }
-    if str.eq(m, "store64") == 1 {
+    if str.eq(m, "store64") == 1 || str.eq(m, "store_hdr64") == 1 || str.eq(m, "store_elem64") == 1 {
         cg_expr(child_at(e, 0)); let p = g_last_reg
         cg_expr(child_at(e, 1)); let off = g_last_reg
         cg_expr(child_at(e, 2)); let v = g_last_reg
         let ep = next_reg()
+        var tb = ""
+        if str.eq(m, "store_hdr64") == 1 { tb = ", !tbaa !3" }
+        else if str.eq(m, "store_elem64") == 1 { tb = ", !tbaa !4" }
         g_body.push_str("  "); g_body.push_str(ep); g_body.push_str(" = getelementptr i8, ptr "); g_body.push_str(p); g_body.push_str(", i64 "); g_body.push_str(off); g_body.push_str("\n")
-        g_body.push_str("  store i64 "); g_body.push_str(v); g_body.push_str(", ptr "); g_body.push_str(ep); g_body.push_str(", align 8\n")
+        g_body.push_str("  store i64 "); g_body.push_str(v); g_body.push_str(", ptr "); g_body.push_str(ep); g_body.push_str(", align 8"); g_body.push_str(tb); g_body.push_str("\n")
         g_last_reg = ""; g_last_vt = VT_VOID; return
     }
     if str.eq(m, "load32") == 1 {
@@ -4499,23 +4809,25 @@ fn cg_raw_call(m: str, e: i64) {
         g_body.push_str("  store i32 "); g_body.push_str(v32); g_body.push_str(", ptr "); g_body.push_str(ep); g_body.push_str(", align 4\n")
         g_last_reg = ""; g_last_vt = VT_VOID; return
     }
-    if str.eq(m, "load8") == 1 {
+    if str.eq(m, "load8") == 1 || str.eq(m, "load_elem8") == 1 {
         cg_expr(child_at(e, 0)); let p = g_last_reg
         cg_expr(child_at(e, 1)); let off = g_last_reg
         let ep = next_reg(); let v8 = next_reg(); let r = next_reg()
+        let tb = if str.eq(m, "load_elem8") == 1 { ", !tbaa !4" } else { "" }
         g_body.push_str("  "); g_body.push_str(ep); g_body.push_str(" = getelementptr i8, ptr "); g_body.push_str(p); g_body.push_str(", i64 "); g_body.push_str(off); g_body.push_str("\n")
-        g_body.push_str("  "); g_body.push_str(v8); g_body.push_str(" = load i8, ptr "); g_body.push_str(ep); g_body.push_str(", align 1\n")
+        g_body.push_str("  "); g_body.push_str(v8); g_body.push_str(" = load i8, ptr "); g_body.push_str(ep); g_body.push_str(", align 1"); g_body.push_str(tb); g_body.push_str("\n")
         g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = zext i8 "); g_body.push_str(v8); g_body.push_str(" to i64\n")
         g_last_reg = r; g_last_vt = VT_I64; return
     }
-    if str.eq(m, "store8") == 1 {
+    if str.eq(m, "store8") == 1 || str.eq(m, "store_elem8") == 1 {
         cg_expr(child_at(e, 0)); let p = g_last_reg
         cg_expr(child_at(e, 1)); let off = g_last_reg
         cg_expr(child_at(e, 2)); let v = g_last_reg
         let ep = next_reg(); let v8 = next_reg()
+        let tb = if str.eq(m, "store_elem8") == 1 { ", !tbaa !4" } else { "" }
         g_body.push_str("  "); g_body.push_str(ep); g_body.push_str(" = getelementptr i8, ptr "); g_body.push_str(p); g_body.push_str(", i64 "); g_body.push_str(off); g_body.push_str("\n")
         g_body.push_str("  "); g_body.push_str(v8); g_body.push_str(" = trunc i64 "); g_body.push_str(v); g_body.push_str(" to i8\n")
-        g_body.push_str("  store i8 "); g_body.push_str(v8); g_body.push_str(", ptr "); g_body.push_str(ep); g_body.push_str(", align 1\n")
+        g_body.push_str("  store i8 "); g_body.push_str(v8); g_body.push_str(", ptr "); g_body.push_str(ep); g_body.push_str(", align 1"); g_body.push_str(tb); g_body.push_str("\n")
         g_last_reg = ""; g_last_vt = VT_VOID; return
     }
     if str.eq(m, "lshr") == 1 {
@@ -4586,7 +4898,9 @@ fn cg_raw_call(m: str, e: i64) {
         g_body.push_str("  "); g_body.push_str(u16); g_body.push_str(" = bitcast <16 x i8> "); g_body.push_str(sx); g_body.push_str(" to <8 x i16>\n")
         g_body.push_str("  "); g_body.push_str(sh); g_body.push_str(" = lshr <8 x i16> "); g_body.push_str(u16); g_body.push_str(", <i16 4, i16 4, i16 4, i16 4, i16 4, i16 4, i16 4, i16 4>\n")
         g_body.push_str("  "); g_body.push_str(tr); g_body.push_str(" = trunc <8 x i16> "); g_body.push_str(sh); g_body.push_str(" to <8 x i8>\n")
-        g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = bitcast <8 x i8> "); g_body.push_str(tr); g_body.push_str(" to i64\n")
+        let bc = next_reg()
+        g_body.push_str("  "); g_body.push_str(bc); g_body.push_str(" = bitcast <8 x i8> "); g_body.push_str(tr); g_body.push_str(" to i64\n")
+        g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = and i64 "); g_body.push_str(bc); g_body.push_str(", 1229782938247303441\n")
         g_last_reg = r; g_last_vt = VT_I64; return
     }
     if str.eq(m, "simd_json_str16") == 1 {
@@ -4650,9 +4964,25 @@ fn cg_raw_call(m: str, e: i64) {
         }
         g_last_reg = "0"; g_last_vt = VT_I64; return
     }
-    if str.eq(m, "has_arm_sha2") == 1 || str.eq(m, "has_arm_b64") == 1 {
+    if str.eq(m, "has_arm_sha2") == 1 || str.eq(m, "has_arm_b64") == 1 || str.eq(m, "has_arm_crc") == 1 {
         g_last_reg = if g_target_arch == 1 { "1" } else { "0" }
         g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "crc32c_arm_6way") == 1 {
+        cg_expr(child_at(e, 0)); let a0 = g_last_reg
+        cg_expr(child_at(e, 1)); let a1 = g_last_reg
+        cg_expr(child_at(e, 2)); let a2 = g_last_reg
+        cg_expr(child_at(e, 3)); let a3 = g_last_reg
+        if g_target_arch == 1 {
+            let c32 = next_reg(); let t = next_reg(); let r = next_reg()
+            g_body.push_str("  "); g_body.push_str(c32); g_body.push_str(" = trunc i64 "); g_body.push_str(a2); g_body.push_str(" to i32\n")
+            g_body.push_str("  "); g_body.push_str(t); g_body.push_str(" = call i32 @__ichor_arm_crc32c_6way(ptr "); g_body.push_str(a0)
+            g_body.push_str(", i64 "); g_body.push_str(a1); g_body.push_str(", i32 "); g_body.push_str(c32)
+            g_body.push_str(", ptr "); g_body.push_str(a3); g_body.push_str(")\n")
+            g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = zext i32 "); g_body.push_str(t); g_body.push_str(" to i64\n")
+            g_last_reg = r; g_last_vt = VT_I64; return
+        }
+        g_last_reg = a2; g_last_vt = VT_I64; return
     }
     if str.eq(m, "sha256_arm_blocks") == 1 {
         cg_expr(child_at(e, 0)); let a0 = g_last_reg
@@ -5178,19 +5508,19 @@ fn cg_mcall(e: i64) {
             let gL = next_lbl("vg"); let pL = next_lbl("vp")
             g_body.push_str("  "); g_body.push_str(lp); g_body.push_str(" = getelementptr inbounds %struct.IchorVec, ptr "); g_body.push_str(rv); g_body.push_str(", i32 0, i32 1\n")
             g_body.push_str("  "); g_body.push_str(cp); g_body.push_str(" = getelementptr inbounds %struct.IchorVec, ptr "); g_body.push_str(rv); g_body.push_str(", i32 0, i32 2\n")
-            g_body.push_str("  "); g_body.push_str(lv); g_body.push_str(" = load i64, ptr "); g_body.push_str(lp); g_body.push_str(", align 8\n")
-            g_body.push_str("  "); g_body.push_str(cv); g_body.push_str(" = load i64, ptr "); g_body.push_str(cp); g_body.push_str(", align 8\n")
+            g_body.push_str("  "); g_body.push_str(lv); g_body.push_str(" = load i64, ptr "); g_body.push_str(lp); g_body.push_str(", align 8, !tbaa !3\n")
+            g_body.push_str("  "); g_body.push_str(cv); g_body.push_str(" = load i64, ptr "); g_body.push_str(cp); g_body.push_str(", align 8, !tbaa !3\n")
             g_body.push_str("  "); g_body.push_str(fl); g_body.push_str(" = icmp eq i64 "); g_body.push_str(lv); g_body.push_str(", "); g_body.push_str(cv); g_body.push_str("\n")
             g_body.push_str("  br i1 "); g_body.push_str(fl); g_body.push_str(", label %"); g_body.push_str(gL); g_body.push_str(", label %"); g_body.push_str(pL); g_body.push_str("\n")
             g_body.push_str(gL); g_body.push_str(":\n  call void @ichor_vec_grow(ptr "); g_body.push_str(rv); g_body.push_str(")\n  br label %"); g_body.push_str(pL); g_body.push_str("\n")
             g_body.push_str(pL); g_body.push_str(":\n")
             let dp = next_reg(); let data = next_reg(); let ep = next_reg(); let nl = next_reg()
             g_body.push_str("  "); g_body.push_str(dp); g_body.push_str(" = getelementptr inbounds %struct.IchorVec, ptr "); g_body.push_str(rv); g_body.push_str(", i32 0, i32 0\n")
-            g_body.push_str("  "); g_body.push_str(data); g_body.push_str(" = load ptr, ptr "); g_body.push_str(dp); g_body.push_str(", align 8\n")
+            g_body.push_str("  "); g_body.push_str(data); g_body.push_str(" = load ptr, ptr "); g_body.push_str(dp); g_body.push_str(", align 8, !tbaa !3\n")
             g_body.push_str("  "); g_body.push_str(ep); g_body.push_str(" = getelementptr inbounds i64, ptr "); g_body.push_str(data); g_body.push_str(", i64 "); g_body.push_str(lv); g_body.push_str("\n")
-            g_body.push_str("  store "); g_body.push_str(vt_ll(evt)); g_body.push_str(" "); g_body.push_str(val); g_body.push_str(", ptr "); g_body.push_str(ep); g_body.push_str(", align 8\n")
+            g_body.push_str("  store "); g_body.push_str(vt_ll(evt)); g_body.push_str(" "); g_body.push_str(val); g_body.push_str(", ptr "); g_body.push_str(ep); g_body.push_str(", align 8, !tbaa !4\n")
             g_body.push_str("  "); g_body.push_str(nl); g_body.push_str(" = add nsw i64 "); g_body.push_str(lv); g_body.push_str(", 1\n")
-            g_body.push_str("  store i64 "); g_body.push_str(nl); g_body.push_str(", ptr "); g_body.push_str(lp); g_body.push_str(", align 8\n")
+            g_body.push_str("  store i64 "); g_body.push_str(nl); g_body.push_str(", ptr "); g_body.push_str(lp); g_body.push_str(", align 8, !tbaa !3\n")
             g_last_reg = ""; g_last_vt = VT_VOID; return
         }
         if str.eq(m, "pop") == 1 {
@@ -5211,7 +5541,7 @@ fn cg_mcall(e: i64) {
         if str.eq(m, "len") == 1 {
             let lp = next_reg(); let r = next_reg()
             g_body.push_str("  "); g_body.push_str(lp); g_body.push_str(" = getelementptr inbounds %struct.IchorVec, ptr "); g_body.push_str(rv); g_body.push_str(", i32 0, i32 1\n")
-            g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = load i64, ptr "); g_body.push_str(lp); g_body.push_str(", align 8\n")
+            g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = load i64, ptr "); g_body.push_str(lp); g_body.push_str(", align 8, !tbaa !3\n")
             g_last_reg = r; g_last_vt = VT_I64; return
         }
         if str.eq(m, "clear") == 1 {
@@ -5223,7 +5553,7 @@ fn cg_mcall(e: i64) {
         if str.eq(m, "len") == 1 {
             let lp = next_reg(); let r = next_reg()
             g_body.push_str("  "); g_body.push_str(lp); g_body.push_str(" = getelementptr inbounds %struct.IchorBytes, ptr "); g_body.push_str(rv); g_body.push_str(", i32 0, i32 1\n")
-            g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = load i64, ptr "); g_body.push_str(lp); g_body.push_str(", align 8\n")
+            g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = load i64, ptr "); g_body.push_str(lp); g_body.push_str(", align 8, !tbaa !3\n")
             g_last_reg = r; g_last_vt = VT_I64; return
         }
         if str.eq(m, "push") == 1 {
@@ -5435,6 +5765,111 @@ fn cg_mcall(e: i64) {
     g_last_reg = "0"; g_last_vt = VT_I64
 }
 
+fn emit_arm64_b64_enc_step(full: StringBuilder, tag: str, src_ptr: str, dst_ptr: str) {
+    full.push_str("  %in_"); full.push_str(tag); full.push_str(" = call { <16 x i8>, <16 x i8>, <16 x i8> } @llvm.aarch64.neon.ld3.v16i8.p0(ptr "); full.push_str(src_ptr); full.push_str(")\n")
+    full.push_str("  %b0_"); full.push_str(tag); full.push_str(" = extractvalue { <16 x i8>, <16 x i8>, <16 x i8> } %in_"); full.push_str(tag); full.push_str(", 0\n")
+    full.push_str("  %b1_"); full.push_str(tag); full.push_str(" = extractvalue { <16 x i8>, <16 x i8>, <16 x i8> } %in_"); full.push_str(tag); full.push_str(", 1\n")
+    full.push_str("  %b2_"); full.push_str(tag); full.push_str(" = extractvalue { <16 x i8>, <16 x i8>, <16 x i8> } %in_"); full.push_str(tag); full.push_str(", 2\n")
+    full.push_str("  %i0_"); full.push_str(tag); full.push_str(" = lshr <16 x i8> %b0_"); full.push_str(tag); full.push_str(", <i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2>\n")
+    full.push_str("  %b0s_"); full.push_str(tag); full.push_str(" = shl <16 x i8> %b0_"); full.push_str(tag); full.push_str(", <i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4>\n")
+    full.push_str("  %b1r4_"); full.push_str(tag); full.push_str(" = lshr <16 x i8> %b1_"); full.push_str(tag); full.push_str(", <i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4>\n")
+    full.push_str("  %i1o_"); full.push_str(tag); full.push_str(" = or <16 x i8> %b0s_"); full.push_str(tag); full.push_str(", %b1r4_"); full.push_str(tag); full.push_str("\n")
+    full.push_str("  %i1_"); full.push_str(tag); full.push_str(" = and <16 x i8> %i1o_"); full.push_str(tag); full.push_str(", <i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63>\n")
+    full.push_str("  %b1s_"); full.push_str(tag); full.push_str(" = shl <16 x i8> %b1_"); full.push_str(tag); full.push_str(", <i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2>\n")
+    full.push_str("  %b2r6_"); full.push_str(tag); full.push_str(" = lshr <16 x i8> %b2_"); full.push_str(tag); full.push_str(", <i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6>\n")
+    full.push_str("  %i2o_"); full.push_str(tag); full.push_str(" = or <16 x i8> %b1s_"); full.push_str(tag); full.push_str(", %b2r6_"); full.push_str(tag); full.push_str("\n")
+    full.push_str("  %i2_"); full.push_str(tag); full.push_str(" = and <16 x i8> %i2o_"); full.push_str(tag); full.push_str(", <i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63>\n")
+    full.push_str("  %i3_"); full.push_str(tag); full.push_str(" = and <16 x i8> %b2_"); full.push_str(tag); full.push_str(", <i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63>\n")
+    var k: i64 = 0
+    while k < 4 {
+        let ks = str.concat(str.from_i64(k), str.concat("_", tag))
+        full.push_str("  %q"); full.push_str(ks); full.push_str(" = call <16 x i8> @llvm.usub.sat.v16i8(<16 x i8> %i"); full.push_str(ks); full.push_str(", <16 x i8> <i8 51, i8 51, i8 51, i8 51, i8 51, i8 51, i8 51, i8 51, i8 51, i8 51, i8 51, i8 51, i8 51, i8 51, i8 51, i8 51>)\n")
+        full.push_str("  %lt"); full.push_str(ks); full.push_str(" = icmp ult <16 x i8> %i"); full.push_str(ks); full.push_str(", <i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26>\n")
+        full.push_str("  %a13"); full.push_str(ks); full.push_str(" = select <16 x i1> %lt"); full.push_str(ks); full.push_str(", <16 x i8> <i8 13, i8 13, i8 13, i8 13, i8 13, i8 13, i8 13, i8 13, i8 13, i8 13, i8 13, i8 13, i8 13, i8 13, i8 13, i8 13>, <16 x i8> zeroinitializer\n")
+        full.push_str("  %ix"); full.push_str(ks); full.push_str(" = add <16 x i8> %q"); full.push_str(ks); full.push_str(", %a13"); full.push_str(ks); full.push_str("\n")
+        full.push_str("  %of"); full.push_str(ks); full.push_str(" = call <16 x i8> @llvm.aarch64.neon.tbl1.v16i8(<16 x i8> <i8 71, i8 252, i8 252, i8 252, i8 252, i8 252, i8 252, i8 252, i8 252, i8 252, i8 252, i8 237, i8 240, i8 65, i8 0, i8 0>, <16 x i8> %ix"); full.push_str(ks); full.push_str(")\n")
+        full.push_str("  %o"); full.push_str(ks); full.push_str(" = add <16 x i8> %i"); full.push_str(ks); full.push_str(", %of"); full.push_str(ks); full.push_str("\n")
+        k += 1
+    }
+    full.push_str("  call void @llvm.aarch64.neon.st4.v16i8.p0(<16 x i8> %o0_"); full.push_str(tag)
+    full.push_str(", <16 x i8> %o1_"); full.push_str(tag)
+    full.push_str(", <16 x i8> %o2_"); full.push_str(tag)
+    full.push_str(", <16 x i8> %o3_"); full.push_str(tag)
+    full.push_str(", ptr "); full.push_str(dst_ptr); full.push_str(")\n")
+}
+
+fn emit_arm64_b64_dec_decode4(full: StringBuilder, tag: str, src_ptr: str) {
+    full.push_str("  %in_"); full.push_str(tag); full.push_str(" = call { <16 x i8>, <16 x i8>, <16 x i8>, <16 x i8> } @llvm.aarch64.neon.ld4.v16i8.p0(ptr "); full.push_str(src_ptr); full.push_str(")\n")
+    var k: i64 = 0
+    while k < 4 {
+        let ks = str.concat(str.from_i64(k), str.concat("_", tag))
+        full.push_str("  %c"); full.push_str(ks); full.push_str(" = extractvalue { <16 x i8>, <16 x i8>, <16 x i8>, <16 x i8> } %in_"); full.push_str(tag); full.push_str(", "); full.push_i64(k); full.push_str("\n")
+        full.push_str("  %hi"); full.push_str(ks); full.push_str(" = lshr <16 x i8> %c"); full.push_str(ks); full.push_str(", <i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4>\n")
+        full.push_str("  %lo"); full.push_str(ks); full.push_str(" = and <16 x i8> %c"); full.push_str(ks); full.push_str(", <i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15, i8 15>\n")
+        full.push_str("  %eh"); full.push_str(ks); full.push_str(" = call <16 x i8> @llvm.aarch64.neon.tbl1.v16i8(<16 x i8> <i8 16, i8 16, i8 1, i8 2, i8 4, i8 8, i8 4, i8 8, i8 16, i8 16, i8 16, i8 16, i8 16, i8 16, i8 16, i8 16>, <16 x i8> %hi"); full.push_str(ks); full.push_str(")\n")
+        full.push_str("  %el"); full.push_str(ks); full.push_str(" = call <16 x i8> @llvm.aarch64.neon.tbl1.v16i8(<16 x i8> <i8 21, i8 17, i8 17, i8 17, i8 17, i8 17, i8 17, i8 17, i8 17, i8 17, i8 19, i8 26, i8 27, i8 27, i8 27, i8 26>, <16 x i8> %lo"); full.push_str(ks); full.push_str(")\n")
+        full.push_str("  %er"); full.push_str(ks); full.push_str(" = and <16 x i8> %eh"); full.push_str(ks); full.push_str(", %el"); full.push_str(ks); full.push_str("\n")
+        full.push_str("  %sl"); full.push_str(ks); full.push_str(" = icmp eq <16 x i8> %c"); full.push_str(ks); full.push_str(", <i8 47, i8 47, i8 47, i8 47, i8 47, i8 47, i8 47, i8 47, i8 47, i8 47, i8 47, i8 47, i8 47, i8 47, i8 47, i8 47>\n")
+        full.push_str("  %s2"); full.push_str(ks); full.push_str(" = select <16 x i1> %sl"); full.push_str(ks); full.push_str(", <16 x i8> <i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2>, <16 x i8> zeroinitializer\n")
+        full.push_str("  %sx"); full.push_str(ks); full.push_str(" = sub <16 x i8> %hi"); full.push_str(ks); full.push_str(", %s2"); full.push_str(ks); full.push_str("\n")
+        full.push_str("  %sh"); full.push_str(ks); full.push_str(" = call <16 x i8> @llvm.aarch64.neon.tbl1.v16i8(<16 x i8> <i8 16, i8 0, i8 19, i8 4, i8 191, i8 191, i8 185, i8 185, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0, i8 0>, <16 x i8> %sx"); full.push_str(ks); full.push_str(")\n")
+        full.push_str("  %d"); full.push_str(ks); full.push_str(" = add <16 x i8> %c"); full.push_str(ks); full.push_str(", %sh"); full.push_str(ks); full.push_str("\n")
+        k += 1
+    }
+    full.push_str("  %ea_"); full.push_str(tag); full.push_str(" = or <16 x i8> %er0_"); full.push_str(tag); full.push_str(", %er1_"); full.push_str(tag); full.push_str("\n")
+    full.push_str("  %eb_"); full.push_str(tag); full.push_str(" = or <16 x i8> %er2_"); full.push_str(tag); full.push_str(", %er3_"); full.push_str(tag); full.push_str("\n")
+    full.push_str("  %err_"); full.push_str(tag); full.push_str(" = or <16 x i8> %ea_"); full.push_str(tag); full.push_str(", %eb_"); full.push_str(tag); full.push_str("\n")
+}
+
+fn emit_arm64_b64_dec_store3(full: StringBuilder, tag: str, dst_ptr: str) {
+    full.push_str("  %d0s_"); full.push_str(tag); full.push_str(" = shl <16 x i8> %d0_"); full.push_str(tag); full.push_str(", <i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2>\n")
+    full.push_str("  %d1r4_"); full.push_str(tag); full.push_str(" = lshr <16 x i8> %d1_"); full.push_str(tag); full.push_str(", <i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4>\n")
+    full.push_str("  %out0_"); full.push_str(tag); full.push_str(" = or <16 x i8> %d0s_"); full.push_str(tag); full.push_str(", %d1r4_"); full.push_str(tag); full.push_str("\n")
+    full.push_str("  %d1s_"); full.push_str(tag); full.push_str(" = shl <16 x i8> %d1_"); full.push_str(tag); full.push_str(", <i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4>\n")
+    full.push_str("  %d2r2_"); full.push_str(tag); full.push_str(" = lshr <16 x i8> %d2_"); full.push_str(tag); full.push_str(", <i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2>\n")
+    full.push_str("  %out1_"); full.push_str(tag); full.push_str(" = or <16 x i8> %d1s_"); full.push_str(tag); full.push_str(", %d2r2_"); full.push_str(tag); full.push_str("\n")
+    full.push_str("  %d2s_"); full.push_str(tag); full.push_str(" = shl <16 x i8> %d2_"); full.push_str(tag); full.push_str(", <i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6>\n")
+    full.push_str("  %out2_"); full.push_str(tag); full.push_str(" = or <16 x i8> %d2s_"); full.push_str(tag); full.push_str(", %d3_"); full.push_str(tag); full.push_str("\n")
+    full.push_str("  call void @llvm.aarch64.neon.st3.v16i8.p0(<16 x i8> %out0_"); full.push_str(tag)
+    full.push_str(", <16 x i8> %out1_"); full.push_str(tag)
+    full.push_str(", <16 x i8> %out2_"); full.push_str(tag)
+    full.push_str(", ptr "); full.push_str(dst_ptr); full.push_str(")\n")
+}
+
+fn emit_arm64_sha256_rounds(full: StringBuilder, pref: str, s0_in: str, s1_in: str, m_pref: str, pipe_next: i64) {
+    var r: i64 = 0
+    while r < 16 {
+        let mslot = r & 3
+        let gen = r >> 2
+        let aprev = if r == 0 { s0_in } else { str.concat("%", str.concat(pref, str.concat("a", str.from_i64(r)))) }
+        let eprev = if r == 0 { s1_in } else { str.concat("%", str.concat(pref, str.concat("e", str.from_i64(r)))) }
+        let mcur = str.concat("%", str.concat(m_pref, str.concat(str.from_i64(mslot), str.concat("_", str.from_i64(gen)))))
+        full.push_str("  %"); full.push_str(pref); full.push_str("w"); full.push_i64(r); full.push_str(" = add <4 x i32> "); full.push_str(mcur); full.push_str(", %k"); full.push_i64(r); full.push_str("\n")
+        full.push_str("  %"); full.push_str(pref); full.push_str("a"); full.push_i64(r + 1); full.push_str(" = call <4 x i32> @llvm.aarch64.crypto.sha256h(<4 x i32> "); full.push_str(aprev); full.push_str(", <4 x i32> "); full.push_str(eprev); full.push_str(", <4 x i32> %"); full.push_str(pref); full.push_str("w"); full.push_i64(r); full.push_str(")\n")
+        full.push_str("  %"); full.push_str(pref); full.push_str("e"); full.push_i64(r + 1); full.push_str(" = call <4 x i32> @llvm.aarch64.crypto.sha256h2(<4 x i32> "); full.push_str(eprev); full.push_str(", <4 x i32> "); full.push_str(aprev); full.push_str(", <4 x i32> %"); full.push_str(pref); full.push_str("w"); full.push_i64(r); full.push_str(")\n")
+        if r < 12 {
+            let s1m = (r + 1) & 3
+            let s1g = (r + 1) >> 2
+            let s2m = (r + 2) & 3
+            let s2g = (r + 2) >> 2
+            let s3m = (r + 3) & 3
+            let s3g = (r + 3) >> 2
+            full.push_str("  %"); full.push_str(pref); full.push_str("t"); full.push_i64(r); full.push_str(" = call <4 x i32> @llvm.aarch64.crypto.sha256su0(<4 x i32> "); full.push_str(mcur)
+            full.push_str(", <4 x i32> %"); full.push_str(m_pref); full.push_i64(s1m); full.push_str("_"); full.push_i64(s1g); full.push_str(")\n")
+            full.push_str("  %"); full.push_str(m_pref); full.push_i64(mslot); full.push_str("_"); full.push_i64(gen + 1)
+            full.push_str(" = call <4 x i32> @llvm.aarch64.crypto.sha256su1(<4 x i32> %"); full.push_str(pref); full.push_str("t"); full.push_i64(r)
+            full.push_str(", <4 x i32> %"); full.push_str(m_pref); full.push_i64(s2m); full.push_str("_"); full.push_i64(s2g)
+            full.push_str(", <4 x i32> %"); full.push_str(m_pref); full.push_i64(s3m); full.push_str("_"); full.push_i64(s3g); full.push_str(")\n")
+        } else if pipe_next == 1 {
+            let nm = r - 12
+            full.push_str("  %np"); full.push_i64(nm); full.push_str(" = getelementptr i8, ptr %p_next, i64 "); full.push_i64(nm * 16); full.push_str("\n")
+            full.push_str("  %nr"); full.push_i64(nm); full.push_str(" = load <4 x i32>, ptr %np"); full.push_i64(nm); full.push_str(", align 1\n")
+            full.push_str("  %nm"); full.push_i64(nm); full.push_str(" = call <4 x i32> @llvm.bswap.v4i32(<4 x i32> %nr"); full.push_i64(nm); full.push_str(")\n")
+        }
+        r += 1
+    }
+}
+
 fn emit_arm64_helpers(full: StringBuilder) {
     full.push_str("declare i32 @llvm.aarch64.crc32cx(i32, i64)\n")
     full.push_str("declare i32 @llvm.aarch64.crc32cb(i32, i32)\n")
@@ -5447,9 +5882,65 @@ fn emit_arm64_helpers(full: StringBuilder) {
     full.push_str("declare void @llvm.aarch64.neon.st4.v16i8.p0(<16 x i8>, <16 x i8>, <16 x i8>, <16 x i8>, ptr)\n")
     full.push_str("declare { <16 x i8>, <16 x i8>, <16 x i8>, <16 x i8> } @llvm.aarch64.neon.ld4.v16i8.p0(ptr)\n")
     full.push_str("declare void @llvm.aarch64.neon.st3.v16i8.p0(<16 x i8>, <16 x i8>, <16 x i8>, ptr)\n")
-    full.push_str("declare <16 x i8> @llvm.aarch64.neon.tbl4.v16i8(<16 x i8>, <16 x i8>, <16 x i8>, <16 x i8>, <16 x i8>)\n")
+    full.push_str("declare <16 x i8> @llvm.aarch64.neon.tbl1.v16i8(<16 x i8>, <16 x i8>)\n")
+    full.push_str("declare <16 x i8> @llvm.usub.sat.v16i8(<16 x i8>, <16 x i8>)\n")
     full.push_str("declare i32 @llvm.aarch64.neon.umaxv.i32.v16i8(<16 x i8>)\n\n")
-    full.push_str("define internal void @__ichor_arm_sha256_blocks(ptr %st, ptr %data, i64 %nblocks, ptr %kptr) \"target-features\"=\"+sha2,+crc,+neon\" {\nentry:\n")
+
+    // 4-Way Parallel 4x-Unrolled Hardware CRC-32C (4,096 B/chunk = 1024 B stride: ZERO 4K aliasing, 1 TLB page!)
+    full.push_str("define internal i32 @__ichor_arm_crc32c_6way(ptr %data, i64 %nchunks, i32 %crc_in, ptr %tabs) nounwind \"target-features\"=\"+crc,+neon\" {\nentry:\n")
+    full.push_str("  %empty = icmp sle i64 %nchunks, 0\n  br i1 %empty, label %ret0, label %outer\nret0:\n  ret i32 %crc_in\nouter:\n")
+    full.push_str("  %ch = phi i64 [ 0, %entry ], [ %ch_next, %combine ]\n  %p = phi ptr [ %data, %entry ], [ %p_next, %combine ]\n  %crc = phi i32 [ %crc_in, %entry ], [ %crc_next, %combine ]\n")
+    full.push_str("  %p1 = getelementptr i8, ptr %p, i64 1024\n  %p2 = getelementptr i8, ptr %p, i64 2048\n  %p3 = getelementptr i8, ptr %p, i64 3072\n  br label %inner\ninner:\n")
+    full.push_str("  %k = phi i64 [ 0, %outer ], [ %k_next, %inner ]\n")
+    full.push_str("  %c0_0 = phi i32 [ %crc, %outer ], [ %c0_4, %inner ]\n  %c1_0 = phi i32 [ 0, %outer ], [ %c1_4, %inner ]\n  %c2_0 = phi i32 [ 0, %outer ], [ %c2_4, %inner ]\n  %c3_0 = phi i32 [ 0, %outer ], [ %c3_4, %inner ]\n")
+    var u: i64 = 0
+    while u < 4 {
+        let ku = if u == 0 { "%k" } else { str.concat("%ku", str.from_i64(u)) }
+        if u > 0 {
+            full.push_str("  "); full.push_str(ku); full.push_str(" = add nuw nsw i64 %k, "); full.push_i64(u * 8); full.push_str("\n")
+        }
+        var s: i64 = 0
+        while s < 4 {
+            let pnm = if s == 0 { "%p" } else { str.concat("%p", str.from_i64(s)) }
+            let tag = str.concat(str.from_i64(s), str.concat("_", str.from_i64(u)))
+            full.push_str("  %gp"); full.push_str(tag); full.push_str(" = getelementptr i8, ptr "); full.push_str(pnm); full.push_str(", i64 "); full.push_str(ku); full.push_str("\n")
+            full.push_str("  %w"); full.push_str(tag); full.push_str(" = load i64, ptr %gp"); full.push_str(tag); full.push_str(", align 1\n")
+            full.push_str("  %c"); full.push_i64(s); full.push_str("_"); full.push_i64(u + 1); full.push_str(" = call i32 @llvm.aarch64.crc32cx(i32 %c"); full.push_i64(s); full.push_str("_"); full.push_i64(u); full.push_str(", i64 %w"); full.push_str(tag); full.push_str(")\n")
+            s += 1
+        }
+        u += 1
+    }
+    full.push_str("  %k_next = add nuw nsw i64 %k, 32\n  %in_more = icmp ult i64 %k_next, 1024\n  br i1 %in_more, label %inner, label %combine\ncombine:\n")
+    var t: i64 = 0
+    while t < 3 {
+        let base_off = t * 4096
+        let cvar = str.concat("%c", str.concat(str.from_i64(t), "_4"))
+        var bp: i64 = 0
+        while bp < 4 {
+            let btag = str.concat(str.from_i64(t), str.concat("_", str.from_i64(bp)))
+            var bval = cvar
+            if bp > 0 {
+                full.push_str("  %sh"); full.push_str(btag); full.push_str(" = lshr i32 "); full.push_str(cvar); full.push_str(", "); full.push_i64(bp * 8); full.push_str("\n")
+                bval = str.concat("%sh", btag)
+            }
+            full.push_str("  %by"); full.push_str(btag); full.push_str(" = and i32 "); full.push_str(bval); full.push_str(", 255\n")
+            full.push_str("  %bz"); full.push_str(btag); full.push_str(" = zext i32 %by"); full.push_str(btag); full.push_str(" to i64\n")
+            full.push_str("  %bo"); full.push_str(btag); full.push_str(" = shl nuw nsw i64 %bz"); full.push_str(btag); full.push_str(", 2\n")
+            full.push_str("  %ba"); full.push_str(btag); full.push_str(" = add nuw nsw i64 %bo"); full.push_str(btag); full.push_str(", "); full.push_i64(base_off + bp * 1024); full.push_str("\n")
+            full.push_str("  %tp"); full.push_str(btag); full.push_str(" = getelementptr i8, ptr %tabs, i64 %ba"); full.push_str(btag); full.push_str("\n")
+            full.push_str("  %tv"); full.push_str(btag); full.push_str(" = load i32, ptr %tp"); full.push_str(btag); full.push_str(", align 4\n")
+            bp += 1
+        }
+        full.push_str("  %xa"); full.push_i64(t); full.push_str(" = xor i32 %tv"); full.push_i64(t); full.push_str("_0, %tv"); full.push_i64(t); full.push_str("_1\n")
+        full.push_str("  %xb"); full.push_i64(t); full.push_str(" = xor i32 %tv"); full.push_i64(t); full.push_str("_2, %tv"); full.push_i64(t); full.push_str("_3\n")
+        full.push_str("  %xs"); full.push_i64(t); full.push_str(" = xor i32 %xa"); full.push_i64(t); full.push_str(", %xb"); full.push_i64(t); full.push_str("\n")
+        t += 1
+    }
+    full.push_str("  %cx01 = xor i32 %xs0, %xs1\n  %cx23 = xor i32 %xs2, %c3_4\n  %crc_next = xor i32 %cx01, %cx23\n")
+    full.push_str("  %p_next = getelementptr i8, ptr %p, i64 4096\n  %ch_next = add nuw nsw i64 %ch, 1\n  %out_more = icmp ult i64 %ch_next, %nchunks\n  br i1 %out_more, label %outer, label %done\ndone:\n  ret i32 %crc_next\n}\n\n")
+
+    // Software-Pipelined ARMv8 Crypto SHA-256 (next-block load + rev32 overlapped into rounds 12..15)
+    full.push_str("define internal void @__ichor_arm_sha256_blocks(ptr %st, ptr %data, i64 %nblocks, ptr %kptr) nounwind \"target-features\"=\"+sha2,+crc,+neon\" {\nentry:\n")
     full.push_str("  %cmp0 = icmp sle i64 %nblocks, 0\n  br i1 %cmp0, label %done, label %pre\npre:\n")
     full.push_str("  %st1p = getelementptr i8, ptr %st, i64 16\n  %s0_init = load <4 x i32>, ptr %st, align 4\n  %s1_init = load <4 x i32>, ptr %st1p, align 4\n")
     var ki: i64 = 0
@@ -5458,93 +5949,216 @@ fn emit_arm64_helpers(full: StringBuilder) {
         full.push_str("  %k"); full.push_i64(ki); full.push_str(" = load <4 x i32>, ptr %kp"); full.push_i64(ki); full.push_str(", align 4\n")
         ki += 1
     }
-    full.push_str("  br label %loop\nloop:\n")
-    full.push_str("  %blk = phi i64 [ 0, %pre ], [ %blk_next, %loop ]\n  %p = phi ptr [ %data, %pre ], [ %p_next, %loop ]\n")
-    full.push_str("  %s0 = phi <4 x i32> [ %s0_init, %pre ], [ %s0_out, %loop ]\n  %s1 = phi <4 x i32> [ %s1_init, %pre ], [ %s1_out, %loop ]\n")
     var mi: i64 = 0
     while mi < 4 {
-        full.push_str("  %mp"); full.push_i64(mi); full.push_str(" = getelementptr i8, ptr %p, i64 "); full.push_i64(mi * 16); full.push_str("\n")
-        full.push_str("  %mr"); full.push_i64(mi); full.push_str(" = load <4 x i32>, ptr %mp"); full.push_i64(mi); full.push_str(", align 1\n")
-        full.push_str("  %m"); full.push_i64(mi); full.push_str("_0 = call <4 x i32> @llvm.bswap.v4i32(<4 x i32> %mr"); full.push_i64(mi); full.push_str(")\n")
+        full.push_str("  %ip"); full.push_i64(mi); full.push_str(" = getelementptr i8, ptr %data, i64 "); full.push_i64(mi * 16); full.push_str("\n")
+        full.push_str("  %ir"); full.push_i64(mi); full.push_str(" = load <4 x i32>, ptr %ip"); full.push_i64(mi); full.push_str(", align 1\n")
+        full.push_str("  %im"); full.push_i64(mi); full.push_str(" = call <4 x i32> @llvm.bswap.v4i32(<4 x i32> %ir"); full.push_i64(mi); full.push_str(")\n")
         mi += 1
     }
-    var r: i64 = 0
-    while r < 16 {
-        let mslot = r & 3
-        let gen = r >> 2
-        let aprev = if r == 0 { "%s0" } else { str.concat("%a", str.from_i64(r)) }
-        let eprev = if r == 0 { "%s1" } else { str.concat("%e", str.from_i64(r)) }
-        let mcur = str.concat("%m", str.concat(str.from_i64(mslot), str.concat("_", str.from_i64(gen))))
-        full.push_str("  %w"); full.push_i64(r); full.push_str(" = add <4 x i32> "); full.push_str(mcur); full.push_str(", %k"); full.push_i64(r); full.push_str("\n")
-        full.push_str("  %a"); full.push_i64(r + 1); full.push_str(" = call <4 x i32> @llvm.aarch64.crypto.sha256h(<4 x i32> "); full.push_str(aprev); full.push_str(", <4 x i32> "); full.push_str(eprev); full.push_str(", <4 x i32> %w"); full.push_i64(r); full.push_str(")\n")
-        full.push_str("  %e"); full.push_i64(r + 1); full.push_str(" = call <4 x i32> @llvm.aarch64.crypto.sha256h2(<4 x i32> "); full.push_str(eprev); full.push_str(", <4 x i32> "); full.push_str(aprev); full.push_str(", <4 x i32> %w"); full.push_i64(r); full.push_str(")\n")
-        if r < 12 {
-            let s1m = (r + 1) & 3
-            let s1g = (r + 1) >> 2
-            let s2m = (r + 2) & 3
-            let s2g = (r + 2) >> 2
-            let s3m = (r + 3) & 3
-            let s3g = (r + 3) >> 2
-            full.push_str("  %t"); full.push_i64(r); full.push_str(" = call <4 x i32> @llvm.aarch64.crypto.sha256su0(<4 x i32> "); full.push_str(mcur)
-            full.push_str(", <4 x i32> %m"); full.push_i64(s1m); full.push_str("_"); full.push_i64(s1g); full.push_str(")\n")
-            full.push_str("  %m"); full.push_i64(mslot); full.push_str("_"); full.push_i64(gen + 1)
-            full.push_str(" = call <4 x i32> @llvm.aarch64.crypto.sha256su1(<4 x i32> %t"); full.push_i64(r)
-            full.push_str(", <4 x i32> %m"); full.push_i64(s2m); full.push_str("_"); full.push_i64(s2g)
-            full.push_str(", <4 x i32> %m"); full.push_i64(s3m); full.push_str("_"); full.push_i64(s3g); full.push_str(")\n")
+    full.push_str("  %n_minus_1 = sub i64 %nblocks, 1\n  %has_lp = icmp ugt i64 %nblocks, 1\n  br i1 %has_lp, label %loop, label %last_blk\nloop:\n")
+    full.push_str("  %blk = phi i64 [ 0, %pre ], [ %blk_next, %loop ]\n  %p = phi ptr [ %data, %pre ], [ %p_next, %loop ]\n")
+    full.push_str("  %s0 = phi <4 x i32> [ %s0_init, %pre ], [ %s0_out, %loop ]\n  %s1 = phi <4 x i32> [ %s1_init, %pre ], [ %s1_out, %loop ]\n")
+    full.push_str("  %m0_0 = phi <4 x i32> [ %im0, %pre ], [ %nm0, %loop ]\n  %m1_0 = phi <4 x i32> [ %im1, %pre ], [ %nm1, %loop ]\n  %m2_0 = phi <4 x i32> [ %im2, %pre ], [ %nm2, %loop ]\n  %m3_0 = phi <4 x i32> [ %im3, %pre ], [ %nm3, %loop ]\n")
+    full.push_str("  %p_next = getelementptr i8, ptr %p, i64 64\n")
+    emit_arm64_sha256_rounds(full, "lp_", "%s0", "%s1", "m", 1)
+    full.push_str("  %s0_out = add <4 x i32> %s0, %lp_a16\n  %s1_out = add <4 x i32> %s1, %lp_e16\n")
+    full.push_str("  %blk_next = add nuw nsw i64 %blk, 1\n  %more = icmp ult i64 %blk_next, %n_minus_1\n  br i1 %more, label %loop, label %last_blk\nlast_blk:\n")
+    full.push_str("  %ls0 = phi <4 x i32> [ %s0_init, %pre ], [ %s0_out, %loop ]\n  %ls1 = phi <4 x i32> [ %s1_init, %pre ], [ %s1_out, %loop ]\n")
+    full.push_str("  %lm0_0 = phi <4 x i32> [ %im0, %pre ], [ %nm0, %loop ]\n  %lm1_0 = phi <4 x i32> [ %im1, %pre ], [ %nm1, %loop ]\n  %lm2_0 = phi <4 x i32> [ %im2, %pre ], [ %nm2, %loop ]\n  %lm3_0 = phi <4 x i32> [ %im3, %pre ], [ %nm3, %loop ]\n")
+    emit_arm64_sha256_rounds(full, "fn_", "%ls0", "%ls1", "lm", 0)
+    full.push_str("  %fs0 = add <4 x i32> %ls0, %fn_a16\n  %fs1 = add <4 x i32> %ls1, %fn_e16\n")
+    full.push_str("  store <4 x i32> %fs0, ptr %st, align 4\n  store <4 x i32> %fs1, ptr %st1p, align 4\n  br label %done\ndone:\n  ret void\n}\n\n")
+
+    // Mula-Lemire 1-Register tbl1 2x-Unrolled NEON Base64 Encode (96B->128B main + 48B->64B tail)
+    full.push_str("define internal i64 @__ichor_arm_b64_encode(ptr %src, i64 %len, ptr %dst, ptr %lut) nounwind {\nentry:\n  br label %c2\nc2:\n")
+    full.push_str("  %i2 = phi i64 [ 0, %entry ], [ %i2n, %b2 ]\n  %o2 = phi i64 [ 0, %entry ], [ %o2n, %b2 ]\n  %e2 = add i64 %i2, 96\n  %ok2 = icmp sle i64 %e2, %len\n  br i1 %ok2, label %b2, label %c1\nb2:\n")
+    full.push_str("  %sp0 = getelementptr i8, ptr %src, i64 %i2\n  %sp1 = getelementptr i8, ptr %sp0, i64 48\n  %dp0 = getelementptr i8, ptr %dst, i64 %o2\n  %dp1 = getelementptr i8, ptr %dp0, i64 64\n")
+    emit_arm64_b64_enc_step(full, "a", "%sp0", "%dp0")
+    emit_arm64_b64_enc_step(full, "b", "%sp1", "%dp1")
+    full.push_str("  %i2n = add i64 %i2, 96\n  %o2n = add i64 %o2, 128\n  br label %c2\nc1:\n")
+    full.push_str("  %i = phi i64 [ %i2, %c2 ], [ %in, %b1 ]\n  %o = phi i64 [ %o2, %c2 ], [ %on, %b1 ]\n  %e1 = add i64 %i, 48\n  %ok1 = icmp sle i64 %e1, %len\n  br i1 %ok1, label %b1, label %done\nb1:\n")
+    full.push_str("  %sp = getelementptr i8, ptr %src, i64 %i\n  %dp = getelementptr i8, ptr %dst, i64 %o\n")
+    emit_arm64_b64_enc_step(full, "t", "%sp", "%dp")
+    full.push_str("  %in = add i64 %i, 48\n  %on = add i64 %o, 64\n  br label %c1\ndone:\n  ret i64 %i\n}\n\n")
+
+    // Mula-Lemire 1-Register tbl1 2x-Unrolled NEON Base64 Decode (128B->96B batched umaxv + 64B->48B tail)
+    full.push_str("define internal i64 @__ichor_arm_b64_decode(ptr %src, i64 %len, ptr %dst, ptr %tab) nounwind {\nentry:\n  br label %c2\nc2:\n")
+    full.push_str("  %i2 = phi i64 [ 0, %entry ], [ %i2n, %s2 ]\n  %o2 = phi i64 [ 0, %entry ], [ %o2n, %s2 ]\n  %e2 = add i64 %i2, 128\n  %ok2 = icmp sle i64 %e2, %len\n  br i1 %ok2, label %b2, label %c1\nb2:\n")
+    full.push_str("  %sp0 = getelementptr i8, ptr %src, i64 %i2\n  %sp1 = getelementptr i8, ptr %sp0, i64 64\n")
+    emit_arm64_b64_dec_decode4(full, "a", "%sp0")
+    emit_arm64_b64_dec_decode4(full, "b", "%sp1")
+    full.push_str("  %err2 = or <16 x i8> %err_a, %err_b\n  %mx2 = call i32 @llvm.aarch64.neon.umaxv.i32.v16i8(<16 x i8> %err2)\n  %bad2 = icmp ne i32 %mx2, 0\n  br i1 %bad2, label %c1, label %s2\ns2:\n")
+    full.push_str("  %dp0 = getelementptr i8, ptr %dst, i64 %o2\n  %dp1 = getelementptr i8, ptr %dp0, i64 48\n")
+    emit_arm64_b64_dec_store3(full, "a", "%dp0")
+    emit_arm64_b64_dec_store3(full, "b", "%dp1")
+    full.push_str("  %i2n = add i64 %i2, 128\n  %o2n = add i64 %o2, 96\n  br label %c2\nc1:\n")
+    full.push_str("  %i = phi i64 [ %i2, %c2 ], [ %i2, %b2 ], [ %in, %s1 ]\n  %o = phi i64 [ %o2, %c2 ], [ %o2, %b2 ], [ %on, %s1 ]\n  %e1 = add i64 %i, 64\n  %ok1 = icmp sle i64 %e1, %len\n  br i1 %ok1, label %b1, label %done\nb1:\n")
+    full.push_str("  %sp = getelementptr i8, ptr %src, i64 %i\n")
+    emit_arm64_b64_dec_decode4(full, "t", "%sp")
+    full.push_str("  %mx1 = call i32 @llvm.aarch64.neon.umaxv.i32.v16i8(<16 x i8> %err_t)\n  %bad1 = icmp ne i32 %mx1, 0\n  br i1 %bad1, label %done, label %s1\ns1:\n")
+    full.push_str("  %dp = getelementptr i8, ptr %dst, i64 %o\n")
+    emit_arm64_b64_dec_store3(full, "t", "%dp")
+    full.push_str("  %in = add i64 %i, 64\n  %on = add i64 %o, 48\n  br label %c1\ndone:\n  ret i64 %i\n}\n\n")
+}
+
+fn ast_const_i64(e: i64) -> i64 {
+    if e < 0 { return 0 }
+    if g_nk[e] == NK_INT { return g_ni0[e] }
+    if g_nk[e] == NK_UNARY && g_ni0[e] == TK_MINUS && g_ni1[e] >= 0 && g_nk[g_ni1[e]] == NK_INT {
+        return 0 - g_ni0[g_ni1[e]]
+    }
+    0
+}
+
+fn ast_is_const_i64(e: i64) -> i64 {
+    if e < 0 { return 0 }
+    if g_nk[e] == NK_INT { return 1 }
+    if g_nk[e] == NK_UNARY && g_ni0[e] == TK_MINUS && g_ni1[e] >= 0 && g_nk[g_ni1[e]] == NK_INT { return 1 }
+    0
+}
+
+fn try_cg_affine_tailrec(fn_id: i64, fname: str, body: i64) -> i64 {
+    if g_no_alg_opt == 1 || g_cur_is_rt == 1 || g_cur_is_main == 1 { return 0 }
+    if g_ni0[fn_id] != VT_I64 || g_nc_len[fn_id] != 2 { return 0 }
+    let p0 = child_at(fn_id, 0)
+    let p1 = child_at(fn_id, 1)
+    if g_ni0[p0] != VT_I64 || g_ni0[p1] != VT_I64 { return 0 }
+    let p0n = g_ns0.get(p0)
+    let p1n = g_ns0.get(p1)
+    // Expect: statement 0 is `if n == 0 / n <= 0 { return x }`, next is `become fname(...)`
+    var st_if: i64 = -1
+    var st_bec: i64 = -1
+    if g_nc_len[body] == 1 && g_ni0[body] >= 0 {
+        let s0 = child_at(body, 0)
+        if g_nk[s0] == NK_EXPR_STMT { st_if = g_ni0[s0] }
+        st_bec = g_ni0[body]
+    } else if g_nc_len[body] == 2 && g_ni0[body] < 0 {
+        let s0 = child_at(body, 0)
+        let s1 = child_at(body, 1)
+        if g_nk[s0] == NK_EXPR_STMT && g_nk[s1] == NK_EXPR_STMT {
+            st_if = g_ni0[s0]
+            st_bec = g_ni0[s1]
         }
-        r += 1
+    } else { return 0 }
+    if st_if < 0 || st_bec < 0 || g_nk[st_if] != NK_IF || g_ni2[st_if] >= 0 || g_nk[st_bec] != NK_BECOME { return 0 }
+    let cond = g_ni0[st_if]
+    let tb = g_ni1[st_if]
+    if cond < 0 || g_nk[cond] != NK_BINARY { return 0 }
+    let cop = g_ni0[cond]
+    if cop != TK_EQEQ && cop != TK_LE { return 0 }
+    if g_nk[g_ni1[cond]] != NK_IDENT || g_nk[g_ni2[cond]] != NK_INT || g_ni0[g_ni2[cond]] != 0 { return 0 }
+    let n_nm = g_ns0.get(g_ni1[cond])
+    var n_pos: i64 = -1
+    var x_nm = ""
+    if str.eq(n_nm, p0n) == 1 { n_pos = 0; x_nm = p1n }
+    else if str.eq(n_nm, p1n) == 1 { n_pos = 1; x_nm = p0n }
+    else { return 0 }
+    // Verify then-block is `return x`
+    var ret_nd: i64 = -1
+    if g_nc_len[tb] == 1 && g_ni0[tb] < 0 && g_nk[child_at(tb, 0)] == NK_EXPR_STMT { ret_nd = g_ni0[child_at(tb, 0)] }
+    else if g_nc_len[tb] == 0 && g_ni0[tb] >= 0 { ret_nd = g_ni0[tb] }
+    else { return 0 }
+    if ret_nd < 0 || g_nk[ret_nd] != NK_RETURN || g_ni0[ret_nd] < 0 || g_nk[g_ni0[ret_nd]] != NK_IDENT { return 0 }
+    if str.eq(g_ns0.get(g_ni0[ret_nd]), x_nm) == 0 { return 0 }
+    // Verify become self-call with (n - 1, affine(x))
+    let call = g_ni0[st_bec]
+    if call < 0 || g_nk[call] != NK_CALL || g_nc_len[call] != 2 { return 0 }
+    if g_nk[g_ni0[call]] != NK_IDENT || str.eq(g_ns0.get(g_ni0[call]), fname) == 0 { return 0 }
+    let n_arg = child_at(call, n_pos)
+    let x_arg = child_at(call, 1 - n_pos)
+    if g_nk[n_arg] != NK_BINARY || g_ni0[n_arg] != TK_MINUS { return 0 }
+    if g_nk[g_ni1[n_arg]] != NK_IDENT || str.eq(g_ns0.get(g_ni1[n_arg]), n_nm) == 0 { return 0 }
+    if g_nk[g_ni2[n_arg]] != NK_INT || g_ni0[g_ni2[n_arg]] != 1 { return 0 }
+    // Match x_arg: ((x * A + C) & M) or (x * A + C) with power-of-2 mask M = 2^k - 1
+    var core = x_arg
+    var mask: i64 = -1
+    if g_nk[core] == NK_BINARY && g_ni0[core] == TK_AMP {
+        if ast_is_const_i64(g_ni2[core]) == 1 {
+            mask = ast_const_i64(g_ni2[core])
+            core = g_ni1[core]
+        } else if ast_is_const_i64(g_ni1[core]) == 1 {
+            mask = ast_const_i64(g_ni1[core])
+            core = g_ni2[core]
+        } else { return 0 }
+        if mask <= 0 || (mask & (mask + 1)) != 0 { return 0 }
     }
-    full.push_str("  %s0_out = add <4 x i32> %s0, %a16\n  %s1_out = add <4 x i32> %s1, %e16\n")
-    full.push_str("  %p_next = getelementptr i8, ptr %p, i64 64\n  %blk_next = add i64 %blk, 1\n  %more = icmp ult i64 %blk_next, %nblocks\n  br i1 %more, label %loop, label %store\nstore:\n")
-    full.push_str("  store <4 x i32> %s0_out, ptr %st, align 4\n  store <4 x i32> %s1_out, ptr %st1p, align 4\n  br label %done\ndone:\n  ret void\n}\n\n")
+    if g_nk[core] != NK_BINARY || g_ni0[core] != TK_PLUS { return 0 }
+    var mul_nd: i64 = -1
+    var c_val: i64 = 0
+    if ast_is_const_i64(g_ni2[core]) == 1 { mul_nd = g_ni1[core]; c_val = ast_const_i64(g_ni2[core]) }
+    else if ast_is_const_i64(g_ni1[core]) == 1 { mul_nd = g_ni2[core]; c_val = ast_const_i64(g_ni1[core]) }
+    else { return 0 }
+    if mul_nd < 0 || g_nk[mul_nd] != NK_BINARY || g_ni0[mul_nd] != TK_STAR { return 0 }
+    var a_val: i64 = 0
+    if g_nk[g_ni1[mul_nd]] == NK_IDENT && str.eq(g_ns0.get(g_ni1[mul_nd]), x_nm) == 1 && ast_is_const_i64(g_ni2[mul_nd]) == 1 {
+        a_val = ast_const_i64(g_ni2[mul_nd])
+    } else if g_nk[g_ni2[mul_nd]] == NK_IDENT && str.eq(g_ns0.get(g_ni2[mul_nd]), x_nm) == 1 && ast_is_const_i64(g_ni1[mul_nd]) == 1 {
+        a_val = ast_const_i64(g_ni1[mul_nd])
+    } else { return 0 }
 
-    full.push_str("define internal i64 @__ichor_arm_b64_encode(ptr %src, i64 %len, ptr %dst, ptr %lut) {\nentry:\n")
-    full.push_str("  %l0 = load <16 x i8>, ptr %lut, align 1\n  %lp1 = getelementptr i8, ptr %lut, i64 16\n  %l1 = load <16 x i8>, ptr %lp1, align 1\n")
-    full.push_str("  %lp2 = getelementptr i8, ptr %lut, i64 32\n  %l2 = load <16 x i8>, ptr %lp2, align 1\n  %lp3 = getelementptr i8, ptr %lut, i64 48\n  %l3 = load <16 x i8>, ptr %lp3, align 1\n  br label %cond\ncond:\n")
-    full.push_str("  %i = phi i64 [ 0, %entry ], [ %i_next, %body ]\n  %o = phi i64 [ 0, %entry ], [ %o_next, %body ]\n  %end = add i64 %i, 48\n  %ok = icmp sle i64 %end, %len\n  br i1 %ok, label %body, label %done\nbody:\n")
-    full.push_str("  %sp = getelementptr i8, ptr %src, i64 %i\n  %in = call { <16 x i8>, <16 x i8>, <16 x i8> } @llvm.aarch64.neon.ld3.v16i8.p0(ptr %sp)\n")
-    full.push_str("  %b0 = extractvalue { <16 x i8>, <16 x i8>, <16 x i8> } %in, 0\n  %b1 = extractvalue { <16 x i8>, <16 x i8>, <16 x i8> } %in, 1\n  %b2 = extractvalue { <16 x i8>, <16 x i8>, <16 x i8> } %in, 2\n")
-    full.push_str("  %i0 = lshr <16 x i8> %b0, <i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2>\n")
-    full.push_str("  %b0s = shl <16 x i8> %b0, <i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4>\n")
-    full.push_str("  %b1r4 = lshr <16 x i8> %b1, <i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4>\n")
-    full.push_str("  %i1o = or <16 x i8> %b0s, %b1r4\n  %i1 = and <16 x i8> %i1o, <i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63>\n")
-    full.push_str("  %b1s = shl <16 x i8> %b1, <i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2>\n")
-    full.push_str("  %b2r6 = lshr <16 x i8> %b2, <i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6>\n")
-    full.push_str("  %i2o = or <16 x i8> %b1s, %b2r6\n  %i2 = and <16 x i8> %i2o, <i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63>\n")
-    full.push_str("  %i3 = and <16 x i8> %b2, <i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63, i8 63>\n")
-    full.push_str("  %o0 = call <16 x i8> @llvm.aarch64.neon.tbl4.v16i8(<16 x i8> %l0, <16 x i8> %l1, <16 x i8> %l2, <16 x i8> %l3, <16 x i8> %i0)\n")
-    full.push_str("  %o1 = call <16 x i8> @llvm.aarch64.neon.tbl4.v16i8(<16 x i8> %l0, <16 x i8> %l1, <16 x i8> %l2, <16 x i8> %l3, <16 x i8> %i1)\n")
-    full.push_str("  %o2 = call <16 x i8> @llvm.aarch64.neon.tbl4.v16i8(<16 x i8> %l0, <16 x i8> %l1, <16 x i8> %l2, <16 x i8> %l3, <16 x i8> %i2)\n")
-    full.push_str("  %o3 = call <16 x i8> @llvm.aarch64.neon.tbl4.v16i8(<16 x i8> %l0, <16 x i8> %l1, <16 x i8> %l2, <16 x i8> %l3, <16 x i8> %i3)\n")
-    full.push_str("  %dp = getelementptr i8, ptr %dst, i64 %o\n  call void @llvm.aarch64.neon.st4.v16i8.p0(<16 x i8> %o0, <16 x i8> %o1, <16 x i8> %o2, <16 x i8> %o3, ptr %dp)\n")
-    full.push_str("  %i_next = add i64 %i, 48\n  %o_next = add i64 %o, 64\n  br label %cond\ndone:\n  ret i64 %i\n}\n\n")
-
-    full.push_str("define internal i64 @__ichor_arm_b64_decode(ptr %src, i64 %len, ptr %dst, ptr %tab) {\nentry:\n")
-    full.push_str("  %lo0 = load <16 x i8>, ptr %tab, align 1\n  %p16 = getelementptr i8, ptr %tab, i64 16\n  %lo1 = load <16 x i8>, ptr %p16, align 1\n")
-    full.push_str("  %p32 = getelementptr i8, ptr %tab, i64 32\n  %lo2 = load <16 x i8>, ptr %p32, align 1\n  %p48 = getelementptr i8, ptr %tab, i64 48\n  %lo3 = load <16 x i8>, ptr %p48, align 1\n")
-    full.push_str("  %p64 = getelementptr i8, ptr %tab, i64 64\n  %hi0 = load <16 x i8>, ptr %p64, align 1\n  %p80 = getelementptr i8, ptr %tab, i64 80\n  %hi1 = load <16 x i8>, ptr %p80, align 1\n")
-    full.push_str("  %p96 = getelementptr i8, ptr %tab, i64 96\n  %hi2 = load <16 x i8>, ptr %p96, align 1\n  %p112 = getelementptr i8, ptr %tab, i64 112\n  %hi3 = load <16 x i8>, ptr %p112, align 1\n  br label %cond\ncond:\n")
-    full.push_str("  %i = phi i64 [ 0, %entry ], [ %i_next, %store ]\n  %o = phi i64 [ 0, %entry ], [ %o_next, %store ]\n  %end = add i64 %i, 64\n  %ok = icmp sle i64 %end, %len\n  br i1 %ok, label %body, label %done\nbody:\n")
-    full.push_str("  %sp = getelementptr i8, ptr %src, i64 %i\n  %in = call { <16 x i8>, <16 x i8>, <16 x i8>, <16 x i8> } @llvm.aarch64.neon.ld4.v16i8.p0(ptr %sp)\n")
-    full.push_str("  %c0 = extractvalue { <16 x i8>, <16 x i8>, <16 x i8>, <16 x i8> } %in, 0\n  %c1 = extractvalue { <16 x i8>, <16 x i8>, <16 x i8>, <16 x i8> } %in, 1\n")
-    full.push_str("  %c2 = extractvalue { <16 x i8>, <16 x i8>, <16 x i8>, <16 x i8> } %in, 2\n  %c3 = extractvalue { <16 x i8>, <16 x i8>, <16 x i8>, <16 x i8> } %in, 3\n")
-    var ci: i64 = 0
-    while ci < 4 {
-        full.push_str("  %c"); full.push_i64(ci); full.push_str("h = sub <16 x i8> %c"); full.push_i64(ci); full.push_str(", <i8 64, i8 64, i8 64, i8 64, i8 64, i8 64, i8 64, i8 64, i8 64, i8 64, i8 64, i8 64, i8 64, i8 64, i8 64, i8 64>\n")
-        full.push_str("  %d"); full.push_i64(ci); full.push_str("a = call <16 x i8> @llvm.aarch64.neon.tbl4.v16i8(<16 x i8> %lo0, <16 x i8> %lo1, <16 x i8> %lo2, <16 x i8> %lo3, <16 x i8> %c"); full.push_i64(ci); full.push_str(")\n")
-        full.push_str("  %d"); full.push_i64(ci); full.push_str("b = call <16 x i8> @llvm.aarch64.neon.tbl4.v16i8(<16 x i8> %hi0, <16 x i8> %hi1, <16 x i8> %hi2, <16 x i8> %hi3, <16 x i8> %c"); full.push_i64(ci); full.push_str("h)\n")
-        full.push_str("  %d"); full.push_i64(ci); full.push_str(" = or <16 x i8> %d"); full.push_i64(ci); full.push_str("a, %d"); full.push_i64(ci); full.push_str("b\n")
-        ci += 1
+    // Sound O(log n) 2x2 affine matrix exponentiation in Z / 2^k Z!
+    g_musttail_cnt += 1
+    let an = str.concat("%arg_", n_nm)
+    let ax = str.concat("%arg_", x_nm)
+    let am = a_val & mask
+    let cm = c_val & mask
+    g_body.push_str("  ; @opt(affine_recurrence_matpow_logn)\n")
+    if cop == TK_EQEQ {
+        g_body.push_str("  %af_eq0 = icmp eq i64 "); g_body.push_str(an); g_body.push_str(", 0\n")
+        g_body.push_str("  br i1 %af_eq0, label %af_base, label %af_chkneg\naf_chkneg:\n")
+        g_body.push_str("  %af_pos = icmp sgt i64 "); g_body.push_str(an); g_body.push_str(", 0\n")
+        g_body.push_str("  br i1 %af_pos, label %af_lp, label %af_slow\naf_slow:\n")
+        g_body.push_str("  %af_nm = sub i64 "); g_body.push_str(an); g_body.push_str(", 1\n")
+        g_body.push_str("  %af_xm = mul i64 "); g_body.push_str(ax); g_body.push_str(", "); g_body.push_i64(a_val); g_body.push_str("\n")
+        g_body.push_str("  %af_xa = add i64 %af_xm, "); g_body.push_i64(c_val); g_body.push_str("\n")
+        g_body.push_str("  %af_x2 = and i64 %af_xa, "); g_body.push_i64(mask); g_body.push_str("\n")
+        if n_pos == 0 {
+            g_body.push_str("  %af_sr = musttail call fastcc i64 @ichor_fn_"); g_body.push_str(fname); g_body.push_str("(i64 %af_nm, i64 %af_x2)\n")
+        } else {
+            g_body.push_str("  %af_sr = musttail call fastcc i64 @ichor_fn_"); g_body.push_str(fname); g_body.push_str("(i64 %af_x2, i64 %af_nm)\n")
+        }
+        g_body.push_str("  ret i64 %af_sr\n")
+    } else {
+        g_body.push_str("  %af_le0 = icmp sle i64 "); g_body.push_str(an); g_body.push_str(", 0\n")
+        g_body.push_str("  br i1 %af_le0, label %af_base, label %af_lp\n")
     }
-    full.push_str("  %m01 = or <16 x i8> %d0, %d1\n  %m23 = or <16 x i8> %d2, %d3\n  %bad = or <16 x i8> %m01, %m23\n")
-    full.push_str("  %mx = call i32 @llvm.aarch64.neon.umaxv.i32.v16i8(<16 x i8> %bad)\n  %isbad = icmp uge i32 %mx, 64\n  br i1 %isbad, label %done, label %store\nstore:\n")
-    full.push_str("  %d0s = shl <16 x i8> %d0, <i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2>\n")
-    full.push_str("  %d1r4 = lshr <16 x i8> %d1, <i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4>\n  %out0 = or <16 x i8> %d0s, %d1r4\n")
-    full.push_str("  %d1s = shl <16 x i8> %d1, <i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4, i8 4>\n")
-    full.push_str("  %d2r2 = lshr <16 x i8> %d2, <i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2>\n  %out1 = or <16 x i8> %d1s, %d2r2\n")
-    full.push_str("  %d2s = shl <16 x i8> %d2, <i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6, i8 6>\n  %out2 = or <16 x i8> %d2s, %d3\n")
-    full.push_str("  %dp = getelementptr i8, ptr %dst, i64 %o\n  call void @llvm.aarch64.neon.st3.v16i8.p0(<16 x i8> %out0, <16 x i8> %out1, <16 x i8> %out2, ptr %dp)\n")
-    full.push_str("  %i_next = add i64 %i, 64\n  %o_next = add i64 %o, 48\n  br label %cond\ndone:\n  ret i64 %i\n}\n\n")
+    let pre_lbl = if cop == TK_EQEQ { "%af_chkneg" } else { "%entry" }
+    g_body.push_str("af_base:\n  ret i64 "); g_body.push_str(ax); g_body.push_str("\naf_lp:\n")
+    g_body.push_str("  %af_k = phi i64 [ "); g_body.push_str(an); g_body.push_str(", "); g_body.push_str(pre_lbl); g_body.push_str(" ], [ %af_kn, %af_lp ]\n")
+    g_body.push_str("  %af_m00 = phi i64 [ 1, "); g_body.push_str(pre_lbl); g_body.push_str(" ], [ %af_m00n, %af_lp ]\n")
+    g_body.push_str("  %af_m01 = phi i64 [ 0, "); g_body.push_str(pre_lbl); g_body.push_str(" ], [ %af_m01n, %af_lp ]\n")
+    g_body.push_str("  %af_b00 = phi i64 [ "); g_body.push_i64(am); g_body.push_str(", "); g_body.push_str(pre_lbl); g_body.push_str(" ], [ %af_b00n, %af_lp ]\n")
+    g_body.push_str("  %af_b01 = phi i64 [ "); g_body.push_i64(cm); g_body.push_str(", "); g_body.push_str(pre_lbl); g_body.push_str(" ], [ %af_b01n, %af_lp ]\n")
+    g_body.push_str("  %af_bit = and i64 %af_k, 1\n  %af_odd = icmp ne i64 %af_bit, 0\n")
+    g_body.push_str("  %af_tm0 = mul i64 %af_m00, %af_b00\n  %af_tm0m = and i64 %af_tm0, "); g_body.push_i64(mask); g_body.push_str("\n")
+    g_body.push_str("  %af_tm1a = mul i64 %af_m00, %af_b01\n  %af_tm1b = add i64 %af_tm1a, %af_m01\n  %af_tm1m = and i64 %af_tm1b, "); g_body.push_i64(mask); g_body.push_str("\n")
+    g_body.push_str("  %af_m00n = select i1 %af_odd, i64 %af_tm0m, i64 %af_m00\n  %af_m01n = select i1 %af_odd, i64 %af_tm1m, i64 %af_m01\n")
+    g_body.push_str("  %af_tb0 = mul i64 %af_b00, %af_b00\n  %af_b00n = and i64 %af_tb0, "); g_body.push_i64(mask); g_body.push_str("\n")
+    g_body.push_str("  %af_tb1a = mul i64 %af_b00, %af_b01\n  %af_tb1b = add i64 %af_tb1a, %af_b01\n  %af_b01n = and i64 %af_tb1b, "); g_body.push_i64(mask); g_body.push_str("\n")
+    g_body.push_str("  %af_kn = lshr i64 %af_k, 1\n  %af_more = icmp ne i64 %af_kn, 0\n  br i1 %af_more, label %af_lp, label %af_done\naf_done:\n")
+    g_body.push_str("  %af_r0 = mul i64 %af_m00n, "); g_body.push_str(ax); g_body.push_str("\n  %af_r1 = add i64 %af_r0, %af_m01n\n  %af_r2 = and i64 %af_r1, "); g_body.push_i64(mask); g_body.push_str("\n  ret i64 %af_r2\n")
+    g_term = 1
+    1
+}
+
+fn fn_llvm_attrs(fname: str) -> str {
+    if str.eq(fname, "ichor_bounds_trap") == 1 || str.eq(fname, "ichor_div0_trap") == 1 {
+        return " cold noinline noreturn nounwind"
+    }
+    if str.eq(fname, "ichor_vec_grow") == 1 || str.eq(fname, "rt_map_grow") == 1 || str.eq(fname, "rt_json_scan_str_esc") == 1 {
+        return " cold noinline nounwind"
+    }
+    if str.eq(fname, "ichor_vec_get_checked") == 1 || str.eq(fname, "ichor_vec_set_checked") == 1 ||
+       str.eq(fname, "ichor_bytes_get_checked") == 1 || str.eq(fname, "ichor_bytes_set_checked") == 1 ||
+       str.eq(fname, "ichor_vec_pop") == 1 || str.eq(fname, "ichor_heap_push") == 1 ||
+       str.eq(fname, "ichor_heap_pop") == 1 || str.eq(fname, "ichor_map_insert") == 1 ||
+       str.eq(fname, "ichor_map_get_or") == 1 || str.eq(fname, "ichor_map_remove") == 1 ||
+       str.eq(fname, "rt_hash_i64") == 1 || str.eq(fname, "rt_swiss_set_ctrl") == 1 ||
+       str.eq(fname, "rt_json_skip_ws") == 1 || str.eq(fname, "rt_json_scan_str") == 1 {
+        return " inlinehint nounwind"
+    }
+    " nounwind"
 }
 
 fn cg_fn(fn_id: i64) {
@@ -5594,7 +6208,7 @@ fn cg_fn(fn_id: i64) {
     }
 
     if g_cur_is_main == 1 {
-        g_out.push_str("define i32 @main(i32 %argc, ptr %argv) {\nentry:\n")
+        g_out.push_str("define i32 @main(i32 %argc, ptr %argv) nounwind {\nentry:\n")
         g_body.push_str("  %argc64 = sext i32 %argc to i64\n")
         g_body.push_str("  call void @ichor_rt_init_args(i64 %argc64, ptr %argv)\n")
     } else {
@@ -5616,6 +6230,7 @@ fn cg_fn(fn_id: i64) {
             pi += 1
         }
         g_out.push_str(")")
+        g_out.push_str(fn_llvm_attrs(fname))
         if g_target_arch == 1 && (str.eq(fname, "ichor_crc32c_bytes") == 1 || str.eq(fname, "rt_sha256_hex") == 1) {
             g_out.push_str(" \"target-features\"=\"+crc,+sha2,+neon\"")
         } else if g_target_arch == 2 && str.eq(fname, "ichor_crc32c_bytes") == 1 {
@@ -5623,12 +6238,14 @@ fn cg_fn(fn_id: i64) {
         }
         g_out.push_str(" {\nentry:\n")
     }
-    cg_block(body)
-    if g_term == 0 {
-        if g_cur_ret != VT_VOID && g_ni0[body] >= 0 && vt_compatible(g_cur_ret, g_last_vt) == 0 {
-            diag_err(g_ni0[body], "type_mismatch", str.concat("function `", str.concat(fname, str.concat("` returns ", str.concat(vt_name(g_last_vt), str.concat(", expected ", vt_name(g_cur_ret)))))))
+    if try_cg_affine_tailrec(fn_id, fname, body) == 0 {
+        cg_block(body)
+        if g_term == 0 {
+            if g_cur_ret != VT_VOID && g_ni0[body] >= 0 && vt_compatible(g_cur_ret, g_last_vt) == 0 {
+                diag_err(g_ni0[body], "type_mismatch", str.concat("function `", str.concat(fname, str.concat("` returns ", str.concat(vt_name(g_last_vt), str.concat(", expected ", vt_name(g_cur_ret)))))))
+            }
+            emit_ret(g_last_reg, g_last_vt)
         }
-        emit_ret(g_last_reg, g_last_vt)
     }
     g_out.push_str(g_allocas.finish())
     g_out.push_str(g_body.finish())
@@ -5926,6 +6543,7 @@ fn compile_to_llvm(src: str) -> str {
     full.push_str(g_str_decl.finish())
     full.push_str("\n")
     full.push_str(g_out.finish())
+    full.push_str("!0 = !{!\"ichor_tbaa\"}\n!1 = !{!\"ichor_hdr\", !0, i64 0}\n!2 = !{!\"ichor_elem\", !0, i64 0}\n!3 = !{!1, !1, i64 0}\n!4 = !{!2, !2, i64 0}\n")
     full.finish()
 }
 
@@ -6000,6 +6618,10 @@ fn wasm_expr_vt(e: i64) -> i64 {
     if k == NK_MCALL {
         let recv = g_ni0[e]
         let m = g_ns0.get(e)
+        if g_nk[recv] == NK_IDENT && g_mod_alias.contains(g_ns0.get(recv)) == 1 {
+            let mpref = g_mod_prefix_v.get(g_mod_alias.get_or(g_ns0.get(recv), 0))
+            return g_fn_ret.get_or(str.concat(mpref, str.concat("__", m)), VT_I64)
+        }
         if g_nk[recv] == NK_IDENT && g_st_map.contains(g_ns0.get(recv)) == 1 {
             return g_fn_ret.get_or(str.concat(g_ns0.get(recv), str.concat("__", m)), VT_I64)
         }
@@ -6464,6 +7086,15 @@ fn wasm_emit_expr(b: Bytes, e: i64, want_val: i64) {
                 return
             }
         }
+        if g_nk[recv] == NK_IDENT && g_mod_alias.contains(g_ns0.get(recv)) == 1 {
+            let mpref = g_mod_prefix_v.get(g_mod_alias.get_or(g_ns0.get(recv), 0))
+            let mangled = str.concat(mpref, str.concat("__", m))
+            var ai: i64 = 0
+            while ai < g_nc_len[e] { wasm_emit_expr(b, child_at(e, ai), 1); ai += 1 }
+            b.push(16); wasm_u32(b, g_wasm_fn_map.get_or(mangled, 0))
+            if want_val == 0 && g_fn_ret.get_or(mangled, VT_VOID) != VT_VOID { b.push(26) }
+            return
+        }
         if g_nk[recv] == NK_IDENT && g_st_map.contains(g_ns0.get(recv)) == 1 {
             let mangled = str.concat(g_ns0.get(recv), str.concat("__", m))
             var ai: i64 = 0
@@ -6490,7 +7121,14 @@ fn wasm_emit_expr(b: Bytes, e: i64, want_val: i64) {
         return
     }
     if k == NK_CALL {
-        let cn = g_ns0.get(g_ni0[e])
+        var cn = g_ns0.get(g_ni0[e])
+        if g_wasm_fn_map.contains(cn) == 0 && str.len(g_cur_mod) > 0 {
+            let mod_fn = str.concat(g_cur_mod, str.concat("__", cn))
+            if g_wasm_fn_map.contains(mod_fn) == 1 { cn = mod_fn }
+        }
+        if g_wasm_fn_map.contains(cn) == 0 && g_sym_alias.contains(cn) == 1 {
+            cn = g_sym_target_v.get(g_sym_alias.get_or(cn, 0))
+        }
         var i: i64 = 0
         while i < g_nc_len[e] {
             wasm_emit_expr(b, child_at(e, i), 1)
@@ -6508,6 +7146,7 @@ fn wasm_emit_expr(b: Bytes, e: i64, want_val: i64) {
 
 fn compile_to_wasm(src: str) -> Bytes {
     init_pools()
+    g_cur_dir = dir_of_path(g_cur_file)
     lex_all(src)
     let prog = parse_program()
 
@@ -6570,6 +7209,8 @@ fn compile_to_wasm(src: str) -> Bytes {
     i = 0
     while i < fns.len() {
         let fn_id = fns[i]
+        let cur_fnm = g_ns0.get(fn_id)
+        g_cur_mod = if g_fn_mod.contains(cur_fnm) == 1 { g_fn_mod_v.get(g_fn_mod.get_or(cur_fnm, 0)) } else { "" }
         g_wasm_loc_map.clear()
         g_wasm_loc_vt.clear()
         let np = g_nc_len[fn_id]
@@ -6818,6 +7459,7 @@ pub fn main() -> i64 {
             if str.eq(a, "--dev") == 1 { opt = "-O0"; ai += 1; continue }
             if str.eq(a, "--release") == 1 { opt = "-O3"; ai += 1; continue }
             if str.eq(a, "--no-lto") == 1 { ai += 1; continue }
+            if str.eq(a, "--no-alg-opt") == 1 { g_no_alg_opt = 1; ai += 1; continue }
             if str.eq(a, "--rt") == 1 && ai + 1 < argc { g_rt_ichor_path = sys.arg(ai + 1); ai += 2; continue }
             if str.len(in_path) == 0 { in_path = a }
             ai += 1
