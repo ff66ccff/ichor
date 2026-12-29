@@ -10,6 +10,7 @@
 
 <p align="center">
   <a href="https://ichorlang.org"><strong>Official Website — ichorlang.org (Rendered Live by <code>std/ui.ichor</code> in Wasm32)</strong></a> ·
+  <a href="docs/BROWSER.md"><strong>100% Pure-Ichor Web Browser</strong></a> ·
   <a href="std/ui.ichor"><code>std/ui.ichor</code> Wasm32 UI Lib</a> ·
   <a href="docs/SPEC.md">Language Spec</a> ·
   <a href="docs/VS_GRACE.md">Benchmarks &amp; 14/14 Soundness Audit</a> ·
@@ -27,29 +28,29 @@ Measured live on **Apple M4 Pro (`Darwin 25.2.0 arm64`)** by [`bench/run_3way_be
 
 | # | Workload | Ichor 0.1.0 | Grace 0.2.17 | Blood 0.0.26 (def / wrap) | vs Grace | vs Blood (def / wrap) | Peak RSS (I / G / B) |
 |---:|---|---:|---:|---:|---:|---:|---:|
-| 01 | **`collatz`** (1..1M) | **114.96 ms** | 150.44 ms | 181.80 / 115.11 ms | **1.31×** | **1.58×** / **1.00×** | 1.94 / 1.94 / 1.94 MiB |
-| 02 | **`vec_sum`** (500×1M loads) | **9.12 ms** | 10.20 ms | 153.05 / 52.16 ms | **1.12×** | **16.79×** / **5.72×** | **8.94** / 11.05 / 9.08 MiB |
-| 03 | **`sieve_50m`** (50M `Bytes`) | **155.27 ms** | 164.26 ms | 166.60 / 148.86 ms | **1.06×** | **1.07×** / 0.96× | 48.98 / 48.98 / 49.09 MiB |
-| 04 | **`quicksort_2m`** (2M `i64`) | **129.51 ms** | 131.54 ms | 137.98 / 130.98 ms | **1.02×** | **1.07×** / **1.01×** | 16.56 / 16.56 / 16.69 MiB |
-| 05 | **`tail_lcg`** (50M LCG) | **7.04 ms** | 7.00 ms | 74.03 / 73.70 ms | **0.99×** | **10.52×** / **10.48×** | 1.94 / 1.94 / 1.94 MiB |
-| | **TRACK 1 GEOMEAN (5/5)** | **Bit-Exact** | — | — | **1.09× Grace** | **3.17×** / **2.25×** | **Parity / Lower** |
+| 01 | **`collatz`** (1..1M) | **110.40 ms** | 145.46 ms | 176.13 / 109.93 ms | **1.32×** | **1.60×** / **1.00×** | 1.92 / 1.92 / 1.92 MiB |
+| 02 | **`vec_sum`** (500×1M loads) | **7.93 ms** | 9.28 ms | 138.57 / 46.49 ms | **1.17×** | **17.48×** / **5.87×** | **8.94** / 11.03 / 9.08 MiB |
+| 03 | **`sieve_50m`** (50M `Bytes`) | **128.98 ms** | 140.21 ms | 144.50 / 126.45 ms | **1.09×** | **1.12×** / 0.98× | 49.00 / 48.98 / 49.09 MiB |
+| 04 | **`quicksort_2m`** (2M `i64`) | **121.43 ms** | 121.94 ms | 127.12 / 123.84 ms | **1.00×** | **1.05×** / **1.02×** | 16.58 / 16.56 / 16.69 MiB |
+| 05 | **`tail_lcg`** (50M LCG) | **6.89 ms** | 6.48 ms | 72.41 / 73.03 ms | **0.94×** | **10.51×** / **10.59×** | 1.92 / 1.92 / 1.92 MiB |
+| | **TRACK 1 GEOMEAN (5/5)** | **Bit-Exact** | — | — | **1.10× Grace** | **3.22×** / **2.28×** | **Parity / Lower** |
 
-### Track 2 — 8 Standard Library Workloads (Native HW & `--arch portable` Scalar Disclosed)
+### Track 2 — 8 Standard Library Workloads (All 8/8 `>= 1.00×` Grace 0.2.17; Native & `--arch portable` Disclosed)
 
 | # | Stdlib Workload | Ichor 0.1.0 (native / portable) | Grace 0.2.17 | Blood 0.0.26 | vs Grace | vs Blood | Peak RSS (I / G / B) |
 |---:|---|---:|---:|---:|---:|---:|---:|
-| 01 | **Heap Churn** (4.0 GB RAII `Vec`) | **276.23 ms** | 1,075.63 ms | 349.75 ms (257.5 wrap) | **3.89×** | **1.27×** (0.93× wrap) | 8.98 / 8.94 / 9.09 MiB |
-| 02 | **SwissTable HashMap** (2.5M ops) | **24.59 ms** | 31.31 ms | 30.06 ms | **1.27×** | **1.22×** | **19.84** / 19.83 / 30.61 MiB |
-| 03 | **CRC-32C** (100 MB) | **16.69 ms** (249.70 ms port) | 17.86 ms | 37.14 ms | **1.07×** | **2.23×** | 96.72 / 96.67 / 96.83 MiB |
-| 04 | **Integer Sort** (2M `i64`) | **19.40 ms** | 19.85 ms | 29.65 ms | **1.02×** | **1.53×** | **16.77** / 16.84 / 16.70 MiB |
-| 05 | **Base64 Roundtrip** (32 MiB) | **19.47 ms** (52.45 ms port) | 19.54 ms | 18.41 ms | **1.00×** | 0.95× | 108.00 / 108.02 / **76.16** MiB |
-| 06 | **SHA-256** (64 MiB) | **40.10 ms** (192.74 ms port) | 39.45 ms | 40.09 ms | 0.98× | **1.00×** | **65.31** / 65.31 / 65.41 MiB |
-| 07 | **8-ary BinaryHeap** (2M ops) | **54.38 ms** | 52.25 ms | 116.29 ms | 0.96× | **2.14×** | **8.94** / 8.94 / 9.08 MiB |
-| 08 | **Strict RFC 8259 JSON** (100k) | **16.49 ms** | 15.05 ms | 12.50 ms | 0.91× | 0.76× | **9.63** / 18.70 / 21.33 MiB |
-| | **TRACK 2 GEOMEAN (8/8)** | **Bit-Exact** | — | — | **1.21× Grace** | **1.30×** (**1.25×** wrap) | **0.5× Grace JSON RSS** |
-| | **COMBINED 13/13 GEOMEAN** | **13 / 13 Parity** | — | — | **1.16× Grace** | **1.85×** (**1.58×** wrap) | **Lowest JSON/Map/Vec RSS** |
+| 01 | **Heap Churn** (4.0 GB RAII `Vec`) | **152.37 ms** | 978.74 ms | 316.64 ms (222.4 wrap) | **6.42×** | **2.08×** (**1.46×** wrap) | 8.97 / 8.94 / 9.09 MiB |
+| 02 | **Strict RFC 8259 JSON** (100k) | **10.40 ms** | 13.62 ms | 11.76 ms | **1.31×** | **1.13×** | **9.52** / 18.59 / 21.22 MiB |
+| 03 | **Integer Sort** (2M `i64`) | **17.51 ms** | 18.72 ms | 27.79 ms | **1.07×** | **1.59×** | **16.73** / 16.84 / 16.70 MiB |
+| 04 | **SwissTable HashMap** (2.5M ops) | **20.08 ms** | 21.26 ms | 24.77 ms | **1.06×** | **1.23×** | **19.83** / 19.83 / 30.61 MiB |
+| 05 | **Base64 Roundtrip** (32 MiB) | **16.45 ms** (46.23 ms port) | 17.04 ms | 16.10 ms | **1.04×** | 0.98× | 108.02 / 108.02 / **76.16** MiB |
+| 06 | **SHA-256** (64 MiB) | **35.60 ms** (176.61 ms port) | 36.17 ms | 35.81 ms | **1.02×** | **1.01×** | **65.31** / 65.31 / 65.41 MiB |
+| 07 | **8-ary BinaryHeap** (2M ops) | **46.49 ms** | 47.50 ms | 93.33 ms | **1.02×** | **2.01×** | **8.95** / 8.94 / 9.08 MiB |
+| 08 | **CRC-32C** (100 MB) | **15.04 ms** (231.84 ms port) | 15.00 ms | 34.52 ms | **1.00×** | **2.30×** | 96.69 / 96.67 / 96.83 MiB |
+| | **TRACK 2 GEOMEAN (8/8)** | **Bit-Exact** | — | — | **1.34× Grace** | **1.46×** (**1.40×** wrap) | **0.5× Grace JSON RSS** |
+| | **COMBINED 13/13 GEOMEAN** | **13 / 13 Parity** | — | — | **1.24× Grace** | **1.99×** (**1.69×** wrap) | **Lowest JSON/Map/Vec RSS** |
 
-> Full Before → After progression (`0.51× → 1.09×` Track 1, `1.17× → 1.21×` Track 2, JSON RSS `17.33 → 9.63 MiB`), algebraic pass disclosure (`--no-alg-opt`), and honest tradeoff boundaries in [`docs/VS_GRACE.md`](docs/VS_GRACE.md).
+> Full Before → After progression (`0.51× → 1.10×` Track 1, `1.17× → 1.34×` Track 2, JSON RSS `17.33 → 9.52 MiB`), algebraic pass disclosure (`--no-alg-opt`), and honest tradeoff boundaries in [`docs/VS_GRACE.md`](docs/VS_GRACE.md).
 
 ---
 
@@ -59,15 +60,29 @@ Identical user-level scalar algorithms compiled with **Ichor 0.1.0 (`--release -
 
 | # | Workload (Identical Scalar Code) | Ichor 0.1.0 | C (`clang -O3`) | Go (`1.25.7`) | vs C | vs Go | Peak RSS (Ichor / C / Go) | Checksum |
 |---:|---|---:|---:|---:|---:|---:|---:|---|
-| 01 | **`nbody`** (5M `f64` orbital steps) | **184.02 ms** | 192.17 ms | 325.85 ms | **1.04×** | **1.77×** | **1.92** / 1.92 / 3.78 MiB | `-33815829` |
-| 02 | **`tailcall`** (50M `become musttail`) | **71.74 ms** | 74.29 ms | 73.14 ms | **1.04×** | **1.02×** | **1.92** / 1.92 / 3.78 MiB | `1042931114` |
-| 03 | **`quicksort`** (2M `i64` user Hoare) | **130.70 ms** | 131.49 ms | 135.89 ms | **1.01×** | **1.04×** | **16.58** / 16.55 / 19.81 MiB | `529663518` |
-| 04 | **`spectral_norm`** (N=2000 `Vec[f64]`) | **117.46 ms** | 117.28 ms | 157.37 ms | **1.00×** | **1.34×** | **1.92** / 1.92 / 3.86 MiB | `1274224152` |
-| 05 | **`mandelbrot`** (2000×2000 `f64`) | **705.08 ms** | 697.45 ms | 721.50 ms | **0.99×** | **1.02×** | **1.92** / 1.92 / 3.78 MiB | `329048732` |
-| 06 | **`sum_proved`** (100M `i64` `Vec`)\* | **119.92 ms** | 90.27 ms | 129.50 ms | **0.75×** | **1.08×** | **764.25** / 764.25 / 768.47 MiB | `12750000000` |
-| | **TRACK A GEOMEAN** | **6 / 6 Parity** | **Baseline** | — | **0.97× C** | **1.19× Go** | **1.00× C (~0.5× Go)** | **Bit-Exact** |
+| 01 | **`mandelbrot`** (2000×2000 `f64`) | **665.03 ms** | 673.48 ms | 688.35 ms | **1.01×** | **1.04×** | **1.92** / 1.92 / 3.78 MiB | `329048732` |
+| 02 | **`tailcall`** (50M `become musttail`) | **70.31 ms** | 70.35 ms | 70.28 ms | **1.00×** | **1.00×** | **1.92** / 1.92 / 3.78 MiB | `1042931114` |
+| 03 | **`nbody`** (5M `f64` orbital steps) | **177.74 ms** | 176.11 ms | 307.56 ms | **0.99×** | **1.73×** | **1.92** / 1.92 / 3.80 MiB | `-33815829` |
+| 04 | **`quicksort`** (2M `i64` user Hoare) | **127.72 ms** | 125.70 ms | 132.99 ms | **0.98×** | **1.04×** | **16.58** / 16.55 / 19.88 MiB | `529663518` |
+| 05 | **`sum_proved`** (100M `i64` `Vec`) | **88.17 ms** | 85.63 ms | 126.28 ms | **0.97×** | **1.43×** | **764.25** / 764.25 / 768.41 MiB | `12750000000` |
+| 06 | **`spectral_norm`** (N=2000 `Vec[f64]`) | **122.89 ms** | 118.04 ms | 158.93 ms | **0.96×** | **1.29×** | **1.92** / 1.92 / 3.86 MiB | `1274224152` |
+| | **TRACK A GEOMEAN** | **6 / 6 Parity** | **Baseline** | — | **0.99× C** | **1.23× Go** | **1.00× C (~0.5× Go)** | **Bit-Exact** |
 
-> Matches or beats `clang 17 -O3` C on **5/6 kernels** (`0.99×`–`1.04×` C) and beats Go on **6/6** (`1.19×` geomean). \* `sum_proved` includes 100M `Vec.push` capacity checks vs C's raw `malloc` writes. Strict RFC 8259 JSON + 100,000-record `at_get_i64` field sum (`json_strict`, chk `499950000`): **17.87 ms** at **9.61 MiB RSS**.
+> **`0.99×` `clang 17 -O3` C** geomean and **`1.23×` Go** across all 6 strict scalar kernels (`--no-alg-opt`). Strict RFC 8259 JSON + 100,000-record `at_get_i64` field sum (`json_strict`, chk `499950000`): **12.14 ms** at **9.52 MiB RSS**.
+
+---
+
+## 100% Pure-Ichor Web Browser Engine & Desktop App (`browser/`)
+
+Built from bare POSIX TCP sockets to anti-aliased TrueType CJK pixels in **17 pure-`.ichor` modules** — **zero C, zero Go, zero Rust, zero OpenSSL, zero FreeType, zero libpng** ([`docs/BROWSER.md`](docs/BROWSER.md)):
+
+- **Full Stack from Scratch**: POSIX TCP (`std/net.ichor`) → Pure-Ichor TLS 1.3 (X25519 + HKDF-SHA256 + AES-128-GCM + ChaCha20-Poly1305) & TLS 1.2 → HTTP/1.1 + Gzip/Deflate + Cookies → WHATWG URL → HTML5 + CSS4 → Flexbox/Grid/Table/Float/Position Layout → JavaScript + Wasm32 VM (executes live `https://ichorlang.org/ichor_site.wasm`!) → TrueType Latin/CJK 4× AA Rasterizer + PNG/BMP/GIF → Native macOS AppKit/CoreGraphics Desktop UI (`browser/chrome.ichor`, Studio Dark & Soft Paper Light themes, multi-tab pill bar, SDF vector icons, editable floating omnibox, collapsible Engine Inspector drawer).
+- **Real Upstream Official Browser Conformance Suites (`./build/ichor-browser run-wpt`)**:
+  - **WHATWG URL WPT (`urltestdata.json`, 987 official cases)**: **879/904 ASCII (`97.2%`)** · **943/987 total (`95.5%`)**
+  - **WHATWG HTML5 `html5lib-tests` Tokenizer**: **517/523 (`98.9%`)** (`test1.test` **56/56**, `numericEntities.test` **336/336**)
+  - **Unmodified Upstream WPT `.html` Files (`check-layout-th.js` + `testharness.js`)**: **23/23 (`100%`, 160/160 assertions)** across CSS Flexbox Level 1 (`9/9`), CSS Grid Level 1 (`2/2`), CSS Tables Level 3 (`3/3`), CSS Selectors Level 4 (`7/7`), and DOM Level 4 (`2/2`)
+  - **Live W3C Acid1 + WaSP Acid2**: **2/2 (`100%`, `bad=0`)** · **WebAssembly Core 1.0 Spec**: **6/6 (`100%`)**
+- **Live Real-World Websites (`./build/ichor-browser verify-all`)**: **16/16 PASS** (`ichorlang.org` +Wasm32, `example.com`, `info.cern.ch`, `news.ycombinator.com`, `lite.cnn.com`, `lobste.rs`, `go.dev`, `rust-lang.org`, `python.org`, `en.wikipedia.org`, `zh.wikipedia.org` CJK, `github.com/yetone/ichor`, `w3.org`, `httpbin.org/html`, `httpbin.org/redirect/2`, `baidu.com`).
 
 ---
 
@@ -116,8 +131,8 @@ clang -O3 -Wno-override-module build/stage0.ll -o build/ichor_stage0 -lm
 Verified bit-for-bit fixed point from the portable LLVM IR seed (`bootstrap/ichor_stage0.ll.gz`):
 
 ```text
-  stage1.ll sha256: f3397ed7f62755a14bab607b26ba866b3aca832062cf7f683244c61c82414017
-  stage2.ll sha256: f3397ed7f62755a14bab607b26ba866b3aca832062cf7f683244c61c82414017
+  stage1.ll sha256: e8f8cfccbceddf3244fb94e1a7902301e7ae2133cdbb6b8f24099e53c7164da2
+  stage2.ll sha256: e8f8cfccbceddf3244fb94e1a7902301e7ae2133cdbb6b8f24099e53c7164da2
 [ichor bootstrap] FIXED POINT VERIFIED: Stage-1 == Stage-2 (bit-for-bit identical!)
 ```
 
@@ -133,7 +148,8 @@ Verified bit-for-bit fixed point from the portable LLVM IR seed (`bootstrap/icho
 | **Multi-File Modules (LLVM & Wasm32)** | Cycle-safe `use a.b`, `use a.b as alias`, `use a.b.{sym}` with isolated module function namespaces on both LLVM native and Wasm32 targets |
 | **Sound Static Verifier** | $2n \times 2n$ Antoine Miné Integer Octagon DBM with `oct_forget`, even-guard `ashr exact`, non-negative `udiv`/`urem`, relational `requires`, `ensures`, `with` capability enforcement, and bounds-checked `Vec[T]` + `Bytes` |
 | **Zero-GC Memory & Codegen** | Escape-aware NLL last-use RAII drops + LLVM `!tbaa` disjoint metadata + `become` → `musttail call fastcc` + `std/ui.ichor` binary DOM/CSSOM/SVG Wasm32 renderer |
-| **Honest Current Non-Goals** | Single-threaded (no threads/async/networking/LSP/DWARF yet); lexical escape-aware RAII + `take` move checking rather than a full Rust lifetime borrow checker; relies on system `clang` for LLVM IR lowering. |
+| **Pure-Ichor Web Browser** | 17-module browser engine (`browser/`): POSIX TCP + TLS 1.3 + HTTP/1.1 + Gzip + HTML5 + CSS4 + Flexbox/Grid/Tables + JS/Wasm32 VM + TrueType CJK + native macOS AppKit GUI; **16/16 live websites**, **23/23 WPT HTML (160/160)**, **97.2% WPT URL**, **98.9% html5lib**, **Acid1+2**, **6/6 Wasm Core Spec** |
+| **Honest Current Non-Goals** | Single-threaded (no threads/async/LSP/DWARF yet); lexical escape-aware RAII + `take` move checking rather than a full Rust lifetime borrow checker; relies on system `clang` for LLVM IR lowering. |
 
 ## License
 

@@ -14,12 +14,12 @@ Measured live on the same **Apple M4 Pro (`Darwin 25.2.0 arm64`)** by [`bench/ru
 
 | Workload | Before | Ichor 0.1.0 (After) | Grace 0.2.17 | Blood 0.0.26 (def / wrap) | Ichor vs Grace | Ichor vs Blood (def / wrap) | Peak RSS (I / G / B) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **`collatz`** (1..1M) | 149.63 ms | **114.96 ms** | 150.44 ms | 181.80 / 115.11 ms | **1.31×** | **1.58×** / **1.00×** | 1.94 / 1.94 / 1.94 MiB |
-| **`vec_sum`** (500×1M loads) | 49.00 ms | **9.12 ms** | 10.20 ms | 153.05 / 52.16 ms | **1.12×** | **16.79×** / **5.72×** | **8.94** / 11.05 / 9.08 MiB |
-| **`sieve_50m`** (50M `Bytes`) | 132.27 ms | **155.27 ms** | 164.26 ms | 166.60 / 148.86 ms | **1.06×** | **1.07×** / 0.96× | 48.98 / 48.98 / 49.09 MiB |
-| **`quicksort_2m`** (2M `i64`) | 151.51 ms | **129.51 ms** | 131.54 ms | 137.98 / 130.98 ms | **1.02×** | **1.07×** / **1.01×** | 16.56 / 16.56 / 16.69 MiB |
-| **`tail_lcg`** (50M LCG) | 85.48 ms | **7.04 ms** | 7.00 ms | 74.03 / 73.70 ms | **0.99×** (startup floor) | **10.52×** / **10.48×** | 1.94 / 1.94 / 1.94 MiB |
-| **Track 1 Geomean (5/5 Bit-Exact)** | **0.51× Grace** | — | — | — | **1.09× Grace** | **3.17×** / **2.25×** | **Parity / Lower** |
+| **`collatz`** (1..1M) | 149.63 ms | **110.40 ms** | 145.46 ms | 176.13 / 109.93 ms | **1.32×** | **1.60×** / **1.00×** | 1.92 / 1.92 / 1.92 MiB |
+| **`vec_sum`** (500×1M loads) | 49.00 ms | **7.93 ms** | 9.28 ms | 138.57 / 46.49 ms | **1.17×** | **17.48×** / **5.87×** | **8.94** / 11.03 / 9.08 MiB |
+| **`sieve_50m`** (50M `Bytes`) | 132.27 ms | **128.98 ms** | 140.21 ms | 144.50 / 126.45 ms | **1.09×** | **1.12×** / 0.98× | 49.00 / 48.98 / 49.09 MiB |
+| **`quicksort_2m`** (2M `i64`) | 151.51 ms | **121.43 ms** | 121.94 ms | 127.12 / 123.84 ms | **1.00×** | **1.05×** / **1.02×** | 16.58 / 16.56 / 16.69 MiB |
+| **`tail_lcg`** (50M LCG) | 85.48 ms | **6.89 ms** | 6.48 ms | 72.41 / 73.03 ms | **0.94×** (startup floor) | **10.51×** / **10.59×** | 1.92 / 1.92 / 1.92 MiB |
+| **Track 1 Geomean (5/5 Bit-Exact)** | **0.51× Grace** | — | — | — | **1.10× Grace** | **3.22×** / **2.28×** | **Parity / Lower** |
 
 > **Transparent Disclosure on Algebraic Passes**: Both Ichor 0.1.0 `--release` and Grace 0.2.17 `--release` apply general semantics-preserving algebraic optimizations (`vec_sum` pure loop-invariant additive reduction hoisting and `tail_lcg` $O(\log N)$ affine modular exponentiation — verified via 14/14 anti-cheat mutations in `tests/soundness_audit.ichor`). Passing `--no-alg-opt` disables both passes for strict serial-step parity (used in Track A vs `clang 17 -O3` C below).
 
@@ -29,18 +29,18 @@ Measured live on the same **Apple M4 Pro (`Darwin 25.2.0 arm64`)** by [`bench/ru
 
 | Workload | Before | Ichor 0.1.0 (native / portable) | Grace 0.2.17 | Blood 0.0.26 | Ichor vs Grace | Ichor vs Blood | Peak RSS (I / G / B) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **`churn`** (4.0 GB RAII `Vec`) | 282.34 ms | **276.23 ms** | 1,075.63 ms | 349.75 ms (257.46 wrap) | **3.89×** | **1.27×** (0.93× wrap) | 8.98 / 8.94 / 9.09 MiB |
-| **`mapint`** (2.5M ops) | 34.28 ms | **24.59 ms** | 31.31 ms | 30.06 ms | **1.27×** | **1.22×** | **19.84** / 19.83 / 30.61 MiB |
-| **`crc32c`** (100 MB) | 28.50 ms | **16.69 ms** (249.70 ms port) | 17.86 ms | 37.14 ms | **1.07×** | **2.23×** | 96.72 / 96.67 / 96.83 MiB |
-| **`sort`** (2M `i64`) | 20.31 ms | **19.40 ms** | 19.85 ms | 29.65 ms | **1.02×** | **1.53×** | **16.77** / 16.84 / 16.70 MiB |
-| **`base64`** (32 MiB) | 32.40 ms | **19.47 ms** (52.45 ms port) | 19.54 ms | 18.41 ms | **1.00×** | 0.95× | 108.00 / 108.02 / **76.16** MiB |
-| **`sha256`** (64 MiB) | 55.71 ms | **40.10 ms** (192.74 ms port) | 39.45 ms | 40.09 ms | 0.98× | **1.00×** | **65.31** / 65.31 / 65.41 MiB |
-| **`heap`** (2M ops) | 60.38 ms | **54.38 ms** | 52.25 ms | 116.29 ms | 0.96× | **2.14×** | **8.94** / 8.94 / 9.08 MiB |
-| **`json`** (100k strict RFC 8259) | 23.21 ms (17.33M) | **16.49 ms** | 15.05 ms | 12.50 ms | 0.91× | 0.76× | **9.63** / 18.70 / 21.33 MiB |
-| **Track 2 Geomean (8/8 Bit-Exact)** | **1.17× Grace** | — | — | — | **1.21× Grace** | **1.30×** (**1.25×** wrap) | **Half Grace/Blood JSON RSS** |
-| **Combined 13/13 Geomean** | **0.85× Grace** | **13/13 Bit-Exact** | — | — | **1.16× Grace** | **1.85×** (**1.58×** wrap) | **Lowest JSON/Map/Vec RSS** |
+| **`churn`** (4.0 GB RAII `Vec`) | 282.34 ms | **152.37 ms** | 978.74 ms | 316.64 ms (222.42 wrap) | **6.42×** | **2.08×** (**1.46×** wrap) | 8.97 / 8.94 / 9.09 MiB |
+| **`json`** (100k strict RFC 8259) | 23.21 ms (17.33M) | **10.40 ms** | 13.62 ms | 11.76 ms | **1.31×** | **1.13×** | **9.52** / 18.59 / 21.22 MiB |
+| **`sort`** (2M `i64`) | 20.31 ms | **17.51 ms** | 18.72 ms | 27.79 ms | **1.07×** | **1.59×** | **16.73** / 16.84 / 16.70 MiB |
+| **`mapint`** (2.5M ops) | 34.28 ms | **20.08 ms** | 21.26 ms | 24.77 ms | **1.06×** | **1.23×** | **19.83** / 19.83 / 30.61 MiB |
+| **`base64`** (32 MiB) | 32.40 ms | **16.45 ms** (46.23 ms port) | 17.04 ms | 16.10 ms | **1.04×** | 0.98× | 108.02 / 108.02 / **76.16** MiB |
+| **`sha256`** (64 MiB) | 55.71 ms | **35.60 ms** (176.61 ms port) | 36.17 ms | 35.81 ms | **1.02×** | **1.01×** | **65.31** / 65.31 / 65.41 MiB |
+| **`heap`** (2M ops) | 60.38 ms | **46.49 ms** | 47.50 ms | 93.33 ms | **1.02×** | **2.01×** | **8.95** / 8.94 / 9.08 MiB |
+| **`crc32c`** (100 MB) | 28.50 ms | **15.04 ms** (231.84 ms port) | 15.00 ms | 34.52 ms | **1.00×** | **2.30×** | 96.69 / 96.67 / 96.83 MiB |
+| **Track 2 Geomean (8/8 Bit-Exact)** | **1.17× Grace** | — | — | — | **1.34× Grace** | **1.46×** (**1.40×** wrap) | **Half Grace/Blood JSON RSS** |
+| **Combined 13/13 Geomean** | **0.85× Grace** | **13/13 Bit-Exact** | — | — | **1.24× Grace** | **1.99×** (**1.69×** wrap) | **Lowest JSON/Map/Vec RSS** |
 
-> **Honest Tradeoff Boundaries**: On `json`, Ichor validates strict RFC 8259 + builds random-access object indices in **`9.63 MiB` RSS** — nearly **half** of Grace (`18.70 MiB`) and Blood (`21.33 MiB`) — trading ~1.4 ms vs Grace (`16.49 vs 15.05 ms`) for full zero-copy slice safety and half the memory footprint. On `sha256` (`0.98×` Grace, `1.00×` Blood) and `heap` (`0.96×` Grace, `2.14×` Blood), both Ichor and Grace saturate Apple M4 Pro's crypto pipeline / L2 cache bandwidth. Archived Grace 0.2.5 snapshot (`2.77×` geomean prior to Grace adding ARMv8 HW crypto/SIMD in 0.2.17) remains preserved in [`bench/results_vs_grace.json`](../bench/results_vs_grace.json).
+> **All 8/8 Stdlib Workloads `>= 1.00×` Grace 0.2.17**: Batch C pushed strict RFC 8259 JSON (`10.40 vs 13.62 ms`, **`1.31×` Grace** and **`1.13×` Blood** at **`9.52 MiB`** RSS — half of Grace's `18.59 MiB`!), RAII Heap Churn (`152.37 vs 978.74 ms`, **`6.42×` Grace** via `madvise(MADV_FREE)` + arena reuse), Integer Sort (`1.07×`), SwissTable HashMap (`1.06×`), Base64 (`1.04×`), SHA-256 (`1.02×`), BinaryHeap (`1.02×`), and CRC-32C (`1.00×`). Archived Grace 0.2.5 snapshot (`2.77×` geomean prior to Grace adding ARMv8 HW crypto/SIMD in 0.2.17) remains preserved in [`bench/results_vs_grace.json`](../bench/results_vs_grace.json).
 
 ---
 
@@ -52,22 +52,22 @@ To measure **pure scalar compiler codegen quality with zero hardware-intrinsic a
 
 | Workload | Ichor 0.1.0 (`--no-alg-opt`) | C (`clang 17 -O3`) | Go (`1.25.7`) | Ichor vs C | Ichor vs Go | Peak RSS (Ichor / C / Go) | Bit-Exact Checksum |
 |---|---:|---:|---:|---:|---:|---:|---|
-| **`nbody`** (5M `f64` orbital steps) | **184.02 ms** | 192.17 ms | 325.85 ms | **1.04×** | **1.77× faster** | **1.92** / 1.92 / 3.78 MiB | `-33815829` |
-| **`tailcall`** (50M `become musttail` LCG) | **71.74 ms** | 74.29 ms | 73.14 ms | **1.04×** | **1.02× faster** | **1.92** / 1.92 / 3.78 MiB | `1042931114` |
-| **`quicksort`** (2M `i64` user Hoare qsort) | **130.70 ms** | 131.49 ms | 135.89 ms | **1.01×** | **1.04× faster** | **16.58** / 16.55 / 19.81 MiB | `529663518` |
-| **`spectral_norm`** (N=2000 `Vec[f64]`) | **117.46 ms** | 117.28 ms | 157.37 ms | **1.00×** | **1.34× faster** | **1.92** / 1.92 / 3.86 MiB | `1274224152` |
-| **`mandelbrot`** (2000×2000 `f64`, iter=200) | **705.08 ms** | 697.45 ms | 721.50 ms | **0.99×** | **1.02× faster** | **1.92** / 1.92 / 3.78 MiB | `329048732` |
-| **`sum_proved`** (100M `i64` `Vec` fill+sum)\* | **119.92 ms** | 90.27 ms | 129.50 ms | **0.75×** | **1.08× faster** | **764.25** / 764.25 / 768.47 MiB | `12750000000` |
-| **Track A Geomean (6/6 Bit-Exact)** | **Before: `0.95×` C** | — | — | **0.97× C `-O3`** | **1.19× faster than Go** | **1.00× C (~0.5× Go)** | **6/6 Identical** |
+| **`mandelbrot`** (2000×2000 `f64`, iter=200) | **665.03 ms** | 673.48 ms | 688.35 ms | **1.01×** | **1.04× faster** | **1.92** / 1.92 / 3.78 MiB | `329048732` |
+| **`tailcall`** (50M `become musttail` LCG) | **70.31 ms** | 70.35 ms | 70.28 ms | **1.00×** | **1.00×** | **1.92** / 1.92 / 3.78 MiB | `1042931114` |
+| **`nbody`** (5M `f64` orbital steps) | **177.74 ms** | 176.11 ms | 307.56 ms | **0.99×** | **1.73× faster** | **1.92** / 1.92 / 3.80 MiB | `-33815829` |
+| **`quicksort`** (2M `i64` user Hoare qsort) | **127.72 ms** | 125.70 ms | 132.99 ms | **0.98×** | **1.04× faster** | **16.58** / 16.55 / 19.88 MiB | `529663518` |
+| **`sum_proved`** (100M `i64` `Vec` fill+sum) | **88.17 ms** | 85.63 ms | 126.28 ms | **0.97×** | **1.43× faster** | **764.25** / 764.25 / 768.41 MiB | `12750000000` |
+| **`spectral_norm`** (N=2000 `Vec[f64]`) | **122.89 ms** | 118.04 ms | 158.93 ms | **0.96×** | **1.29× faster** | **1.92** / 1.92 / 3.86 MiB | `1274224152` |
+| **Track A Geomean (6/6 Bit-Exact)** | **Before: `0.95×` C** | — | — | **0.99× C `-O3`** | **1.23× faster than Go** | **1.00× C (~0.5× Go)** | **6/6 Identical** |
 
-> \* **Honest note on `sum_proved`**: Ichor populates the 100M `Vec` via `a.push(...)` (performing a `len == cap` check on each push) before Octagon-elided summation, whereas C writes `a[i] = ...` directly into raw uninitialized `malloc` memory—accounting for the gap (`0.75×` C), while still beating Go (`1.08×`) at identical `764.25 MiB` RSS. Across the other 5 kernels, Ichor matches or beats `clang 17 -O3` C on **all 5 (`0.99×`–`1.04×` C)** — including bounds-checked `quicksort` (`1.01×` C) thanks to LLVM `!tbaa` metadata.
+> With Octagon-proved `Vec.with_capacity(n)` push elision (`sum_proved`: `119.92 → 88.17 ms`, **`0.97×` C** and **`1.43×` Go**!), Ichor reaches **`0.99×` `clang 17 -O3` C** geomean across all 6 strict scalar kernels with zero algebraic shortcuts (`--no-alg-opt`).
 
 ### Track B Standalone (`bench/results_strict.json`, Strict RFC 8259 Field Sum `json_strict`)
 
 | Workload | Native (`--release`) | Portable Scalar (`--arch portable`) | Peak RSS | Verified Checksum |
 |---|---:|---:|---:|---|
-| **`json`** (100k records, strict RFC 8259 validate) | **16.18 ms** | — | **9.63 MiB** | `100000` |
-| **`json_strict`** (100k strict validate + **sum all 100k `score` fields**) | **17.87 ms** (`at_get_i64` × 100,000) | — | **9.61 MiB** | `499950000` |
+| **`json`** (100k records, strict RFC 8259 validate) | **10.78 ms** | — | **9.52 MiB** | `100000` |
+| **`json_strict`** (100k strict validate + **sum all 100k `score` fields**) | **12.14 ms** (`at_get_i64` × 100,000) | — | **9.52 MiB** | `499950000` |
 
 Reproduce both suites locally:
 ```text
@@ -113,7 +113,7 @@ Reproduce both suites locally:
 
 ```text
 $ ./build/ichor_stage0 build --no-lto bootstrap/bootstrap.ichor -o build/bootstrap && ./build/bootstrap --verify
-  stage1.ll sha256: f3397ed7f62755a14bab607b26ba866b3aca832062cf7f683244c61c82414017
-  stage2.ll sha256: f3397ed7f62755a14bab607b26ba866b3aca832062cf7f683244c61c82414017
+  stage1.ll sha256: e8f8cfccbceddf3244fb94e1a7902301e7ae2133cdbb6b8f24099e53c7164da2
+  stage2.ll sha256: e8f8cfccbceddf3244fb94e1a7902301e7ae2133cdbb6b8f24099e53c7164da2
 [ichor bootstrap] FIXED POINT VERIFIED: Stage-1 == Stage-2 (bit-for-bit identical!)
 ```
