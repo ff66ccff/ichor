@@ -81,7 +81,7 @@ Verified bit-for-bit fixed point from the **177 KiB** portable IR seed (`bootstr
     <img src="site/poster.jpg" alt="▲ ICHOR 『REEL 01』 ▼ — 4K Constructivist Clockwork Noir Theatrical Cel-Animated Promo Film & Zero-JS Homepage" width="100%" />
   </a>
   <br />
-  <sub><a href="https://ichorlang.org"><strong>▲ WATCH REEL 01 (3840×2160 · 24 FPS · ORIGINAL SCORE) ON ICHORLANG.ORG ▼</strong></a> · <a href="https://ichorlang.org/ichor_promo.mp4">Direct 4K MP4</a></sub>
+  <sub><a href="https://ichorlang.org"><strong>▲ WATCH REEL 01 (3840×2160 · 24 FPS · 00:30 · ORIGINAL SCORE) ON ICHORLANG.ORG ▼</strong></a> · <a href="https://ichorlang.org/ichor_promo.mp4">Direct 4K MP4</a></sub>
 </p>
 
 Ichor's [official website (`ichorlang.org`)](https://ichorlang.org) is generated end-to-end by Ichor itself with **zero JavaScript**:
