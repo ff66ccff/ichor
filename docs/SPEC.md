@@ -1,6 +1,6 @@
 # Ichor Language Specification (v0.1.0 — 100% Pure-Ichor Self-Hosted)
 
-**Every single feature documented below is implemented, self-hosted, and machine-verified in [`compiler/ichorc.ichor`](../compiler/ichorc.ichor), [`runtime/runtime.ichor`](../runtime/runtime.ichor), and [`tests/run_all.sh`](../tests/run_all.sh). Zero unimplemented claims, zero Go files, zero C files.**
+**Every single feature documented below is implemented, self-hosted, and machine-verified in [`compiler/ichorc.ichor`](../compiler/ichorc.ichor), [`runtime/runtime.ichor`](../runtime/runtime.ichor), and [`tests/run_all.ichor`](../tests/run_all.ichor). Zero unimplemented claims, zero Go/C/Rust/Python/Shell/JS files.**
 
 ## 1. Architecture & Five Guarantees
 
