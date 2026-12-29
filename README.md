@@ -97,13 +97,13 @@ Verified bit-for-bit fixed point from the **290 KiB** portable IR seed (`bootstr
     <img src="site/poster.jpg" alt="▲ ICHOR 『REEL 01』 ▼ — 4K Constructivist Clockwork Noir Theatrical Cel-Animated Promo Film & Zero-JS Homepage" width="100%" />
   </a>
   <br />
-  <sub><a href="https://ichorlang.org"><strong>▲ WATCH REEL 01 (3840×2160 · 24 FPS · 00:30 · ORIGINAL SCORE) ON ICHORLANG.ORG ▼</strong></a> · <a href="https://ichorlang.org/ichor_promo.mp4">Direct 4K MP4</a></sub>
+  <sub><a href="https://ichorlang.org"><strong>▲ WATCH REEL 01 (3840×2160 · 24 FPS · 00:20 · ORIGINAL SCORE) ON ICHORLANG.ORG ▼</strong></a> · <a href="https://ichorlang.org/ichor_promo.mp4">Direct 4K MP4</a></sub>
 </p>
 
 Ichor's [official website (`ichorlang.org`)](https://ichorlang.org) is generated end-to-end by Ichor itself with **zero JavaScript**:
 
 1. **Zero-JS Static Site Generator in Pure Ichor** ([`site/gen_site.ichor`](site/gen_site.ichor)): Compiled natively by our self-hosted compiler (`build/ichor`) to emit the Constructivist Clockwork Noir homepage (`0` `.js` files, `0` `<script>` tags, `0` CSS gradients) with a live native `std.crypto.sha256_str` body fingerprint.
-2. **4K Theatrical Cel-Animated Promo Film** ([`site/ichor_promo.mp4`](site/ichor_promo.mp4)): `3840×2160 @ 24fps` 3-act Constructivist clockwork noir short film with original score.
+2. **4K Theatrical Cel-Animated Promo Film** ([`site/ichor_promo.mp4`](site/ichor_promo.mp4)): `3840×2160 @ 24fps` Constructivist clockwork noir cel-animated short film with original score.
 3. **100% Self-Hosted Zero-Dep Wasm32 Emitter & Pure-Ichor Wasm32 VM**: Compiles [`examples/wasm_island.ichor`](examples/wasm_island.ichor) (`368 B`), [`site/island.ichor`](site/island.ichor) (`400 B`), and [`game/nocturne.ichor`](game/nocturne.ichor) (`4,298 B`) directly to WebAssembly and verifies their execution in [`tests/wasm_verify.ichor`](tests/wasm_verify.ichor).
 
 ---
