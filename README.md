@@ -83,31 +83,31 @@ clang -O3 -Wno-override-module build/stage0.ll -o build/ichor_stage0 -lm
 ./build/ichor_stage0 build --no-lto bootstrap/bootstrap.ichor -o build/bootstrap && ./build/bootstrap --verify
 ```
 
-Verified bit-for-bit fixed point from the **290 KiB** portable IR seed (`bootstrap/ichor_stage0.ll.gz`):
+Verified bit-for-bit fixed point from the **293 KiB** portable IR seed (`bootstrap/ichor_stage0.ll.gz`):
 
 ```text
-  stage1.ll sha256: 0c8bf43ed05d3d4814e3b571023f2e3e6824b8fc126d4b723cdae8070c80766a
-  stage2.ll sha256: 0c8bf43ed05d3d4814e3b571023f2e3e6824b8fc126d4b723cdae8070c80766a
+  stage1.ll sha256: f98e847ca39e6dbb93db0f9e04725b287cf8976e5c87eb0464713a458537b093
+  stage2.ll sha256: f98e847ca39e6dbb93db0f9e04725b287cf8976e5c87eb0464713a458537b093
 [ichor bootstrap] FIXED POINT VERIFIED: Stage-1 == Stage-2 (bit-for-bit identical!)
 ```
 
 ---
 
-## Official Website & 4K Promo Film — Built by Ichor (Zero JS)
+## Official Website & 4K Promo Film — Compiled Directly to Wasm32
 
 <p align="center">
   <a href="https://ichorlang.org">
-    <img src="site/poster.jpg" alt="▲ ICHOR 『REEL 01』 ▼ — 4K Constructivist Clockwork Noir Theatrical Cel-Animated Promo Film & Zero-JS Homepage" width="100%" />
+    <img src="site/poster.jpg" alt="▲ ICHOR 『REEL 01』 ▼ — 4K Constructivist Clockwork Noir Theatrical Cel-Animated Promo Film & Pure-Ichor Wasm32 Homepage" width="100%" />
   </a>
   <br />
   <sub><a href="https://ichorlang.org"><strong>▲ WATCH REEL 01 (3840×2160 · 24 FPS · 00:20 · ORIGINAL SCORE) ON ICHORLANG.ORG ▼</strong></a> · <a href="https://ichorlang.org/ichor_promo.mp4">Direct 4K MP4</a></sub>
 </p>
 
-Ichor's [official website (`ichorlang.org`)](https://ichorlang.org) is generated end-to-end by Ichor itself with **zero JavaScript**:
+Ichor's [official website (`ichorlang.org`)](https://ichorlang.org) is **compiled directly from pure Ichor into WebAssembly (`ichor_site.wasm`)** with **zero `.js`, `.html`, or `.css` files in the repository**:
 
-1. **Zero-JS Static Site Generator in Pure Ichor** ([`site/gen_site.ichor`](site/gen_site.ichor)): Compiled natively by our self-hosted compiler (`build/ichor`) to emit the Constructivist Clockwork Noir homepage (`0` `.js` files, `0` `<script>` tags, `0` CSS gradients) with a live native `std.crypto.sha256_str` body fingerprint.
+1. **Pure-Ichor Wasm32 Web Application** ([`site/app.ichor`](site/app.ichor) → `site/ichor_site.wasm`): Compiled directly by our zero-dependency Wasm32 backend (`./build/ichor build --target wasm32 site/app.ichor -o site/ichor_site.wasm`). Executes live inside the visitor's browser WebAssembly engine to mount the entire Constructivist Clockwork Noir homepage from Wasm linear memory, render a **real-time 60 FPS 640×320 RGBA clockwork pixel framebuffer** via `i64.store32`, run **live in-browser Wasm32 compute benchmarks** (`collatz`, `sieve`, `tail_lcg`, `mandelbrot`), and run a **live interactive `2N×2N` Octagon DBM contract prover**.
 2. **4K Theatrical Cel-Animated Promo Film** ([`site/ichor_promo.mp4`](site/ichor_promo.mp4)): `3840×2160 @ 24fps` Constructivist clockwork noir cel-animated short film with original score.
-3. **100% Self-Hosted Zero-Dep Wasm32 Emitter & Pure-Ichor Wasm32 VM**: Compiles [`examples/wasm_island.ichor`](examples/wasm_island.ichor) (`368 B`), [`site/island.ichor`](site/island.ichor) (`400 B`), and [`game/nocturne.ichor`](game/nocturne.ichor) (`4,298 B`) directly to WebAssembly and verifies their execution in [`tests/wasm_verify.ichor`](tests/wasm_verify.ichor).
+3. **100% Self-Hosted Zero-Dep Wasm32 Emitter & Pure-Ichor Wasm32 VM**: Compiles [`examples/wasm_island.ichor`](examples/wasm_island.ichor) (`368 B`), [`site/island.ichor`](site/island.ichor) (`400 B`), [`game/nocturne.ichor`](game/nocturne.ichor) (`4,298 B`), and [`site/app.ichor`](site/app.ichor) (`~51 KiB` full website app + Section 11 data segment) directly to WebAssembly and verifies their execution in [`tests/wasm_verify.ichor`](tests/wasm_verify.ichor).
 
 ---
 
