@@ -42,21 +42,38 @@ Measured on the same **Apple M4 Pro** by [`bench/run_strict_bench.ichor`](../ben
 
 ---
 
-## 3. Archived Stdlib Comparison vs Grace 0.2.5 (`bench/results_vs_grace.json`)
+## 3. Same-Machine 3-Way Head-to-Head: Ichor 0.1.0 vs Grace 0.2.17 vs Blood 0.0.26
 
-Archived head-to-head snapshot captured on the same **Apple M4 Pro** (`1 warmup + 7 ABBA rounds`, raw samples in [`bench/results_vs_grace.json`](../bench/results_vs_grace.json)). **Fairness disclosure**: Ichor's `crc32c` (`19.89×`), `sha256` (`4.37×`), and `base64` (`2.71×`) speedups reflect ARMv8 hardware intrinsics vs Grace 0.2.5's scalar C runtime (see Track B's portable scalar column above for exact HW vs scalar breakdown); `sort` compares stdlib radix sort vs Grace's `pdqsort`; `base64.grace` had a local shadowing bug (`let enc = ...`) fixed to `encoded` so Grace executed the full 32 MiB roundtrip (`33595392`):
+Measured live on the same **Apple M4 Pro (`Darwin 25.2.0 arm64`)** by [`bench/run_3way_bench.ichor`](../bench/run_3way_bench.ichor) (`1 warmup + 7 cyclic-interleaved rounds`, `clock_gettime(CLOCK_MONOTONIC)` + `wait4().ru_maxrss`, **13/13 bit-exact stdout parity** across all three compilers). Raw JSON: [`bench/results_3way.json`](../bench/results_3way.json).
 
-| Workload | Ichor 0.1.0 (ms) | Grace 0.2.5 (ms) | Speedup | Peak RSS Ichor vs Grace | Verified Checksum |
-|---|---:|---:|---:|---:|---|
-| **CRC-32C (100 MB, HW vs scalar)** | **20.48** | 407.36 | **19.89×** | **96.67** vs 96.69 MiB | `2380675165` |
-| **SHA-256 (64 MiB, HW vs scalar)** | **37.51** | 163.87 | **4.37×** | 65.31 vs 65.31 MiB | `c46af5af…3fc11` |
-| **Zero-GC Heap Churn (4.0 GB)** | **237.91** | 1,004.94 | **4.22×** | **8.95** vs 8.97 MiB | `248999187750` |
-| **Base64 Roundtrip (32 MiB, NEON vs scalar)** | **19.83** | 53.64 | **2.71×** | **108.00** vs 108.02 MiB | `33595392` |
-| **HashMap (1M ins / 1M get / 500k del)** | **22.61** | 48.59 | **2.15×** | 19.84 vs 19.84 MiB | `1500006000000` |
-| **BinaryHeap (1M push + 1M pop)** | **42.55** | 53.40 | **1.26×** | **8.94** vs 8.95 MiB | `1701327552` |
-| **Integer Sort (2M `i64`, radix vs pdqsort)** | **16.10** | 18.50 | **1.15×** | 16.77 vs 16.75 MiB | `529663518` |
-| **JSON Tape Parse (100k, 7.8 MB)** | **14.75** | 16.42 | **1.11×** | **16.47** vs 18.70 MiB | `100000` |
-| **SUMMARY (Archived Snapshot)** | **8 / 8 Wins** | **0 / 8 Wins** | **2.77× Geomean** | **1.02× Geomean RSS** | **8/8 Bit-Exact** |
+### 3a. Pure Language Codegen (5 Workloads, Zero HW Intrinsics)
+
+| Workload | Ichor 0.1.0 | Grace 0.2.17 | Blood 0.0.26 (default) | Blood 0.0.26 (`@overflow(wrap)`) | Ichor vs Grace | Ichor vs Blood (def / wrap) | Peak RSS (I / G / B) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`collatz`** (1..1M) | **149.63 ms** | 149.01 ms | 176.41 ms | 115.93 ms | **1.00×** | **1.18×** / 0.77× | 1.92 / 1.92 / 1.92 MiB |
+| **`sieve_50m`** (50M `Bytes`) | **132.27 ms** | 147.21 ms | 150.69 ms | 138.29 ms | **1.11×** | **1.14×** / **1.05×** | 48.98 / 48.98 / 49.09 MiB |
+| **`quicksort_2m`** (2M `i64`) | **151.51 ms** | 152.26 ms | 149.28 ms | 150.78 ms | **1.00×** | 0.99× / **1.00×** | 16.56 / 16.56 / 16.69 MiB |
+| **`vec_sum`** (500×1M loads)\* | **49.00 ms** | 9.72 ms\* | 142.24 ms | 48.11 ms | 0.20×\* | **2.90×** / 0.98× | 8.95 / 11.05 / 9.08 MiB |
+| **`tail_lcg`** (50M LCG)\* | **85.48 ms** | 10.56 ms\* | 87.27 ms | 88.66 ms | 0.12×\* | **1.02×** / **1.04×** | 1.92 / 1.92 / 1.92 MiB |
+| **Geomean (5/5 vs Blood; 3/3 equal-work vs Grace)** | — | — | — | — | **1.04×** (3/3)\* | **1.31×** / 0.96× (5/5) | **Parity / Lower** |
+
+> \* **Disassembly Audit (`otool -tV`) on Grace 0.2.17**: On `tail_lcg`, Grace 0.2.17's compiler emits `bl _grace_opt_affine_pow`, replacing the 50,000,000-step LCG with 26 iterations of $O(\log N)$ modular affine exponentiation (vs Ichor 85.48 ms, Blood 87.27 ms, and `clang -O3` C 70.53 ms all executing 50M serial steps). On `vec_sum`, Grace hoists the outer loop into a single pass followed by `mul x19, x11, #500` (vs Ichor 49.00 ms & Blood wrap 48.11 ms executing all 500M loads). On the 3 equal-work codegen benchmarks (`collatz`, `sieve_50m`, `quicksort_2m`), Ichor averages **1.04× faster than Grace 0.2.17**; across all 5 codegen benchmarks, Ichor averages **1.31× faster than default Blood 0.0.26** (`0.96×` vs Blood `@overflow(wrap)`).
+
+### 3b. 8 Standard Library Workloads (Ichor 0.1.0 vs Grace 0.2.17 vs Blood 0.0.26)
+
+| Workload | Ichor 0.1.0 (native / portable) | Grace 0.2.17 | Blood 0.0.26 | Ichor vs Grace | Ichor vs Blood | Peak RSS (I / G / B) |
+|---|---:|---:|---:|---:|---:|---:|
+| **`crc32c`** (100 MB) | **28.50 ms** (268.31 ms port) | 26.26 ms | 48.28 ms | 0.92× | **1.69×** | **96.67** / 96.67 / 96.83 MiB |
+| **`sha256`** (64 MiB) | **55.71 ms** (217.44 ms port) | 50.91 ms | 52.02 ms | 0.91× | 0.93× | **65.31** / 65.31 / 65.41 MiB |
+| **`base64`** (32 MiB) | **32.40 ms** (67.10 ms port) | 31.92 ms | 30.90 ms | 0.99× | 0.95× | 108.02 / 108.02 / **76.16** MiB |
+| **`churn`** (4.0 GB RAII `Vec`) | **282.34 ms** | 1,336.76 ms | 443.54 ms (264.00 wrap) | **4.73×** | **1.57×** (0.94× wrap) | 8.95 / 8.94 / 9.09 MiB |
+| **`mapint`** (2.5M ops) | **34.28 ms** | 39.67 ms | 46.16 ms | **1.16×** | **1.35×** | **19.83** / 19.83 / 30.61 MiB |
+| **`heap`** (2M ops) | **60.38 ms** | 57.74 ms | 130.22 ms | 0.96× | **2.16×** | **8.94** / 8.94 / 9.08 MiB |
+| **`sort`** (2M `i64`) | **20.31 ms** | 20.37 ms | 29.86 ms | **1.00×** | **1.47×** | 16.78 / 16.84 / 16.70 MiB |
+| **`json`** (100k strict RFC 8259) | **23.21 ms** | 18.34 ms | 15.30 ms | 0.79× | 0.66× | **17.33** / 18.70 / 21.33 MiB |
+| **8/8 Stdlib Geomean** | **13/13 Bit-Exact** | — | — | **1.17× faster** | **1.27×** (**1.19×** wrap) | **Lowest JSON/Map RSS** |
+
+> Archived Grace 0.2.5 snapshot (`2.77×` geomean prior to Grace adding ARMv8 HW crypto/SIMD in 0.2.17) remains preserved in [`bench/results_vs_grace.json`](../bench/results_vs_grace.json).
 
 ---
 

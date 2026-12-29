@@ -52,7 +52,10 @@ Every hardware-accelerated primitive is benchmarked in **both** native mode (`--
 | 08 | **Strict RFC 8259 JSON** (100k validate) | **18.26 ms** | — | 17.31 MiB | `100000` |
 | 09 | **Strict JSON + 100k Field Sum** (`at_get_i64`) | **19.63 ms** | — | 17.31 MiB | `499950000` |
 
-> Archived head-to-head stdlib comparison vs **Grace 0.2.5** (`2.77×` geomean, `8/8` bit-exact, with full disclosure of HW SIMD/Crypto vs Grace's scalar runtime) is preserved in [`docs/VS_GRACE.md`](docs/VS_GRACE.md) and [`bench/results_vs_grace.json`](bench/results_vs_grace.json). Verify all 15/15 Track A + Track B checksums in pure Ichor with [`bench/run_vs_grace.ichor`](bench/run_vs_grace.ichor).
+> Same-machine 3-way head-to-head vs **Grace 0.2.17** & **Blood 0.0.26** (`13/13` bit-exact, Apple M4 Pro, [`bench/run_3way_bench.ichor`](bench/run_3way_bench.ichor) / [`bench/results_3way.json`](bench/results_3way.json)):
+> - **8/8 Stdlib Geomean**: Ichor 0.1.0 is **1.17× faster than Grace 0.2.17** (`churn` **4.73×**, `mapint` **1.16×**, `sort` **1.00×**) and **1.27× faster than Blood 0.0.26** (**1.19×** vs Blood `@overflow(wrap)`; `heap` **2.16×**, `crc32c` **1.69×**, `churn` **1.57×**, `sort` **1.47×**, `mapint` **1.35×** with 35% less RSS), while Grace/Blood edge ahead on `json`/`sha256`/`base64`.
+> - **5/5 Pure Codegen**: Ichor 0.1.0 is **1.31× faster than default Blood 0.0.26** (`0.96×` vs Blood `@overflow(wrap)`), and **1.04× faster than Grace 0.2.17** on the 3 equal-work scalar kernels (`collatz`, `sieve_50m` **1.11×**, `quicksort_2m`; full disassembly notes on Grace's `_grace_opt_affine_pow` $O(\log N)$ LCG rewrite & `vec_sum` loop hoist in [`docs/VS_GRACE.md`](docs/VS_GRACE.md)).
+> - Verify all 18/18 checksums in pure Ichor with [`bench/run_vs_grace.ichor`](bench/run_vs_grace.ichor).
 
 ---
 
