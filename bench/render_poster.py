@@ -1,29 +1,31 @@
 #!/usr/bin/env python3
-"""Render the SOVIET-ICHOR 35MM NOCTURNAL CINEMA benchmark poster (ZERO gradients).
+"""Render Ichor's Constructivist Clockwork Noir visual assets (ZERO gradients, ZERO serif, ZERO colored card borders).
 
-Strict palette fusion (Soviet Constructivist + Molten Ichor Gold):
-  - Smoked Iron Obsidian: #0C0B0A / #12100E
-  - Archival Bone Cream:  #E8DFCE
-  - Soviet Vermilion:     #C8281E / #E03A2F
-  - Molten Ichor Gold:    #D49F2A / #EAB844
-  - ZERO blue, ZERO CSS gradients.
+Palette & typography synced 1:1 with https://ichorlang.org (site/gen_site.ichor) & v16 4K cel film:
+  - Prussian Midnight Indigo: #0B0C14 / #131624 / #1A1E30
+  - Matte Soviet Lacquer:     #A6211A / #C42B22 / #7B1611
+  - Warm Cel-Paper Ivory:     #EAE0CC / #B8AF9B / #7E786B
+  - Riveted Gunmetal Steel:   #8E9AA8 / #4D5668
+  - Muted Molten Gold:        #C8A258
+  - Fonts: Anton · Barlow Condensed · IBM Plex Sans · IBM Plex Mono
 
-Reads `bench/results_vs_grace.json` verbatim, embeds the 3-polygon Soviet-Ichor
-monolith mark, and renders a 1800x1600 Retina PNG to `bench/ichor_vs_grace.png`
-and `site/ichor_vs_grace.png`.
+Outputs:
+  1. assets/ichor-logo.png    (3200x1040 Retina PNG — README Hero Banner)
+  2. bench/ichor_vs_grace.png (3600x3040 Retina PNG — Strict Head-to-Head Benchmark Poster)
 """
 
+import base64
 import json
-import shutil
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parent.parent
 RES_PATH = ROOT / "bench/results_vs_grace.json"
-MARK_SVG = (ROOT / "assets/ichor-mark-transparent.svg").read_text()
-OUT_PNG = ROOT / "bench/ichor_vs_grace.png"
-SITE_PNG = ROOT / "site/ichor_vs_grace.png"
-TMP_HTML = Path("/tmp/ichor_poster_soviet.html")
+MARK_PNG = ROOT / "assets/ichor-mark-transparent.png"
+OUT_BENCH = ROOT / "bench/ichor_vs_grace.png"
+OUT_BANNER = ROOT / "assets/ichor-logo.png"
+TMP_BENCH = Path("/tmp/ichor_poster_clockwork.html")
+TMP_BANNER = Path("/tmp/ichor_banner_clockwork.html")
 
 ORDER = ["crc32c", "sha256", "churn", "base64", "mapint", "heap", "sort", "json"]
 SHORT_SUB = {
@@ -37,12 +39,226 @@ SHORT_SUB = {
     "json":   "100K RECORDS, 7.8 MB · FLAT TAPE",
 }
 
+GEAR_SVG = """<svg viewBox="0 0 240 240" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <g fill="#EAE0CC">
+    <rect x="108" y="4" width="24" height="34"/>
+    <rect x="108" y="202" width="24" height="34"/>
+    <rect x="4" y="108" width="34" height="24"/>
+    <rect x="202" y="108" width="34" height="24"/>
+    <rect x="108" y="4" width="24" height="34" transform="rotate(30 120 120)"/>
+    <rect x="108" y="4" width="24" height="34" transform="rotate(60 120 120)"/>
+    <rect x="108" y="4" width="24" height="34" transform="rotate(120 120 120)"/>
+    <rect x="108" y="4" width="24" height="34" transform="rotate(150 120 120)"/>
+    <rect x="108" y="4" width="24" height="34" transform="rotate(210 120 120)"/>
+    <rect x="108" y="4" width="24" height="34" transform="rotate(240 120 120)"/>
+    <rect x="108" y="4" width="24" height="34" transform="rotate(300 120 120)"/>
+    <rect x="108" y="4" width="24" height="34" transform="rotate(330 120 120)"/>
+  </g>
+  <circle cx="120" cy="120" r="88" stroke="#EAE0CC" stroke-width="26"/>
+  <circle cx="120" cy="120" r="44" stroke="#EAE0CC" stroke-width="12"/>
+  <rect x="112" y="34" width="16" height="44" fill="#EAE0CC"/>
+  <rect x="112" y="162" width="16" height="44" fill="#EAE0CC"/>
+  <rect x="34" y="112" width="44" height="16" fill="#EAE0CC"/>
+  <rect x="162" y="112" width="44" height="16" fill="#EAE0CC"/>
+</svg>"""
+
+RETICLE_SVG = """<svg viewBox="0 0 280 280" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <rect x="44" y="44" width="192" height="192" fill="#7B1611" fill-opacity="0.34" transform="rotate(45 140 140)"/>
+  <rect x="48" y="48" width="184" height="184" stroke="#EAE0CC" stroke-width="8"/>
+  <rect x="50" y="50" width="180" height="180" stroke="#EAE0CC" stroke-width="8" transform="rotate(45 140 140)"/>
+  <rect x="66" y="66" width="148" height="148" fill="#A6211A" fill-opacity="0.88"/>
+  <circle cx="140" cy="140" r="88" fill="#5D6778" stroke="#0B0C14" stroke-width="5"/>
+  <circle cx="140" cy="140" r="81" stroke="#A6B2C0" stroke-width="2" stroke-opacity="0.55"/>
+  <rect x="86" y="86" width="108" height="108" fill="#07080E" stroke="#0B0C14" stroke-width="4"/>
+  <rect x="88" y="88" width="104" height="104" stroke="#C8A258" stroke-width="1" stroke-opacity="0.55"/>
+  <circle cx="140" cy="68" r="7" fill="#131624" stroke="#C4CED9" stroke-width="2"/>
+  <circle cx="191" cy="89" r="7" fill="#131624" stroke="#C4CED9" stroke-width="2"/>
+  <circle cx="212" cy="140" r="7" fill="#131624" stroke="#C4CED9" stroke-width="2"/>
+  <circle cx="191" cy="191" r="7" fill="#131624" stroke="#C4CED9" stroke-width="2"/>
+  <circle cx="140" cy="212" r="7" fill="#131624" stroke="#C4CED9" stroke-width="2"/>
+  <circle cx="89" cy="191" r="7" fill="#131624" stroke="#C4CED9" stroke-width="2"/>
+  <circle cx="68" cy="140" r="7" fill="#131624" stroke="#C4CED9" stroke-width="2"/>
+  <circle cx="89" cy="89" r="7" fill="#131624" stroke="#C4CED9" stroke-width="2"/>
+</svg>"""
+
+APERTURE_SM_SVG = """<svg viewBox="0 0 140 140" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <rect x="18" y="18" width="104" height="104" stroke="#EAE0CC" stroke-width="3.5"/>
+  <rect x="20" y="20" width="100" height="100" stroke="#A6211A" stroke-width="3" transform="rotate(45 70 70)"/>
+  <circle cx="70" cy="70" r="46" fill="#5D6778" stroke="#0B0C14" stroke-width="3"/>
+  <rect x="42" y="42" width="56" height="56" fill="#07080E" stroke="#C8A258" stroke-width="1" stroke-opacity="0.5"/>
+  <circle cx="70" cy="33" r="3.6" fill="#131624" stroke="#C4CED9" stroke-width="1.2"/>
+  <circle cx="96" cy="44" r="3.6" fill="#131624" stroke="#C4CED9" stroke-width="1.2"/>
+  <circle cx="107" cy="70" r="3.6" fill="#131624" stroke="#C4CED9" stroke-width="1.2"/>
+  <circle cx="96" cy="96" r="3.6" fill="#131624" stroke="#C4CED9" stroke-width="1.2"/>
+  <circle cx="70" cy="107" r="3.6" fill="#131624" stroke="#C4CED9" stroke-width="1.2"/>
+  <circle cx="44" cy="96" r="3.6" fill="#131624" stroke="#C4CED9" stroke-width="1.2"/>
+  <circle cx="33" cy="70" r="3.6" fill="#131624" stroke="#C4CED9" stroke-width="1.2"/>
+  <circle cx="44" cy="44" r="3.6" fill="#131624" stroke="#C4CED9" stroke-width="1.2"/>
+</svg>"""
+
+
+def mark_data_uri() -> str:
+    b64 = base64.b64encode(MARK_PNG.read_bytes()).decode("ascii")
+    return f"data:image/png;base64,{b64}"
+
 
 def fmt_chk(c: str) -> str:
     return c[:8] + "…" + c[-6:] if len(c) > 16 else c
 
 
-def build_html(data: dict) -> str:
+def build_banner_html(mark_uri: str) -> str:
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Anton&family=Barlow+Condensed:wght@500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; border-radius: 0; }}
+  html, body {{
+    width: 1600px; height: 520px; overflow: hidden;
+    background: #0B0C14; color: #EAE0CC;
+    font-family: 'IBM Plex Mono', monospace;
+  }}
+  .stage {{
+    position: relative; width: 1600px; height: 520px;
+    background: #0B0C14; overflow: hidden;
+    display: grid; grid-template-columns: 520px 1fr;
+    align-items: center;
+  }}
+  /* Constructivist architectural indigo plane + matte lacquer crimson diagonal */
+  .wedge {{
+    position: absolute; top: 0; right: 0; bottom: 0; width: 70.5%;
+    background: #131624;
+    clip-path: polygon(10% 0, 100% 0, 100% 100%, 0% 100%);
+  }}
+  .slash {{
+    position: absolute; top: 0; bottom: 0; left: 29.5%; width: 112px;
+    background: #A6211A;
+    clip-path: polygon(96% 0, 100% 0, 4% 100%, 0% 100%);
+  }}
+  .gear-r {{
+    position: absolute; right: -74px; top: -64px; width: 340px; height: 340px; opacity: 0.08;
+  }}
+  .gear-l {{
+    position: absolute; left: -96px; bottom: -116px; width: 300px; height: 300px; opacity: 0.06;
+  }}
+  /* Top & bottom subtle hairline index bars */
+  .top-strip {{
+    position: absolute; top: 0; left: 0; right: 0; height: 42px; z-index: 4;
+    padding: 0 46px; display: flex; justify-content: space-between; align-items: center;
+    border-bottom: 1px solid rgba(234,224,204,0.12);
+    font-size: 11px; letter-spacing: 0.18em; text-transform: uppercase; color: #8E9AA8;
+  }}
+  .top-strip strong {{ color: #EAE0CC; font-weight: 500; }}
+  .tri {{ color: #C42B22; }}
+
+  .bot-strip {{
+    position: absolute; bottom: 0; left: 0; right: 0; height: 44px; z-index: 4;
+    padding: 0 46px; display: flex; justify-content: space-between; align-items: center;
+    border-top: 1px solid rgba(234,224,204,0.12);
+    background: rgba(11,12,20,0.72);
+    font-size: 11.5px; letter-spacing: 0.16em; text-transform: uppercase; color: #B8AF9B;
+  }}
+  .bot-strip .gold {{ color: #C8A258; font-weight: 500; }}
+
+  /* Left Emblem Monolith */
+  .left {{
+    position: relative; z-index: 3;
+    display: flex; align-items: center; justify-content: center;
+    padding-left: 16px;
+  }}
+  .reticle {{
+    position: relative; width: 312px; height: 312px;
+    display: flex; align-items: center; justify-content: center;
+  }}
+  .reticle svg {{ position: absolute; inset: 0; width: 100%; height: 100%; }}
+  .drop {{
+    position: relative; z-index: 2; width: 120px; height: 120px; object-fit: contain;
+  }}
+
+  /* Right Poster Typography */
+  .right {{
+    position: relative; z-index: 3;
+    padding: 0 56px 0 68px;
+  }}
+  .kicker {{
+    display: inline-flex; align-items: center; gap: 10px;
+    font-size: 13px; letter-spacing: 0.22em; text-transform: uppercase; color: #B8AF9B;
+    margin-bottom: 14px;
+  }}
+  .title-row {{
+    display: flex; align-items: flex-end; gap: 22px; line-height: 0.88;
+    margin-bottom: 22px;
+  }}
+  .title {{
+    font-family: 'Anton', sans-serif;
+    font-size: 162px; letter-spacing: 0.03em; color: #EAE0CC; line-height: 0.84;
+  }}
+  .ver {{
+    font-family: 'Barlow Condensed', sans-serif;
+    font-size: 54px; font-weight: 700; letter-spacing: 0.06em; color: #C42B22;
+    line-height: 0.94; padding-bottom: 8px;
+  }}
+  .sub {{
+    font-family: 'Barlow Condensed', sans-serif;
+    font-size: 31px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase;
+    color: #EAE0CC; margin-bottom: 14px;
+  }}
+  .sub span {{ color: #8E9AA8; font-weight: 500; }}
+  .meta {{
+    display: flex; align-items: center; gap: 20px; flex-wrap: wrap;
+    font-size: 12.5px; letter-spacing: 0.14em; text-transform: uppercase; color: #8E9AA8;
+  }}
+  .stamp {{
+    background: #A6211A; color: #EAE0CC;
+    padding: 6px 14px; font-size: 11.5px; font-weight: 600; letter-spacing: 0.16em;
+  }}
+</style>
+</head>
+<body>
+<div class="stage">
+  <div class="wedge"></div>
+  <div class="slash"></div>
+  <div class="gear-r">{GEAR_SVG}</div>
+  <div class="gear-l">{GEAR_SVG}</div>
+
+  <div class="top-strip">
+    <span><span class="tri">&#9650;</span> <strong>ICHOR</strong> &#12302;0.1.0&#12303; <span class="tri">&#9660;</span> &middot; 100% PURE-ICHOR SELF-HOSTED COMPILER &amp; RUNTIME</span>
+    <span>STAGE-1 == STAGE-2 &middot; 8/8 SOUNDNESS AUDIT</span>
+  </div>
+
+  <div class="left">
+    <div class="reticle">
+      {RETICLE_SVG}
+      <img class="drop" src="{mark_uri}" alt="Ichor emblem">
+    </div>
+  </div>
+
+  <div class="right">
+    <div class="kicker"><span class="tri">&#9650;</span><span>SELF-HOSTED SYSTEMS LANGUAGE &middot; ZERO GC</span><span class="tri">&#9660;</span></div>
+    <div class="title-row">
+      <div class="title">ICHOR</div>
+      <div class="ver">&#12302;0.1&#12303;</div>
+    </div>
+    <div class="sub">ZERO GARBAGE COLLECTION. <span>STATIC OCTAGON DBM PROOFS.</span></div>
+    <div class="meta">
+      <span class="stamp">&#9650; 0% GO &middot; 0% C &middot; 0% RUST &middot; 0% JS</span>
+      <span>LLVM IR + ZERO-DEP WASM32</span>
+    </div>
+  </div>
+
+  <div class="bot-strip">
+    <span><span style="text-transform:none">&#7984;&chi;&#8060;&rho;</span> &middot; COMPILER + RUNTIME + SITE GENERATED BY ICHOR</span>
+    <span class="gold">ICHORLANG.ORG // GITHUB.COM/YETONE/ICHOR</span>
+  </div>
+</div>
+</body>
+</html>"""
+
+
+def build_bench_html(data: dict, mark_uri: str) -> str:
     meta = data["meta"]
     summary = data["summary"]
     wls = data["workloads"]
@@ -58,7 +274,7 @@ def build_html(data: dict) -> str:
         g_pct = (gr["median_ms"] / mx) * 100.0
 
         rss_tag = (
-            f'<span class="rss-win">−{gr["peak_rss_mib"] - ic["peak_rss_mib"]:.2f} MiB</span>'
+            f'<span class="rss-win">&minus;{gr["peak_rss_mib"] - ic["peak_rss_mib"]:.2f} MiB</span>'
             if ic["peak_rss_mib"] < gr["peak_rss_mib"] - 0.1
             else '<span class="rss-eq">RSS PARITY</span>'
         )
@@ -67,14 +283,14 @@ def build_html(data: dict) -> str:
         <div class="row">
           <div class="row-top">
             <div class="row-title">
-              <span class="row-idx">0{idx}</span>
+              <span class="row-idx"><span class="tri">&#9650;</span> 0{idx}</span>
               <span class="w-name">{w["title"]}</span>
               <span class="w-sub">{SHORT_SUB[key]}</span>
             </div>
             <div class="row-right">
-              <span class="chk-pill">CHK {fmt_chk(w["checksum"])} · BIT-EXACT</span>
+              <span class="chk-pill">CHK {fmt_chk(w["checksum"])} &middot; BIT-EXACT</span>
               {rss_tag}
-              <span class="sp-badge">{sp:.2f}× FASTER</span>
+              <span class="sp-val">{sp:.2f}&times;</span>
             </div>
           </div>
 
@@ -101,280 +317,277 @@ def build_html(data: dict) -> str:
 <meta charset="utf-8">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;1,500&family=IBM+Plex+Mono:wght@400;500;600&family=Space+Grotesk:wght@400;500;600&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Anton&family=Barlow+Condensed:wght@500;600;700&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
   * {{ box-sizing: border-box; margin: 0; padding: 0; border-radius: 0; }}
   html, body {{
-    width: 1800px;
-    height: 1600px;
-    overflow: hidden;
-    background: #0C0B0A;
-    color: #E8DFCE;
+    width: 1800px; height: 1520px; overflow: hidden;
+    background: #0B0C14; color: #EAE0CC;
     font-family: 'IBM Plex Mono', monospace;
   }}
   .canvas {{
-    width: 1800px;
-    height: 1600px;
-    padding: 36px 44px;
-    background: #0C0B0A;
-    display: flex;
-    flex-direction: column;
+    position: relative; width: 1800px; height: 1520px;
+    background: #0B0C14; display: flex; flex-direction: column; overflow: hidden;
   }}
-  .frame {{
-    flex: 1;
-    border: 1.5px solid #2A241E;
-    border-left: 6px solid #C8281E;
-    border-right: 6px solid #D49F2A;
-    background: #12100E;
-    display: flex;
-    flex-direction: column;
+  .bg-gear {{
+    position: absolute; right: -88px; top: -54px; width: 320px; height: 320px;
+    opacity: 0.06; pointer-events: none; z-index: 1;
   }}
-  /* Top Archival Telemetry Strip */
+  .tri {{ color: #C42B22; }}
+
+  /* Top Constructivist Index Strip */
   .topbar {{
-    padding: 13px 32px;
-    border-bottom: 1px solid #2A241E;
-    background: #0C0B0A;
+    position: relative; z-index: 2;
+    padding: 15px 48px;
+    border-bottom: 1px solid rgba(234,224,204,0.14);
+    background: #07080E;
     display: flex; justify-content: space-between; align-items: center;
-    font-size: 11.5px; letter-spacing: 0.2em; text-transform: uppercase; color: #9E9484;
+    font-size: 11.5px; letter-spacing: 0.18em; text-transform: uppercase; color: #8E9AA8;
   }}
-  .topbar .gold {{ color: #D49F2A; font-weight: 600; }}
-  .topbar .dot {{ display: inline-block; width: 8px; height: 8px; background: #C8281E; margin-right: 10px; vertical-align: middle; }}
+  .topbar strong {{ color: #EAE0CC; font-weight: 500; }}
+  .topbar .gold {{ color: #C8A258; font-weight: 500; }}
 
   /* Header */
   .header {{
-    display: grid;
-    grid-template-columns: 146px 1fr 454px;
-    border-bottom: 1px solid #2A241E;
-    background: #12100E;
+    position: relative; z-index: 2;
+    display: grid; grid-template-columns: 168px 1fr 480px;
+    border-bottom: 1px solid rgba(234,224,204,0.14);
+    background: #131624;
   }}
   .mark-box {{
     display: flex; align-items: center; justify-content: center;
-    border-right: 1px solid #2A241E;
-    padding: 18px;
-    background: #0C0B0A;
+    border-right: 1px solid rgba(234,224,204,0.12);
+    background: #0B0C14; padding: 14px;
   }}
-  .mark-box svg {{ width: 96px; height: 96px; display: block; }}
+  .ap-wrap {{
+    position: relative; width: 122px; height: 122px;
+    display: flex; align-items: center; justify-content: center;
+  }}
+  .ap-wrap svg {{ position: absolute; inset: 0; width: 100%; height: 100%; }}
+  .ap-drop {{ position: relative; z-index: 2; width: 46px; height: 46px; object-fit: contain; }}
+
   .title-box {{
-    padding: 26px 36px;
-    border-right: 1px solid #2A241E;
+    padding: 26px 40px;
+    border-right: 1px solid rgba(234,224,204,0.12);
     display: flex; flex-direction: column; justify-content: center;
   }}
   .eyebrow {{
-    font-size: 11px; letter-spacing: 0.22em; color: #C8281E;
-    text-transform: uppercase; margin-bottom: 8px; font-weight: 600;
+    font-size: 11.5px; letter-spacing: 0.2em; color: #B8AF9B;
+    text-transform: uppercase; margin-bottom: 8px;
   }}
   .title {{
-    font-family: 'Cormorant Garamond', Georgia, serif;
-    font-size: 64px; font-weight: 500;
-    letter-spacing: 0.1em; line-height: 0.96; color: #E8DFCE;
+    font-family: 'Anton', sans-serif;
+    font-size: 66px; letter-spacing: 0.04em; line-height: 0.94; color: #EAE0CC;
+    display: flex; align-items: baseline; gap: 16px;
   }}
-  .title .vs {{ font-style: italic; color: #D49F2A; font-size: 46px; margin: 0 12px; letter-spacing: 0.04em; }}
-  .title .rival {{ color: #7C7367; font-size: 54px; }}
+  .title .vs {{
+    font-family: 'Barlow Condensed', sans-serif; font-weight: 700;
+    color: #C42B22; font-size: 40px; letter-spacing: 0.1em;
+  }}
+  .title .rival {{ color: #8E9AA8; font-size: 56px; }}
   .subtitle {{
-    margin-top: 10px; font-size: 12px; color: #9E9484; letter-spacing: 0.04em;
-  }}
-  .seal-box {{
-    padding: 24px 32px;
-    display: flex; flex-direction: column; justify-content: center; align-items: flex-end; gap: 10px;
-    background: #0C0B0A;
-  }}
-  .sweep-seal {{
-    background: #C8281E;
-    color: #E8DFCE;
-    padding: 9px 18px;
-    font-size: 13px; font-weight: 600; letter-spacing: 0.14em; white-space: nowrap;
-  }}
-  .audit-seal {{
-    border: 1px solid #D49F2A;
-    color: #D49F2A;
-    padding: 5px 14px;
-    font-size: 11px; font-weight: 600; letter-spacing: 0.14em; white-space: nowrap;
-  }}
-  .host-seal {{
-    font-size: 10.5px; color: #8A8072; letter-spacing: 0.08em; text-align: right; white-space: nowrap;
+    margin-top: 10px; font-size: 12px; color: #8E9AA8; letter-spacing: 0.05em;
   }}
 
-  /* 4 Monumental KPI Cells */
+  .seal-box {{
+    padding: 24px 44px 24px 32px;
+    display: flex; flex-direction: column; justify-content: center; align-items: flex-end; gap: 10px;
+    background: #0B0C14;
+  }}
+  .sweep-stamp {{
+    background: #A6211A; color: #EAE0CC;
+    padding: 10px 20px; font-size: 13px; font-weight: 600;
+    letter-spacing: 0.16em; white-space: nowrap;
+  }}
+  .audit-line {{
+    font-size: 11.5px; color: #EAE0CC; letter-spacing: 0.14em; white-space: nowrap;
+  }}
+  .audit-line span {{ color: #C8A258; font-weight: 600; }}
+  .host-line {{
+    font-size: 10.5px; color: #8E9AA8; letter-spacing: 0.1em; white-space: nowrap;
+  }}
+
+  /* Solid Matte Soviet Lacquer Crimson KPI Band (Matches Website Act II) */
   .kpis {{
+    position: relative; z-index: 2;
     display: grid; grid-template-columns: repeat(4, 1fr);
-    border-bottom: 1px solid #2A241E;
-    background: #0C0B0A;
+    background: #A6211A; color: #EAE0CC;
+    border-bottom: 1px solid rgba(11,12,20,0.45);
   }}
   .kpi {{
-    padding: 20px 32px;
-    border-right: 1px solid #2A241E;
+    padding: 20px 44px;
+    border-right: 1px solid rgba(11,12,20,0.32);
   }}
   .kpi:last-child {{ border-right: none; }}
-  .kpi-k {{ font-size: 10.5px; letter-spacing: 0.2em; text-transform: uppercase; color: #7A7064; }}
+  .kpi-k {{ font-size: 10.5px; letter-spacing: 0.18em; text-transform: uppercase; color: rgba(234,224,204,0.82); }}
   .kpi-v {{
-    font-family: 'Cormorant Garamond', Georgia, serif;
-    font-size: 50px; font-weight: 600; line-height: 1.04; margin: 6px 0 4px; color: #E8DFCE;
+    font-family: 'Anton', sans-serif;
+    font-size: 52px; letter-spacing: 0.02em; line-height: 1.02; margin: 6px 0 4px; color: #EAE0CC;
   }}
-  .kpi-v.gold {{ color: #D49F2A; }}
-  .kpi-v.crimson {{ color: #E03A2F; }}
-  .kpi-s {{ font-size: 11.5px; color: #9E9484; }}
+  .kpi-s {{ font-size: 11.5px; color: rgba(234,224,204,0.86); }}
 
   /* Legend Strip */
   .legend {{
+    position: relative; z-index: 2;
     display: flex; align-items: center; justify-content: space-between;
-    padding: 12px 32px;
-    border-bottom: 1px solid #2A241E;
-    background: #15120F;
-    font-size: 11px; color: #9E9484;
+    padding: 13px 48px;
+    border-bottom: 1px solid rgba(234,224,204,0.14);
+    background: #0B0C14;
+    font-size: 11px; color: #8E9AA8;
   }}
-  .leg-items {{ display: flex; align-items: center; gap: 30px; }}
+  .leg-items {{ display: flex; align-items: center; gap: 32px; }}
   .leg-item {{ display: inline-flex; align-items: center; gap: 10px; }}
   .sw {{ width: 22px; height: 8px; display: inline-block; }}
-  .sw.ic {{ background: #D49F2A; }}
-  .sw.gr {{ background: #463E36; }}
-  .leg-cols {{ display: flex; gap: 40px; letter-spacing: 0.16em; color: #8A8072; }}
+  .sw.ic {{ background: #C42B22; }}
+  .sw.gr {{ background: #363E58; }}
+  .leg-cols {{ display: flex; gap: 50px; letter-spacing: 0.16em; color: #8E9AA8; padding-right: 4px; }}
 
   /* Arena */
   .arena {{
-    flex: 1;
-    display: flex; flex-direction: column; justify-content: space-between;
-    background: #12100E;
+    position: relative; z-index: 2;
+    flex: 1; display: flex; flex-direction: column;
+    background: #131624;
   }}
   .row {{
-    padding: 12px 32px;
-    border-bottom: 1px solid #201C17;
-    flex: 1;
-    display: flex; flex-direction: column; justify-content: center;
+    padding: 12px 48px;
+    border-bottom: 1px solid rgba(234,224,204,0.1);
+    flex: 1; display: flex; flex-direction: column; justify-content: center;
   }}
+  .row:nth-child(even) {{ background: #0F121D; }}
   .row:last-child {{ border-bottom: none; }}
   .row-top {{
     display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px;
   }}
   .row-title {{ display: flex; align-items: baseline; gap: 14px; }}
-  .row-idx {{ font-size: 11.5px; color: #C8281E; font-weight: 600; letter-spacing: 0.1em; }}
+  .row-idx {{ font-size: 11.5px; color: #B8AF9B; font-weight: 600; letter-spacing: 0.12em; }}
   .w-name {{
-    font-family: 'Space Grotesk', sans-serif;
-    font-size: 19px; font-weight: 600; letter-spacing: 0.02em; color: #E8DFCE;
+    font-family: 'Barlow Condensed', sans-serif;
+    font-size: 23px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase;
+    color: #EAE0CC;
   }}
-  .w-sub {{ font-size: 11px; color: #8A8072; letter-spacing: 0.05em; }}
-  .row-right {{ display: flex; align-items: center; gap: 10px; }}
-  .chk-pill {{
-    font-size: 10.5px; color: #A69C8E;
-    border: 1px solid #2A241E; padding: 3px 10px;
+  .w-sub {{ font-size: 11px; color: #8E9AA8; letter-spacing: 0.06em; }}
+  .row-right {{ display: flex; align-items: center; gap: 20px; }}
+  .chk-pill {{ font-size: 10.5px; color: #8E9AA8; letter-spacing: 0.06em; }}
+  .rss-win {{ font-size: 10.5px; font-weight: 600; color: #C8A258; letter-spacing: 0.08em; }}
+  .rss-eq {{ font-size: 10.5px; color: #677084; letter-spacing: 0.08em; }}
+  .sp-val {{
+    font-family: 'Anton', sans-serif;
+    font-size: 24px; letter-spacing: 0.03em; color: #EAE0CC;
+    min-width: 86px; text-align: right;
   }}
-  .rss-win {{
-    font-size: 10.5px; font-weight: 600; color: #E8DFCE;
-    border: 1px solid #C8281E; padding: 3px 10px;
-  }}
-  .rss-eq {{
-    font-size: 10.5px; color: #7C7367; border: 1px solid #231E19; padding: 3px 9px;
-  }}
-  .sp-badge {{
-    font-size: 12px; font-weight: 600; color: #0C0B0A; background: #D49F2A;
-    padding: 4px 12px; min-width: 118px; text-align: center;
-  }}
+
   .bars {{ display: flex; flex-direction: column; gap: 6px; }}
   .bar-row {{
-    display: grid; grid-template-columns: 96px 1fr 112px 104px;
-    align-items: center; gap: 16px;
+    display: grid; grid-template-columns: 96px 1fr 118px 112px;
+    align-items: center; gap: 18px;
   }}
-  .lang {{ font-size: 11px; letter-spacing: 0.08em; }}
-  .lang.ichor {{ color: #E8DFCE; font-weight: 600; }}
-  .lang.grace {{ color: #786E62; }}
-  .track {{ height: 10px; background: #1A1613; border: 1px solid #2B251F; }}
+  .lang {{ font-size: 11px; letter-spacing: 0.1em; }}
+  .lang.ichor {{ color: #EAE0CC; font-weight: 600; }}
+  .lang.grace {{ color: #6E778B; }}
+  .track {{ height: 9px; background: #0B0C14; }}
   .fill {{ height: 100%; }}
-  .fill.ichor {{ background: #D49F2A; }}
-  .fill.grace {{ background: #463E36; }}
+  .fill.ichor {{ background: #C42B22; }}
+  .fill.grace {{ background: #363E58; }}
   .metric, .rss {{ font-size: 12.5px; text-align: right; font-variant-numeric: tabular-nums; }}
-  .metric.ichor {{ color: #EAB844; font-weight: 600; }}
-  .metric.grace {{ color: #8A8072; }}
-  .rss.ichor {{ color: #E8DFCE; font-weight: 500; }}
-  .rss.grace {{ color: #70675B; }}
+  .metric.ichor {{ color: #EAE0CC; font-weight: 600; }}
+  .metric.grace {{ color: #7F889C; }}
+  .rss.ichor {{ color: #C8A258; font-weight: 500; }}
+  .rss.grace {{ color: #6E778B; }}
 
   /* Footer */
   .footer {{
-    border-top: 1px solid #2A241E;
-    background: #0C0B0A;
-    color: #9E9484;
-    padding: 18px 32px;
-    display: flex; align-items: flex-end; justify-content: space-between; gap: 24px;
-    font-size: 11px; line-height: 1.65;
+    position: relative; z-index: 2;
+    border-top: 1px solid rgba(234,224,204,0.16);
+    background: #07080E; color: #8E9AA8;
+    padding: 18px 48px;
+    display: flex; align-items: flex-end; justify-content: space-between; gap: 28px;
+    font-size: 10.5px; line-height: 1.68;
   }}
-  .foot-left strong {{ color: #E8DFCE; font-weight: 600; }}
-  .foot-hash {{ color: #D49F2A; }}
+  .foot-left strong {{ color: #EAE0CC; font-weight: 500; }}
+  .foot-hash {{ color: #C8A258; }}
   .foot-right {{ text-align: right; flex-shrink: 0; }}
   .foot-url {{
-    font-family: 'Cormorant Garamond', Georgia, serif;
-    font-size: 30px; font-weight: 600; letter-spacing: 0.14em; color: #D49F2A; line-height: 1;
+    font-family: 'Anton', sans-serif;
+    font-size: 32px; letter-spacing: 0.08em; color: #EAE0CC; line-height: 1;
   }}
-  .foot-tag {{ font-size: 10.5px; color: #9E9484; margin-top: 5px; letter-spacing: 0.1em; }}
+  .foot-tag {{ font-size: 10.5px; color: #8E9AA8; margin-top: 6px; letter-spacing: 0.14em; }}
 </style>
 </head>
 <body>
 <div class="canvas">
-  <div class="frame">
-    <div class="topbar">
-      <span><span class="dot"></span>ἰχώρ TELEMETRY // STRICT HEAD-TO-HEAD BENCHMARK (LOWER IS FASTER)</span>
-      <span class="gold">100% PURE ICHOR · 0% GO · 0% C · STAGE-1 == STAGE-2</span>
-    </div>
+  <div class="bg-gear">{GEAR_SVG}</div>
 
-    <div class="header">
-      <div class="mark-box">{MARK_SVG}</div>
-      <div class="title-box">
-        <div class="eyebrow">ZERO-GC SYSTEMS LANGUAGE · REAL 2n×2n OCTAGON DBM</div>
-        <div class="title">ICHOR 0.1 <span class="vs">vs</span> <span class="rival">GRACE 0.2.5</span></div>
-        <div class="subtitle">Pure-Ichor Compiler &amp; Runtime (0% Go, 0% C) · Full-Module LLVM IPO · ARMv8 Crypto/NEON · Zero-Dep Wasm32</div>
-      </div>
-      <div class="seal-box">
-        <div class="sweep-seal">{summary["wins"]} / {summary["total"]} CLEAN SWEEP · {summary["geomean_speedup_ichor_over_grace"]:.2f}× GEOMEAN</div>
-        <div class="audit-seal">8 / 8 ANTI-CHEAT SOUNDNESS MUTATIONS PASSED</div>
-        <div class="host-seal">{meta["cpu"]} · {meta["os"]} · ABBA 7-ROUND</div>
+  <div class="topbar">
+    <span><span class="tri">&#9650;</span> <strong>ICHOR TELEMETRY</strong> &#12302;STRICT HEAD-TO-HEAD &middot; LOWER IS FASTER&#12303; <span class="tri">&#9660;</span></span>
+    <span class="gold">100% PURE ICHOR &middot; 0% GO &middot; 0% C &middot; 0% JS &middot; STAGE-1 == STAGE-2</span>
+  </div>
+
+  <div class="header">
+    <div class="mark-box">
+      <div class="ap-wrap">
+        {APERTURE_SM_SVG}
+        <img class="ap-drop" src="{mark_uri}" alt="Ichor emblem">
       </div>
     </div>
-
-    <div class="kpis">
-      <div class="kpi">
-        <div class="kpi-k">WORKLOADS WON</div>
-        <div class="kpi-v gold">{summary["wins"]} / {summary["total"]}</div>
-        <div class="kpi-s">Bit-exact stdout checksum parity</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-k">GEOMEAN SPEEDUP</div>
-        <div class="kpi-v">{summary["geomean_speedup_ichor_over_grace"]:.2f}×</div>
-        <div class="kpi-s">Faster than self-hosted Grace 0.2.5</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-k">PEAK SPEEDUP</div>
-        <div class="kpi-v crimson">{summary["max_speedup_ichor_over_grace"]:.2f}×</div>
-        <div class="kpi-s">100 MB CRC-32C ({wls["crc32c"]["ichor"]["median_ms"]:.2f} vs {wls["crc32c"]["grace"]["median_ms"]:.2f} ms)</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-k">MEMORY EFFICIENCY</div>
-        <div class="kpi-v">{summary["geomean_mem_ratio_grace_over_ichor"]:.2f}×</div>
-        <div class="kpi-s">Zero-GC RAII (JSON −2.23 MiB vs Grace)</div>
-      </div>
+    <div class="title-box">
+      <div class="eyebrow"><span class="tri">&#9650;</span> ZERO-GC SYSTEMS LANGUAGE &middot; REAL <span style="text-transform:none">2n&times;2n</span> OCTAGON DBM</div>
+      <div class="title"><span>ICHOR 0.1</span><span class="vs">VS</span><span class="rival">GRACE 0.2.5</span></div>
+      <div class="subtitle">Pure-Ichor Compiler &amp; Runtime (0% Go, 0% C, 0% JS) &middot; Full-Module LLVM IPO &middot; ARMv8 Crypto/NEON &middot; Zero-Dep Wasm32</div>
     </div>
-
-    <div class="legend">
-      <div class="leg-items">
-        <span class="leg-item"><span class="sw ic"></span><strong style="color:#E8DFCE">ICHOR 0.1.0</strong> (100% pure-Ichor compiler + runtime · 0% Go · 0% C)</span>
-        <span class="leg-item"><span class="sw gr"></span><strong style="color:#9E9484">GRACE 0.2.5</strong> (self-hosted · LLVM --release)</span>
-      </div>
-      <div class="leg-cols">
-        <span>MEDIAN TIME</span>
-        <span>PEAK RSS</span>
-      </div>
+    <div class="seal-box">
+      <div class="sweep-stamp">&#9650; {summary["wins"]} / {summary["total"]} CLEAN SWEEP &middot; {summary["geomean_speedup_ichor_over_grace"]:.2f}&times; GEOMEAN</div>
+      <div class="audit-line"><span>8 / 8 PASS</span> &middot; ANTI-CHEAT SOUNDNESS MUTATIONS</div>
+      <div class="host-line">{meta["cpu"]} &middot; {meta["os"]} &middot; ABBA 7-ROUND</div>
     </div>
+  </div>
 
-    <div class="arena">
-      {"".join(rows_html)}
+  <div class="kpis">
+    <div class="kpi">
+      <div class="kpi-k">WORKLOADS WON</div>
+      <div class="kpi-v">{summary["wins"]} / {summary["total"]}</div>
+      <div class="kpi-s">Bit-exact stdout checksum parity</div>
     </div>
+    <div class="kpi">
+      <div class="kpi-k">GEOMEAN SPEEDUP</div>
+      <div class="kpi-v">{summary["geomean_speedup_ichor_over_grace"]:.2f}&times;</div>
+      <div class="kpi-s">Faster than self-hosted Grace 0.2.5</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-k">PEAK SPEEDUP</div>
+      <div class="kpi-v">{summary["max_speedup_ichor_over_grace"]:.2f}&times;</div>
+      <div class="kpi-s">100 MB CRC-32C ({wls["crc32c"]["ichor"]["median_ms"]:.2f} vs {wls["crc32c"]["grace"]["median_ms"]:.2f} ms)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-k">MEMORY EFFICIENCY</div>
+      <div class="kpi-v">{summary["geomean_mem_ratio_grace_over_ichor"]:.2f}&times;</div>
+      <div class="kpi-s">Zero-GC RAII (JSON &minus;2.23 MiB vs Grace)</div>
+    </div>
+  </div>
 
-    <div class="footer">
-      <div class="foot-left">
-        <div><strong>PROTOCOL:</strong> 1 warmup + 7 ABBA rounds · <strong>MEMORY:</strong> posix_spawn()+wait4().ru_maxrss (zero parent floor) · <strong>AUDIT:</strong> python3 tests/soundness_audit.py (8/8 PASS)</div>
-        <div><strong>FIXED-POINT PROOF:</strong> <span class="foot-hash">stage1.ll == stage2.ll SHA-256: d78a7b22b0751ff7d9ea5974d336284e3212b234d76bb8b23a9d375a0bf75035</span> (177 KiB seed, clang+gzip)</div>
-        <div>*Base64 note: Grace 0.2.5 miscompiled local shadowing (let enc = enc.base64_encode_bytes) to 0; renamed local to encoded in both programs for full 32 MiB roundtrip parity (chk 33595392).</div>
-      </div>
-      <div class="foot-right">
-        <div class="foot-url">ICHORLANG.ORG</div>
-        <div class="foot-tag">GITHUB.COM/YETONE/ICHOR · MIT</div>
-      </div>
+  <div class="legend">
+    <div class="leg-items">
+      <span class="leg-item"><span class="sw ic"></span><strong style="color:#EAE0CC">ICHOR 0.1.0</strong> (100% pure-Ichor compiler + runtime &middot; 0% Go &middot; 0% C &middot; 0% JS)</span>
+      <span class="leg-item"><span class="sw gr"></span><strong style="color:#8E9AA8">GRACE 0.2.5</strong> (self-hosted &middot; LLVM --release)</span>
+    </div>
+    <div class="leg-cols">
+      <span>MEDIAN TIME</span>
+      <span>PEAK RSS</span>
+    </div>
+  </div>
+
+  <div class="arena">
+    {"".join(rows_html)}
+  </div>
+
+  <div class="footer">
+    <div class="foot-left">
+      <div><strong>PROTOCOL:</strong> 1 warmup + 7 ABBA rounds &middot; <strong>MEMORY:</strong> posix_spawn()+wait4().ru_maxrss (zero parent floor) &middot; <strong>AUDIT:</strong> python3 tests/soundness_audit.py (8/8 PASS)</div>
+      <div><strong>FIXED-POINT PROOF:</strong> <span class="foot-hash">stage1.ll == stage2.ll SHA-256: d78a7b22b0751ff7d9ea5974d336284e3212b234d76bb8b23a9d375a0bf75035</span> (177 KiB seed, clang+gzip)</div>
+      <div>*Base64 note: Grace 0.2.5 miscompiled local shadowing (let enc = enc.base64_encode_bytes) to 0; renamed local to encoded in both programs for full 32 MiB roundtrip parity (chk 33595392).</div>
+    </div>
+    <div class="foot-right">
+      <div class="foot-url"><span class="tri">&#9650;</span> ICHORLANG.ORG</div>
+      <div class="foot-tag">GITHUB.COM/YETONE/ICHOR &middot; MIT</div>
     </div>
   </div>
 </div>
@@ -385,16 +598,25 @@ def build_html(data: dict) -> str:
 
 def main():
     data = json.loads(RES_PATH.read_text())
-    TMP_HTML.write_text(build_html(data))
+    uri = mark_data_uri()
+    TMP_BANNER.write_text(build_banner_html(uri))
+    TMP_BENCH.write_text(build_bench_html(data, uri))
     with sync_playwright() as p:
         b = p.chromium.launch(channel="chrome")
-        page = b.new_page(viewport={"width": 1800, "height": 1600}, device_scale_factor=2)
-        page.goto(f"file://{TMP_HTML}", wait_until="networkidle")
-        page.wait_for_timeout(700)
-        page.screenshot(path=str(OUT_PNG), full_page=False)
+        p1 = b.new_page(viewport={"width": 1600, "height": 520}, device_scale_factor=2)
+        p1.goto(f"file://{TMP_BANNER}", wait_until="networkidle")
+        p1.wait_for_timeout(800)
+        p1.screenshot(path=str(OUT_BANNER), full_page=False)
+        p1.close()
+
+        p2 = b.new_page(viewport={"width": 1800, "height": 1520}, device_scale_factor=2)
+        p2.goto(f"file://{TMP_BENCH}", wait_until="networkidle")
+        p2.wait_for_timeout(800)
+        p2.screenshot(path=str(OUT_BENCH), full_page=False)
+        p2.close()
         b.close()
-    shutil.copy2(OUT_PNG, SITE_PNG)
-    print(f"Rendered SOVIET-ICHOR 35MM CINEMA poster -> {OUT_PNG} ({OUT_PNG.stat().st_size:,} bytes)")
+    print(f"Rendered Banner -> {OUT_BANNER} ({OUT_BANNER.stat().st_size:,} bytes)")
+    print(f"Rendered Bench  -> {OUT_BENCH} ({OUT_BENCH.stat().st_size:,} bytes)")
 
 
 if __name__ == "__main__":

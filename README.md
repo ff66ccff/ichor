@@ -1,9 +1,11 @@
 <p align="center">
-  <img src="assets/ichor-logo.svg" alt="Ichor — The Molten-Gold Systems Language" width="100%" />
+  <a href="https://ichorlang.org">
+    <img src="assets/ichor-logo.png" alt="▲ ICHOR 『0.1』 ▼ — 100% Pure-Ichor Self-Hosted Zero-GC Systems Language" width="100%" />
+  </a>
 </p>
 
 <p align="center">
-  <strong>100% Pure-Ichor Self-Hosted Compiler &amp; Runtime (0% Go · 0% C · 0% Rust) · Stage-1 == Stage-2 · Zero GC · Real 2n×2n Octagon DBM · 8/8 Anti-Cheat Soundness Mutations · LLVM + Zero-Dep Wasm32</strong>
+  <strong>100% Pure-Ichor Self-Hosted Compiler, Runtime &amp; Website (0% Go · 0% C · 0% Rust · 0% JavaScript) · Stage-1 == Stage-2 · Zero GC · Real 2n×2n Octagon DBM · 8/8 Anti-Cheat Soundness Mutations · LLVM + Zero-Dep Wasm32</strong>
 </p>
 
 <p align="center">
@@ -70,16 +72,25 @@ Verified bit-for-bit fixed point from the **177 KiB** portable IR seed (`bootstr
 
 ---
 
-## Official Website & Playable Game — Built with Ichor Itself
+## Official Website & 4K Promo Film — Built by Ichor (Zero JS)
 
-Ichor's [official website (`ichorlang.org`)](https://ichorlang.org) is built end-to-end by Ichor:
+<p align="center">
+  <a href="https://ichorlang.org">
+    <img src="site/poster.jpg" alt="▲ ICHOR 『REEL 01』 ▼ — 4K Constructivist Clockwork Noir Theatrical Cel-Animated Promo Film & Zero-JS Homepage" width="100%" />
+  </a>
+  <br />
+  <sub><a href="https://ichorlang.org"><strong>▲ WATCH REEL 01 (3840×2160 · 24 FPS · ORIGINAL SCORE) ON ICHORLANG.ORG ▼</strong></a> · <a href="https://ichorlang.org/ichor_promo.mp4">Direct 4K MP4</a></sub>
+</p>
 
-1. **Static Site Generator in Pure Ichor** ([`site/gen_site.ichor`](site/gen_site.ichor)): Compiled natively by our self-hosted compiler (`build/ichor`) to generate [`site/index.html`](site/index.html) and embed a live SHA-256 fingerprint of its own body.
-2. **Playable 60 FPS Photorealistic Midnight Game in Pure Ichor (`NOCTURNE`)** ([`game/nocturne.ichor`](game/nocturne.ichor) → [`site/nocturne.wasm`](site/nocturne.wasm), **4,298 bytes**, `0.001 ms/tick`): Fixed-point vehicle physics, sweeping spline road curvature, relaxed chill midnight traffic, magnetic molten-gold Ichor orbs, and 96-particle rain simulation compiled directly by Ichor's **100% self-hosted zero-dependency Wasm32 emitter**.
+Ichor's [official website (`ichorlang.org`)](https://ichorlang.org) is generated end-to-end by Ichor itself with **zero JavaScript**:
+
+1. **Zero-JS Static Site Generator in Pure Ichor** ([`site/gen_site.ichor`](site/gen_site.ichor) → [`site/index.html`](site/index.html)): Compiled natively by our self-hosted compiler (`build/ichor`) to emit the Constructivist Clockwork Noir homepage (`0` `.js` files, `0` `<script>` tags, `0` CSS gradients) with a live native `std.crypto.sha256_str` body fingerprint.
+2. **4K Theatrical Cel-Animated Promo Film** ([`site/ichor_promo.mp4`](site/ichor_promo.mp4)): `3840×2160 @ 24fps` 1990s hand-painted Constructivist clockwork noir short film with original dark chamber score, matching the homepage's exact visual language and sculptural 3D blood-drop emblem ([`assets/ichor-mark-transparent.png`](assets/ichor-mark-transparent.png)).
+3. **100% Self-Hosted Zero-Dep Wasm32 Emitter**: Compiles [`examples/wasm_island.ichor`](examples/wasm_island.ichor) (`368 B`), [`site/island.ichor`](site/island.ichor) (`400 B`), and [`game/nocturne.ichor`](game/nocturne.ichor) (`4,298 B`) directly to WebAssembly with zero external toolchains.
 
 ```sh
 ./build/ichor build --target wasm32 game/nocturne.ichor -o site/nocturne.wasm
-./build/ichor build --release site/gen_site.ichor -o build/gen_site
+./build/ichor build --no-lto site/gen_site.ichor -o build/gen_site
 ./build/gen_site
 ```
 
