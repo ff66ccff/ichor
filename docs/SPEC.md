@@ -1,49 +1,62 @@
 # Ichor Language Specification (v0.1.0 — 100% Pure-Ichor Self-Hosted)
 
-**Every single feature documented below is implemented, self-hosted, and machine-verified in [`compiler/ichorc.ichor`](../compiler/ichorc.ichor), [`runtime/runtime.ichor`](../runtime/runtime.ichor), and [`tests/run_all.ichor`](../tests/run_all.ichor). Zero unimplemented claims, zero Go/C/Rust/Python/Shell/JS files.**
+**Every single feature documented below is implemented, self-hosted (`Stage-1 == Stage-2`), and machine-verified in [`compiler/ichorc.ichor`](../compiler/ichorc.ichor), [`runtime/runtime.ichor`](../runtime/runtime.ichor), [`tests/run_all.ichor`](../tests/run_all.ichor), and [`tests/soundness_audit.ichor`](../tests/soundness_audit.ichor) (14/14). Zero unimplemented claims, zero Go/C/Rust/Python/Shell/JS files in the repository.**
 
-## 1. Architecture & Five Guarantees
+## 1. Architecture & Six Guarantees
 
-1. **100% Pure-Ichor Self-Hosting (`Stage-1 == Stage-2`).** Both the compiler (`compiler/ichorc.ichor`) and the entire systems runtime (`runtime/runtime.ichor`) are written in pure Ichor. Bootstrapping requires only `clang` and `gzip` from the 177 KiB portable IR seed (`bootstrap/ichor_stage0.ll.gz`).
-2. **Zero Garbage Collector, Deterministic RAII Drops.** Owned heap containers (`Vec`, `Bytes`, `Map`, `BinaryHeap`, `JsonDoc`) are automatically freed on scope exit and early `return`, keeping 4.0 GB of allocation churn inside 8.95 MiB Peak RSS with zero GC pauses.
-3. **Real $2n \times 2n$ Antoine Miné Integer Octagon DBM Static Verifier.** Embedded directly in `compiler/ichorc.ichor`, encoding $\pm v_i \pm v_j \le c$ with Floyd-Warshall strong closure and integer tightening:
-   - Proves loop array indices (`for i in 0..buf.len()`, `while i < n`, `a[i - 1]` under `i > 0`) and elides runtime bounds checks (`getelementptr inbounds`).
-   - Proves divisors non-zero (`requires b > 0`, `if b > 0`, non-zero literals) and elides division-by-zero traps (`div0_elided`).
-   - **Statically enforces `requires` contracts at call sites**: calling `safe_div(42, 0)` or passing an unproved variable halts compilation with exit code `1` and `error[octagon_contract_violation]`.
-4. **Guaranteed Constant-Stack Tail Calls (`become`).** `become fn(args...)` lowers directly to LLVM `musttail call fastcc`, enabling tens of millions of state-machine / interpreter transitions in $O(1)$ stack space.
-5. **Dual Native Backends: Modern Opaque-Pointer LLVM IR + Zero-Dep Wasm32.** Native builds emit opaque-pointer LLVM IR with full-module IPO and target-specific hardware intrinsics (ARMv8 CRC32C/SHA-256/NEON, x86_64 SSE4.2 CRC32C, portable fallback). `--target wasm32` emits standalone WebAssembly binaries directly from `compiler/ichorc.ichor` with zero `wasm-ld` or Emscripten dependency (supporting `i64`, `struct`/`impl` via linear-memory bump allocation, loops, recursion, and `mem.load`/`mem.store` for native 60 FPS browser games like `NOCTURNE`).
+1. **100% Pure-Ichor Self-Hosting (`Stage-1 == Stage-2`).** Both the compiler (`compiler/ichorc.ichor`) and the entire systems runtime (`runtime/runtime.ichor`) are written in pure Ichor. Bootstrapping requires only `clang` and `gzip` from the 290 KiB portable LLVM IR seed (`bootstrap/ichor_stage0.ll.gz`).
+2. **Strict Static Type, Symbol, Immutability & Move Checking with `file:line:col` Diagnostics.** Undefined variables/functions, immutable `let` reassignment, implicit `i64`/`f64` mixing, unknown struct fields/enum variants, arity mismatches, non-exhaustive enum `match`, and `take` use-after-move all halt compilation (`exit 1`) with exact source locations.
+3. **Sound $2n \times 2n$ Antoine Miné Integer Octagon DBM Static Verifier.** Encodes $\pm v_i \pm v_j \le c$ with Floyd-Warshall strong closure, integer tightening, **sound `oct_forget` on reassignment**, **loop-body mutation invalidation**, and container `clear`/`pop` length invalidation:
+   - Proves `Vec[T]` and `Bytes` loop indices (`for i in 0..v.len()`, `while i < n` on `Bytes.zeroed(n)`, `a[i - 1]` under `i > 0`) and elides runtime bounds checks (`getelementptr inbounds`); unproved `Vec[T]` and `Bytes` accesses trap safely at runtime (`ichor_bounds_trap`).
+   - Proves divisors non-zero and elides division-by-zero traps (`div0_elided`).
+   - Enforces **multi-clause & relational `requires` contracts** (`requires b > 0`, `requires i < n`), **`ensures` postconditions** (`ensures result > 0`), and **`with` capability annotations** (`with pure`, `with fs.Read`, `with fs.Write`, `with sys.Exec`, `with sys.Args`) at compile time (`exit 1`).
+4. **Zero-GC Escape-Aware Deterministic RAII Drops.** Owned heap containers (`Vec[T]`, `Bytes`, `Map`, `BinaryHeap`, `JsonDoc`, `Arena`) plus non-escaping local `StringBuilder`, `StrVec`, `StrMap`, `struct`, and `enum` allocations are automatically freed in LIFO order on scope exit and early `return` (skipping moved/returned values).
+5. **Guaranteed Constant-Stack Tail Calls (`become`).** `become fn(args...)` lowers directly to LLVM `musttail call fastcc` for $O(1)$-stack interpreters and state machines.
+6. **Dual Native Backends: Modern Opaque-Pointer LLVM IR + Zero-Dep Wasm32.** Native builds emit opaque-pointer LLVM IR with full-module IPO and explicit `--arch arm64|x86_64|portable` selection. `--target wasm32` emits standalone WebAssembly binaries directly from `compiler/ichorc.ichor` with zero external linker.
 
-## 2. Implemented Syntax & Types
+## 2. Implemented Language Surface
 
-| Construct | Syntax |
+| Feature | Syntax |
 |---|---|
-| Immutable / mutable locals | `let x = 1` / `var x: i64 = 0` |
-| Constants & module globals | `const LIMIT: i64 = 1024` / `static mut g_state: i64 = 0` |
-| Primitive & builtin types | `i64`, `bool`, `str`, `Vec`, `Bytes`, `StrVec`, `StrMap`, `StringBuilder`, `Map`, `BinaryHeap`, `JsonDoc` |
-| User structs & `impl` blocks | `struct Point { x: i64, y: i64 }` · `impl Point { pub fn new(...) -> Point { ... } pub fn sum(self) -> i64 { self.x + self.y } }` |
-| Field read & mutation | `p.x`, `p.x = 20`, `p.y += 10` |
-| Octagon `requires` contracts | `pub fn safe_div(a: i64, b: i64) -> i64 requires b > 0 { a / b }` |
-| Effect capability annotations | `pub fn load(p: str) -> str with fs.Read { fs.read_text(p) }` (audited alongside AST-detected `fs.*`/`sys.*` calls by `ichor audit`) |
-| Control flow | `if ... else ...`, `while ...`, `loop { break; continue }`, `for i in 0..n` / `0..=n`, `return` |
-| Guaranteed tail call | `become step(n - 1, acc + 1)` → `musttail call fastcc` |
-| Inline unit tests | `test "description" { assert expr }` (executed via `ichor test`) |
+| Immutable / mutable bindings | `let x = 1` (immutable; reassign is compile error) / `var x: i64 = 0` |
+| Constants & module globals | `const PI: f64 = 3.141592653589793` / `static mut g_state: i64 = 0` |
+| Primitive & numeric types | `i64`, `f64` (IEEE-754 double), `bool`, `str`, `Ptr`; explicit `as f64`, `as i64`, `as i32`, `as u8`, `as bool` |
+| Typed containers & Arena | `Vec[T]` (`Vec[i64]`, `Vec[f64]`, `Vec[str]`, `Vec[Struct]`, `Vec[Enum]`), `Bytes`, `StrVec`, `StrMap`, `StringBuilder`, `Map`/`HashMap`, `BinaryHeap`, `JsonDoc`, `Arena` |
+| User `struct` & `impl` | `struct Body { x: f64, y: f64 }` · `impl Body { pub fn dist(self) -> f64 { ... } }` (native LLVM & Wasm32) |
+| Algebraic `enum` & exhaustive `match` | `enum Shape { Point, Circle(f64), Rect(f64, f64) }` · `match s { Circle(r) => ..., Rect(w, h) => ..., Point => ... }` (compile-time exhaustiveness check) |
+| Monomorphized Generics (zero-cost) | `fn max_val[T](a: T, b: T) -> T` (explicit `max_val[f64](...)` or auto-inferred `max_val(1.5, 2.5)`), `struct Pair[A, B]`, `impl[A, B] Pair[A, B]`, `enum Option[T]`, `enum Result[T, E]` |
+| Multi-file module system | `use geo.shapes as gs`, `use pkg.ops.{apply_twice}`, `use std.sort` (cycle-safe loader, isolated module function namespaces) |
+| First-class functions & capturing closures | `fn apply(f: fn(i64) -> i64, x: i64) -> i64`, capturing `let k = 7; |x: i64| -> i64 { x + k }`, named function values |
+| Contracts & capability effects | `requires a >= 0, b > 0`, `requires i < n`, `ensures result > 0`, `with pure` / `with fs.Read, fs.Write, sys.Exec, sys.Args` |
+| Move tracking | `take v` marks `v` moved; subsequent use is rejected (`error[use_after_move]`) and skips duplicate RAII drop |
+| Control flow & tail calls | `if ... else ...`, `while`, `loop { break; continue }`, `for i in 0..n` / `0..=n`, `match`, `return`, `become` |
+| Inline unit tests | `test "name" { assert ... }` (compiled and run via `ichor test`) |
 | Wasm32 linear memory | `mem.load(addr)`, `mem.store(addr, v)`, `mem.load8(addr)`, `mem.store8(addr, b)` |
 
-## 3. Built-In Pure-Ichor Standard Runtime (`runtime/runtime.ichor`)
+## 3. Built-In Pure-Ichor Standard Runtime (`runtime/runtime.ichor` + `std/*.ichor`)
 
-- **Collections (`Vec`, `Bytes`, `StrVec`, `StrMap`, `StringBuilder`, `Map`, `BinaryHeap`)**: SwissTable-style open-addressed `Map` with 16-way control tags, 4-ary Floyd `BinaryHeap`, contiguous `Vec` and `Bytes` with deterministic RAII drops.
-- **Sorting (`sort.asc`, `sort.is_sorted`)**: 256-byte block-buffered 8-pass LSD Radix Sort (`i64`) with automatic small-slice insertion sort.
-- **Hashing & Crypto (`hash.crc32c_bytes`, `hash.wyhash_u64`, `crypto.sha256_bytes`, `crypto.sha256_str`)**: 3-way hardware CRC-32C (`__crc32cd` / `_mm_crc32_u64` / slice-by-8 portable) and ARMv8 Crypto / portable SHA-256.
-- **Codecs & JSON (`enc.base64_encode_bytes`, `enc.base64_decode`, `json.parse`)**: ARMv8 NEON `vtbl4` / portable Base64 codec and flat-tape RFC 8259 JSON validator & parser (`doc.is_valid()`, `doc.len()`).
-- **Strings, FS & OS (`str.*`, `fs.*`, `sys.*`, `print`, `println`, `eprintln`, `assert`)**: `str.{len, eq, byte_at, slice, concat, from_i64}`, `fs.{read_text, write_text, write_bytes}`, `sys.{argc, arg, exec}`.
+- **Collections (`std.collections`, `std.bytes`)**: Bounds-checked & Octagon-elided `Vec[T]` and `Bytes`, 16-way SIMD SwissTable `Map`, 4-ary Floyd `BinaryHeap`, `StrVec`, `StrMap`, `StringBuilder`, bump `Arena`.
+- **Math (`std.math`)**: `math.{sqrt, sin, cos, abs, floor, ceil, exp, log, pow, min, max}` lowered directly to LLVM `f64` intrinsics, plus `math.clamp_f64`, `math.hypot`.
+- **Sorting (`std.sort`)**: `sort.asc` (128-way IPS4o block-buffered LSD Radix Sort), `sort.is_sorted`, `sort.binary_search`.
+- **Hashing, Crypto & Codecs (`std.hash`, `std.crypto`, `std.enc`)**: 3-way HW CRC-32C (`--arch arm64|x86_64`) + portable table fallback (`--arch portable`), ARMv8 Crypto SHA-256 + NIST FIPS 180-4 scalar fallback, NEON `vtbl4` Base64 + scalar fallback.
+- **Strict RFC 8259 JSON (`std.json`)**: Rejects leading zeros (`01`), trailing dots (`1.`), incomplete exponents (`1e+`), invalid escapes (`\q`, short `\u123`), trailing commas, empty input, and trailing tokens; provides `doc.is_valid()`, `doc.len()`, `doc.get_i64(key, def)`, `doc.get_str(key)`, `doc.at_get_i64(idx, key, def)`, `doc.at_get_str(idx, key)`.
+- **Strings, FS, OS & High-Res Timing (`std.str`, `std.fs`, `std.sys`, `std.time`)**: `str.{len, eq, byte_at, slice, concat, from_i64, to_i64, from_f64, to_f64, starts_with, contains}`, `fs.{read_text, write_text, write_bytes}`, `sys.{argc, arg, exec, exec_timed, last_time_ns, last_rss_kib}`, `time.now_ns()`.
 
-## 4. Self-Hosted CLI Commands
+## 4. Honest Current Scope & Non-Goals (v0.1.0)
+
+To be completely transparent about what v0.1.0 does **not** yet include:
+- Single-threaded execution model (no threads, channels, or `async/await` runtime yet).
+- No TCP/UDP/HTTP networking library, package manager, DWARF debug info, or LSP yet.
+- Memory safety uses escape-aware lexical RAII + `take` move tracking rather than a full Rust-style lifetime/alias borrow checker; escaping heap strings (`str.concat`) and escaping cyclic graphs are not ref-counted or GC'd.
+- Native compilation shells out to system `clang` for LLVM IR → machine code lowering and linking against system `libc`/`libm`.
+
+## 5. Self-Hosted CLI Commands
 
 ```sh
 ichor build <file.ichor> [--release|--dev|--emit-ir|--target wasm32|--arch arm64|x86_64|portable] [-o out]
 ichor run <file.ichor>                    # Compile and execute natively
 ichor test <file.ichor>                   # Compile and execute all `test "..." { ... }` blocks
-ichor check <file.ichor>                  # Parse & statically verify Octagon DBM contracts
+ichor check <file.ichor>                  # Parse, type-check & verify Octagon DBM contracts
 ichor verify <file.ichor>                 # Print Octagon DBM bounds/div0/musttail proof counts
 ichor audit <file.ichor>                  # Report declared `with` effects & AST-detected `fs`/`sys` calls
 ichor emit-llvm <in> <out.ll> [--arch ...] # Emit self-contained LLVM IR

@@ -208,6 +208,18 @@ fn ichor_bytes_free(b: Ptr) {
     __raw.free(b)
 }
 
+fn ichor_bytes_get_checked(b: Ptr, idx: i64) -> i64 {
+    let ln = __raw.load64(b, 8)
+    if __raw.uge(idx, ln) == 1 { ichor_bounds_trap(idx, ln) }
+    __raw.load8(__raw.load_ptr(b, 0), idx)
+}
+
+fn ichor_bytes_set_checked(b: Ptr, idx: i64, val: i64) {
+    let ln = __raw.load64(b, 8)
+    if __raw.uge(idx, ln) == 1 { ichor_bounds_trap(idx, ln) }
+    __raw.store8(__raw.load_ptr(b, 0), idx, val)
+}
+
 // ===========================================================================
 // 3. StrVec, StrMap, StringBuilder & Strings (Self-Hosting Compiler Core)
 // ===========================================================================
@@ -250,6 +262,11 @@ fn ichor_strvec_get(v: Ptr, idx: i64) -> Ptr {
 
 fn ichor_strvec_len(v: Ptr) -> i64 { __raw.load64(v, 8) }
 fn ichor_strvec_clear(v: Ptr) { __raw.store64(v, 8, 0) }
+fn ichor_strvec_free(v: Ptr) {
+    if __raw.is_null(v) == 1 { return }
+    __raw.free(__raw.load_ptr(v, 0))
+    __raw.free(v)
+}
 
 fn rt_fnv1a_cstr(s: Ptr) -> i64 {
     var h: i64 = 0xcbf29ce484222325
@@ -376,6 +393,14 @@ fn ichor_strmap_clear(m: Ptr) {
     __raw.store64(m, 40, (cap * 7) / 8)
 }
 
+fn ichor_strmap_free(m: Ptr) {
+    if __raw.is_null(m) == 1 { return }
+    __raw.free(__raw.load_ptr(m, 0))
+    __raw.free(__raw.load_ptr(m, 8))
+    __raw.free(__raw.load_ptr(m, 16))
+    __raw.free(m)
+}
+
 fn ichor_sb_new(cap: i64) -> Ptr {
     var c = cap
     if c < 64 { c = 64 }
@@ -445,6 +470,42 @@ fn ichor_sb_clear(sb: Ptr) {
     __raw.store8(__raw.load_ptr(sb, 0), 0, 0)
 }
 
+fn ichor_sb_free(sb: Ptr) {
+    if __raw.is_null(sb) == 1 { return }
+    __raw.free(__raw.load_ptr(sb, 0))
+    __raw.free(sb)
+}
+
+fn ichor_arena_new(cap: i64) -> Ptr {
+    var c = cap
+    if c < 4096 { c = 4096 }
+    let a = __raw.alloc(24)
+    __raw.store_ptr(a, 0, __raw.alloc(c))
+    __raw.store64(a, 8, 0)
+    __raw.store64(a, 16, c)
+    a
+}
+
+fn ichor_arena_alloc(a: Ptr, n: i64) -> Ptr {
+    let aligned = (n + 7) & (-8)
+    let pos = __raw.load64(a, 8)
+    let cap = __raw.load64(a, 16)
+    if pos + aligned > cap {
+        return __raw.calloc(1, aligned)
+    }
+    let p = __raw.add(__raw.load_ptr(a, 0), pos)
+    __raw.store64(a, 8, pos + aligned)
+    p
+}
+
+fn ichor_arena_reset(a: Ptr) { __raw.store64(a, 8, 0) }
+
+fn ichor_arena_free(a: Ptr) {
+    if __raw.is_null(a) == 1 { return }
+    __raw.free(__raw.load_ptr(a, 0))
+    __raw.free(a)
+}
+
 fn ichor_str_len(s: Ptr) -> i64 {
     if __raw.is_null(s) == 1 { return 0 }
     __libc.strlen(s)
@@ -486,6 +547,46 @@ fn ichor_str_from_i64(v: i64) -> Ptr {
     let out = __raw.alloc(32)
     let _ = __libc.snprintf_i64(out, 32, v)
     out
+}
+
+fn ichor_str_to_i64(s: Ptr) -> i64 {
+    if __raw.is_null(s) == 1 { return 0 }
+    var i: i64 = 0
+    while __raw.load8(s, i) == 32 || __raw.load8(s, i) == 9 { i += 1 }
+    var neg: i64 = 0
+    if __raw.load8(s, i) == 45 { neg = 1; i += 1 }
+    else if __raw.load8(s, i) == 43 { i += 1 }
+    var acc: i64 = 0
+    loop {
+        let c = __raw.load8(s, i)
+        if c < 48 || c > 57 { break }
+        acc = acc * 10 + (c - 48)
+        i += 1
+    }
+    if neg == 1 { return 0 - acc }
+    acc
+}
+
+fn ichor_str_starts_with(s: Ptr, pref: Ptr) -> i64 {
+    if __raw.is_null(s) == 1 || __raw.is_null(pref) == 1 { return 0 }
+    let lp = __libc.strlen(pref)
+    if __libc.strlen(s) < lp { return 0 }
+    if __libc.memcmp(s, pref, lp) == 0 { return 1 }
+    0
+}
+
+fn ichor_str_contains(s: Ptr, sub: Ptr) -> i64 {
+    if __raw.is_null(s) == 1 || __raw.is_null(sub) == 1 { return 0 }
+    let ls = __libc.strlen(s)
+    let lu = __libc.strlen(sub)
+    if lu == 0 { return 1 }
+    if lu > ls { return 0 }
+    var i: i64 = 0
+    while i + lu <= ls {
+        if __libc.memcmp(__raw.add(s, i), sub, lu) == 0 { return 1 }
+        i += 1
+    }
+    0
 }
 
 // ===========================================================================
@@ -1488,8 +1589,19 @@ fn ichor_base64_decode_to_bytes(s: Ptr) -> Ptr {
 }
 
 // ===========================================================================
-// 10. Compact 8-Byte Flat-Tape 16-Way SIMD RFC 8259 JSON Parser (Zero Copy!)
+// 10. Strict RFC 8259 Flat-Tape 16-Way SIMD JSON Parser & Zero-Copy Query API
 // ===========================================================================
+fn rt_json_is_hex(c: i64) -> i64 {
+    if (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102) { return 1 }
+    0
+}
+
+fn rt_json_hex_val(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    c - 87
+}
+
 fn rt_json_skip_ws(p_in: Ptr) -> Ptr {
     var p = p_in
     var c = __raw.load8(p, 0)
@@ -1514,10 +1626,19 @@ fn rt_json_scan_str(p_in: Ptr) -> Ptr {
         let c = __raw.load8(p, 0)
         if c == 34 { return __raw.add(p, 1) }
         if c == 92 {
-            p = __raw.add(p, 1)
-            if __raw.load8(p, 0) == 0 { return __raw.null() }
-            p = __raw.add(p, 1)
-            continue
+            let ec = __raw.load8(p, 1)
+            if ec == 34 || ec == 92 || ec == 47 || ec == 98 || ec == 102 || ec == 110 || ec == 114 || ec == 116 {
+                p = __raw.add(p, 2)
+                continue
+            }
+            if ec == 117 {
+                if rt_json_is_hex(__raw.load8(p, 2)) == 1 && rt_json_is_hex(__raw.load8(p, 3)) == 1 &&
+                   rt_json_is_hex(__raw.load8(p, 4)) == 1 && rt_json_is_hex(__raw.load8(p, 5)) == 1 {
+                    p = __raw.add(p, 6)
+                    continue
+                }
+            }
+            return __raw.null()
         }
         return __raw.null()
     }
@@ -1525,16 +1646,20 @@ fn rt_json_scan_str(p_in: Ptr) -> Ptr {
 }
 
 fn ichor_json_parse(s: Ptr) -> Ptr {
-    let doc = __raw.calloc(1, 32)
+    let doc = __raw.calloc(1, 56)
     if __raw.is_null(s) == 1 { return doc }
     let slen = __libc.strlen(s)
     var cap = (slen / 8) + 64
     var tape = __raw.alloc(cap * 8)
     var tlen: i64 = 0
+    var rcap: i64 = 64
+    var roffs = __raw.alloc(rcap * 8)
     let stack = __raw.stack_alloc(512)
     var depth: i64 = 0
     var root_elems: i64 = 0
     var p = rt_json_skip_ws(s)
+    let root_ptr = p
+    let root_kind = __raw.load8(p, 0)
     var expect_val: i64 = 1
     var failed: i64 = 0
 
@@ -1545,7 +1670,16 @@ fn ichor_json_parse(s: Ptr) -> Ptr {
         }
         if expect_val == 1 {
             let c = __raw.load8(p, 0)
-            if depth == 1 { root_elems += 1 }
+            if depth == 1 {
+                if root_kind == 91 {
+                    if root_elems >= rcap {
+                        rcap = rcap * 2
+                        roffs = __raw.realloc(roffs, rcap * 8)
+                    }
+                    __raw.store_ptr(roffs, root_elems * 8, p)
+                }
+                root_elems += 1
+            }
             if c == 123 {
                 if depth >= 512 { failed = 1; break }
                 __raw.store64(tape, tlen * 8, (1 << 56) | __raw.ptr_diff(p, s))
@@ -1596,9 +1730,17 @@ fn ichor_json_parse(s: Ptr) -> Ptr {
                 if c == 45 { p = __raw.add(p, 1) }
                 let d0 = __raw.load8(p, 0)
                 if d0 < 48 || d0 > 57 { failed = 1; break }
-                while __raw.load8(p, 0) >= 48 && __raw.load8(p, 0) <= 57 { p = __raw.add(p, 1) }
+                if d0 == 48 {
+                    p = __raw.add(p, 1)
+                    let nx = __raw.load8(p, 0)
+                    if nx >= 48 && nx <= 57 { failed = 1; break }
+                } else {
+                    while __raw.load8(p, 0) >= 48 && __raw.load8(p, 0) <= 57 { p = __raw.add(p, 1) }
+                }
                 if __raw.load8(p, 0) == 46 {
                     p = __raw.add(p, 1)
+                    let fd = __raw.load8(p, 0)
+                    if fd < 48 || fd > 57 { failed = 1; break }
                     while __raw.load8(p, 0) >= 48 && __raw.load8(p, 0) <= 57 { p = __raw.add(p, 1) }
                 }
                 let ec = __raw.load8(p, 0)
@@ -1606,6 +1748,8 @@ fn ichor_json_parse(s: Ptr) -> Ptr {
                     p = __raw.add(p, 1)
                     let sc = __raw.load8(p, 0)
                     if sc == 43 || sc == 45 { p = __raw.add(p, 1) }
+                    let ed = __raw.load8(p, 0)
+                    if ed < 48 || ed > 57 { failed = 1; break }
                     while __raw.load8(p, 0) >= 48 && __raw.load8(p, 0) <= 57 { p = __raw.add(p, 1) }
                 }
                 expect_val = 0
@@ -1636,7 +1780,6 @@ fn ichor_json_parse(s: Ptr) -> Ptr {
                 p = rt_json_skip_ws(__raw.add(p, 1))
                 if __raw.load8(stack, depth - 1) == 125 {
                     if __raw.load8(p, 0) != 34 { failed = 1; break }
-                    if depth == 1 { root_elems += 1 }
                     p = rt_json_scan_str(p)
                     if __raw.is_null(p) == 1 { failed = 1; break }
                     p = rt_json_skip_ws(p)
@@ -1658,8 +1801,9 @@ fn ichor_json_parse(s: Ptr) -> Ptr {
         }
     }
 
-    if failed == 1 || depth != 0 || __raw.load8(p, 0) != 0 {
+    if failed == 1 || depth != 0 || expect_val != 0 || __raw.load8(p, 0) != 0 {
         __raw.free(tape)
+        __raw.free(roffs)
         __raw.store64(doc, 24, 0)
         return doc
     }
@@ -1667,7 +1811,133 @@ fn ichor_json_parse(s: Ptr) -> Ptr {
     __raw.store64(doc, 8, tlen)
     __raw.store64(doc, 16, root_elems)
     __raw.store64(doc, 24, 1)
+    __raw.store_ptr(doc, 32, root_ptr)
+    __raw.store_ptr(doc, 40, roffs)
+    __raw.store64(doc, 48, root_kind)
     doc
+}
+
+fn rt_json_skip_val(p_in: Ptr) -> Ptr {
+    var p = rt_json_skip_ws(p_in)
+    let c = __raw.load8(p, 0)
+    if c == 34 { return rt_json_scan_str(p) }
+    if c == 123 || c == 91 {
+        var d: i64 = 1
+        p = __raw.add(p, 1)
+        while d > 0 {
+            let ch = __raw.load8(p, 0)
+            if ch == 0 { return p }
+            if ch == 34 {
+                p = rt_json_scan_str(p)
+                if __raw.is_null(p) == 1 { return p }
+                continue
+            }
+            if ch == 123 || ch == 91 { d += 1 }
+            else if ch == 125 || ch == 93 { d -= 1 }
+            p = __raw.add(p, 1)
+        }
+        return p
+    }
+    while __raw.load8(p, 0) != 0 {
+        let ch = __raw.load8(p, 0)
+        if ch == 44 || ch == 125 || ch == 93 || ch == 32 || ch == 9 || ch == 10 || ch == 13 { break }
+        p = __raw.add(p, 1)
+    }
+    p
+}
+
+fn rt_json_obj_find(obj: Ptr, key: Ptr) -> Ptr {
+    if __raw.is_null(obj) == 1 || __raw.is_null(key) == 1 { return __raw.null() }
+    var p = rt_json_skip_ws(obj)
+    if __raw.load8(p, 0) != 123 { return __raw.null() }
+    let klen = __libc.strlen(key)
+    p = rt_json_skip_ws(__raw.add(p, 1))
+    if __raw.load8(p, 0) == 125 { return __raw.null() }
+    loop {
+        if __raw.load8(p, 0) != 34 { return __raw.null() }
+        let kstart = __raw.add(p, 1)
+        let kend = rt_json_scan_str(p)
+        if __raw.is_null(kend) == 1 { return __raw.null() }
+        let slen = __raw.ptr_diff(kend, kstart) - 1
+        p = rt_json_skip_ws(kend)
+        if __raw.load8(p, 0) != 58 { return __raw.null() }
+        p = rt_json_skip_ws(__raw.add(p, 1))
+        if slen == klen && __libc.memcmp(kstart, key, klen) == 0 {
+            return p
+        }
+        p = rt_json_skip_val(p)
+        if __raw.is_null(p) == 1 { return __raw.null() }
+        p = rt_json_skip_ws(p)
+        let sep = __raw.load8(p, 0)
+        if sep == 44 {
+            p = rt_json_skip_ws(__raw.add(p, 1))
+            continue
+        }
+        return __raw.null()
+    }
+    __raw.null()
+}
+
+fn rt_json_parse_i64_at(p: Ptr, def: i64) -> i64 {
+    if __raw.is_null(p) == 1 { return def }
+    var cur = p
+    var neg: i64 = 0
+    if __raw.load8(cur, 0) == 45 { neg = 1; cur = __raw.add(cur, 1) }
+    let d0 = __raw.load8(cur, 0)
+    if d0 < 48 || d0 > 57 { return def }
+    var acc: i64 = 0
+    loop {
+        let c = __raw.load8(cur, 0)
+        if c < 48 || c > 57 { break }
+        acc = acc * 10 + (c - 48)
+        cur = __raw.add(cur, 1)
+    }
+    if neg == 1 { return 0 - acc }
+    acc
+}
+
+fn rt_json_decode_str_at(p: Ptr) -> Ptr {
+    if __raw.is_null(p) == 1 || __raw.load8(p, 0) != 34 { return "" }
+    let end = rt_json_scan_str(p)
+    if __raw.is_null(end) == 1 { return "" }
+    let raw_len = __raw.ptr_diff(end, p) - 2
+    let out = __raw.alloc(raw_len + 1)
+    var i: i64 = 1
+    var o: i64 = 0
+    while i <= raw_len {
+        let c = __raw.load8(p, i)
+        if c == 92 && i + 1 <= raw_len {
+            let ec = __raw.load8(p, i + 1)
+            if ec == 110 { __raw.store8(out, o, 10); o += 1; i += 2; continue }
+            if ec == 114 { __raw.store8(out, o, 13); o += 1; i += 2; continue }
+            if ec == 116 { __raw.store8(out, o, 9); o += 1; i += 2; continue }
+            if ec == 98 { __raw.store8(out, o, 8); o += 1; i += 2; continue }
+            if ec == 102 { __raw.store8(out, o, 12); o += 1; i += 2; continue }
+            if ec == 34 || ec == 92 || ec == 47 { __raw.store8(out, o, ec); o += 1; i += 2; continue }
+            if ec == 117 && i + 5 <= raw_len {
+                let cp = (rt_json_hex_val(__raw.load8(p, i + 2)) << 12) |
+                         (rt_json_hex_val(__raw.load8(p, i + 3)) << 8) |
+                         (rt_json_hex_val(__raw.load8(p, i + 4)) << 4) |
+                         rt_json_hex_val(__raw.load8(p, i + 5))
+                if cp < 128 {
+                    __raw.store8(out, o, cp); o += 1
+                } else if cp < 2048 {
+                    __raw.store8(out, o, 192 | __raw.lshr(cp, 6)); o += 1
+                    __raw.store8(out, o, 128 | (cp & 63)); o += 1
+                } else {
+                    __raw.store8(out, o, 224 | __raw.lshr(cp, 12)); o += 1
+                    __raw.store8(out, o, 128 | (__raw.lshr(cp, 6) & 63)); o += 1
+                    __raw.store8(out, o, 128 | (cp & 63)); o += 1
+                }
+                i += 6; continue
+            }
+        }
+        __raw.store8(out, o, c)
+        o += 1
+        i += 1
+    }
+    __raw.store8(out, o, 0)
+    out
 }
 
 fn ichor_json_is_valid(d: Ptr) -> i64 {
@@ -1680,8 +1950,35 @@ fn ichor_json_len(d: Ptr) -> i64 {
     __raw.load64(d, 16)
 }
 
+fn ichor_json_get_i64(d: Ptr, key: Ptr, def: i64) -> i64 {
+    if __raw.is_null(d) == 1 || __raw.load64(d, 24) == 0 { return def }
+    rt_json_parse_i64_at(rt_json_obj_find(__raw.load_ptr(d, 32), key), def)
+}
+
+fn ichor_json_get_str(d: Ptr, key: Ptr) -> Ptr {
+    if __raw.is_null(d) == 1 || __raw.load64(d, 24) == 0 { return "" }
+    rt_json_decode_str_at(rt_json_obj_find(__raw.load_ptr(d, 32), key))
+}
+
+fn ichor_json_at_get_i64(d: Ptr, idx: i64, key: Ptr, def: i64) -> i64 {
+    if __raw.is_null(d) == 1 || __raw.load64(d, 24) == 0 || __raw.load64(d, 48) != 91 { return def }
+    let ln = __raw.load64(d, 16)
+    if __raw.uge(idx, ln) == 1 { return def }
+    let elem = __raw.load_ptr(__raw.load_ptr(d, 40), idx * 8)
+    rt_json_parse_i64_at(rt_json_obj_find(elem, key), def)
+}
+
+fn ichor_json_at_get_str(d: Ptr, idx: i64, key: Ptr) -> Ptr {
+    if __raw.is_null(d) == 1 || __raw.load64(d, 24) == 0 || __raw.load64(d, 48) != 91 { return "" }
+    let ln = __raw.load64(d, 16)
+    if __raw.uge(idx, ln) == 1 { return "" }
+    let elem = __raw.load_ptr(__raw.load_ptr(d, 40), idx * 8)
+    rt_json_decode_str_at(rt_json_obj_find(elem, key))
+}
+
 fn ichor_json_free(d: Ptr) {
     if __raw.is_null(d) == 1 { return }
     __raw.free(__raw.load_ptr(d, 0))
+    __raw.free(__raw.load_ptr(d, 40))
     __raw.free(d)
 }

@@ -17,6 +17,7 @@ const TK_EOF: i64      = 0
 const TK_IDENT: i64    = 1
 const TK_INT: i64      = 2
 const TK_STR: i64      = 3
+const TK_FLOAT: i64    = 4
 const TK_LPAREN: i64   = 10
 const TK_RPAREN: i64   = 11
 const TK_LBRACE: i64   = 12
@@ -30,6 +31,8 @@ const TK_DOT: i64      = 19
 const TK_DOTDOT: i64   = 20
 const TK_DOTDOTEQ: i64 = 21
 const TK_ARROW: i64    = 22
+const TK_COLONCOLON: i64 = 23
+const TK_FATARROW: i64 = 24
 const TK_PLUS: i64     = 30
 const TK_MINUS: i64    = 31
 const TK_STAR: i64     = 32
@@ -89,8 +92,19 @@ const NK_PARAM: i64    = 28
 const NK_STRUCT: i64   = 29
 const NK_FIELD: i64    = 30
 const NK_STRUCT_LIT: i64 = 31
+const NK_FLOAT: i64    = 32
+const NK_CAST: i64     = 33
+const NK_TAKE: i64     = 34
+const NK_ENUM_LIT: i64 = 35
+const NK_MATCH: i64    = 36
+const NK_ARM: i64      = 37
+const NK_CLOSURE: i64  = 38
+const VT_RAW_FREE: i64 = -99
 
-// Value Type Tags (0=void, 1=i64, 2=ptr(str), 3=vec, 4=bytes, 5=strvec, 6=strmap, 7=sb, 8=map, 9=heap, 10=jsondoc, 11=arena, 12=ptr, >=100=struct)
+// Value Type Tags:
+//   0=void, 1=i64, 2=str, 3=Vec[i64], 4=Bytes, 5=StrVec, 6=StrMap, 7=StringBuilder,
+//   8=Map, 9=BinaryHeap, 10=JsonDoc, 11=Arena, 12=Ptr, 13=f64, 14=Vec[f64], 15=Vec[str],
+//   100..999=struct, 1000..1999=enum, 2000..2999=Vec[struct], 3000..3999=Vec[enum], 4000+=fn/closure
 const VT_VOID: i64    = 0
 const VT_I64: i64     = 1
 const VT_STR: i64     = 2
@@ -104,7 +118,20 @@ const VT_HEAP: i64    = 9
 const VT_JSON: i64    = 10
 const VT_ARENA: i64   = 11
 const VT_PTR: i64     = 12
-const VT_STRUCT_BASE: i64 = 100
+const VT_F64: i64     = 13
+const VT_VEC_F64: i64 = 14
+const VT_VEC_STR: i64 = 15
+const VT_STRUCT_BASE: i64     = 100
+const VT_ENUM_BASE: i64       = 1000
+const VT_VEC_STRUCT_BASE: i64 = 2000
+const VT_VEC_ENUM_BASE: i64   = 3000
+const VT_FN_BASE: i64         = 4000
+
+const CAST_I64: i64  = 1
+const CAST_F64: i64  = 2
+const CAST_I32: i64  = 3
+const CAST_U8: i64   = 4
+const CAST_BOOL: i64 = 5
 
 // ===========================================================================
 // Global Compiler Pools (Zero-GC Flat Arrays)
@@ -112,6 +139,8 @@ const VT_STRUCT_BASE: i64 = 100
 static mut g_tok_k: Vec = 0
 static mut g_tok_s: StrVec = 0
 static mut g_tok_v: Vec = 0
+static mut g_tok_line: Vec = 0
+static mut g_tok_col: Vec = 0
 static mut g_tpos: i64 = 0
 
 static mut g_nk: Vec = 0
@@ -120,6 +149,8 @@ static mut g_ni1: Vec = 0
 static mut g_ni2: Vec = 0
 static mut g_ns0: StrVec = 0
 static mut g_ns1: StrVec = 0
+static mut g_nline: Vec = 0
+static mut g_ncol: Vec = 0
 static mut g_nc_off: Vec = 0
 static mut g_nc_len: Vec = 0
 static mut g_nch: Vec = 0
@@ -138,9 +169,15 @@ static mut g_musttail_cnt: i64 = 0
 
 // Codegen tables
 static mut g_fn_ret: StrMap = 0
+static mut g_fn_arity: StrMap = 0
+static mut g_fn_poff: StrMap = 0
+static mut g_fn_pvts: Vec = 0
 static mut g_fn_fastcc: StrMap = 0
 static mut g_const_val: StrMap = 0
 static mut g_const_has: StrMap = 0
+static mut g_const_vt: StrMap = 0
+static mut g_const_fidx: StrMap = 0
+static mut g_const_fstr: StrVec = 0
 static mut g_glob_vt: StrMap = 0
 static mut g_glob_decl: StringBuilder = 0
 static mut g_str_map: StrMap = 0
@@ -155,9 +192,14 @@ static mut g_lbl: i64 = 0
 static mut g_term: i64 = 0
 static mut g_cur_ret: i64 = 0
 static mut g_cur_is_main: i64 = 0
+static mut g_cur_is_rt: i64 = 0
+static mut g_cur_file: str = ""
+static mut g_type_errors: i64 = 0
 
 static mut g_loc_addr: StrVec = 0
 static mut g_loc_vt: Vec = 0
+static mut g_loc_mut: Vec = 0
+static mut g_loc_moved: Vec = 0
 static mut g_loc_map: StrMap = 0
 static mut g_loop_cond: StrVec = 0
 static mut g_loop_end: StrVec = 0
@@ -181,29 +223,103 @@ static mut g_test_mode: i64 = 0
 static mut g_fn_count: i64 = 0
 static mut g_effects_list: StrVec = 0
 static mut g_target_arch: i64 = 0
+static mut g_target_os: i64 = 0
 static mut g_include_rt: i64 = 0
 static mut g_rt_ichor_path: str = ""
 
-// User-defined struct + impl tables & real Octagon requires contract tables
+// User-defined struct + impl + enum + monomorphized generic tables
 static mut g_st_map: StrMap = 0
 static mut g_st_names: StrVec = 0
 static mut g_st_fcount: Vec = 0
 static mut g_st_fidx: StrMap = 0
 static mut g_st_fvt: StrMap = 0
-static mut g_req_has: StrMap = 0
-static mut g_req_pidx: StrMap = 0
-static mut g_req_op: StrMap = 0
-static mut g_req_val: StrMap = 0
-static mut g_req_pnm: StrMap = 0
+
+static mut g_en_map: StrMap = 0
+static mut g_en_names: StrVec = 0
+static mut g_en_voff: Vec = 0
+static mut g_en_vcnt: Vec = 0
+static mut g_en_maxf: Vec = 0
+static mut g_ev_name: StrVec = 0
+static mut g_ev_map: StrMap = 0
+static mut g_ev_eid: Vec = 0
+static mut g_ev_tag: Vec = 0
+static mut g_ev_poff: Vec = 0
+static mut g_ev_pcnt: Vec = 0
+static mut g_ev_pvts: Vec = 0
+
+// Generic templates & monomorphization worklist (zero-cost compile-time specialization!)
+static mut g_tp_keys: StrVec = 0
+static mut g_tp_vals: Vec = 0
+static mut g_mono_queue: Vec = 0
+static mut g_gfn_map: StrMap = 0
+static mut g_gfn_tpos: Vec = 0
+static mut g_gfn_poff: Vec = 0
+static mut g_gfn_pcnt: Vec = 0
+static mut g_gfn_pnames: StrVec = 0
+static mut g_gfn_inst: StrMap = 0
+static mut g_gst_map: StrMap = 0
+static mut g_gst_tpos: Vec = 0
+static mut g_gst_poff: Vec = 0
+static mut g_gst_pcnt: Vec = 0
+static mut g_gst_pnames: StrVec = 0
+static mut g_gimpl_sname: StrVec = 0
+static mut g_gimpl_tpos: Vec = 0
+static mut g_gimpl_poff: Vec = 0
+static mut g_gimpl_pcnt: Vec = 0
+static mut g_gimpl_pnames: StrVec = 0
+static mut g_gen_map: StrMap = 0
+static mut g_gen_tpos: Vec = 0
+static mut g_gen_poff: Vec = 0
+static mut g_gen_pcnt: Vec = 0
+static mut g_gen_pnames: StrVec = 0
+
+// Multi-file module system tables
+static mut g_mod_loaded: StrMap = 0
+static mut g_mod_alias: StrMap = 0
+static mut g_mod_prefix_v: StrVec = 0
+static mut g_sym_alias: StrMap = 0
+static mut g_sym_target_v: StrVec = 0
+static mut g_cur_mod: str = ""
+static mut g_cur_dir: str = ""
+static mut g_fn_mod: StrMap = 0
+static mut g_fn_mod_v: StrVec = 0
+
+// First-class function signatures & capturing closures
+static mut g_fsig_ret: Vec = 0
+static mut g_fsig_poff: Vec = 0
+static mut g_fsig_pcnt: Vec = 0
+static mut g_fsig_pvts: Vec = 0
+static mut g_clos_cnt: i64 = 0
+static mut g_clos_nodes: Vec = 0
+static mut g_clos_names: StrVec = 0
+static mut g_clos_coff: Vec = 0
+static mut g_clos_ccnt: Vec = 0
+static mut g_clos_cnames: StrVec = 0
+static mut g_clos_cvts: Vec = 0
+static mut g_thunk_done: StrMap = 0
+static mut g_thunk_fns: StrVec = 0
+static mut g_req_fn: StrVec = 0
+static mut g_req_pidx: Vec = 0
+static mut g_req_op: Vec = 0
+static mut g_req_val: Vec = 0
 static mut g_req_pnm_v: StrVec = 0
+static mut g_req_rhs_pidx: Vec = 0
+static mut g_req_rhs_nm: StrVec = 0
+static mut g_ens_has: StrMap = 0
+static mut g_ens_op: StrMap = 0
+static mut g_ens_val: StrMap = 0
+static mut g_fn_caps: StrMap = 0
 static mut g_oct_errors: i64 = 0
 static mut g_ambient_effects: StrVec = 0
 static mut g_cur_fn_name: str = ""
+static mut g_cur_fn_caps: i64 = -1
 
 fn init_pools() {
     g_tok_k = Vec.with_capacity(16384)
     g_tok_s = StrVec.with_capacity(16384)
     g_tok_v = Vec.with_capacity(16384)
+    g_tok_line = Vec.with_capacity(16384)
+    g_tok_col = Vec.with_capacity(16384)
     g_tpos = 0
 
     g_nk = Vec.with_capacity(16384)
@@ -212,6 +328,8 @@ fn init_pools() {
     g_ni2 = Vec.with_capacity(16384)
     g_ns0 = StrVec.with_capacity(16384)
     g_ns1 = StrVec.with_capacity(16384)
+    g_nline = Vec.with_capacity(16384)
+    g_ncol = Vec.with_capacity(16384)
     g_nc_off = Vec.with_capacity(16384)
     g_nc_len = Vec.with_capacity(16384)
     g_nch = Vec.with_capacity(32768)
@@ -231,9 +349,15 @@ fn init_pools() {
     g_musttail_cnt = 0
 
     g_fn_ret = StrMap.with_capacity(256)
+    g_fn_arity = StrMap.with_capacity(256)
+    g_fn_poff = StrMap.with_capacity(256)
+    g_fn_pvts = Vec.with_capacity(1024)
     g_fn_fastcc = StrMap.with_capacity(256)
     g_const_val = StrMap.with_capacity(256)
     g_const_has = StrMap.with_capacity(256)
+    g_const_vt = StrMap.with_capacity(256)
+    g_const_fidx = StrMap.with_capacity(64)
+    g_const_fstr = StrVec.with_capacity(64)
     g_glob_vt = StrMap.with_capacity(256)
     g_glob_decl = StringBuilder.with_capacity(4096)
     g_str_map = StrMap.with_capacity(1024)
@@ -245,7 +369,11 @@ fn init_pools() {
     g_body = StringBuilder.with_capacity(65536)
     g_loc_addr = StrVec.with_capacity(256)
     g_loc_vt = Vec.with_capacity(256)
+    g_loc_mut = Vec.with_capacity(256)
+    g_loc_moved = Vec.with_capacity(256)
     g_loc_map = StrMap.with_capacity(256)
+    g_type_errors = 0
+    g_cur_is_rt = 0
     g_loop_cond = StrVec.with_capacity(32)
     g_loop_end = StrVec.with_capacity(32)
     g_wasm_fn_map = StrMap.with_capacity(128)
@@ -265,15 +393,83 @@ fn init_pools() {
     g_st_fcount = Vec.with_capacity(64)
     g_st_fidx = StrMap.with_capacity(256)
     g_st_fvt = StrMap.with_capacity(256)
-    g_req_has = StrMap.with_capacity(64)
-    g_req_pidx = StrMap.with_capacity(64)
-    g_req_op = StrMap.with_capacity(64)
-    g_req_val = StrMap.with_capacity(64)
-    g_req_pnm = StrMap.with_capacity(64)
-    g_req_pnm_v = StrVec.with_capacity(64)
+
+    g_en_map = StrMap.with_capacity(64)
+    g_en_names = StrVec.with_capacity(64)
+    g_en_voff = Vec.with_capacity(64)
+    g_en_vcnt = Vec.with_capacity(64)
+    g_en_maxf = Vec.with_capacity(64)
+    g_ev_name = StrVec.with_capacity(256)
+    g_ev_map = StrMap.with_capacity(256)
+    g_ev_eid = Vec.with_capacity(256)
+    g_ev_tag = Vec.with_capacity(256)
+    g_ev_poff = Vec.with_capacity(256)
+    g_ev_pcnt = Vec.with_capacity(256)
+    g_ev_pvts = Vec.with_capacity(512)
+
+    g_tp_keys = StrVec.with_capacity(32)
+    g_tp_vals = Vec.with_capacity(32)
+    g_mono_queue = Vec.with_capacity(128)
+    g_gfn_map = StrMap.with_capacity(64)
+    g_gfn_tpos = Vec.with_capacity(64)
+    g_gfn_poff = Vec.with_capacity(64)
+    g_gfn_pcnt = Vec.with_capacity(64)
+    g_gfn_pnames = StrVec.with_capacity(128)
+    g_gfn_inst = StrMap.with_capacity(128)
+    g_gst_map = StrMap.with_capacity(64)
+    g_gst_tpos = Vec.with_capacity(64)
+    g_gst_poff = Vec.with_capacity(64)
+    g_gst_pcnt = Vec.with_capacity(64)
+    g_gst_pnames = StrVec.with_capacity(128)
+    g_gimpl_sname = StrVec.with_capacity(64)
+    g_gimpl_tpos = Vec.with_capacity(64)
+    g_gimpl_poff = Vec.with_capacity(64)
+    g_gimpl_pcnt = Vec.with_capacity(64)
+    g_gimpl_pnames = StrVec.with_capacity(128)
+    g_gen_map = StrMap.with_capacity(64)
+    g_gen_tpos = Vec.with_capacity(64)
+    g_gen_poff = Vec.with_capacity(64)
+    g_gen_pcnt = Vec.with_capacity(64)
+    g_gen_pnames = StrVec.with_capacity(128)
+
+    g_mod_loaded = StrMap.with_capacity(64)
+    g_mod_alias = StrMap.with_capacity(64)
+    g_mod_prefix_v = StrVec.with_capacity(64)
+    g_sym_alias = StrMap.with_capacity(128)
+    g_sym_target_v = StrVec.with_capacity(128)
+    g_cur_mod = ""
+    g_cur_dir = ""
+    g_fn_mod = StrMap.with_capacity(256)
+    g_fn_mod_v = StrVec.with_capacity(256)
+
+    g_fsig_ret = Vec.with_capacity(64)
+    g_fsig_poff = Vec.with_capacity(64)
+    g_fsig_pcnt = Vec.with_capacity(64)
+    g_fsig_pvts = Vec.with_capacity(256)
+    g_clos_cnt = 0
+    g_clos_nodes = Vec.with_capacity(64)
+    g_clos_names = StrVec.with_capacity(64)
+    g_clos_coff = Vec.with_capacity(64)
+    g_clos_ccnt = Vec.with_capacity(64)
+    g_clos_cnames = StrVec.with_capacity(256)
+    g_clos_cvts = Vec.with_capacity(256)
+    g_thunk_done = StrMap.with_capacity(64)
+    g_thunk_fns = StrVec.with_capacity(64)
+    g_req_fn = StrVec.with_capacity(128)
+    g_req_pidx = Vec.with_capacity(128)
+    g_req_op = Vec.with_capacity(128)
+    g_req_val = Vec.with_capacity(128)
+    g_req_pnm_v = StrVec.with_capacity(128)
+    g_req_rhs_pidx = Vec.with_capacity(128)
+    g_req_rhs_nm = StrVec.with_capacity(128)
+    g_ens_has = StrMap.with_capacity(64)
+    g_ens_op = StrMap.with_capacity(64)
+    g_ens_val = StrMap.with_capacity(64)
+    g_fn_caps = StrMap.with_capacity(64)
     g_oct_errors = 0
     g_ambient_effects = StrVec.with_capacity(64)
     g_cur_fn_name = ""
+    g_cur_fn_caps = -1
 }
 
 // ===========================================================================
@@ -300,18 +496,28 @@ fn hex_val(c: i64) -> i64 {
     c - 87
 }
 
-fn push_tok(k: i64, s: str, v: i64) {
+fn push_tok_lc(k: i64, s: str, v: i64, ln: i64, cl: i64) {
     g_tok_k.push(k)
     g_tok_s.push(s)
     g_tok_v.push(v)
+    g_tok_line.push(ln)
+    g_tok_col.push(cl)
 }
 
 fn lex_all(src: str) {
     let n = str.len(src)
     var i: i64 = 0
+    var line: i64 = 1
+    var lstart: i64 = 0
     while i < n {
         let c = str.byte_at(src, i)
-        if c == 32 || c == 9 || c == 10 || c == 13 {
+        if c == 10 {
+            line += 1
+            i += 1
+            lstart = i
+            continue
+        }
+        if c == 32 || c == 9 || c == 13 {
             i += 1
             continue
         }
@@ -325,6 +531,7 @@ fn lex_all(src: str) {
         if c == 47 && i + 1 < n && str.byte_at(src, i + 1) == 42 {
             i += 2
             while i + 1 < n {
+                if str.byte_at(src, i) == 10 { line += 1; lstart = i + 1 }
                 if str.byte_at(src, i) == 42 && str.byte_at(src, i + 1) == 47 {
                     i += 2
                     break
@@ -333,17 +540,19 @@ fn lex_all(src: str) {
             }
             continue
         }
+        let col = i - lstart + 1
         // Identifier or keyword
         if is_alpha(c) == 1 {
             let st = i
             while i < n && (is_alpha(str.byte_at(src, i)) == 1 || is_digit(str.byte_at(src, i)) == 1) {
                 i += 1
             }
-            push_tok(TK_IDENT, str.slice(src, st, i), 0)
+            push_tok_lc(TK_IDENT, str.slice(src, st, i), 0, line, col)
             continue
         }
-        // Integer literal (decimal or 0x hex, with `_` separators)
+        // Integer or IEEE-754 float literal (decimal, 0x hex, float with `.` or `e`/`E`)
         if is_digit(c) == 1 {
+            let st = i
             var val: i64 = 0
             if c == 48 && i + 1 < n && (str.byte_at(src, i + 1) == 120 || str.byte_at(src, i + 1) == 88) {
                 i += 2
@@ -354,16 +563,54 @@ fn lex_all(src: str) {
                     val = val * 16 + hex_val(hc)
                     i += 1
                 }
-            } else {
-                while i < n {
-                    let dc = str.byte_at(src, i)
-                    if dc == 95 { i += 1; continue }
-                    if is_digit(dc) == 0 { break }
-                    val = val * 10 + (dc - 48)
-                    i += 1
+                push_tok_lc(TK_INT, "", val, line, col)
+                continue
+            }
+            while i < n {
+                let dc = str.byte_at(src, i)
+                if dc == 95 { i += 1; continue }
+                if is_digit(dc) == 0 { break }
+                val = val * 10 + (dc - 48)
+                i += 1
+            }
+            var is_flt: i64 = 0
+            var has_dot: i64 = 0
+            if i + 1 < n && str.byte_at(src, i) == 46 && is_digit(str.byte_at(src, i + 1)) == 1 {
+                is_flt = 1
+                has_dot = 1
+                i += 1
+                while i < n && (is_digit(str.byte_at(src, i)) == 1 || str.byte_at(src, i) == 95) { i += 1 }
+            }
+            if i < n && (str.byte_at(src, i) == 101 || str.byte_at(src, i) == 69) {
+                let epos = i
+                var j = i + 1
+                if j < n && (str.byte_at(src, j) == 43 || str.byte_at(src, j) == 45) { j += 1 }
+                if j < n && is_digit(str.byte_at(src, j)) == 1 {
+                    is_flt = 1
+                    i = j
+                    while i < n && (is_digit(str.byte_at(src, i)) == 1 || str.byte_at(src, i) == 95) { i += 1 }
+                } else {
+                    i = epos
                 }
             }
-            push_tok(TK_INT, "", val)
+            if is_flt == 1 {
+                var fsb = StringBuilder.with_capacity(32)
+                var k = st
+                while k < i {
+                    let fc = str.byte_at(src, k)
+                    if fc != 95 {
+                        if (fc == 101 || fc == 69) && has_dot == 0 {
+                            fsb.push_str(".0")
+                            has_dot = 1
+                        }
+                        fsb.push_byte(fc)
+                    }
+                    k += 1
+                }
+                push_tok_lc(TK_FLOAT, fsb.finish(), 0, line, col)
+            } else {
+                push_tok_lc(TK_INT, "", val, line, col)
+            }
             continue
         }
         // String literal `"..."`
@@ -372,6 +619,7 @@ fn lex_all(src: str) {
             var sb = StringBuilder.with_capacity(64)
             while i < n {
                 let sc = str.byte_at(src, i)
+                if sc == 10 { line += 1; lstart = i + 1 }
                 if sc == 34 { i += 1; break }
                 if sc == 92 && i + 1 < n {
                     i += 1
@@ -389,7 +637,7 @@ fn lex_all(src: str) {
                 sb.push_byte(sc)
                 i += 1
             }
-            push_tok(TK_STR, sb.finish(), 0)
+            push_tok_lc(TK_STR, sb.finish(), 0, line, col)
             continue
         }
         // Char literal `'a'`
@@ -406,78 +654,82 @@ fn lex_all(src: str) {
                 i += 1
             }
             if i < n && str.byte_at(src, i) == 39 { i += 1 }
-            push_tok(TK_INT, "", cv)
+            push_tok_lc(TK_INT, "", cv, line, col)
             continue
         }
 
         // Multi-char & single-char punctuation
         let c2 = if i + 1 < n { str.byte_at(src, i + 1) } else { 0 }
-        if c == 40 { push_tok(TK_LPAREN, "(", 0); i += 1; continue }
-        if c == 41 { push_tok(TK_RPAREN, ")", 0); i += 1; continue }
-        if c == 123 { push_tok(TK_LBRACE, "{", 0); i += 1; continue }
-        if c == 125 { push_tok(TK_RBRACE, "}", 0); i += 1; continue }
-        if c == 91 { push_tok(TK_LBRACK, "[", 0); i += 1; continue }
-        if c == 93 { push_tok(TK_RBRACK, "]", 0); i += 1; continue }
-        if c == 44 { push_tok(TK_COMMA, ",", 0); i += 1; continue }
-        if c == 59 { push_tok(TK_SEMI, ";", 0); i += 1; continue }
-        if c == 58 { push_tok(TK_COLON, ":", 0); i += 1; continue }
-        if c == 126 { push_tok(TK_TILDE, "~", 0); i += 1; continue }
-        if c == 94 { push_tok(TK_CARET, "^", 0); i += 1; continue }
-        if c == 37 { push_tok(TK_PCT, "%", 0); i += 1; continue }
-        if c == 47 { push_tok(TK_SLASH, "/", 0); i += 1; continue }
+        if c == 40 { push_tok_lc(TK_LPAREN, "(", 0, line, col); i += 1; continue }
+        if c == 41 { push_tok_lc(TK_RPAREN, ")", 0, line, col); i += 1; continue }
+        if c == 123 { push_tok_lc(TK_LBRACE, "{", 0, line, col); i += 1; continue }
+        if c == 125 { push_tok_lc(TK_RBRACE, "}", 0, line, col); i += 1; continue }
+        if c == 91 { push_tok_lc(TK_LBRACK, "[", 0, line, col); i += 1; continue }
+        if c == 93 { push_tok_lc(TK_RBRACK, "]", 0, line, col); i += 1; continue }
+        if c == 44 { push_tok_lc(TK_COMMA, ",", 0, line, col); i += 1; continue }
+        if c == 59 { push_tok_lc(TK_SEMI, ";", 0, line, col); i += 1; continue }
+        if c == 58 {
+            if c2 == 58 { push_tok_lc(TK_COLONCOLON, "::", 0, line, col); i += 2; continue }
+            push_tok_lc(TK_COLON, ":", 0, line, col); i += 1; continue
+        }
+        if c == 126 { push_tok_lc(TK_TILDE, "~", 0, line, col); i += 1; continue }
+        if c == 94 { push_tok_lc(TK_CARET, "^", 0, line, col); i += 1; continue }
+        if c == 37 { push_tok_lc(TK_PCT, "%", 0, line, col); i += 1; continue }
+        if c == 47 { push_tok_lc(TK_SLASH, "/", 0, line, col); i += 1; continue }
         if c == 46 {
             if c2 == 46 {
                 if i + 2 < n && str.byte_at(src, i + 2) == 61 {
-                    push_tok(TK_DOTDOTEQ, "..=", 0); i += 3; continue
+                    push_tok_lc(TK_DOTDOTEQ, "..=", 0, line, col); i += 3; continue
                 }
-                push_tok(TK_DOTDOT, "..", 0); i += 2; continue
+                push_tok_lc(TK_DOTDOT, "..", 0, line, col); i += 2; continue
             }
-            push_tok(TK_DOT, ".", 0); i += 1; continue
+            push_tok_lc(TK_DOT, ".", 0, line, col); i += 1; continue
         }
         if c == 45 {
-            if c2 == 62 { push_tok(TK_ARROW, "->", 0); i += 2; continue }
-            if c2 == 61 { push_tok(TK_MINUSEQ, "-=", 0); i += 2; continue }
-            push_tok(TK_MINUS, "-", 0); i += 1; continue
+            if c2 == 62 { push_tok_lc(TK_ARROW, "->", 0, line, col); i += 2; continue }
+            if c2 == 61 { push_tok_lc(TK_MINUSEQ, "-=", 0, line, col); i += 2; continue }
+            push_tok_lc(TK_MINUS, "-", 0, line, col); i += 1; continue
         }
         if c == 43 {
-            if c2 == 61 { push_tok(TK_PLUSEQ, "+=", 0); i += 2; continue }
-            push_tok(TK_PLUS, "+", 0); i += 1; continue
+            if c2 == 61 { push_tok_lc(TK_PLUSEQ, "+=", 0, line, col); i += 2; continue }
+            push_tok_lc(TK_PLUS, "+", 0, line, col); i += 1; continue
         }
         if c == 42 {
-            if c2 == 61 { push_tok(TK_STAREQ, "*=", 0); i += 2; continue }
-            push_tok(TK_STAR, "*", 0); i += 1; continue
+            if c2 == 61 { push_tok_lc(TK_STAREQ, "*=", 0, line, col); i += 2; continue }
+            push_tok_lc(TK_STAR, "*", 0, line, col); i += 1; continue
         }
         if c == 61 {
-            if c2 == 61 { push_tok(TK_EQEQ, "==", 0); i += 2; continue }
-            push_tok(TK_EQ, "=", 0); i += 1; continue
+            if c2 == 61 { push_tok_lc(TK_EQEQ, "==", 0, line, col); i += 2; continue }
+            if c2 == 62 { push_tok_lc(TK_FATARROW, "=>", 0, line, col); i += 2; continue }
+            push_tok_lc(TK_EQ, "=", 0, line, col); i += 1; continue
         }
         if c == 33 {
-            if c2 == 61 { push_tok(TK_NEQ, "!=", 0); i += 2; continue }
-            push_tok(TK_BANG, "!", 0); i += 1; continue
+            if c2 == 61 { push_tok_lc(TK_NEQ, "!=", 0, line, col); i += 2; continue }
+            push_tok_lc(TK_BANG, "!", 0, line, col); i += 1; continue
         }
         if c == 60 {
-            if c2 == 60 { push_tok(TK_SHL, "<<", 0); i += 2; continue }
-            if c2 == 61 { push_tok(TK_LE, "<=", 0); i += 2; continue }
-            push_tok(TK_LT, "<", 0); i += 1; continue
+            if c2 == 60 { push_tok_lc(TK_SHL, "<<", 0, line, col); i += 2; continue }
+            if c2 == 61 { push_tok_lc(TK_LE, "<=", 0, line, col); i += 2; continue }
+            push_tok_lc(TK_LT, "<", 0, line, col); i += 1; continue
         }
         if c == 62 {
-            if c2 == 62 { push_tok(TK_SHR, ">>", 0); i += 2; continue }
-            if c2 == 61 { push_tok(TK_GE, ">=", 0); i += 2; continue }
-            push_tok(TK_GT, ">", 0); i += 1; continue
+            if c2 == 62 { push_tok_lc(TK_SHR, ">>", 0, line, col); i += 2; continue }
+            if c2 == 61 { push_tok_lc(TK_GE, ">=", 0, line, col); i += 2; continue }
+            push_tok_lc(TK_GT, ">", 0, line, col); i += 1; continue
         }
         if c == 38 {
-            if c2 == 38 { push_tok(TK_ANDAND, "&&", 0); i += 2; continue }
-            if c2 == 61 { push_tok(TK_AMPEQ, "&=", 0); i += 2; continue }
-            push_tok(TK_AMP, "&", 0); i += 1; continue
+            if c2 == 38 { push_tok_lc(TK_ANDAND, "&&", 0, line, col); i += 2; continue }
+            if c2 == 61 { push_tok_lc(TK_AMPEQ, "&=", 0, line, col); i += 2; continue }
+            push_tok_lc(TK_AMP, "&", 0, line, col); i += 1; continue
         }
         if c == 124 {
-            if c2 == 124 { push_tok(TK_OROR, "||", 0); i += 2; continue }
-            if c2 == 61 { push_tok(TK_PIPEEQ, "|=", 0); i += 2; continue }
-            push_tok(TK_PIPE, "|", 0); i += 1; continue
+            if c2 == 124 { push_tok_lc(TK_OROR, "||", 0, line, col); i += 2; continue }
+            if c2 == 61 { push_tok_lc(TK_PIPEEQ, "|=", 0, line, col); i += 2; continue }
+            push_tok_lc(TK_PIPE, "|", 0, line, col); i += 1; continue
         }
         i += 1
     }
-    push_tok(TK_EOF, "", 0)
+    push_tok_lc(TK_EOF, "", 0, line, 1)
 }
 
 // ===========================================================================
@@ -491,6 +743,14 @@ fn new_node(k: i64, i0: i64, i1: i64, i2: i64, s0: str, s1: str) -> i64 {
     g_ni2.push(i2)
     g_ns0.push(s0)
     g_ns1.push(s1)
+    var ln: i64 = 1
+    var cl: i64 = 1
+    if g_tpos < g_tok_line.len() {
+        ln = g_tok_line[g_tpos]
+        cl = g_tok_col[g_tpos]
+    }
+    g_nline.push(ln)
+    g_ncol.push(cl)
     g_nc_off.push(0)
     g_nc_len.push(0)
     g_oct_proved_bounds.push(0)
@@ -539,7 +799,260 @@ fn eat_kw(w: str) -> i64 {
     0
 }
 
+fn tp_lookup(nm: str) -> i64 {
+    var i = g_tp_keys.len() - 1
+    while i >= 0 {
+        if str.eq(g_tp_keys.get(i), nm) == 1 { return g_tp_vals[i] }
+        i -= 1
+    }
+    return -1
+}
+
+fn mangle_vt(vt: i64) -> str {
+    if vt == VT_I64 { return "i64" }
+    if vt == VT_F64 { return "f64" }
+    if vt == VT_STR { return "str" }
+    if vt == VT_VEC { return "vec_i64" }
+    if vt == VT_VEC_F64 { return "vec_f64" }
+    if vt == VT_VEC_STR { return "vec_str" }
+    if vt == VT_BYTES { return "bytes" }
+    if vt == VT_MAP { return "map" }
+    if vt == VT_HEAP { return "heap" }
+    if vt == VT_JSON { return "json" }
+    if vt == VT_PTR { return "ptr" }
+    if vt >= VT_STRUCT_BASE && vt < VT_ENUM_BASE {
+        return str.concat("s_", g_st_names.get(vt - VT_STRUCT_BASE))
+    }
+    if vt >= VT_ENUM_BASE && vt < VT_VEC_STRUCT_BASE {
+        return str.concat("e_", g_en_names.get(vt - VT_ENUM_BASE))
+    }
+    str.concat("t", str.from_i64(vt))
+}
+
+fn mangle_generic(base: str, targs: Vec) -> str {
+    var sb = StringBuilder.with_capacity(64)
+    sb.push_str(base)
+    var i: i64 = 0
+    while i < targs.len() {
+        sb.push_str("__")
+        sb.push_str(mangle_vt(targs[i]))
+        i += 1
+    }
+    sb.finish()
+}
+
+fn register_fn_sig(it: i64) {
+    let fnm = g_ns0.get(it)
+    g_fn_ret.insert(fnm, g_ni0[it])
+    g_fn_arity.insert(fnm, g_nc_len[it])
+    g_fn_poff.insert(fnm, g_fn_pvts.len())
+    var pi: i64 = 0
+    while pi < g_nc_len[it] {
+        g_fn_pvts.push(g_ni0[child_at(it, pi)])
+        pi += 1
+    }
+}
+
+fn skip_balanced_braces() {
+    if eat(TK_LBRACE) == 0 { return }
+    var d: i64 = 1
+    while d > 0 && cur_k() != TK_EOF {
+        if cur_k() == TK_LBRACE { d += 1 }
+        else if cur_k() == TK_RBRACE { d -= 1 }
+        g_tpos += 1
+    }
+}
+
+fn skip_balanced_parens() {
+    if eat(TK_LPAREN) == 0 { return }
+    var d: i64 = 1
+    while d > 0 && cur_k() != TK_EOF {
+        if cur_k() == TK_LPAREN { d += 1 }
+        else if cur_k() == TK_RPAREN { d -= 1 }
+        g_tpos += 1
+    }
+}
+
+fn parse_struct_body(sname: str) {
+    let sid = g_st_names.len()
+    g_st_map.insert(sname, sid)
+    g_st_names.push(sname)
+    g_st_fcount.push(0)
+    let _ = eat(TK_LBRACE)
+    var fi: i64 = 0
+    while cur_k() != TK_RBRACE && cur_k() != TK_EOF {
+        let _ = eat_kw("pub")
+        let fname = cur_s(); g_tpos += 1
+        var fvt = VT_I64
+        if eat(TK_COLON) == 1 { fvt = parse_type_vt() }
+        let fkey = str.concat(sname, str.concat(".", fname))
+        g_st_fidx.insert(fkey, fi)
+        g_st_fvt.insert(fkey, fvt)
+        fi += 1
+        let _ = eat(TK_COMMA)
+    }
+    let _ = eat(TK_RBRACE)
+    g_st_fcount[sid] = fi
+}
+
+fn parse_enum_body(ename: str) {
+    let eid = g_en_names.len()
+    g_en_map.insert(ename, eid)
+    g_en_names.push(ename)
+    let voff = g_ev_name.len()
+    g_en_voff.push(voff)
+    g_en_vcnt.push(0)
+    g_en_maxf.push(0)
+    let _ = eat(TK_LBRACE)
+    var vtag: i64 = 0
+    var maxf: i64 = 0
+    while cur_k() != TK_RBRACE && cur_k() != TK_EOF {
+        let vnm = cur_s(); g_tpos += 1
+        let vid = g_ev_name.len()
+        let vkey = str.concat(ename, str.concat("::", vnm))
+        g_ev_name.push(vnm)
+        g_ev_map.insert(vkey, vid)
+        g_ev_eid.push(eid)
+        g_ev_tag.push(vtag)
+        let poff = g_ev_pvts.len()
+        var pcnt: i64 = 0
+        if eat(TK_LPAREN) == 1 {
+            while cur_k() != TK_RPAREN && cur_k() != TK_EOF {
+                let fvt = parse_type_vt()
+                g_ev_pvts.push(fvt)
+                pcnt += 1
+                let _ = eat(TK_COMMA)
+            }
+            let _ = eat(TK_RPAREN)
+        }
+        g_ev_poff.push(poff)
+        g_ev_pcnt.push(pcnt)
+        if pcnt > maxf { maxf = pcnt }
+        vtag += 1
+        let _ = eat(TK_COMMA)
+    }
+    let _ = eat(TK_RBRACE)
+    g_en_vcnt[eid] = vtag
+    g_en_maxf[eid] = maxf
+}
+
+fn inst_generic_struct(base: str, targs: Vec) -> i64 {
+    let mangled = mangle_generic(base, targs)
+    if g_st_map.contains(mangled) == 1 {
+        return VT_STRUCT_BASE + g_st_map.get_or(mangled, 0)
+    }
+    let gsid = g_gst_map.get_or(base, 0)
+    let saved_pos = g_tpos
+    let tp_mark = g_tp_keys.len()
+    let poff = g_gst_poff[gsid]
+    let pcnt = g_gst_pcnt[gsid]
+    var pi: i64 = 0
+    while pi < pcnt && pi < targs.len() {
+        g_tp_keys.push(g_gst_pnames.get(poff + pi))
+        g_tp_vals.push(targs[pi])
+        pi += 1
+    }
+    g_tpos = g_gst_tpos[gsid]
+    parse_struct_body(mangled)
+    let svt = VT_STRUCT_BASE + g_st_map.get_or(mangled, 0)
+    while g_tp_keys.len() > tp_mark {
+        let _ = g_tp_keys.pop()
+        let _ = g_tp_vals.pop()
+    }
+    // Instantiate matching generic `impl[...]` blocks for this struct!
+    var ii: i64 = 0
+    while ii < g_gimpl_sname.len() {
+        if str.eq(g_gimpl_sname.get(ii), base) == 1 {
+            let imark = g_tp_keys.len()
+            let ipoff = g_gimpl_poff[ii]
+            let ipcnt = g_gimpl_pcnt[ii]
+            var k: i64 = 0
+            while k < ipcnt && k < targs.len() {
+                g_tp_keys.push(g_gimpl_pnames.get(ipoff + k))
+                g_tp_vals.push(targs[k])
+                k += 1
+            }
+            g_tpos = g_gimpl_tpos[ii]
+            let _ = eat(TK_LBRACE)
+            while cur_k() != TK_RBRACE && cur_k() != TK_EOF {
+                let _ = eat_kw("pub")
+                if eat_kw("fn") == 1 {
+                    let mfn = parse_fn_ex(mangled, svt)
+                    register_fn_sig(mfn)
+                    g_mono_queue.push(mfn)
+                } else {
+                    g_tpos += 1
+                }
+            }
+            while g_tp_keys.len() > imark {
+                let _ = g_tp_keys.pop()
+                let _ = g_tp_vals.pop()
+            }
+        }
+        ii += 1
+    }
+    g_tpos = saved_pos
+    svt
+}
+
+fn inst_generic_enum(base: str, targs: Vec) -> i64 {
+    let mangled = mangle_generic(base, targs)
+    if g_en_map.contains(mangled) == 1 {
+        return VT_ENUM_BASE + g_en_map.get_or(mangled, 0)
+    }
+    let geid = g_gen_map.get_or(base, 0)
+    let saved_pos = g_tpos
+    let tp_mark = g_tp_keys.len()
+    let poff = g_gen_poff[geid]
+    let pcnt = g_gen_pcnt[geid]
+    var pi: i64 = 0
+    while pi < pcnt && pi < targs.len() {
+        g_tp_keys.push(g_gen_pnames.get(poff + pi))
+        g_tp_vals.push(targs[pi])
+        pi += 1
+    }
+    g_tpos = g_gen_tpos[geid]
+    parse_enum_body(mangled)
+    let evt = VT_ENUM_BASE + g_en_map.get_or(mangled, 0)
+    while g_tp_keys.len() > tp_mark {
+        let _ = g_tp_keys.pop()
+        let _ = g_tp_vals.pop()
+    }
+    g_tpos = saved_pos
+    evt
+}
+
+fn inst_generic_fn(base: str, targs: Vec) -> str {
+    let mangled = mangle_generic(base, targs)
+    if g_gfn_inst.contains(mangled) == 1 { return mangled }
+    g_gfn_inst.insert(mangled, 1)
+    let gid = g_gfn_map.get_or(base, 0)
+    let saved_pos = g_tpos
+    let tp_mark = g_tp_keys.len()
+    let poff = g_gfn_poff[gid]
+    let pcnt = g_gfn_pcnt[gid]
+    var pi: i64 = 0
+    while pi < pcnt && pi < targs.len() {
+        g_tp_keys.push(g_gfn_pnames.get(poff + pi))
+        g_tp_vals.push(targs[pi])
+        pi += 1
+    }
+    g_tpos = g_gfn_tpos[gid]
+    let fid = parse_fn_body_with_name(mangled, 0)
+    register_fn_sig(fid)
+    g_mono_queue.push(fid)
+    while g_tp_keys.len() > tp_mark {
+        let _ = g_tp_keys.pop()
+        let _ = g_tp_vals.pop()
+    }
+    g_tpos = saved_pos
+    mangled
+}
+
 fn type_name_to_vt(tn: str) -> i64 {
+    let sub = tp_lookup(tn)
+    if sub >= 0 { return sub }
+    if str.eq(tn, "f64") == 1 { return VT_F64 }
     if str.eq(tn, "str") == 1 { return VT_STR }
     if str.eq(tn, "Vec") == 1 { return VT_VEC }
     if str.eq(tn, "Bytes") == 1 { return VT_BYTES }
@@ -552,7 +1065,50 @@ fn type_name_to_vt(tn: str) -> i64 {
     if str.eq(tn, "Arena") == 1 { return VT_ARENA }
     if str.eq(tn, "Ptr") == 1 { return VT_PTR }
     if g_st_map.contains(tn) == 1 { return VT_STRUCT_BASE + g_st_map.get_or(tn, 0) }
+    if g_en_map.contains(tn) == 1 { return VT_ENUM_BASE + g_en_map.get_or(tn, 0) }
     VT_I64
+}
+
+fn parse_type_arg_list() -> Vec {
+    var targs = Vec.with_capacity(4)
+    while cur_k() != TK_RBRACK && cur_k() != TK_EOF {
+        targs.push(parse_type_vt())
+        let _ = eat(TK_COMMA)
+    }
+    let _ = eat(TK_RBRACK)
+    targs
+}
+
+fn intern_fsig(rvt: i64, pvts: Vec) -> i64 {
+    var si: i64 = 0
+    while si < g_fsig_ret.len() {
+        if g_fsig_ret[si] == rvt && g_fsig_pcnt[si] == pvts.len() {
+            var ok: i64 = 1
+            var pi: i64 = 0
+            while pi < pvts.len() {
+                if g_fsig_pvts[g_fsig_poff[si] + pi] != pvts[pi] { ok = 0; break }
+                pi += 1
+            }
+            if ok == 1 { return VT_FN_BASE + si }
+        }
+        si += 1
+    }
+    let id = g_fsig_ret.len()
+    g_fsig_ret.push(rvt)
+    g_fsig_poff.push(g_fsig_pvts.len())
+    g_fsig_pcnt.push(pvts.len())
+    var pi: i64 = 0
+    while pi < pvts.len() { g_fsig_pvts.push(pvts[pi]); pi += 1 }
+    VT_FN_BASE + id
+}
+
+fn dir_of_path(path: str) -> str {
+    var i = str.len(path) - 1
+    while i >= 0 {
+        if str.byte_at(path, i) == 47 { return str.slice(path, 0, i) }
+        i -= 1
+    }
+    ""
 }
 
 fn parse_type_vt() -> i64 {
@@ -561,8 +1117,39 @@ fn parse_type_vt() -> i64 {
     if cur_k() != TK_IDENT { return VT_I64 }
     let nm = cur_s()
     g_tpos += 1
-    // Skip optional generic args `[T]`
+    if str.eq(nm, "fn") == 1 && eat(TK_LPAREN) == 1 {
+        var pvts = Vec.with_capacity(4)
+        while cur_k() != TK_RPAREN && cur_k() != TK_EOF {
+            pvts.push(parse_type_vt())
+            let _ = eat(TK_COMMA)
+        }
+        let _ = eat(TK_RPAREN)
+        var rvt = VT_VOID
+        if eat(TK_ARROW) == 1 { rvt = parse_type_vt() }
+        return intern_fsig(rvt, pvts)
+    }
     if eat(TK_LBRACK) == 1 {
+        if str.eq(nm, "Vec") == 1 {
+            let inner = parse_type_vt()
+            let _ = eat(TK_RBRACK)
+            if inner == VT_F64 { return VT_VEC_F64 }
+            if inner == VT_STR { return VT_VEC_STR }
+            if inner >= VT_STRUCT_BASE && inner < VT_ENUM_BASE {
+                return VT_VEC_STRUCT_BASE + (inner - VT_STRUCT_BASE)
+            }
+            if inner >= VT_ENUM_BASE && inner < VT_VEC_STRUCT_BASE {
+                return VT_VEC_ENUM_BASE + (inner - VT_ENUM_BASE)
+            }
+            return VT_VEC
+        }
+        if g_gst_map.contains(nm) == 1 {
+            let targs = parse_type_arg_list()
+            return inst_generic_struct(nm, targs)
+        }
+        if g_gen_map.contains(nm) == 1 {
+            let targs = parse_type_arg_list()
+            return inst_generic_enum(nm, targs)
+        }
         var d: i64 = 1
         while d > 0 && cur_k() != TK_EOF {
             if cur_k() == TK_LBRACK { d += 1 }
@@ -573,23 +1160,92 @@ fn parse_type_vt() -> i64 {
     type_name_to_vt(nm)
 }
 
-fn parse_program() -> i64 {
-    var items = Vec.with_capacity(128)
+fn parse_items_into(items: Vec, mod_pref: str) {
+    let saved_mod = g_cur_mod
+    g_cur_mod = mod_pref
     while cur_k() != TK_EOF {
         if eat(TK_SEMI) == 1 { continue }
         if eat_kw("use") == 1 {
-            // Skip `use std.xxx` cleanly without consuming following keywords
-            if cur_k() == TK_IDENT { g_tpos += 1 }
+            var segs = StrVec.with_capacity(4)
+            var sel = StrVec.with_capacity(8)
+            if cur_k() == TK_IDENT { segs.push(cur_s()); g_tpos += 1 }
             while eat(TK_DOT) == 1 {
-                if cur_k() == TK_IDENT || cur_k() == TK_STAR {
-                    g_tpos += 1
+                if cur_k() == TK_IDENT {
+                    segs.push(cur_s()); g_tpos += 1
+                } else if eat(TK_STAR) == 1 {
+                    break
                 } else if eat(TK_LBRACE) == 1 {
-                    while cur_k() != TK_RBRACE && cur_k() != TK_EOF { g_tpos += 1 }
+                    while cur_k() != TK_RBRACE && cur_k() != TK_EOF {
+                        if cur_k() == TK_IDENT { sel.push(cur_s()) }
+                        g_tpos += 1
+                        let _ = eat(TK_COMMA)
+                    }
                     let _ = eat(TK_RBRACE)
                     break
                 }
             }
-            if eat_kw("as") == 1 { g_tpos += 1 }
+            var alias = if segs.len() > 0 { segs.get(segs.len() - 1) } else { "" }
+            if eat_kw("as") == 1 && cur_k() == TK_IDENT {
+                alias = cur_s(); g_tpos += 1
+            }
+            if segs.len() > 0 {
+                var rel = StringBuilder.with_capacity(64)
+                var si: i64 = 0
+                while si < segs.len() {
+                    if si > 0 { rel.push_str("/") }
+                    rel.push_str(segs.get(si))
+                    si += 1
+                }
+                rel.push_str(".ichor")
+                let rel_p = rel.finish()
+                var cand = ""
+                var msrc = ""
+                if str.len(g_cur_dir) > 0 {
+                    let c1 = str.concat(g_cur_dir, str.concat("/", rel_p))
+                    let s1 = fs.read_text(c1)
+                    if str.len(s1) > 0 { cand = c1; msrc = s1 }
+                }
+                if str.len(msrc) == 0 {
+                    let s2 = fs.read_text(rel_p)
+                    if str.len(s2) > 0 { cand = rel_p; msrc = s2 }
+                }
+                if str.len(msrc) > 0 {
+                    var mkey = StringBuilder.with_capacity(48)
+                    si = 0
+                    while si < segs.len() {
+                        if si > 0 { mkey.push_str("_") }
+                        mkey.push_str(segs.get(si))
+                        si += 1
+                    }
+                    let mk = mkey.finish()
+                    if g_mod_loaded.contains(cand) == 0 {
+                        g_mod_loaded.insert(cand, 1)
+                        let saved_pos = g_tpos
+                        let saved_dir = g_cur_dir
+                        g_cur_dir = dir_of_path(cand)
+                        let mstart = g_tok_k.len()
+                        lex_all(msrc)
+                        g_tpos = mstart
+                        parse_items_into(items, mk)
+                        g_tpos = saved_pos
+                        g_cur_dir = saved_dir
+                    }
+                    if str.len(alias) > 0 {
+                        let slot = g_mod_prefix_v.len()
+                        g_mod_prefix_v.push(mk)
+                        g_mod_alias.insert(alias, slot)
+                    }
+                    var qi: i64 = 0
+                    while qi < sel.len() {
+                        let sn = sel.get(qi)
+                        let tgt = str.concat(mk, str.concat("__", sn))
+                        let tslot = g_sym_target_v.len()
+                        g_sym_target_v.push(tgt)
+                        g_sym_alias.insert(sn, tslot)
+                        qi += 1
+                    }
+                }
+            }
             continue
         }
         let _ = eat_kw("pub")
@@ -614,27 +1270,70 @@ fn parse_program() -> i64 {
         }
         if eat_kw("struct") == 1 {
             let sname = cur_s(); g_tpos += 1
-            let sid = g_st_names.len()
-            g_st_map.insert(sname, sid)
-            g_st_names.push(sname)
-            let _ = eat(TK_LBRACE)
-            var fi: i64 = 0
-            while cur_k() != TK_RBRACE && cur_k() != TK_EOF {
-                let _ = eat_kw("pub")
-                let fname = cur_s(); g_tpos += 1
-                var fvt = VT_I64
-                if eat(TK_COLON) == 1 { fvt = parse_type_vt() }
-                let fkey = str.concat(sname, str.concat(".", fname))
-                g_st_fidx.insert(fkey, fi)
-                g_st_fvt.insert(fkey, fvt)
-                fi += 1
-                let _ = eat(TK_COMMA)
+            if eat(TK_LBRACK) == 1 {
+                let gsid = g_gst_tpos.len()
+                g_gst_map.insert(sname, gsid)
+                let poff = g_gst_pnames.len()
+                var pcnt: i64 = 0
+                while cur_k() != TK_RBRACK && cur_k() != TK_EOF {
+                    g_gst_pnames.push(cur_s()); g_tpos += 1
+                    pcnt += 1
+                    let _ = eat(TK_COMMA)
+                }
+                let _ = eat(TK_RBRACK)
+                g_gst_poff.push(poff)
+                g_gst_pcnt.push(pcnt)
+                g_gst_tpos.push(g_tpos)
+                skip_balanced_braces()
+                continue
             }
-            let _ = eat(TK_RBRACE)
-            g_st_fcount.push(fi)
+            parse_struct_body(sname)
+            continue
+        }
+        if eat_kw("enum") == 1 {
+            let ename = cur_s(); g_tpos += 1
+            if eat(TK_LBRACK) == 1 {
+                let geid = g_gen_tpos.len()
+                g_gen_map.insert(ename, geid)
+                let poff = g_gen_pnames.len()
+                var pcnt: i64 = 0
+                while cur_k() != TK_RBRACK && cur_k() != TK_EOF {
+                    g_gen_pnames.push(cur_s()); g_tpos += 1
+                    pcnt += 1
+                    let _ = eat(TK_COMMA)
+                }
+                let _ = eat(TK_RBRACK)
+                g_gen_poff.push(poff)
+                g_gen_pcnt.push(pcnt)
+                g_gen_tpos.push(g_tpos)
+                skip_balanced_braces()
+                continue
+            }
+            parse_enum_body(ename)
             continue
         }
         if eat_kw("impl") == 1 {
+            if eat(TK_LBRACK) == 1 {
+                let poff = g_gimpl_pnames.len()
+                var pcnt: i64 = 0
+                while cur_k() != TK_RBRACK && cur_k() != TK_EOF {
+                    g_gimpl_pnames.push(cur_s()); g_tpos += 1
+                    pcnt += 1
+                    let _ = eat(TK_COMMA)
+                }
+                let _ = eat(TK_RBRACK)
+                let sname = cur_s(); g_tpos += 1
+                if eat(TK_LBRACK) == 1 {
+                    while cur_k() != TK_RBRACK && cur_k() != TK_EOF { g_tpos += 1 }
+                    let _ = eat(TK_RBRACK)
+                }
+                g_gimpl_sname.push(sname)
+                g_gimpl_poff.push(poff)
+                g_gimpl_pcnt.push(pcnt)
+                g_gimpl_tpos.push(g_tpos)
+                skip_balanced_braces()
+                continue
+            }
             let sname = cur_s(); g_tpos += 1
             let svt = VT_STRUCT_BASE + g_st_map.get_or(sname, 0)
             let _ = eat(TK_LBRACE)
@@ -650,7 +1349,33 @@ fn parse_program() -> i64 {
             continue
         }
         if eat_kw("fn") == 1 {
-            items.push(parse_fn_ex("", 0))
+            if peek_k(1) == TK_LBRACK {
+                let fname = cur_s(); g_tpos += 2
+                let gid = g_gfn_tpos.len()
+                g_gfn_map.insert(fname, gid)
+                let poff = g_gfn_pnames.len()
+                var pcnt: i64 = 0
+                while cur_k() != TK_RBRACK && cur_k() != TK_EOF {
+                    g_gfn_pnames.push(cur_s()); g_tpos += 1
+                    pcnt += 1
+                    let _ = eat(TK_COMMA)
+                }
+                let _ = eat(TK_RBRACK)
+                g_gfn_poff.push(poff)
+                g_gfn_pcnt.push(pcnt)
+                g_gfn_tpos.push(g_tpos)
+                skip_balanced_parens()
+                while cur_k() != TK_LBRACE && cur_k() != TK_EOF { g_tpos += 1 }
+                skip_balanced_braces()
+                continue
+            }
+            let fid = parse_fn_ex(mod_pref, 0)
+            if str.len(mod_pref) > 0 {
+                let mslot = g_fn_mod_v.len()
+                g_fn_mod_v.push(mod_pref)
+                g_fn_mod.insert(g_ns0.get(fid), mslot)
+            }
+            items.push(fid)
             continue
         }
         if eat_kw("test") == 1 && cur_k() == TK_STR {
@@ -664,6 +1389,12 @@ fn parse_program() -> i64 {
         }
         g_tpos += 1
     }
+    g_cur_mod = saved_mod
+}
+
+fn parse_program() -> i64 {
+    var items = Vec.with_capacity(128)
+    parse_items_into(items, "")
     let pid = new_node(NK_PROG, 0, 0, 0, "", "")
     set_children(pid, items)
     pid
@@ -672,10 +1403,15 @@ fn parse_program() -> i64 {
 fn parse_fn_ex(impl_struct: str, self_vt: i64) -> i64 {
     let raw_name = cur_s(); g_tpos += 1
     let fname = if str.len(impl_struct) > 0 { str.concat(impl_struct, str.concat("__", raw_name)) } else { raw_name }
+    parse_fn_body_with_name(fname, self_vt)
+}
+
+fn parse_fn_body_with_name(fname: str, self_vt: i64) -> i64 {
     let _ = eat(TK_LPAREN)
     var params = Vec.with_capacity(8)
     while cur_k() != TK_RPAREN && cur_k() != TK_EOF {
-        let _ = eat_kw("mut")
+        var pmut: i64 = 0
+        if eat_kw("mut") == 1 { pmut = 1 }
         let _ = eat_kw("take")
         let _ = eat_kw("ref")
         let pname = cur_s(); g_tpos += 1
@@ -685,43 +1421,87 @@ fn parse_fn_ex(impl_struct: str, self_vt: i64) -> i64 {
         } else if str.eq(pname, "self") == 1 && self_vt >= VT_STRUCT_BASE {
             pvt = self_vt
         }
-        params.push(new_node(NK_PARAM, pvt, 0, 0, pname, ""))
+        params.push(new_node(NK_PARAM, pvt, pmut, 0, pname, ""))
         let _ = eat(TK_COMMA)
     }
     let _ = eat(TK_RPAREN)
     var rvt = VT_VOID
     if eat(TK_ARROW) == 1 { rvt = parse_type_vt() }
-    // Parse & record real `with ...` effect clauses AND real `requires <param> (>|>=|!=) <int>` contracts!
+    // Parse & record `with ...` capability clauses, multi-clause `requires`, and `ensures` contracts!
+    var cap_mask: i64 = -1
     while is_kw("with") == 1 || is_kw("requires") == 1 || is_kw("ensures") == 1 {
         let is_with = is_kw("with")
         let is_req = is_kw("requires")
+        let is_ens = is_kw("ensures")
         g_tpos += 1
-        if is_req == 1 && cur_k() == TK_IDENT {
-            let rv_name = cur_s()
+        if is_req == 1 {
+            loop {
+                if cur_k() != TK_IDENT { break }
+                let rv_name = cur_s()
+                let op_k = peek_k(1)
+                if op_k == TK_GT || op_k == TK_GE || op_k == TK_NEQ || op_k == TK_LT || op_k == TK_LE {
+                    if peek_k(2) == TK_INT || peek_k(2) == TK_MINUS {
+                        g_tpos += 2
+                        var cval: i64 = 0
+                        if eat(TK_MINUS) == 1 { cval = 0 - cur_v(); g_tpos += 1 }
+                        else { cval = cur_v(); g_tpos += 1 }
+                        var pi: i64 = 0
+                        while pi < params.len() {
+                            if str.eq(g_ns0.get(params[pi]), rv_name) == 1 {
+                                g_req_fn.push(fname)
+                                g_req_pidx.push(pi)
+                                g_req_op.push(op_k)
+                                g_req_val.push(cval)
+                                g_req_pnm_v.push(rv_name)
+                                g_req_rhs_pidx.push(-1)
+                                g_req_rhs_nm.push("")
+                                break
+                            }
+                            pi += 1
+                        }
+                    } else if peek_k(2) == TK_IDENT {
+                        let rhs_name = g_tok_s.get(g_tpos + 2)
+                        g_tpos += 3
+                        var pi1: i64 = -1
+                        var pi2: i64 = -1
+                        var pi: i64 = 0
+                        while pi < params.len() {
+                            if str.eq(g_ns0.get(params[pi]), rv_name) == 1 { pi1 = pi }
+                            if str.eq(g_ns0.get(params[pi]), rhs_name) == 1 { pi2 = pi }
+                            pi += 1
+                        }
+                        if pi1 >= 0 && pi2 >= 0 {
+                            g_req_fn.push(fname)
+                            g_req_pidx.push(pi1)
+                            g_req_op.push(op_k)
+                            g_req_val.push(0)
+                            g_req_pnm_v.push(rv_name)
+                            g_req_rhs_pidx.push(pi2)
+                            g_req_rhs_nm.push(rhs_name)
+                        }
+                    } else {
+                        break
+                    }
+                } else {
+                    break
+                }
+                if eat(TK_COMMA) == 0 && eat(TK_ANDAND) == 0 { break }
+            }
+        }
+        if is_ens == 1 && cur_k() == TK_IDENT {
             let op_k = peek_k(1)
             if (op_k == TK_GT || op_k == TK_GE || op_k == TK_NEQ) && (peek_k(2) == TK_INT || peek_k(2) == TK_MINUS) {
                 g_tpos += 2
                 var cval: i64 = 0
                 if eat(TK_MINUS) == 1 { cval = 0 - cur_v(); g_tpos += 1 }
                 else { cval = cur_v(); g_tpos += 1 }
-                // Find matching param index
-                var pi: i64 = 0
-                while pi < params.len() {
-                    if str.eq(g_ns0.get(params[pi]), rv_name) == 1 {
-                        g_req_has.insert(fname, 1)
-                        g_req_pidx.insert(fname, pi)
-                        g_req_op.insert(fname, op_k)
-                        g_req_val.insert(fname, cval)
-                        let pslot = g_req_pnm_v.len()
-                        g_req_pnm_v.push(rv_name)
-                        g_req_pnm.insert(fname, pslot)
-                        break
-                    }
-                    pi += 1
-                }
+                g_ens_has.insert(fname, 1)
+                g_ens_op.insert(fname, op_k)
+                g_ens_val.insert(fname, cval)
             }
         }
         var eff_sb = StringBuilder.with_capacity(32)
+        if is_with == 1 && cap_mask < 0 { cap_mask = 0 }
         while cur_k() != TK_LBRACE && cur_k() != TK_EOF && is_kw("requires") == 0 && is_kw("ensures") == 0 && is_kw("with") == 0 {
             if is_with == 1 {
                 if cur_k() == TK_IDENT { eff_sb.push_str(cur_s()) }
@@ -734,9 +1514,14 @@ fn parse_fn_ex(impl_struct: str, self_vt: i64) -> i64 {
             let es = eff_sb.finish()
             if str.len(es) > 0 {
                 g_effects_list.push(str.concat(fname, str.concat(" : ", es)))
+                if has_substr(es, "fs.Read") == 1 { cap_mask = cap_mask | 1 }
+                if has_substr(es, "fs.Write") == 1 { cap_mask = cap_mask | 2 }
+                if has_substr(es, "sys.Exec") == 1 { cap_mask = cap_mask | 4 }
+                if has_substr(es, "sys.Args") == 1 { cap_mask = cap_mask | 8 }
             }
         }
     }
+    if cap_mask >= 0 { g_fn_caps.insert(fname, cap_mask) }
     let body = parse_block()
     let fid = new_node(NK_FN, rvt, body, 0, fname, "")
     set_children(fid, params)
@@ -829,7 +1614,11 @@ fn parse_unary() -> i64 {
         let sub = parse_unary()
         return new_node(NK_UNARY, k, sub, 0, "", "")
     }
-    if eat_kw("mut") == 1 || eat_kw("take") == 1 {
+    if eat_kw("take") == 1 {
+        let sub = parse_unary()
+        return new_node(NK_TAKE, sub, 0, 0, "", "")
+    }
+    if eat_kw("mut") == 1 {
         return parse_unary()
     }
     parse_postfix()
@@ -840,8 +1629,11 @@ fn parse_args() -> Vec {
     var args = Vec.with_capacity(4)
     while cur_k() != TK_RPAREN && cur_k() != TK_EOF {
         let _ = eat_kw("mut")
-        let _ = eat_kw("take")
-        args.push(parse_expr())
+        if eat_kw("take") == 1 {
+            args.push(new_node(NK_TAKE, parse_expr(), 0, 0, "", ""))
+        } else {
+            args.push(parse_expr())
+        }
         let _ = eat(TK_COMMA)
     }
     let _ = eat(TK_RPAREN)
@@ -879,6 +1671,16 @@ fn parse_postfix() -> i64 {
             e = cl
             continue
         }
+        if eat_kw("as") == 1 {
+            let tnm = cur_s(); g_tpos += 1
+            var ck = CAST_I64
+            if str.eq(tnm, "f64") == 1 { ck = CAST_F64 }
+            else if str.eq(tnm, "i32") == 1 { ck = CAST_I32 }
+            else if str.eq(tnm, "u8") == 1 { ck = CAST_U8 }
+            else if str.eq(tnm, "bool") == 1 { ck = CAST_BOOL }
+            e = new_node(NK_CAST, e, ck, 0, tnm, "")
+            continue
+        }
         break
     }
     e
@@ -889,6 +1691,10 @@ fn parse_primary() -> i64 {
     if k == TK_INT {
         let v = cur_v(); g_tpos += 1
         return new_node(NK_INT, v, 0, 0, "", "")
+    }
+    if k == TK_FLOAT {
+        let fs = cur_s(); g_tpos += 1
+        return new_node(NK_FLOAT, 0, 0, 0, fs, "")
     }
     if k == TK_STR {
         let s = cur_s(); g_tpos += 1
@@ -944,8 +1750,135 @@ fn parse_primary() -> i64 {
         let call = parse_expr()
         return new_node(NK_BECOME, call, 0, 0, "", "")
     }
+    if k == TK_PIPE || k == TK_OROR {
+        var cparams = Vec.with_capacity(4)
+        var cpvts = Vec.with_capacity(4)
+        if k == TK_OROR {
+            g_tpos += 1
+        } else {
+            g_tpos += 1
+            while cur_k() != TK_PIPE && cur_k() != TK_EOF {
+                let pnm = cur_s(); g_tpos += 1
+                var pvt = VT_I64
+                if eat(TK_COLON) == 1 { pvt = parse_type_vt() }
+                cparams.push(new_node(NK_PARAM, pvt, 0, 0, pnm, ""))
+                cpvts.push(pvt)
+                let _ = eat(TK_COMMA)
+            }
+            let _ = eat(TK_PIPE)
+        }
+        var rvt = VT_I64
+        if eat(TK_ARROW) == 1 { rvt = parse_type_vt() }
+        let cbody = if cur_k() == TK_LBRACE { parse_block() } else { parse_expr() }
+        let sig_vt = intern_fsig(rvt, cpvts)
+        let cn = new_node(NK_CLOSURE, rvt, cbody, sig_vt, "", "")
+        set_children(cn, cparams)
+        return cn
+    }
+    if eat_kw("match") == 1 {
+        let scrut = parse_expr()
+        let _ = eat(TK_LBRACE)
+        var arms = Vec.with_capacity(8)
+        while cur_k() != TK_RBRACE && cur_k() != TK_EOF {
+            var pk: i64 = 0
+            var iv: i64 = 0
+            var enm = ""
+            var vnm = ""
+            var binds = Vec.with_capacity(4)
+            if cur_k() == TK_IDENT && str.eq(cur_s(), "_") == 1 {
+                pk = 0; g_tpos += 1
+            } else if cur_k() == TK_INT {
+                pk = 1; iv = cur_v(); g_tpos += 1
+            } else if cur_k() == TK_MINUS && peek_k(1) == TK_INT {
+                pk = 1; g_tpos += 1; iv = 0 - cur_v(); g_tpos += 1
+            } else if cur_k() == TK_IDENT {
+                pk = 2
+                let first = cur_s(); g_tpos += 1
+                var resolved_e = first
+                if eat(TK_LBRACK) == 1 && g_gen_map.contains(first) == 1 {
+                    let targs = parse_type_arg_list()
+                    let evt = inst_generic_enum(first, targs)
+                    resolved_e = g_en_names.get(evt - VT_ENUM_BASE)
+                }
+                if eat(TK_COLONCOLON) == 1 {
+                    enm = resolved_e
+                    vnm = cur_s(); g_tpos += 1
+                } else {
+                    enm = ""
+                    vnm = first
+                }
+                if eat(TK_LPAREN) == 1 {
+                    while cur_k() != TK_RPAREN && cur_k() != TK_EOF {
+                        let bnm = cur_s(); g_tpos += 1
+                        binds.push(new_node(NK_IDENT, 0, 0, 0, bnm, ""))
+                        let _ = eat(TK_COMMA)
+                    }
+                    let _ = eat(TK_RPAREN)
+                }
+            }
+            let _ = eat(TK_FATARROW)
+            let body = parse_expr()
+            let _ = eat(TK_COMMA)
+            let arm = new_node(NK_ARM, pk, iv, body, enm, vnm)
+            set_children(arm, binds)
+            arms.push(arm)
+        }
+        let _ = eat(TK_RBRACE)
+        let mn = new_node(NK_MATCH, scrut, 0, 0, "", "")
+        set_children(mn, arms)
+        return mn
+    }
     if k == TK_IDENT {
         let s = cur_s(); g_tpos += 1
+        // Generic function explicit call `f[T](...)`
+        if g_gfn_map.contains(s) == 1 && eat(TK_LBRACK) == 1 {
+            let targs = parse_type_arg_list()
+            let mangled = inst_generic_fn(s, targs)
+            return new_node(NK_IDENT, 0, 0, 0, mangled, "")
+        }
+        // Generic struct instantiation `Pair[i64, f64] { ... }` or `Pair[i64, f64].new(...)`
+        if g_gst_map.contains(s) == 1 && eat(TK_LBRACK) == 1 {
+            let targs = parse_type_arg_list()
+            let svt = inst_generic_struct(s, targs)
+            let sname = g_st_names.get(svt - VT_STRUCT_BASE)
+            if eat(TK_LBRACE) == 1 {
+                var inits = Vec.with_capacity(8)
+                while cur_k() != TK_RBRACE && cur_k() != TK_EOF {
+                    let fnm = cur_s(); g_tpos += 1
+                    let _ = eat(TK_COLON)
+                    let fval = parse_expr()
+                    inits.push(new_node(NK_LET, 0, fval, 0, fnm, ""))
+                    let _ = eat(TK_COMMA)
+                }
+                let _ = eat(TK_RBRACE)
+                let sl = new_node(NK_STRUCT_LIT, svt - VT_STRUCT_BASE, 0, 0, sname, "")
+                set_children(sl, inits)
+                return sl
+            }
+            return new_node(NK_IDENT, 0, 0, 0, sname, "")
+        }
+        // Generic enum variant `Option[i64]::Some(42)`
+        if g_gen_map.contains(s) == 1 && eat(TK_LBRACK) == 1 {
+            let targs = parse_type_arg_list()
+            let evt = inst_generic_enum(s, targs)
+            let ename = g_en_names.get(evt - VT_ENUM_BASE)
+            let _ = eat(TK_COLONCOLON)
+            let vnm = cur_s(); g_tpos += 1
+            var eargs = Vec.with_capacity(4)
+            if cur_k() == TK_LPAREN { eargs = parse_args() }
+            let el = new_node(NK_ENUM_LIT, evt - VT_ENUM_BASE, 0, 0, ename, vnm)
+            set_children(el, eargs)
+            return el
+        }
+        // Concrete enum variant `Shape::Circle(r)`
+        if g_en_map.contains(s) == 1 && eat(TK_COLONCOLON) == 1 {
+            let vnm = cur_s(); g_tpos += 1
+            var eargs = Vec.with_capacity(4)
+            if cur_k() == TK_LPAREN { eargs = parse_args() }
+            let el = new_node(NK_ENUM_LIT, g_en_map.get_or(s, 0), 0, 0, s, vnm)
+            set_children(el, eargs)
+            return el
+        }
         if g_st_map.contains(s) == 1 && eat(TK_LBRACE) == 1 {
             var inits = Vec.with_capacity(8)
             while cur_k() != TK_RBRACE && cur_k() != TK_EOF {
@@ -967,9 +1900,30 @@ fn parse_primary() -> i64 {
 }
 
 // ===========================================================================
-// 3. REAL 2N x 2N Antoine Mine Integer Octagon / DBM Static Verifier!
-//    Encodes ±v_i ± v_j <= c with Floyd-Warshall strong closure & tightening!
 // ===========================================================================
+// 3. REAL 2N x 2N Antoine Mine Integer Octagon / DBM Static Verifier!
+//    Encodes ±v_i ± v_j <= c with Floyd-Warshall strong closure, integer
+//    tightening, sound assignment/loop forget, relational requires & ensures!
+// ===========================================================================
+fn has_substr(s: str, sub: str) -> i64 {
+    let ls = str.len(s)
+    let lu = str.len(sub)
+    if lu == 0 { return 1 }
+    if lu > ls { return 0 }
+    var i: i64 = 0
+    while i + lu <= ls {
+        var j: i64 = 0
+        var ok: i64 = 1
+        while j < lu {
+            if str.byte_at(s, i + j) != str.byte_at(sub, j) { ok = 0; break }
+            j += 1
+        }
+        if ok == 1 { return 1 }
+        i += 1
+    }
+    0
+}
+
 fn oct_reset() {
     g_oct_names.clear()
     g_oct_n = 0
@@ -979,12 +1933,18 @@ fn oct_idx(i: i64, j: i64) -> i64 {
     i * 48 + j
 }
 
-fn oct_var(name: str) -> i64 {
+fn oct_find_var(name: str) -> i64 {
     var i: i64 = 0
     while i < g_oct_n {
         if str.eq(g_oct_names.get(i), name) == 1 { return i }
         i += 1
     }
+    return -1
+}
+
+fn oct_var(name: str) -> i64 {
+    let existing = oct_find_var(name)
+    if existing >= 0 { return existing }
     if g_oct_n >= OCT_MAX_V { return -1 }
     let id = g_oct_n
     g_oct_names.push(name)
@@ -1003,6 +1963,24 @@ fn oct_var(name: str) -> i64 {
     g_oct_m[oct_idx(p, p)] = 0
     g_oct_m[oct_idx(n, n)] = 0
     id
+}
+
+fn oct_forget(name: str) {
+    let v = oct_find_var(name)
+    if v < 0 { return }
+    let d = g_oct_n * 2
+    let p = v * 2
+    let n = p + 1
+    var k: i64 = 0
+    while k < d {
+        g_oct_m[oct_idx(k, p)] = OCT_INF
+        g_oct_m[oct_idx(p, k)] = OCT_INF
+        g_oct_m[oct_idx(k, n)] = OCT_INF
+        g_oct_m[oct_idx(n, k)] = OCT_INF
+        k += 1
+    }
+    g_oct_m[oct_idx(p, p)] = 0
+    g_oct_m[oct_idx(n, n)] = 0
 }
 
 fn oct_tighten(i: i64, j: i64, c: i64) {
@@ -1058,6 +2036,29 @@ fn oct_add_ge(name: str, lo: i64) {
     oct_close()
 }
 
+fn oct_add_le(name: str, hi: i64) {
+    let v = oct_var(name)
+    if v < 0 { return }
+    oct_tighten(2 * v + 1, 2 * v, 2 * hi)
+    oct_close()
+}
+
+fn oct_add_eq_const(name: str, c: i64) {
+    let v = oct_var(name)
+    if v < 0 { return }
+    oct_tighten(2 * v, 2 * v + 1, -2 * c)
+    oct_tighten(2 * v + 1, 2 * v, 2 * c)
+    oct_close()
+}
+
+fn oct_get_lo(name: str) -> i64 {
+    let v = oct_find_var(name)
+    if v < 0 { return 0 - OCT_INF }
+    let cell = g_oct_m[oct_idx(2 * v, 2 * v + 1)]
+    if cell >= OCT_INF { return 0 - OCT_INF }
+    return (0 - cell) / 2
+}
+
 fn oct_add_diff(a: str, b: str, c: i64) {
     let ia = oct_var(a)
     let ib = oct_var(b)
@@ -1067,16 +2068,24 @@ fn oct_add_diff(a: str, b: str, c: i64) {
 }
 
 fn oct_proves_ge(name: str, lo: i64) -> i64 {
-    let v = oct_var(name)
+    let v = oct_find_var(name)
     if v < 0 { return 0 }
     let cell = g_oct_m[oct_idx(2 * v, 2 * v + 1)]
     if cell < OCT_INF && cell <= -2 * lo { return 1 }
     0
 }
 
+fn oct_proves_le(name: str, hi: i64) -> i64 {
+    let v = oct_find_var(name)
+    if v < 0 { return 0 }
+    let cell = g_oct_m[oct_idx(2 * v + 1, 2 * v)]
+    if cell < OCT_INF && cell <= 2 * hi { return 1 }
+    0
+}
+
 fn oct_proves_diff(a: str, b: str, c: i64) -> i64 {
-    let ia = oct_var(a)
-    let ib = oct_var(b)
+    let ia = oct_find_var(a)
+    let ib = oct_find_var(b)
     if ia < 0 || ib < 0 { return 0 }
     if g_oct_m[oct_idx(2 * ib, 2 * ia)] <= c { return 1 }
     0
@@ -1089,6 +2098,143 @@ fn oct_len_name(e: i64) -> str {
         if r >= 0 && g_nk[r] == NK_IDENT { return str.concat("len:", g_ns0.get(r)) }
     }
     ""
+}
+
+// Sound loop-body mutation scan: variables mutated inside while/loop are forgotten
+// unless EVERY assignment is a monotone positive increment `v += C` (C > 0), in which
+// case only lower bound `v >= old_lo` is preserved and upper/diff bounds are dropped!
+fn oct_scan_loop_mut(e: i64, mut_vars: StrVec, non_mono: StrMap, shrunk_lens: StrVec) {
+    if e < 0 { return }
+    let k = g_nk[e]
+    if k == NK_BLOCK {
+        var i: i64 = 0
+        while i < g_nc_len[e] {
+            let st = child_at(e, i)
+            let sk = g_nk[st]
+            if sk == NK_LET || sk == NK_VAR { oct_scan_loop_mut(g_ni1[st], mut_vars, non_mono, shrunk_lens) }
+            else if sk == NK_EXPR_STMT || sk == NK_ASSERT { oct_scan_loop_mut(g_ni0[st], mut_vars, non_mono, shrunk_lens) }
+            i += 1
+        }
+        if g_ni0[e] >= 0 { oct_scan_loop_mut(g_ni0[e], mut_vars, non_mono, shrunk_lens) }
+        return
+    }
+    if k == NK_ASSIGN {
+        let op = g_ni0[e]
+        let tgt = g_ni1[e]
+        let rhs = g_ni2[e]
+        if tgt >= 0 && g_nk[tgt] == NK_IDENT {
+            let nm = g_ns0.get(tgt)
+            mut_vars.push(nm)
+            if !(op == TK_PLUSEQ && rhs >= 0 && g_nk[rhs] == NK_INT && g_ni0[rhs] > 0) {
+                non_mono.insert(nm, 1)
+            }
+        }
+        oct_scan_loop_mut(tgt, mut_vars, non_mono, shrunk_lens)
+        oct_scan_loop_mut(rhs, mut_vars, non_mono, shrunk_lens)
+        return
+    }
+    if k == NK_MCALL {
+        let recv = g_ni0[e]
+        let m = g_ns0.get(e)
+        if recv >= 0 && g_nk[recv] == NK_IDENT && (str.eq(m, "clear") == 1 || str.eq(m, "pop") == 1) {
+            shrunk_lens.push(str.concat("len:", g_ns0.get(recv)))
+        }
+        oct_scan_loop_mut(recv, mut_vars, non_mono, shrunk_lens)
+        var i: i64 = 0
+        while i < g_nc_len[e] { oct_scan_loop_mut(child_at(e, i), mut_vars, non_mono, shrunk_lens); i += 1 }
+        return
+    }
+    if k == NK_IF {
+        oct_scan_loop_mut(g_ni0[e], mut_vars, non_mono, shrunk_lens)
+        oct_scan_loop_mut(g_ni1[e], mut_vars, non_mono, shrunk_lens)
+        if g_ni2[e] >= 0 { oct_scan_loop_mut(g_ni2[e], mut_vars, non_mono, shrunk_lens) }
+        return
+    }
+    if k == NK_WHILE {
+        oct_scan_loop_mut(g_ni0[e], mut_vars, non_mono, shrunk_lens)
+        oct_scan_loop_mut(g_ni1[e], mut_vars, non_mono, shrunk_lens)
+        return
+    }
+    if k == NK_FOR {
+        mut_vars.push(g_ns0.get(e))
+        non_mono.insert(g_ns0.get(e), 1)
+        oct_scan_loop_mut(g_ni2[e], mut_vars, non_mono, shrunk_lens)
+        return
+    }
+    if k == NK_LOOP { oct_scan_loop_mut(g_ni0[e], mut_vars, non_mono, shrunk_lens); return }
+    if k == NK_BINARY {
+        oct_scan_loop_mut(g_ni1[e], mut_vars, non_mono, shrunk_lens)
+        oct_scan_loop_mut(g_ni2[e], mut_vars, non_mono, shrunk_lens)
+        return
+    }
+    if k == NK_UNARY { oct_scan_loop_mut(g_ni1[e], mut_vars, non_mono, shrunk_lens); return }
+    if k == NK_CALL {
+        var i: i64 = 0
+        while i < g_nc_len[e] { oct_scan_loop_mut(child_at(e, i), mut_vars, non_mono, shrunk_lens); i += 1 }
+        return
+    }
+    if k == NK_RETURN || k == NK_BECOME { oct_scan_loop_mut(g_ni0[e], mut_vars, non_mono, shrunk_lens); return }
+}
+
+fn oct_invalidate_loop_mutated(body: i64) {
+    var mut_vars = StrVec.with_capacity(16)
+    var non_mono = StrMap.with_capacity(16)
+    var shrunk_lens = StrVec.with_capacity(8)
+    oct_scan_loop_mut(body, mut_vars, non_mono, shrunk_lens)
+    var i: i64 = 0
+    while i < mut_vars.len() {
+        let nm = mut_vars.get(i)
+        if non_mono.contains(nm) == 1 {
+            oct_forget(nm)
+        } else {
+            let old_lo = oct_get_lo(nm)
+            oct_forget(nm)
+            if old_lo > 0 - OCT_INF { oct_add_ge(nm, old_lo) }
+        }
+        i += 1
+    }
+    i = 0
+    while i < shrunk_lens.len() {
+        oct_forget(shrunk_lens.get(i))
+        i += 1
+    }
+}
+
+fn oct_check_ensures(rv: i64) {
+    if rv < 0 || g_ens_has.contains(g_cur_fn_name) == 0 { return }
+    let op = g_ens_op.get_or(g_cur_fn_name, 0)
+    let cval = g_ens_val.get_or(g_cur_fn_name, 0)
+    var viol: i64 = 0
+    if g_nk[rv] == NK_INT {
+        let v = g_ni0[rv]
+        if op == TK_GT && v <= cval { viol = 1 }
+        else if op == TK_GE && v < cval { viol = 1 }
+        else if op == TK_NEQ && v == cval { viol = 1 }
+    } else if g_nk[rv] == NK_UNARY && g_ni0[rv] == TK_MINUS && g_nk[g_ni1[rv]] == NK_INT {
+        let v = 0 - g_ni0[g_ni1[rv]]
+        if op == TK_GT && v <= cval { viol = 1 }
+        else if op == TK_GE && v < cval { viol = 1 }
+        else if op == TK_NEQ && v == cval { viol = 1 }
+    } else if g_nk[rv] == NK_IDENT {
+        let nm = g_ns0.get(rv)
+        if op == TK_GT && oct_proves_ge(nm, cval + 1) == 0 { viol = 1 }
+        else if op == TK_GE && oct_proves_ge(nm, cval) == 0 { viol = 1 }
+    }
+    if viol == 1 {
+        var op_s = ">"
+        if op == TK_GE { op_s = ">=" }
+        else if op == TK_NEQ { op_s = "!=" }
+        var emsg = StringBuilder.with_capacity(128)
+        emsg.push_str("error[octagon_ensures_violation]: return value in `")
+        emsg.push_str(g_cur_fn_name)
+        emsg.push_str("` violates `ensures result ")
+        emsg.push_str(op_s)
+        emsg.push_str(" ")
+        emsg.push_i64(cval)
+        emsg.push_str("`")
+        eprintln(emsg.finish())
+        g_oct_errors += 1
+    }
 }
 
 fn oct_verify_expr(e: i64) {
@@ -1151,8 +2297,38 @@ fn oct_verify_expr(e: i64) {
     }
     if k == NK_UNARY { oct_verify_expr(g_ni1[e]); return }
     if k == NK_ASSIGN {
-        oct_verify_expr(g_ni1[e])
-        oct_verify_expr(g_ni2[e])
+        let op = g_ni0[e]
+        let tgt = g_ni1[e]
+        let rhs = g_ni2[e]
+        oct_verify_expr(tgt)
+        oct_verify_expr(rhs)
+        if tgt >= 0 && g_nk[tgt] == NK_IDENT {
+            let nm = g_ns0.get(tgt)
+            if op == TK_EQ {
+                oct_forget(nm)
+                if rhs >= 0 && g_nk[rhs] == NK_INT {
+                    oct_add_eq_const(nm, g_ni0[rhs])
+                } else if rhs >= 0 && g_nk[rhs] == NK_UNARY && g_ni0[rhs] == TK_MINUS && g_nk[g_ni1[rhs]] == NK_INT {
+                    oct_add_eq_const(nm, 0 - g_ni0[g_ni1[rhs]])
+                } else {
+                    let lv = oct_len_name(rhs)
+                    if str.len(lv) > 0 {
+                        oct_add_diff(nm, lv, 0)
+                        oct_add_diff(lv, nm, 0)
+                    }
+                }
+            } else if op == TK_PLUSEQ && rhs >= 0 && g_nk[rhs] == NK_INT && g_ni0[rhs] >= 0 {
+                let old_lo = oct_get_lo(nm)
+                oct_forget(nm)
+                if old_lo > 0 - OCT_INF { oct_add_ge(nm, old_lo + g_ni0[rhs]) }
+            } else if op == TK_MINUSEQ && rhs >= 0 && g_nk[rhs] == NK_INT && g_ni0[rhs] >= 0 {
+                let old_lo = oct_get_lo(nm)
+                oct_forget(nm)
+                if old_lo > 0 - OCT_INF { oct_add_ge(nm, old_lo - g_ni0[rhs]) }
+            } else {
+                oct_forget(nm)
+            }
+        }
         return
     }
     if k == NK_FIELD { oct_verify_expr(g_ni0[e]); return }
@@ -1165,6 +2341,29 @@ fn oct_verify_expr(e: i64) {
         }
         return
     }
+    if k == NK_ENUM_LIT {
+        var i: i64 = 0
+        while i < g_nc_len[e] { oct_verify_expr(child_at(e, i)); i += 1 }
+        return
+    }
+    if k == NK_MATCH {
+        oct_verify_expr(g_ni0[e])
+        let saved_n = g_oct_n
+        var snap = Vec.with_capacity(2304)
+        var si: i64 = 0
+        while si < 2304 { snap.push(g_oct_m[si]); si += 1 }
+        var ai: i64 = 0
+        while ai < g_nc_len[e] {
+            let arm = child_at(e, ai)
+            oct_verify_expr(g_ni2[arm])
+            g_oct_n = saved_n
+            while g_oct_names.len() > saved_n { let _ = g_oct_names.pop() }
+            si = 0
+            while si < 2304 { g_oct_m[si] = snap[si]; si += 1 }
+            ai += 1
+        }
+        return
+    }
     if k == NK_CALL {
         let cal = g_ni0[e]
         oct_verify_expr(cal)
@@ -1172,62 +2371,121 @@ fn oct_verify_expr(e: i64) {
         while i < g_nc_len[e] { oct_verify_expr(child_at(e, i)); i += 1 }
         if cal >= 0 && g_nk[cal] == NK_IDENT {
             let cn = g_ns0.get(cal)
-            if g_req_has.contains(cn) == 1 {
-                let pidx = g_req_pidx.get_or(cn, 0)
-                if pidx < g_nc_len[e] {
-                    let arg = child_at(e, pidx)
-                    let rop = g_req_op.get_or(cn, 0)
-                    let rval = g_req_val.get_or(cn, 0)
-                    var known: i64 = 0
-                    var aval: i64 = 0
-                    if g_nk[arg] == NK_INT {
-                        known = 1; aval = g_ni0[arg]
-                    } else if g_nk[arg] == NK_UNARY && g_ni0[arg] == TK_MINUS && g_nk[g_ni1[arg]] == NK_INT {
-                        known = 1; aval = 0 - g_ni0[g_ni1[arg]]
-                    }
-                    var viol: i64 = 0
-                    if known == 1 {
-                        if rop == TK_GT && aval <= rval { viol = 1 }
-                        else if rop == TK_GE && aval < rval { viol = 1 }
-                        else if rop == TK_NEQ && aval == rval { viol = 1 }
-                    } else if g_nk[arg] == NK_IDENT {
-                        let anm = g_ns0.get(arg)
-                        if rop == TK_GT && oct_proves_ge(anm, rval + 1) == 0 { viol = 1 }
-                        else if rop == TK_GE && oct_proves_ge(anm, rval) == 0 { viol = 1 }
-                    }
-                    if viol == 1 {
-                        let pslot = g_req_pnm.get_or(cn, 0)
-                        let pnm = g_req_pnm_v.get(pslot)
-                        var op_s = ">"
-                        if rop == TK_GE { op_s = ">=" }
-                        else if rop == TK_NEQ { op_s = "!=" }
-                        var emsg = StringBuilder.with_capacity(128)
-                        emsg.push_str("error[octagon_contract_violation]: call to `")
-                        emsg.push_str(cn)
-                        emsg.push_str("` in `")
-                        emsg.push_str(g_cur_fn_name)
-                        emsg.push_str("` violates `requires ")
-                        emsg.push_str(pnm)
-                        emsg.push_str(" ")
-                        emsg.push_str(op_s)
-                        emsg.push_str(" ")
-                        emsg.push_i64(rval)
-                        emsg.push_str("`")
-                        eprintln(emsg.finish())
-                        g_oct_errors += 1
+            var ri: i64 = 0
+            while ri < g_req_fn.len() {
+                if str.eq(g_req_fn.get(ri), cn) == 1 {
+                    let pidx = g_req_pidx[ri]
+                    let rhs_pidx = g_req_rhs_pidx[ri]
+                    let rop = g_req_op[ri]
+                    let rval = g_req_val[ri]
+                    let pnm = g_req_pnm_v.get(ri)
+                    if pidx < g_nc_len[e] {
+                        let arg = child_at(e, pidx)
+                        var viol: i64 = 0
+                        if rhs_pidx >= 0 {
+                            if rhs_pidx < g_nc_len[e] {
+                                let arg2 = child_at(e, rhs_pidx)
+                                if g_nk[arg] == NK_INT && g_nk[arg2] == NK_INT {
+                                    let a1 = g_ni0[arg]
+                                    let a2 = g_ni0[arg2]
+                                    if rop == TK_LT && a1 >= a2 { viol = 1 }
+                                    else if rop == TK_LE && a1 > a2 { viol = 1 }
+                                    else if rop == TK_GT && a1 <= a2 { viol = 1 }
+                                    else if rop == TK_GE && a1 < a2 { viol = 1 }
+                                } else if g_nk[arg] == NK_IDENT && g_nk[arg2] == NK_IDENT {
+                                    let n1 = g_ns0.get(arg)
+                                    let n2 = g_ns0.get(arg2)
+                                    if rop == TK_LT && oct_proves_diff(n1, n2, -1) == 0 { viol = 1 }
+                                    else if rop == TK_LE && oct_proves_diff(n1, n2, 0) == 0 { viol = 1 }
+                                    else if rop == TK_GT && oct_proves_diff(n2, n1, -1) == 0 { viol = 1 }
+                                    else if rop == TK_GE && oct_proves_diff(n2, n1, 0) == 0 { viol = 1 }
+                                } else {
+                                    viol = 1
+                                }
+                            }
+                        } else {
+                            var known: i64 = 0
+                            var aval: i64 = 0
+                            if g_nk[arg] == NK_INT {
+                                known = 1; aval = g_ni0[arg]
+                            } else if g_nk[arg] == NK_UNARY && g_ni0[arg] == TK_MINUS && g_nk[g_ni1[arg]] == NK_INT {
+                                known = 1; aval = 0 - g_ni0[g_ni1[arg]]
+                            }
+                            if known == 1 {
+                                if rop == TK_GT && aval <= rval { viol = 1 }
+                                else if rop == TK_GE && aval < rval { viol = 1 }
+                                else if rop == TK_LT && aval >= rval { viol = 1 }
+                                else if rop == TK_LE && aval > rval { viol = 1 }
+                                else if rop == TK_NEQ && aval == rval { viol = 1 }
+                            } else if g_nk[arg] == NK_IDENT {
+                                let anm = g_ns0.get(arg)
+                                if rop == TK_GT && oct_proves_ge(anm, rval + 1) == 0 { viol = 1 }
+                                else if rop == TK_GE && oct_proves_ge(anm, rval) == 0 { viol = 1 }
+                                else if rop == TK_LT && oct_proves_le(anm, rval - 1) == 0 { viol = 1 }
+                                else if rop == TK_LE && oct_proves_le(anm, rval) == 0 { viol = 1 }
+                                else if rop == TK_NEQ && oct_proves_ge(anm, rval + 1) == 0 && oct_proves_le(anm, rval - 1) == 0 { viol = 1 }
+                            } else {
+                                viol = 1
+                            }
+                        }
+                        if viol == 1 {
+                            var op_s = ">"
+                            if rop == TK_GE { op_s = ">=" }
+                            else if rop == TK_LT { op_s = "<" }
+                            else if rop == TK_LE { op_s = "<=" }
+                            else if rop == TK_NEQ { op_s = "!=" }
+                            var emsg = StringBuilder.with_capacity(128)
+                            emsg.push_str("error[octagon_contract_violation]: call to `")
+                            emsg.push_str(cn)
+                            emsg.push_str("` in `")
+                            emsg.push_str(g_cur_fn_name)
+                            emsg.push_str("` violates `requires ")
+                            emsg.push_str(pnm)
+                            emsg.push_str(" ")
+                            emsg.push_str(op_s)
+                            emsg.push_str(" ")
+                            if rhs_pidx >= 0 { emsg.push_str(g_req_rhs_nm.get(ri)) }
+                            else { emsg.push_i64(rval) }
+                            emsg.push_str("`")
+                            eprintln(emsg.finish())
+                            g_oct_errors += 1
+                        }
                     }
                 }
+                ri += 1
             }
         }
         return
     }
     if k == NK_MCALL {
         let recv = g_ni0[e]
+        let m = g_ns0.get(e)
         oct_verify_expr(recv)
         if recv >= 0 && g_nk[recv] == NK_IDENT {
             let rnm = g_ns0.get(recv)
+            if str.eq(m, "clear") == 1 || str.eq(m, "pop") == 1 {
+                oct_forget(str.concat("len:", rnm))
+            }
             if str.eq(rnm, "fs") == 1 || str.eq(rnm, "sys") == 1 {
-                g_ambient_effects.push(str.concat(g_cur_fn_name, str.concat(" -> ", str.concat(rnm, str.concat(".", g_ns0.get(e))))))
+                let eff_call = str.concat(rnm, str.concat(".", m))
+                g_ambient_effects.push(str.concat(g_cur_fn_name, str.concat(" -> ", eff_call)))
+                if g_cur_fn_caps >= 0 {
+                    var need_bit: i64 = 0
+                    if str.eq(rnm, "fs") == 1 && str.eq(m, "read_text") == 1 { need_bit = 1 }
+                    else if str.eq(rnm, "fs") == 1 { need_bit = 2 }
+                    else if str.eq(rnm, "sys") == 1 && (str.eq(m, "exec") == 1 || str.eq(m, "exec_timed") == 1) { need_bit = 4 }
+                    else if str.eq(rnm, "sys") == 1 && (str.eq(m, "argc") == 1 || str.eq(m, "arg") == 1) { need_bit = 8 }
+                    if need_bit != 0 && (g_cur_fn_caps & need_bit) == 0 {
+                        var cmsg = StringBuilder.with_capacity(128)
+                        cmsg.push_str("error[capability_violation]: `")
+                        cmsg.push_str(g_cur_fn_name)
+                        cmsg.push_str("` calls `")
+                        cmsg.push_str(eff_call)
+                        cmsg.push_str("` without declaring the required `with` capability")
+                        eprintln(cmsg.finish())
+                        g_oct_errors += 1
+                    }
+                }
             }
         }
         var i: i64 = 0
@@ -1246,6 +2504,7 @@ fn oct_verify_expr(e: i64) {
         var snap = Vec.with_capacity(2304)
         var si: i64 = 0
         while si < 2304 { snap.push(g_oct_m[si]); si += 1 }
+        oct_invalidate_loop_mutated(b)
         if lo >= 0 && g_nk[lo] == NK_INT && g_ni0[lo] >= 0 {
             oct_add_ge(vn, g_ni0[lo])
         }
@@ -1259,11 +2518,13 @@ fn oct_verify_expr(e: i64) {
         while g_oct_names.len() > saved_n { let _ = g_oct_names.pop() }
         si = 0
         while si < 2304 { g_oct_m[si] = snap[si]; si += 1 }
+        oct_invalidate_loop_mutated(b)
         return
     }
     if k == NK_WHILE {
         let cond = g_ni0[e]
         let b = g_ni1[e]
+        oct_invalidate_loop_mutated(b)
         oct_verify_expr(cond)
         let saved_n = g_oct_n
         var snap = Vec.with_capacity(2304)
@@ -1292,17 +2553,33 @@ fn oct_verify_expr(e: i64) {
         var snap = Vec.with_capacity(2304)
         var si: i64 = 0
         while si < 2304 { snap.push(g_oct_m[si]); si += 1 }
-        // Inject `x > C`, `x >= C`, and `x > C && ...` into Octagon DBM for true branch!
+        // Inject `x > C`, `x >= C`, `x < y`, and `x > C && ...` into Octagon DBM for true branch!
         if cond >= 0 && g_nk[cond] == NK_BINARY {
             let cop = g_ni0[cond]
-            if cop == TK_GT && g_nk[g_ni1[cond]] == NK_IDENT && g_nk[g_ni2[cond]] == NK_INT {
-                oct_add_ge(g_ns0.get(g_ni1[cond]), g_ni0[g_ni2[cond]] + 1)
-            } else if cop == TK_GE && g_nk[g_ni1[cond]] == NK_IDENT && g_nk[g_ni2[cond]] == NK_INT {
-                oct_add_ge(g_ns0.get(g_ni1[cond]), g_ni0[g_ni2[cond]])
+            let cl = g_ni1[cond]
+            let cr = g_ni2[cond]
+            if cop == TK_GT && g_nk[cl] == NK_IDENT && g_nk[cr] == NK_INT {
+                oct_add_ge(g_ns0.get(cl), g_ni0[cr] + 1)
+            } else if cop == TK_GE && g_nk[cl] == NK_IDENT && g_nk[cr] == NK_INT {
+                oct_add_ge(g_ns0.get(cl), g_ni0[cr])
+            } else if cop == TK_LT && g_nk[cl] == NK_IDENT && g_nk[cr] == NK_INT {
+                oct_add_le(g_ns0.get(cl), g_ni0[cr] - 1)
+            } else if cop == TK_LE && g_nk[cl] == NK_IDENT && g_nk[cr] == NK_INT {
+                oct_add_le(g_ns0.get(cl), g_ni0[cr])
+            } else if cop == TK_LT && g_nk[cl] == NK_IDENT {
+                let lv = oct_len_name(cr)
+                if str.len(lv) > 0 { oct_add_diff(g_ns0.get(cl), lv, -1) }
+                else if g_nk[cr] == NK_IDENT { oct_add_diff(g_ns0.get(cl), g_ns0.get(cr), -1) }
             } else if cop == TK_ANDAND {
-                let l = g_ni1[cond]
-                if l >= 0 && g_nk[l] == NK_BINARY && g_ni0[l] == TK_GT && g_nk[g_ni1[l]] == NK_IDENT && g_nk[g_ni2[l]] == NK_INT {
-                    oct_add_ge(g_ns0.get(g_ni1[l]), g_ni0[g_ni2[l]] + 1)
+                if cl >= 0 && g_nk[cl] == NK_BINARY && g_ni0[cl] == TK_GT && g_nk[g_ni1[cl]] == NK_IDENT && g_nk[g_ni2[cl]] == NK_INT {
+                    oct_add_ge(g_ns0.get(g_ni1[cl]), g_ni0[g_ni2[cl]] + 1)
+                } else if cl >= 0 && g_nk[cl] == NK_BINARY && g_ni0[cl] == TK_GE && g_nk[g_ni1[cl]] == NK_IDENT && g_nk[g_ni2[cl]] == NK_INT {
+                    oct_add_ge(g_ns0.get(g_ni1[cl]), g_ni0[g_ni2[cl]])
+                }
+                if cr >= 0 && g_nk[cr] == NK_BINARY && g_ni0[cr] == TK_LT && g_nk[g_ni1[cr]] == NK_IDENT {
+                    let lv2 = oct_len_name(g_ni2[cr])
+                    if str.len(lv2) > 0 { oct_add_diff(g_ns0.get(g_ni1[cr]), lv2, -1) }
+                    else if g_nk[g_ni2[cr]] == NK_IDENT { oct_add_diff(g_ns0.get(g_ni1[cr]), g_ns0.get(g_ni2[cr]), -1) }
                 }
             }
         }
@@ -1312,11 +2589,22 @@ fn oct_verify_expr(e: i64) {
         si = 0
         while si < 2304 { g_oct_m[si] = snap[si]; si += 1 }
         if g_ni2[e] >= 0 { oct_verify_expr(g_ni2[e]) }
+        oct_invalidate_loop_mutated(g_ni1[e])
+        if g_ni2[e] >= 0 { oct_invalidate_loop_mutated(g_ni2[e]) }
         return
     }
     if k == NK_BLOCK { oct_verify_block(e); return }
-    if k == NK_LOOP { oct_verify_block(g_ni0[e]); return }
-    if k == NK_RETURN || k == NK_BECOME { oct_verify_expr(g_ni0[e]); return }
+    if k == NK_LOOP {
+        oct_invalidate_loop_mutated(g_ni0[e])
+        oct_verify_block(g_ni0[e])
+        return
+    }
+    if k == NK_RETURN {
+        oct_verify_expr(g_ni0[e])
+        oct_check_ensures(g_ni0[e])
+        return
+    }
+    if k == NK_BECOME { oct_verify_expr(g_ni0[e]); return }
 }
 
 fn oct_verify_block(b: i64) {
@@ -1330,8 +2618,23 @@ fn oct_verify_block(b: i64) {
             let val = g_ni1[st]
             oct_verify_expr(val)
             let nm = g_ns0.get(st)
-            if val >= 0 && g_nk[val] == NK_INT && g_ni0[val] >= 0 {
-                oct_add_ge(nm, g_ni0[val])
+            oct_forget(nm)
+            if val >= 0 && g_nk[val] == NK_INT {
+                oct_add_eq_const(nm, g_ni0[val])
+            } else if val >= 0 && g_nk[val] == NK_UNARY && g_ni0[val] == TK_MINUS && g_nk[g_ni1[val]] == NK_INT {
+                oct_add_eq_const(nm, 0 - g_ni0[g_ni1[val]])
+            } else if val >= 0 && g_nk[val] == NK_MCALL && str.eq(g_ns0.get(val), "zeroed") == 1 && g_nc_len[val] >= 1 {
+                let rcv = g_ni0[val]
+                if rcv >= 0 && g_nk[rcv] == NK_IDENT && str.eq(g_ns0.get(rcv), "Bytes") == 1 {
+                    let arg0 = child_at(val, 0)
+                    let lnm = str.concat("len:", nm)
+                    if g_nk[arg0] == NK_INT && g_ni0[arg0] >= 0 {
+                        oct_add_eq_const(lnm, g_ni0[arg0])
+                    } else if g_nk[arg0] == NK_IDENT {
+                        oct_add_diff(lnm, g_ns0.get(arg0), 0)
+                        oct_add_diff(g_ns0.get(arg0), lnm, 0)
+                    }
+                }
             } else {
                 let lv = oct_len_name(val)
                 if str.len(lv) > 0 {
@@ -1366,10 +2669,107 @@ fn detect_host_arch() -> i64 {
     0
 }
 
+fn detect_host_os() -> i64 {
+    if sys.exec("case \"$(uname -s)\" in Darwin) exit 0;; *) exit 1;; esac") == 0 { return 1 }
+    if sys.exec("case \"$(uname -s)\" in Linux) exit 0;; *) exit 1;; esac") == 0 { return 2 }
+    0
+}
+
+fn is_vec_vt(vt: i64) -> i64 {
+    if vt == VT_VEC || vt == VT_VEC_F64 || vt == VT_VEC_STR { return 1 }
+    if vt >= VT_VEC_STRUCT_BASE && vt < VT_FN_BASE { return 1 }
+    0
+}
+
+fn vec_elem_vt(vt: i64) -> i64 {
+    if vt == VT_VEC_F64 { return VT_F64 }
+    if vt == VT_VEC_STR { return VT_STR }
+    if vt >= VT_VEC_STRUCT_BASE && vt < VT_VEC_ENUM_BASE {
+        return VT_STRUCT_BASE + (vt - VT_VEC_STRUCT_BASE)
+    }
+    if vt >= VT_VEC_ENUM_BASE && vt < VT_FN_BASE {
+        return VT_ENUM_BASE + (vt - VT_VEC_ENUM_BASE)
+    }
+    VT_I64
+}
+
 fn vt_ll(vt: i64) -> str {
     if vt == VT_VOID { return "void" }
     if vt == VT_I64 { return "i64" }
+    if vt == VT_F64 { return "double" }
     "ptr"
+}
+
+fn vt_name(vt: i64) -> str {
+    if vt == VT_VOID { return "void" }
+    if vt == VT_I64 { return "i64" }
+    if vt == VT_F64 { return "f64" }
+    if vt == VT_STR { return "str" }
+    if vt == VT_VEC { return "Vec[i64]" }
+    if vt == VT_VEC_F64 { return "Vec[f64]" }
+    if vt == VT_VEC_STR { return "Vec[str]" }
+    if vt == VT_BYTES { return "Bytes" }
+    if vt == VT_STRVEC { return "StrVec" }
+    if vt == VT_STRMAP { return "StrMap" }
+    if vt == VT_SB { return "StringBuilder" }
+    if vt == VT_MAP { return "Map" }
+    if vt == VT_HEAP { return "BinaryHeap" }
+    if vt == VT_JSON { return "JsonDoc" }
+    if vt == VT_ARENA { return "Arena" }
+    if vt == VT_PTR { return "Ptr" }
+    if vt >= VT_STRUCT_BASE && vt < VT_ENUM_BASE {
+        let sid = vt - VT_STRUCT_BASE
+        if sid < g_st_names.len() { return g_st_names.get(sid) }
+        return "struct"
+    }
+    if vt >= VT_ENUM_BASE && vt < VT_VEC_STRUCT_BASE {
+        let eid = vt - VT_ENUM_BASE
+        if eid < g_en_names.len() { return g_en_names.get(eid) }
+        return "enum"
+    }
+    if vt >= VT_VEC_STRUCT_BASE && vt < VT_VEC_ENUM_BASE { return "Vec[struct]" }
+    if vt >= VT_VEC_ENUM_BASE && vt < VT_FN_BASE { return "Vec[enum]" }
+    if vt >= VT_FN_BASE { return "fn(...)" }
+    "unknown"
+}
+
+fn vt_compatible(expected: i64, got: i64) -> i64 {
+    if expected == got { return 1 }
+    if expected >= VT_FN_BASE && got >= VT_FN_BASE {
+        let s1 = expected - VT_FN_BASE
+        let s2 = got - VT_FN_BASE
+        if g_fsig_ret[s1] != g_fsig_ret[s2] || g_fsig_pcnt[s1] != g_fsig_pcnt[s2] { return 0 }
+        var pi: i64 = 0
+        while pi < g_fsig_pcnt[s1] {
+            if vt_compatible(g_fsig_pvts[g_fsig_poff[s1] + pi], g_fsig_pvts[g_fsig_poff[s2] + pi]) == 0 { return 0 }
+            pi += 1
+        }
+        return 1
+    }
+    if expected == VT_PTR && got != VT_I64 && got != VT_F64 && got != VT_VOID { return 1 }
+    if got == VT_PTR && expected != VT_I64 && expected != VT_F64 && expected != VT_VOID { return 1 }
+    if is_vec_vt(expected) == 1 && got == VT_VEC { return 1 }
+    0
+}
+
+fn diag_err(node: i64, code: str, msg: str) {
+    if g_cur_is_rt == 1 { return }
+    var sb = StringBuilder.with_capacity(160)
+    if str.len(g_cur_file) > 0 { sb.push_str(g_cur_file) } else { sb.push_str("<input>") }
+    sb.push_str(":")
+    if node >= 0 && node < g_nline.len() {
+        sb.push_i64(g_nline[node])
+        sb.push_str(":")
+        sb.push_i64(g_ncol[node])
+    } else {
+        sb.push_str("1:1")
+    }
+    sb.push_str(": error[")
+    sb.push_str(code)
+    sb.push_str("]: ")
+    sb.push_str(msg)
+    eprintln(sb.finish())
+    g_type_errors += 1
 }
 
 fn next_reg() -> str {
@@ -1413,16 +2813,22 @@ fn intern_str(s: str) -> str {
     sym
 }
 
-fn loc_alloc(nm: str, vt: i64) -> str {
+fn loc_alloc_ex(nm: str, vt: i64, is_mut: i64) -> str {
     if g_loc_map.contains(nm) == 1 {
         let idx = g_loc_map.get_or(nm, 0)
-        if g_loc_vt[idx] == vt { return g_loc_addr.get(idx) }
+        if g_loc_vt[idx] == vt {
+            g_loc_mut[idx] = is_mut
+            g_loc_moved[idx] = 0
+            return g_loc_addr.get(idx)
+        }
     }
     g_reg += 1
     let addr = str.concat("%loc_", str.concat(nm, str.concat("_", str.from_i64(g_reg))))
     let idx = g_loc_vt.len()
     g_loc_addr.push(addr)
     g_loc_vt.push(vt)
+    g_loc_mut.push(is_mut)
+    g_loc_moved.push(0)
     g_loc_map.insert(nm, idx)
     g_allocas.push_str("  ")
     g_allocas.push_str(addr)
@@ -1432,11 +2838,19 @@ fn loc_alloc(nm: str, vt: i64) -> str {
     addr
 }
 
+fn loc_alloc(nm: str, vt: i64) -> str {
+    loc_alloc_ex(nm, vt, 1)
+}
+
 fn emit_drops_from(mark: i64, skip: str) {
     var i = g_own_vt.len() - 1
     while i >= mark {
         let nm = g_own_name.get(i)
-        if str.eq(nm, skip) == 0 {
+        var is_mv: i64 = 0
+        if g_loc_map.contains(nm) == 1 {
+            if g_loc_moved[g_loc_map.get_or(nm, 0)] == 1 { is_mv = 1 }
+        }
+        if str.eq(nm, skip) == 0 && is_mv == 0 {
             let r = next_reg()
             g_body.push_str("  ")
             g_body.push_str(r)
@@ -1444,16 +2858,207 @@ fn emit_drops_from(mark: i64, skip: str) {
             g_body.push_str(g_own_addr.get(i))
             g_body.push_str(", align 8\n")
             let vt = g_own_vt[i]
-            if vt == VT_VEC { g_body.push_str("  call void @ichor_vec_free(ptr ") }
+            if is_vec_vt(vt) == 1 { g_body.push_str("  call void @ichor_vec_free(ptr ") }
             else if vt == VT_BYTES { g_body.push_str("  call void @ichor_bytes_free(ptr ") }
             else if vt == VT_MAP { g_body.push_str("  call void @ichor_map_free(ptr ") }
             else if vt == VT_HEAP { g_body.push_str("  call void @ichor_heap_free(ptr ") }
             else if vt == VT_JSON { g_body.push_str("  call void @ichor_json_free(ptr ") }
+            else if vt == VT_ARENA { g_body.push_str("  call void @ichor_arena_free(ptr ") }
+            else if vt == VT_STRVEC { g_body.push_str("  call void @ichor_strvec_free(ptr ") }
+            else if vt == VT_STRMAP { g_body.push_str("  call void @ichor_strmap_free(ptr ") }
+            else if vt == VT_SB { g_body.push_str("  call void @ichor_sb_free(ptr ") }
+            else if vt == VT_RAW_FREE { g_body.push_str("  call void @free(ptr ") }
             g_body.push_str(r)
             g_body.push_str(")\n")
         }
         i -= 1
     }
+}
+
+fn ast_refs_var(e: i64, nm: str) -> i64 {
+    if e < 0 { return 0 }
+    let k = g_nk[e]
+    if k == NK_IDENT { return str.eq(g_ns0.get(e), nm) }
+    if k == NK_UNARY { return ast_refs_var(g_ni1[e], nm) }
+    if k == NK_TAKE || k == NK_CAST || k == NK_FIELD || k == NK_RETURN || k == NK_BECOME {
+        return ast_refs_var(g_ni0[e], nm)
+    }
+    if k == NK_BINARY || k == NK_ASSIGN {
+        if ast_refs_var(g_ni1[e], nm) == 1 { return 1 }
+        return ast_refs_var(g_ni2[e], nm)
+    }
+    if k == NK_INDEX {
+        if ast_refs_var(g_ni0[e], nm) == 1 { return 1 }
+        return ast_refs_var(g_ni1[e], nm)
+    }
+    if k == NK_CALL || k == NK_MCALL {
+        if ast_refs_var(g_ni0[e], nm) == 1 { return 1 }
+        var i: i64 = 0
+        while i < g_nc_len[e] {
+            if ast_refs_var(child_at(e, i), nm) == 1 { return 1 }
+            i += 1
+        }
+        return 0
+    }
+    if k == NK_STRUCT_LIT {
+        var i: i64 = 0
+        while i < g_nc_len[e] {
+            if ast_refs_var(g_ni1[child_at(e, i)], nm) == 1 { return 1 }
+            i += 1
+        }
+        return 0
+    }
+    if k == NK_ENUM_LIT {
+        var i: i64 = 0
+        while i < g_nc_len[e] {
+            if ast_refs_var(child_at(e, i), nm) == 1 { return 1 }
+            i += 1
+        }
+        return 0
+    }
+    if k == NK_IF {
+        if ast_refs_var(g_ni0[e], nm) == 1 { return 1 }
+        if ast_refs_var(g_ni1[e], nm) == 1 { return 1 }
+        return ast_refs_var(g_ni2[e], nm)
+    }
+    if k == NK_WHILE {
+        if ast_refs_var(g_ni0[e], nm) == 1 { return 1 }
+        return ast_refs_var(g_ni1[e], nm)
+    }
+    if k == NK_FOR {
+        if ast_refs_var(g_ni0[e], nm) == 1 { return 1 }
+        if ast_refs_var(g_ni1[e], nm) == 1 { return 1 }
+        return ast_refs_var(g_ni2[e], nm)
+    }
+    if k == NK_LOOP { return ast_refs_var(g_ni0[e], nm) }
+    if k == NK_CLOSURE { return ast_refs_var(g_ni1[e], nm) }
+    if k == NK_MATCH {
+        if ast_refs_var(g_ni0[e], nm) == 1 { return 1 }
+        var i: i64 = 0
+        while i < g_nc_len[e] {
+            if ast_refs_var(g_ni2[child_at(e, i)], nm) == 1 { return 1 }
+            i += 1
+        }
+        return 0
+    }
+    if k == NK_BLOCK {
+        var i: i64 = 0
+        while i < g_nc_len[e] {
+            let st = child_at(e, i)
+            let sk = g_nk[st]
+            if (sk == NK_LET || sk == NK_VAR) && ast_refs_var(g_ni1[st], nm) == 1 { return 1 }
+            if (sk == NK_EXPR_STMT || sk == NK_ASSERT) && ast_refs_var(g_ni0[st], nm) == 1 { return 1 }
+            i += 1
+        }
+        return ast_refs_var(g_ni0[e], nm)
+    }
+    0
+}
+
+fn var_escapes_val(e: i64, nm: str) -> i64 {
+    if e < 0 { return 0 }
+    let k = g_nk[e]
+    if k == NK_IDENT { return str.eq(g_ns0.get(e), nm) }
+    if k == NK_TAKE { return var_escapes_val(g_ni0[e], nm) }
+    if k == NK_CLOSURE { return ast_refs_var(g_ni1[e], nm) }
+    if k == NK_STRUCT_LIT { return ast_refs_var(e, nm) }
+    if k == NK_ENUM_LIT { return ast_refs_var(e, nm) }
+    if k == NK_CALL {
+        var i: i64 = 0
+        while i < g_nc_len[e] {
+            if var_escapes_val(child_at(e, i), nm) == 1 { return 1 }
+            i += 1
+        }
+        return 0
+    }
+    if k == NK_MCALL {
+        var i: i64 = 0
+        while i < g_nc_len[e] {
+            if var_escapes_val(child_at(e, i), nm) == 1 { return 1 }
+            i += 1
+        }
+        return 0
+    }
+    if k == NK_IF {
+        if var_escapes_val(g_ni1[e], nm) == 1 { return 1 }
+        return var_escapes_val(g_ni2[e], nm)
+    }
+    if k == NK_MATCH {
+        var i: i64 = 0
+        while i < g_nc_len[e] {
+            if var_escapes_val(g_ni2[child_at(e, i)], nm) == 1 { return 1 }
+            i += 1
+        }
+        return 0
+    }
+    if k == NK_BLOCK { return var_escapes_val(g_ni0[e], nm) }
+    0
+}
+
+fn var_escapes_expr(e: i64, nm: str) -> i64 {
+    if e < 0 { return 0 }
+    let k = g_nk[e]
+    if k == NK_RETURN || k == NK_BECOME || k == NK_TAKE { return var_escapes_val(g_ni0[e], nm) }
+    if k == NK_CLOSURE { return ast_refs_var(g_ni1[e], nm) }
+    if k == NK_ASSIGN { return var_escapes_val(g_ni2[e], nm) }
+    if k == NK_STRUCT_LIT { return ast_refs_var(e, nm) }
+    if k == NK_ENUM_LIT { return ast_refs_var(e, nm) }
+    if k == NK_CALL {
+        var i: i64 = 0
+        while i < g_nc_len[e] {
+            if var_escapes_val(child_at(e, i), nm) == 1 { return 1 }
+            i += 1
+        }
+        return 0
+    }
+    if k == NK_MCALL {
+        var i: i64 = 0
+        while i < g_nc_len[e] {
+            if var_escapes_val(child_at(e, i), nm) == 1 { return 1 }
+            i += 1
+        }
+        return var_escapes_expr(g_ni0[e], nm)
+    }
+    if k == NK_IF {
+        if var_escapes_expr(g_ni1[e], nm) == 1 { return 1 }
+        return var_escapes_expr(g_ni2[e], nm)
+    }
+    if k == NK_WHILE { return var_escapes_expr(g_ni1[e], nm) }
+    if k == NK_FOR { return var_escapes_expr(g_ni2[e], nm) }
+    if k == NK_LOOP { return var_escapes_expr(g_ni0[e], nm) }
+    if k == NK_MATCH {
+        var i: i64 = 0
+        while i < g_nc_len[e] {
+            if var_escapes_expr(g_ni2[child_at(e, i)], nm) == 1 { return 1 }
+            i += 1
+        }
+        return 0
+    }
+    if k == NK_BLOCK {
+        var i: i64 = 0
+        while i < g_nc_len[e] {
+            let st = child_at(e, i)
+            let sk = g_nk[st]
+            if (sk == NK_LET || sk == NK_VAR) && var_escapes_val(g_ni1[st], nm) == 1 { return 1 }
+            if (sk == NK_EXPR_STMT || sk == NK_ASSERT) && var_escapes_expr(g_ni0[st], nm) == 1 { return 1 }
+            i += 1
+        }
+        return var_escapes_val(g_ni0[e], nm)
+    }
+    0
+}
+
+fn var_escapes_in_block(b: i64, start_i: i64, nm: str) -> i64 {
+    var i = start_i
+    let n = g_nc_len[b]
+    while i < n {
+        let st = child_at(b, i)
+        let sk = g_nk[st]
+        if (sk == NK_LET || sk == NK_VAR) && var_escapes_val(g_ni1[st], nm) == 1 { return 1 }
+        if (sk == NK_EXPR_STMT || sk == NK_ASSERT) && var_escapes_expr(g_ni0[st], nm) == 1 { return 1 }
+        i += 1
+    }
+    var_escapes_val(g_ni0[b], nm)
 }
 
 fn emit_ret(val: str, vt: i64) {
@@ -1471,7 +3076,9 @@ fn emit_ret(val: str, vt: i64) {
         let ll = vt_ll(g_cur_ret)
         var rv = val
         if str.len(rv) == 0 {
-            rv = if g_cur_ret == VT_I64 { "0" } else { "null" }
+            if g_cur_ret == VT_I64 { rv = "0" }
+            else if g_cur_ret == VT_F64 { rv = "0.0" }
+            else { rv = "null" }
         }
         g_body.push_str("  ret "); g_body.push_str(ll); g_body.push_str(" "); g_body.push_str(rv); g_body.push_str("\n")
     }
@@ -1484,7 +3091,8 @@ fn is_owned_ctor(e: i64) -> i64 {
     if r < 0 || g_nk[r] != NK_IDENT { return 0 }
     let ns = g_ns0.get(r)
     if str.eq(ns, "Vec") == 1 || str.eq(ns, "Bytes") == 1 || str.eq(ns, "Map") == 1 ||
-       str.eq(ns, "HashMap") == 1 || str.eq(ns, "BinaryHeap") == 1 || str.eq(ns, "json") == 1 {
+       str.eq(ns, "HashMap") == 1 || str.eq(ns, "BinaryHeap") == 1 || str.eq(ns, "json") == 1 ||
+       str.eq(ns, "Arena") == 1 {
         return 1
     }
     if str.eq(ns, "enc") == 1 && str.eq(g_ns0.get(e), "base64_decode") == 1 { return 1 }
@@ -1503,18 +3111,35 @@ fn cg_block(b: i64) {
             let val = g_ni1[st]
             cg_expr(val)
             let vr = g_last_reg
-            var vt = g_last_vt
-            if g_ni0[st] >= 0 { vt = g_ni0[st] }
+            let inferred_vt = g_last_vt
+            var vt = inferred_vt
+            if g_ni0[st] >= 0 {
+                vt = g_ni0[st]
+                if val >= 0 && inferred_vt != VT_VOID && vt_compatible(vt, inferred_vt) == 0 {
+                    diag_err(st, "type_mismatch", str.concat("cannot initialize `", str.concat(g_ns0.get(st), str.concat("` of type ", str.concat(vt_name(vt), str.concat(" with ", vt_name(inferred_vt)))))))
+                }
+            }
             if vt == VT_VOID { vt = VT_I64 }
             let nm = g_ns0.get(st)
             if str.eq(nm, "_") == 0 {
-                let addr = loc_alloc(nm, vt)
+                let is_m = if sk == NK_VAR { 1 } else { 0 }
+                let addr = loc_alloc_ex(nm, vt, is_m)
                 g_body.push_str("  store "); g_body.push_str(vt_ll(vt)); g_body.push_str(" ")
                 g_body.push_str(vr); g_body.push_str(", ptr "); g_body.push_str(addr); g_body.push_str(", align 8\n")
-                if is_owned_ctor(val) == 1 && (vt == VT_VEC || vt == VT_BYTES || vt == VT_MAP || vt == VT_HEAP || vt == VT_JSON) {
+                if is_owned_ctor(val) == 1 && (is_vec_vt(vt) == 1 || vt == VT_BYTES || vt == VT_MAP || vt == VT_HEAP || vt == VT_JSON || vt == VT_ARENA) {
                     g_own_addr.push(addr)
                     g_own_vt.push(vt)
                     g_own_name.push(nm)
+                } else if g_cur_is_rt == 0 && val >= 0 {
+                    if (vt == VT_STRVEC || vt == VT_STRMAP || vt == VT_SB) && g_nk[val] == NK_MCALL && var_escapes_in_block(b, i + 1, nm) == 0 {
+                        g_own_addr.push(addr)
+                        g_own_vt.push(vt)
+                        g_own_name.push(nm)
+                    } else if (g_nk[val] == NK_STRUCT_LIT || g_nk[val] == NK_ENUM_LIT) && var_escapes_in_block(b, i + 1, nm) == 0 {
+                        g_own_addr.push(addr)
+                        g_own_vt.push(VT_RAW_FREE)
+                        g_own_name.push(nm)
+                    }
                 }
             }
         } else if sk == NK_EXPR_STMT {
@@ -1555,15 +3180,198 @@ fn cg_expr(e: i64) {
         g_last_vt = VT_I64
         return
     }
+    if k == NK_FLOAT {
+        g_last_reg = g_ns0.get(e)
+        g_last_vt = VT_F64
+        return
+    }
     if k == NK_STR {
         g_last_reg = intern_str(g_ns0.get(e))
         g_last_vt = VT_STR
         return
     }
+    if k == NK_TAKE {
+        let sub = g_ni0[e]
+        cg_expr(sub)
+        if sub >= 0 && g_nk[sub] == NK_IDENT {
+            let nm = g_ns0.get(sub)
+            if g_loc_map.contains(nm) == 1 {
+                let idx = g_loc_map.get_or(nm, 0)
+                g_loc_moved[idx] = 1
+            }
+        }
+        return
+    }
+    if k == NK_CAST {
+        cg_expr(g_ni0[e])
+        let v = g_last_reg
+        let svt = g_last_vt
+        let ck = g_ni1[e]
+        if ck == CAST_F64 {
+            if svt == VT_F64 { return }
+            if svt == VT_I64 {
+                let r = next_reg()
+                g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = sitofp i64 "); g_body.push_str(v); g_body.push_str(" to double\n")
+                g_last_reg = r; g_last_vt = VT_F64; return
+            }
+            diag_err(e, "invalid_cast", str.concat("cannot cast ", str.concat(vt_name(svt), " to f64")))
+            g_last_reg = "0.0"; g_last_vt = VT_F64; return
+        }
+        if ck == CAST_I64 {
+            if svt == VT_I64 { return }
+            if svt == VT_F64 {
+                let r = next_reg()
+                g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = fptosi double "); g_body.push_str(v); g_body.push_str(" to i64\n")
+                g_last_reg = r; g_last_vt = VT_I64; return
+            }
+            diag_err(e, "invalid_cast", str.concat("cannot cast ", str.concat(vt_name(svt), " to i64")))
+            g_last_reg = "0"; g_last_vt = VT_I64; return
+        }
+        if ck == CAST_U8 {
+            var iv = v
+            if svt == VT_F64 {
+                let t = next_reg()
+                g_body.push_str("  "); g_body.push_str(t); g_body.push_str(" = fptosi double "); g_body.push_str(v); g_body.push_str(" to i64\n")
+                iv = t
+            }
+            let r = next_reg()
+            g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = and i64 "); g_body.push_str(iv); g_body.push_str(", 255\n")
+            g_last_reg = r; g_last_vt = VT_I64; return
+        }
+        if ck == CAST_I32 {
+            var iv = v
+            if svt == VT_F64 {
+                let t = next_reg()
+                g_body.push_str("  "); g_body.push_str(t); g_body.push_str(" = fptosi double "); g_body.push_str(v); g_body.push_str(" to i64\n")
+                iv = t
+            }
+            let t32 = next_reg(); let r = next_reg()
+            g_body.push_str("  "); g_body.push_str(t32); g_body.push_str(" = trunc i64 "); g_body.push_str(iv); g_body.push_str(" to i32\n")
+            g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = sext i32 "); g_body.push_str(t32); g_body.push_str(" to i64\n")
+            g_last_reg = r; g_last_vt = VT_I64; return
+        }
+        if ck == CAST_BOOL {
+            let c = next_reg(); let r = next_reg()
+            if svt == VT_F64 {
+                g_body.push_str("  "); g_body.push_str(c); g_body.push_str(" = fcmp one double "); g_body.push_str(v); g_body.push_str(", 0.0\n")
+            } else {
+                g_body.push_str("  "); g_body.push_str(c); g_body.push_str(" = icmp ne i64 "); g_body.push_str(v); g_body.push_str(", 0\n")
+            }
+            g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = zext i1 "); g_body.push_str(c); g_body.push_str(" to i64\n")
+            g_last_reg = r; g_last_vt = VT_I64; return
+        }
+        return
+    }
+    if k == NK_CLOSURE {
+        let rvt = g_ni0[e]
+        let cbody = g_ni1[e]
+        let sig_vt = g_ni2[e]
+        let cid = g_clos_cnt
+        g_clos_cnt += 1
+        let cname = str.concat("__clos_", str.from_i64(cid))
+        // Collect captured local variables from enclosing scope
+        var param_set = StrMap.with_capacity(8)
+        var pi: i64 = 0
+        while pi < g_nc_len[e] {
+            param_set.insert(g_ns0.get(child_at(e, pi)), 1)
+            pi += 1
+        }
+        let coff = g_clos_cnames.len()
+        var ccnt: i64 = 0
+        var cap_addrs = StrVec.with_capacity(8)
+        var li: i64 = 0
+        while li < g_loc_addr.len() {
+            // Reconstruct local var name from `%loc_<name>_<id>` via AST lookup
+            li += 1
+        }
+        // Scan AST identifiers in cbody for enclosing locals not in param_set
+        var seen_cap = StrMap.with_capacity(16)
+        var scan_stack = Vec.with_capacity(64)
+        scan_stack.push(cbody)
+        while scan_stack.len() > 0 {
+            let nd = scan_stack.pop()
+            if nd < 0 { continue }
+            let nk = g_nk[nd]
+            if nk == NK_IDENT {
+                let inm = g_ns0.get(nd)
+                if param_set.contains(inm) == 0 && seen_cap.contains(inm) == 0 && g_loc_map.contains(inm) == 1 {
+                    let lidx = g_loc_map.get_or(inm, 0)
+                    seen_cap.insert(inm, 1)
+                    g_clos_cnames.push(inm)
+                    g_clos_cvts.push(g_loc_vt[lidx])
+                    cap_addrs.push(g_loc_addr.get(lidx))
+                    ccnt += 1
+                }
+            } else if nk == NK_BLOCK {
+                var bi: i64 = 0
+                while bi < g_nc_len[nd] {
+                    let st = child_at(nd, bi)
+                    if g_nk[st] == NK_LET || g_nk[st] == NK_VAR {
+                        param_set.insert(g_ns0.get(st), 1)
+                        scan_stack.push(g_ni1[st])
+                    } else if g_nk[st] == NK_EXPR_STMT || g_nk[st] == NK_ASSERT {
+                        scan_stack.push(g_ni0[st])
+                    }
+                    bi += 1
+                }
+                if g_ni0[nd] >= 0 { scan_stack.push(g_ni0[nd]) }
+            } else if nk == NK_BINARY || nk == NK_ASSIGN {
+                scan_stack.push(g_ni1[nd]); scan_stack.push(g_ni2[nd])
+            } else if nk == NK_UNARY {
+                scan_stack.push(g_ni1[nd])
+            } else if nk == NK_CAST || nk == NK_TAKE || nk == NK_FIELD || nk == NK_RETURN || nk == NK_LOOP {
+                scan_stack.push(g_ni0[nd])
+            } else if nk == NK_INDEX || nk == NK_WHILE {
+                scan_stack.push(g_ni0[nd]); scan_stack.push(g_ni1[nd])
+            } else if nk == NK_IF || nk == NK_FOR {
+                scan_stack.push(g_ni0[nd]); scan_stack.push(g_ni1[nd]); scan_stack.push(g_ni2[nd])
+            } else if nk == NK_CALL || nk == NK_MCALL || nk == NK_ENUM_LIT {
+                scan_stack.push(g_ni0[nd])
+                var ci: i64 = 0
+                while ci < g_nc_len[nd] { scan_stack.push(child_at(nd, ci)); ci += 1 }
+            } else if nk == NK_STRUCT_LIT {
+                var ci: i64 = 0
+                while ci < g_nc_len[nd] { scan_stack.push(g_ni1[child_at(nd, ci)]); ci += 1 }
+            } else if nk == NK_MATCH {
+                scan_stack.push(g_ni0[nd])
+                var ci: i64 = 0
+                while ci < g_nc_len[nd] { scan_stack.push(g_ni2[child_at(nd, ci)]); ci += 1 }
+            }
+        }
+        g_clos_nodes.push(e)
+        g_clos_names.push(cname)
+        g_clos_coff.push(coff)
+        g_clos_ccnt.push(ccnt)
+        var env_r = "null"
+        if ccnt > 0 {
+            env_r = next_reg()
+            g_body.push_str("  "); g_body.push_str(env_r); g_body.push_str(" = call ptr @calloc(i64 1, i64 "); g_body.push_i64(ccnt * 8); g_body.push_str(")\n")
+            var ci: i64 = 0
+            while ci < ccnt {
+                let cvt = g_clos_cvts[coff + ci]
+                let lv = next_reg()
+                let ep = next_reg()
+                g_body.push_str("  "); g_body.push_str(lv); g_body.push_str(" = load "); g_body.push_str(vt_ll(cvt)); g_body.push_str(", ptr "); g_body.push_str(cap_addrs.get(ci)); g_body.push_str(", align 8\n")
+                g_body.push_str("  "); g_body.push_str(ep); g_body.push_str(" = getelementptr inbounds i8, ptr "); g_body.push_str(env_r); g_body.push_str(", i64 "); g_body.push_i64(ci * 8); g_body.push_str("\n")
+                g_body.push_str("  store "); g_body.push_str(vt_ll(cvt)); g_body.push_str(" "); g_body.push_str(lv); g_body.push_str(", ptr "); g_body.push_str(ep); g_body.push_str(", align 8\n")
+                ci += 1
+            }
+        }
+        let cls = next_reg()
+        let cep = next_reg()
+        g_body.push_str("  "); g_body.push_str(cls); g_body.push_str(" = call ptr @calloc(i64 1, i64 16)\n")
+        g_body.push_str("  store ptr @ichor_fn_"); g_body.push_str(cname); g_body.push_str(", ptr "); g_body.push_str(cls); g_body.push_str(", align 8\n")
+        g_body.push_str("  "); g_body.push_str(cep); g_body.push_str(" = getelementptr inbounds i8, ptr "); g_body.push_str(cls); g_body.push_str(", i64 8\n")
+        g_body.push_str("  store ptr "); g_body.push_str(env_r); g_body.push_str(", ptr "); g_body.push_str(cep); g_body.push_str(", align 8\n")
+        g_last_reg = cls; g_last_vt = sig_vt; return
+    }
     if k == NK_IDENT {
         let nm = g_ns0.get(e)
         if g_loc_map.contains(nm) == 1 {
             let idx = g_loc_map.get_or(nm, 0)
+            if g_loc_moved[idx] == 1 {
+                diag_err(e, "use_after_move", str.concat("use of moved value `", str.concat(nm, "`")))
+            }
             let vt = g_loc_vt[idx]
             let r = next_reg()
             g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = load ")
@@ -1573,6 +3381,11 @@ fn cg_expr(e: i64) {
             return
         }
         if g_const_has.contains(nm) == 1 {
+            if g_const_vt.get_or(nm, VT_I64) == VT_F64 {
+                g_last_reg = g_const_fstr.get(g_const_fidx.get_or(nm, 0))
+                g_last_vt = VT_F64
+                return
+            }
             g_last_reg = str.from_i64(g_const_val.get_or(nm, 0))
             g_last_vt = VT_I64
             return
@@ -1586,14 +3399,46 @@ fn cg_expr(e: i64) {
             g_last_vt = vt
             return
         }
+        // Named top-level function used as first-class function value!
+        var fn_key = nm
+        if g_fn_ret.contains(fn_key) == 0 && g_sym_alias.contains(nm) == 1 {
+            fn_key = g_sym_target_v.get(g_sym_alias.get_or(nm, 0))
+        }
+        if g_fn_ret.contains(fn_key) == 1 {
+            let rvt = g_fn_ret.get_or(fn_key, VT_VOID)
+            let ar = g_fn_arity.get_or(fn_key, 0)
+            let po = g_fn_poff.get_or(fn_key, 0)
+            var pvts = Vec.with_capacity(ar)
+            var pi: i64 = 0
+            while pi < ar { pvts.push(g_fn_pvts[po + pi]); pi += 1 }
+            let sig_vt = intern_fsig(rvt, pvts)
+            if g_thunk_done.contains(fn_key) == 0 {
+                g_thunk_done.insert(fn_key, 1)
+                g_thunk_fns.push(fn_key)
+            }
+            let cls = next_reg()
+            let cep = next_reg()
+            g_body.push_str("  "); g_body.push_str(cls); g_body.push_str(" = call ptr @calloc(i64 1, i64 16)\n")
+            g_body.push_str("  store ptr @ichor_fn___thunk_"); g_body.push_str(fn_key); g_body.push_str(", ptr "); g_body.push_str(cls); g_body.push_str(", align 8\n")
+            g_body.push_str("  "); g_body.push_str(cep); g_body.push_str(" = getelementptr inbounds i8, ptr "); g_body.push_str(cls); g_body.push_str(", i64 8\n")
+            g_body.push_str("  store ptr null, ptr "); g_body.push_str(cep); g_body.push_str(", align 8\n")
+            g_last_reg = cls; g_last_vt = sig_vt; return
+        }
+        diag_err(e, "undefined_variable", str.concat("undefined identifier `", str.concat(nm, "`")))
         g_last_reg = "0"; g_last_vt = VT_I64; return
     }
     if k == NK_UNARY {
         let op = g_ni0[e]
         cg_expr(g_ni1[e])
         let v = g_last_reg
+        let svt = g_last_vt
         let r = next_reg()
         if op == TK_MINUS {
+            if svt == VT_F64 {
+                g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = fneg double "); g_body.push_str(v); g_body.push_str("\n")
+                g_last_reg = r; g_last_vt = VT_F64; return
+            }
+            if svt != VT_I64 { diag_err(e, "type_mismatch", str.concat("cannot negate ", vt_name(svt))) }
             g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = sub i64 0, "); g_body.push_str(v); g_body.push_str("\n")
         } else if op == TK_BANG {
             let c = next_reg()
@@ -1641,10 +3486,38 @@ fn cg_expr(e: i64) {
         let lvt = g_last_vt
         cg_expr(g_ni2[e])
         let rv = g_last_reg
+        let rvt = g_last_vt
         if lvt == VT_STR && op == TK_PLUS {
+            if rvt != VT_STR { diag_err(e, "type_mismatch", str.concat("cannot concatenate str with ", vt_name(rvt))) }
             let r = next_reg()
             g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = call ptr @ichor_str_concat(ptr "); g_body.push_str(lv); g_body.push_str(", ptr "); g_body.push_str(rv); g_body.push_str(")\n")
             g_last_reg = r; g_last_vt = VT_STR; return
+        }
+        if lvt == VT_F64 || rvt == VT_F64 {
+            if lvt != VT_F64 || rvt != VT_F64 {
+                diag_err(e, "type_mismatch", str.concat("cannot mix ", str.concat(vt_name(lvt), str.concat(" and ", str.concat(vt_name(rvt), " (use explicit `as f64` or `as i64`)")))))
+                g_last_reg = "0.0"; g_last_vt = VT_F64; return
+            }
+            let r = next_reg()
+            if op == TK_PLUS { g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = fadd double "); g_body.push_str(lv); g_body.push_str(", "); g_body.push_str(rv); g_body.push_str("\n"); g_last_reg = r; g_last_vt = VT_F64; return }
+            if op == TK_MINUS { g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = fsub double "); g_body.push_str(lv); g_body.push_str(", "); g_body.push_str(rv); g_body.push_str("\n"); g_last_reg = r; g_last_vt = VT_F64; return }
+            if op == TK_STAR { g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = fmul double "); g_body.push_str(lv); g_body.push_str(", "); g_body.push_str(rv); g_body.push_str("\n"); g_last_reg = r; g_last_vt = VT_F64; return }
+            if op == TK_SLASH { g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = fdiv double "); g_body.push_str(lv); g_body.push_str(", "); g_body.push_str(rv); g_body.push_str("\n"); g_last_reg = r; g_last_vt = VT_F64; return }
+            if op == TK_PCT { g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = frem double "); g_body.push_str(lv); g_body.push_str(", "); g_body.push_str(rv); g_body.push_str("\n"); g_last_reg = r; g_last_vt = VT_F64; return }
+            var fpred = "oeq"
+            if op == TK_NEQ { fpred = "one" }
+            else if op == TK_LT { fpred = "olt" }
+            else if op == TK_LE { fpred = "ole" }
+            else if op == TK_GT { fpred = "ogt" }
+            else if op == TK_GE { fpred = "oge" }
+            let fc = next_reg()
+            g_body.push_str("  "); g_body.push_str(fc); g_body.push_str(" = fcmp "); g_body.push_str(fpred); g_body.push_str(" double "); g_body.push_str(lv); g_body.push_str(", "); g_body.push_str(rv); g_body.push_str("\n")
+            g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = zext i1 "); g_body.push_str(fc); g_body.push_str(" to i64\n")
+            g_last_reg = r; g_last_vt = VT_I64; return
+        }
+        if lvt != VT_I64 || rvt != VT_I64 {
+            diag_err(e, "type_mismatch", str.concat("binary operator requires i64 or f64 operands, got ", str.concat(vt_name(lvt), str.concat(" and ", vt_name(rvt)))))
+            g_last_reg = "0"; g_last_vt = VT_I64; return
         }
         if op == TK_SLASH || op == TK_PCT {
             if g_oct_proved_div0[e] == 1 {
@@ -1694,23 +3567,42 @@ fn cg_expr(e: i64) {
             var vt = VT_I64
             if g_loc_map.contains(nm) == 1 {
                 let idx = g_loc_map.get_or(nm, 0)
+                if g_loc_mut[idx] == 0 {
+                    diag_err(tgt, "immutable_assign", str.concat("cannot assign to immutable `let` binding `", str.concat(nm, "` (declare with `var`)")))
+                }
+                if op == TK_EQ { g_loc_moved[idx] = 0 }
                 addr = g_loc_addr.get(idx)
                 vt = g_loc_vt[idx]
-            } else {
+            } else if g_glob_vt.contains(nm) == 1 {
                 addr = str.concat("@g_", nm)
                 vt = g_glob_vt.get_or(nm, VT_I64)
+            } else {
+                diag_err(tgt, "undefined_variable", str.concat("cannot assign to undefined variable `", str.concat(nm, "`")))
+                g_last_reg = ""; g_last_vt = VT_VOID; return
+            }
+            if rvt != VT_VOID && vt_compatible(vt, rvt) == 0 {
+                diag_err(e, "type_mismatch", str.concat("cannot assign ", str.concat(vt_name(rvt), str.concat(" to `", str.concat(nm, str.concat("` of type ", vt_name(vt)))))))
+                g_last_reg = ""; g_last_vt = VT_VOID; return
             }
             var val = rv
             if op != TK_EQ {
                 let cur = next_reg()
                 let res = next_reg()
-                g_body.push_str("  "); g_body.push_str(cur); g_body.push_str(" = load i64, ptr "); g_body.push_str(addr); g_body.push_str(", align 8\n")
-                var ins = "add"
-                if op == TK_MINUSEQ { ins = "sub" }
-                else if op == TK_STAREQ { ins = "mul" }
-                else if op == TK_PIPEEQ { ins = "or" }
-                else if op == TK_AMPEQ { ins = "and" }
-                g_body.push_str("  "); g_body.push_str(res); g_body.push_str(" = "); g_body.push_str(ins); g_body.push_str(" i64 "); g_body.push_str(cur); g_body.push_str(", "); g_body.push_str(rv); g_body.push_str("\n")
+                if vt == VT_F64 {
+                    g_body.push_str("  "); g_body.push_str(cur); g_body.push_str(" = load double, ptr "); g_body.push_str(addr); g_body.push_str(", align 8\n")
+                    var fins = "fadd"
+                    if op == TK_MINUSEQ { fins = "fsub" }
+                    else if op == TK_STAREQ { fins = "fmul" }
+                    g_body.push_str("  "); g_body.push_str(res); g_body.push_str(" = "); g_body.push_str(fins); g_body.push_str(" double "); g_body.push_str(cur); g_body.push_str(", "); g_body.push_str(rv); g_body.push_str("\n")
+                } else {
+                    g_body.push_str("  "); g_body.push_str(cur); g_body.push_str(" = load i64, ptr "); g_body.push_str(addr); g_body.push_str(", align 8\n")
+                    var ins = "add"
+                    if op == TK_MINUSEQ { ins = "sub" }
+                    else if op == TK_STAREQ { ins = "mul" }
+                    else if op == TK_PIPEEQ { ins = "or" }
+                    else if op == TK_AMPEQ { ins = "and" }
+                    g_body.push_str("  "); g_body.push_str(res); g_body.push_str(" = "); g_body.push_str(ins); g_body.push_str(" i64 "); g_body.push_str(cur); g_body.push_str(", "); g_body.push_str(rv); g_body.push_str("\n")
+                }
                 val = res
             }
             let ll = if rvt == VT_I64 { vt_ll(vt) } else { vt_ll(rvt) }
@@ -1722,44 +3614,88 @@ fn cg_expr(e: i64) {
             cg_expr(g_ni1[tgt])
             let iv = g_last_reg
             if ovt == VT_BYTES {
-                let dp = next_reg(); let data = next_reg(); let ep = next_reg(); let bv = next_reg()
-                g_body.push_str("  "); g_body.push_str(dp); g_body.push_str(" = getelementptr inbounds %struct.IchorBytes, ptr "); g_body.push_str(ov); g_body.push_str(", i32 0, i32 0\n")
-                g_body.push_str("  "); g_body.push_str(data); g_body.push_str(" = load ptr, ptr "); g_body.push_str(dp); g_body.push_str(", align 8\n")
-                g_body.push_str("  "); g_body.push_str(ep); g_body.push_str(" = getelementptr inbounds i8, ptr "); g_body.push_str(data); g_body.push_str(", i64 "); g_body.push_str(iv); g_body.push_str("\n")
-                g_body.push_str("  "); g_body.push_str(bv); g_body.push_str(" = trunc i64 "); g_body.push_str(rv); g_body.push_str(" to i8\n")
-                g_body.push_str("  store i8 "); g_body.push_str(bv); g_body.push_str(", ptr "); g_body.push_str(ep); g_body.push_str(", align 1\n")
-            } else if g_oct_proved_bounds[tgt] == 1 {
-                g_bounds_elided += 1
-                let dp = next_reg(); let data = next_reg(); let ep = next_reg()
-                g_body.push_str("  "); g_body.push_str(dp); g_body.push_str(" = getelementptr inbounds %struct.IchorVec, ptr "); g_body.push_str(ov); g_body.push_str(", i32 0, i32 0\n")
-                g_body.push_str("  "); g_body.push_str(data); g_body.push_str(" = load ptr, ptr "); g_body.push_str(dp); g_body.push_str(", align 8\n")
-                g_body.push_str("  "); g_body.push_str(ep); g_body.push_str(" = getelementptr inbounds i64, ptr "); g_body.push_str(data); g_body.push_str(", i64 "); g_body.push_str(iv); g_body.push_str("\n")
-                g_body.push_str("  store i64 "); g_body.push_str(rv); g_body.push_str(", ptr "); g_body.push_str(ep); g_body.push_str(", align 8\n")
+                if g_oct_proved_bounds[tgt] == 1 {
+                    g_bounds_elided += 1
+                    let dp = next_reg(); let data = next_reg(); let ep = next_reg(); let bv = next_reg()
+                    g_body.push_str("  ; @proved(octagon_dbm_bytes_bounds)\n")
+                    g_body.push_str("  "); g_body.push_str(dp); g_body.push_str(" = getelementptr inbounds %struct.IchorBytes, ptr "); g_body.push_str(ov); g_body.push_str(", i32 0, i32 0\n")
+                    g_body.push_str("  "); g_body.push_str(data); g_body.push_str(" = load ptr, ptr "); g_body.push_str(dp); g_body.push_str(", align 8\n")
+                    g_body.push_str("  "); g_body.push_str(ep); g_body.push_str(" = getelementptr inbounds i8, ptr "); g_body.push_str(data); g_body.push_str(", i64 "); g_body.push_str(iv); g_body.push_str("\n")
+                    g_body.push_str("  "); g_body.push_str(bv); g_body.push_str(" = trunc i64 "); g_body.push_str(rv); g_body.push_str(" to i8\n")
+                    g_body.push_str("  store i8 "); g_body.push_str(bv); g_body.push_str(", ptr "); g_body.push_str(ep); g_body.push_str(", align 1\n")
+                } else {
+                    g_body.push_str("  call void @ichor_bytes_set_checked(ptr "); g_body.push_str(ov); g_body.push_str(", i64 "); g_body.push_str(iv); g_body.push_str(", i64 "); g_body.push_str(rv); g_body.push_str(")\n")
+                }
+            } else if is_vec_vt(ovt) == 1 {
+                let evt = vec_elem_vt(ovt)
+                if vt_compatible(evt, rvt) == 0 {
+                    diag_err(e, "type_mismatch", str.concat("cannot store ", str.concat(vt_name(rvt), str.concat(" into ", vt_name(ovt)))))
+                    g_last_reg = ""; g_last_vt = VT_VOID; return
+                }
+                if g_oct_proved_bounds[tgt] == 1 {
+                    g_bounds_elided += 1
+                    let dp = next_reg(); let data = next_reg(); let ep = next_reg()
+                    g_body.push_str("  "); g_body.push_str(dp); g_body.push_str(" = getelementptr inbounds %struct.IchorVec, ptr "); g_body.push_str(ov); g_body.push_str(", i32 0, i32 0\n")
+                    g_body.push_str("  "); g_body.push_str(data); g_body.push_str(" = load ptr, ptr "); g_body.push_str(dp); g_body.push_str(", align 8\n")
+                    g_body.push_str("  "); g_body.push_str(ep); g_body.push_str(" = getelementptr inbounds i64, ptr "); g_body.push_str(data); g_body.push_str(", i64 "); g_body.push_str(iv); g_body.push_str("\n")
+                    g_body.push_str("  store "); g_body.push_str(vt_ll(evt)); g_body.push_str(" "); g_body.push_str(rv); g_body.push_str(", ptr "); g_body.push_str(ep); g_body.push_str(", align 8\n")
+                } else {
+                    var sv = rv
+                    if evt == VT_F64 {
+                        sv = next_reg()
+                        g_body.push_str("  "); g_body.push_str(sv); g_body.push_str(" = bitcast double "); g_body.push_str(rv); g_body.push_str(" to i64\n")
+                    } else if evt != VT_I64 {
+                        sv = next_reg()
+                        g_body.push_str("  "); g_body.push_str(sv); g_body.push_str(" = ptrtoint ptr "); g_body.push_str(rv); g_body.push_str(" to i64\n")
+                    }
+                    g_body.push_str("  call void @ichor_vec_set_checked(ptr "); g_body.push_str(ov); g_body.push_str(", i64 "); g_body.push_str(iv); g_body.push_str(", i64 "); g_body.push_str(sv); g_body.push_str(")\n")
+                }
             } else {
-                g_body.push_str("  call void @ichor_vec_set_checked(ptr "); g_body.push_str(ov); g_body.push_str(", i64 "); g_body.push_str(iv); g_body.push_str(", i64 "); g_body.push_str(rv); g_body.push_str(")\n")
+                diag_err(tgt, "not_indexable", str.concat("cannot index into ", vt_name(ovt)))
             }
         } else if g_nk[tgt] == NK_FIELD {
             cg_expr(g_ni0[tgt])
             let ov = g_last_reg
             let ovt = g_last_vt
+            if ovt < VT_STRUCT_BASE || ovt >= VT_ENUM_BASE {
+                diag_err(tgt, "unknown_field", str.concat("type ", str.concat(vt_name(ovt), " has no fields")))
+                g_last_reg = ""; g_last_vt = VT_VOID; return
+            }
             let sid = ovt - VT_STRUCT_BASE
             let sname = g_st_names.get(sid)
-            let fkey = str.concat(sname, str.concat(".", g_ns0.get(tgt)))
+            let fnm = g_ns0.get(tgt)
+            let fkey = str.concat(sname, str.concat(".", fnm))
+            if g_st_fidx.contains(fkey) == 0 {
+                diag_err(tgt, "unknown_field", str.concat("struct `", str.concat(sname, str.concat("` has no field `", str.concat(fnm, "`")))))
+                g_last_reg = ""; g_last_vt = VT_VOID; return
+            }
             let fi = g_st_fidx.get_or(fkey, 0)
             let fvt = g_st_fvt.get_or(fkey, VT_I64)
+            if rvt != VT_VOID && vt_compatible(fvt, rvt) == 0 {
+                diag_err(e, "type_mismatch", str.concat("field `", str.concat(fkey, str.concat("` expects ", str.concat(vt_name(fvt), str.concat(", got ", vt_name(rvt)))))))
+                g_last_reg = ""; g_last_vt = VT_VOID; return
+            }
             let fp = next_reg()
             g_body.push_str("  "); g_body.push_str(fp); g_body.push_str(" = getelementptr inbounds i8, ptr "); g_body.push_str(ov); g_body.push_str(", i64 "); g_body.push_i64(fi * 8); g_body.push_str("\n")
             var val = rv
             if op != TK_EQ {
                 let cur = next_reg()
                 let res = next_reg()
-                g_body.push_str("  "); g_body.push_str(cur); g_body.push_str(" = load i64, ptr "); g_body.push_str(fp); g_body.push_str(", align 8\n")
-                var ins = "add"
-                if op == TK_MINUSEQ { ins = "sub" }
-                else if op == TK_STAREQ { ins = "mul" }
-                else if op == TK_PIPEEQ { ins = "or" }
-                else if op == TK_AMPEQ { ins = "and" }
-                g_body.push_str("  "); g_body.push_str(res); g_body.push_str(" = "); g_body.push_str(ins); g_body.push_str(" i64 "); g_body.push_str(cur); g_body.push_str(", "); g_body.push_str(rv); g_body.push_str("\n")
+                if fvt == VT_F64 {
+                    g_body.push_str("  "); g_body.push_str(cur); g_body.push_str(" = load double, ptr "); g_body.push_str(fp); g_body.push_str(", align 8\n")
+                    var fins = "fadd"
+                    if op == TK_MINUSEQ { fins = "fsub" }
+                    else if op == TK_STAREQ { fins = "fmul" }
+                    g_body.push_str("  "); g_body.push_str(res); g_body.push_str(" = "); g_body.push_str(fins); g_body.push_str(" double "); g_body.push_str(cur); g_body.push_str(", "); g_body.push_str(rv); g_body.push_str("\n")
+                } else {
+                    g_body.push_str("  "); g_body.push_str(cur); g_body.push_str(" = load i64, ptr "); g_body.push_str(fp); g_body.push_str(", align 8\n")
+                    var ins = "add"
+                    if op == TK_MINUSEQ { ins = "sub" }
+                    else if op == TK_STAREQ { ins = "mul" }
+                    else if op == TK_PIPEEQ { ins = "or" }
+                    else if op == TK_AMPEQ { ins = "and" }
+                    g_body.push_str("  "); g_body.push_str(res); g_body.push_str(" = "); g_body.push_str(ins); g_body.push_str(" i64 "); g_body.push_str(cur); g_body.push_str(", "); g_body.push_str(rv); g_body.push_str("\n")
+                }
                 val = res
             }
             g_body.push_str("  store "); g_body.push_str(vt_ll(fvt)); g_body.push_str(" "); g_body.push_str(val); g_body.push_str(", ptr "); g_body.push_str(fp); g_body.push_str(", align 8\n")
@@ -1778,10 +3714,17 @@ fn cg_expr(e: i64) {
             let ch = child_at(e, i)
             let fnm = g_ns0.get(ch)
             let fkey = str.concat(sname, str.concat(".", fnm))
+            if g_st_fidx.contains(fkey) == 0 {
+                diag_err(ch, "unknown_field", str.concat("struct `", str.concat(sname, str.concat("` has no field `", str.concat(fnm, "`")))))
+                i += 1; continue
+            }
             let fi = g_st_fidx.get_or(fkey, 0)
             let fvt = g_st_fvt.get_or(fkey, VT_I64)
             cg_expr(g_ni1[ch])
             let fv = g_last_reg
+            if vt_compatible(fvt, g_last_vt) == 0 {
+                diag_err(ch, "type_mismatch", str.concat("field `", str.concat(fkey, str.concat("` expects ", str.concat(vt_name(fvt), str.concat(", got ", vt_name(g_last_vt)))))))
+            }
             let fp = next_reg()
             g_body.push_str("  "); g_body.push_str(fp); g_body.push_str(" = getelementptr inbounds i8, ptr "); g_body.push_str(sp); g_body.push_str(", i64 "); g_body.push_i64(fi * 8); g_body.push_str("\n")
             g_body.push_str("  store "); g_body.push_str(vt_ll(fvt)); g_body.push_str(" "); g_body.push_str(fv); g_body.push_str(", ptr "); g_body.push_str(fp); g_body.push_str(", align 8\n")
@@ -1789,13 +3732,197 @@ fn cg_expr(e: i64) {
         }
         g_last_reg = sp; g_last_vt = VT_STRUCT_BASE + sid; return
     }
+    if k == NK_ENUM_LIT {
+        let eid = g_ni0[e]
+        let ename = g_ns0.get(e)
+        let vname = g_ns1.get(e)
+        let vkey = str.concat(ename, str.concat("::", vname))
+        if g_ev_map.contains(vkey) == 0 {
+            diag_err(e, "unknown_variant", str.concat("enum `", str.concat(ename, str.concat("` has no variant `", str.concat(vname, "`")))))
+            g_last_reg = "null"; g_last_vt = VT_ENUM_BASE + eid; return
+        }
+        let vid = g_ev_map.get_or(vkey, 0)
+        let vtag = g_ev_tag[vid]
+        let poff = g_ev_poff[vid]
+        let pcnt = g_ev_pcnt[vid]
+        if g_nc_len[e] != pcnt {
+            var vm = StringBuilder.with_capacity(96)
+            vm.push_str("variant `"); vm.push_str(vkey); vm.push_str("` expects "); vm.push_i64(pcnt)
+            vm.push_str(" field(s), got "); vm.push_i64(g_nc_len[e])
+            diag_err(e, "arity_mismatch", vm.finish())
+        }
+        let nbytes = (1 + g_en_maxf[eid]) * 8
+        let ep = next_reg()
+        g_body.push_str("  "); g_body.push_str(ep); g_body.push_str(" = call ptr @calloc(i64 1, i64 "); g_body.push_i64(nbytes); g_body.push_str(")\n")
+        g_body.push_str("  store i64 "); g_body.push_i64(vtag); g_body.push_str(", ptr "); g_body.push_str(ep); g_body.push_str(", align 8\n")
+        var i: i64 = 0
+        while i < g_nc_len[e] && i < pcnt {
+            let fvt = g_ev_pvts[poff + i]
+            cg_expr(child_at(e, i))
+            let fv = g_last_reg
+            if vt_compatible(fvt, g_last_vt) == 0 {
+                diag_err(child_at(e, i), "type_mismatch", str.concat("variant `", str.concat(vkey, str.concat("` expects ", str.concat(vt_name(fvt), str.concat(", got ", vt_name(g_last_vt)))))))
+            }
+            let fp = next_reg()
+            g_body.push_str("  "); g_body.push_str(fp); g_body.push_str(" = getelementptr inbounds i8, ptr "); g_body.push_str(ep); g_body.push_str(", i64 "); g_body.push_i64((1 + i) * 8); g_body.push_str("\n")
+            g_body.push_str("  store "); g_body.push_str(vt_ll(fvt)); g_body.push_str(" "); g_body.push_str(fv); g_body.push_str(", ptr "); g_body.push_str(fp); g_body.push_str(", align 8\n")
+            i += 1
+        }
+        g_last_reg = ep; g_last_vt = VT_ENUM_BASE + eid; return
+    }
+    if k == NK_MATCH {
+        cg_expr(g_ni0[e])
+        let scr = g_last_reg
+        let scr_vt = g_last_vt
+        let is_enum = if scr_vt >= VT_ENUM_BASE && scr_vt < VT_VEC_STRUCT_BASE { 1 } else { 0 }
+        var eid: i64 = 0
+        var ename = ""
+        var tag_reg = scr
+        if is_enum == 1 {
+            eid = scr_vt - VT_ENUM_BASE
+            ename = g_en_names.get(eid)
+            tag_reg = next_reg()
+            g_body.push_str("  "); g_body.push_str(tag_reg); g_body.push_str(" = load i64, ptr "); g_body.push_str(scr); g_body.push_str(", align 8\n")
+            // Compile-time exhaustiveness check!
+            let vcnt = g_en_vcnt[eid]
+            let voff = g_en_voff[eid]
+            var seen = Vec.with_capacity(vcnt + 1)
+            var si: i64 = 0
+            while si < vcnt { seen.push(0); si += 1 }
+            var has_wild: i64 = 0
+            var ai: i64 = 0
+            while ai < g_nc_len[e] {
+                let arm = child_at(e, ai)
+                let pk = g_ni0[arm]
+                if pk == 0 {
+                    has_wild = 1
+                } else if pk == 2 {
+                    let aen = g_ns0.get(arm)
+                    let avn = g_ns1.get(arm)
+                    let eff_en = if str.len(aen) > 0 { aen } else { ename }
+                    let vk = str.concat(eff_en, str.concat("::", avn))
+                    if g_ev_map.contains(vk) == 0 {
+                        diag_err(arm, "unknown_variant", str.concat("unknown pattern variant `", str.concat(vk, "`")))
+                    } else {
+                        let vid = g_ev_map.get_or(vk, 0)
+                        if g_ev_eid[vid] != eid {
+                            diag_err(arm, "type_mismatch", str.concat("pattern `", str.concat(vk, str.concat("` does not match enum `", str.concat(ename, "`")))))
+                        } else {
+                            seen[g_ev_tag[vid]] = 1
+                            if g_nc_len[arm] != g_ev_pcnt[vid] {
+                                diag_err(arm, "arity_mismatch", str.concat("pattern `", str.concat(vk, "` binding count mismatch")))
+                            }
+                        }
+                    }
+                }
+                ai += 1
+            }
+            if has_wild == 0 {
+                si = 0
+                while si < vcnt {
+                    if seen[si] == 0 {
+                        diag_err(e, "non_exhaustive_match", str.concat("non-exhaustive match on enum `", str.concat(ename, str.concat("`: missing variant `", str.concat(g_ev_name.get(voff + si), "`")))))
+                    }
+                    si += 1
+                }
+            }
+        }
+        let endL = next_lbl("m_end")
+        var res_a = ""
+        var res_vt = VT_VOID
+        let narms = g_nc_len[e]
+        var ai: i64 = 0
+        while ai < narms {
+            let arm = child_at(e, ai)
+            let pk = g_ni0[arm]
+            let body = g_ni2[arm]
+            let armL = next_lbl("m_arm")
+            let nextL = if ai + 1 < narms { next_lbl("m_nxt") } else { endL }
+            var vid: i64 = -1
+            if pk == 0 {
+                g_body.push_str("  br label %"); g_body.push_str(armL); g_body.push_str("\n")
+            } else if pk == 1 {
+                let cmp = next_reg()
+                g_body.push_str("  "); g_body.push_str(cmp); g_body.push_str(" = icmp eq i64 "); g_body.push_str(tag_reg); g_body.push_str(", "); g_body.push_i64(g_ni1[arm]); g_body.push_str("\n")
+                g_body.push_str("  br i1 "); g_body.push_str(cmp); g_body.push_str(", label %"); g_body.push_str(armL); g_body.push_str(", label %"); g_body.push_str(nextL); g_body.push_str("\n")
+            } else {
+                let aen = g_ns0.get(arm)
+                let avn = g_ns1.get(arm)
+                let eff_en = if str.len(aen) > 0 { aen } else { ename }
+                let vk = str.concat(eff_en, str.concat("::", avn))
+                vid = g_ev_map.get_or(vk, 0)
+                let vtag = g_ev_tag[vid]
+                let cmp = next_reg()
+                g_body.push_str("  "); g_body.push_str(cmp); g_body.push_str(" = icmp eq i64 "); g_body.push_str(tag_reg); g_body.push_str(", "); g_body.push_i64(vtag); g_body.push_str("\n")
+                g_body.push_str("  br i1 "); g_body.push_str(cmp); g_body.push_str(", label %"); g_body.push_str(armL); g_body.push_str(", label %"); g_body.push_str(nextL); g_body.push_str("\n")
+            }
+            g_body.push_str(armL); g_body.push_str(":\n")
+            g_term = 0
+            if pk == 2 && vid >= 0 {
+                let poff = g_ev_poff[vid]
+                let pcnt = g_ev_pcnt[vid]
+                var bi: i64 = 0
+                while bi < g_nc_len[arm] && bi < pcnt {
+                    let bnode = child_at(arm, bi)
+                    let bnm = g_ns0.get(bnode)
+                    if str.eq(bnm, "_") == 0 {
+                        let fvt = g_ev_pvts[poff + bi]
+                        let fp = next_reg()
+                        let fv = next_reg()
+                        g_body.push_str("  "); g_body.push_str(fp); g_body.push_str(" = getelementptr inbounds i8, ptr "); g_body.push_str(scr); g_body.push_str(", i64 "); g_body.push_i64((1 + bi) * 8); g_body.push_str("\n")
+                        g_body.push_str("  "); g_body.push_str(fv); g_body.push_str(" = load "); g_body.push_str(vt_ll(fvt)); g_body.push_str(", ptr "); g_body.push_str(fp); g_body.push_str(", align 8\n")
+                        let baddr = loc_alloc_ex(bnm, fvt, 0)
+                        g_body.push_str("  store "); g_body.push_str(vt_ll(fvt)); g_body.push_str(" "); g_body.push_str(fv); g_body.push_str(", ptr "); g_body.push_str(baddr); g_body.push_str(", align 8\n")
+                    }
+                    bi += 1
+                }
+            }
+            cg_expr(body)
+            if g_term == 0 {
+                if str.len(g_last_reg) > 0 && g_last_vt != VT_VOID {
+                    if str.len(res_a) == 0 {
+                        res_vt = g_last_vt
+                        res_a = loc_alloc("__mr", res_vt)
+                    } else if vt_compatible(res_vt, g_last_vt) == 0 {
+                        diag_err(arm, "type_mismatch", str.concat("match arm returns ", str.concat(vt_name(g_last_vt), str.concat(", expected ", vt_name(res_vt)))))
+                    }
+                    g_body.push_str("  store "); g_body.push_str(vt_ll(res_vt)); g_body.push_str(" "); g_body.push_str(g_last_reg); g_body.push_str(", ptr "); g_body.push_str(res_a); g_body.push_str(", align 8\n")
+                }
+                g_body.push_str("  br label %"); g_body.push_str(endL); g_body.push_str("\n")
+            }
+            if ai + 1 < narms {
+                g_body.push_str(nextL); g_body.push_str(":\n")
+                g_term = 0
+            }
+            ai += 1
+        }
+        g_body.push_str(endL); g_body.push_str(":\n")
+        g_term = 0
+        if str.len(res_a) > 0 {
+            let r = next_reg()
+            g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = load "); g_body.push_str(vt_ll(res_vt)); g_body.push_str(", ptr "); g_body.push_str(res_a); g_body.push_str(", align 8\n")
+            g_last_reg = r; g_last_vt = res_vt
+        } else {
+            g_last_reg = ""; g_last_vt = VT_VOID
+        }
+        return
+    }
     if k == NK_FIELD {
         cg_expr(g_ni0[e])
         let ov = g_last_reg
         let ovt = g_last_vt
+        if ovt < VT_STRUCT_BASE || ovt >= VT_ENUM_BASE {
+            diag_err(e, "unknown_field", str.concat("type ", str.concat(vt_name(ovt), " has no fields")))
+            g_last_reg = "0"; g_last_vt = VT_I64; return
+        }
         let sid = ovt - VT_STRUCT_BASE
         let sname = g_st_names.get(sid)
-        let fkey = str.concat(sname, str.concat(".", g_ns0.get(e)))
+        let fnm = g_ns0.get(e)
+        let fkey = str.concat(sname, str.concat(".", fnm))
+        if g_st_fidx.contains(fkey) == 0 {
+            diag_err(e, "unknown_field", str.concat("struct `", str.concat(sname, str.concat("` has no field `", str.concat(fnm, "`")))))
+            g_last_reg = "0"; g_last_vt = VT_I64; return
+        }
         let fi = g_st_fidx.get_or(fkey, 0)
         let fvt = g_st_fvt.get_or(fkey, VT_I64)
         let fp = next_reg()
@@ -1810,15 +3937,30 @@ fn cg_expr(e: i64) {
         let ovt = g_last_vt
         cg_expr(g_ni1[e])
         let iv = g_last_reg
-        if ovt == VT_BYTES {
-            let dp = next_reg(); let data = next_reg(); let ep = next_reg(); let bv = next_reg(); let zv = next_reg()
-            g_body.push_str("  "); g_body.push_str(dp); g_body.push_str(" = getelementptr inbounds %struct.IchorBytes, ptr "); g_body.push_str(ov); g_body.push_str(", i32 0, i32 0\n")
-            g_body.push_str("  "); g_body.push_str(data); g_body.push_str(" = load ptr, ptr "); g_body.push_str(dp); g_body.push_str(", align 8\n")
-            g_body.push_str("  "); g_body.push_str(ep); g_body.push_str(" = getelementptr inbounds i8, ptr "); g_body.push_str(data); g_body.push_str(", i64 "); g_body.push_str(iv); g_body.push_str("\n")
-            g_body.push_str("  "); g_body.push_str(bv); g_body.push_str(" = load i8, ptr "); g_body.push_str(ep); g_body.push_str(", align 1\n")
-            g_body.push_str("  "); g_body.push_str(zv); g_body.push_str(" = zext i8 "); g_body.push_str(bv); g_body.push_str(" to i64\n")
-            g_last_reg = zv; g_last_vt = VT_I64; return
+        if g_last_vt != VT_I64 {
+            diag_err(e, "type_mismatch", str.concat("index must be i64, got ", vt_name(g_last_vt)))
         }
+        if ovt == VT_BYTES {
+            if g_oct_proved_bounds[e] == 1 {
+                g_bounds_elided += 1
+                let dp = next_reg(); let data = next_reg(); let ep = next_reg(); let bv = next_reg(); let zv = next_reg()
+                g_body.push_str("  ; @proved(octagon_dbm_bytes_bounds)\n")
+                g_body.push_str("  "); g_body.push_str(dp); g_body.push_str(" = getelementptr inbounds %struct.IchorBytes, ptr "); g_body.push_str(ov); g_body.push_str(", i32 0, i32 0\n")
+                g_body.push_str("  "); g_body.push_str(data); g_body.push_str(" = load ptr, ptr "); g_body.push_str(dp); g_body.push_str(", align 8\n")
+                g_body.push_str("  "); g_body.push_str(ep); g_body.push_str(" = getelementptr inbounds i8, ptr "); g_body.push_str(data); g_body.push_str(", i64 "); g_body.push_str(iv); g_body.push_str("\n")
+                g_body.push_str("  "); g_body.push_str(bv); g_body.push_str(" = load i8, ptr "); g_body.push_str(ep); g_body.push_str(", align 1\n")
+                g_body.push_str("  "); g_body.push_str(zv); g_body.push_str(" = zext i8 "); g_body.push_str(bv); g_body.push_str(" to i64\n")
+                g_last_reg = zv; g_last_vt = VT_I64; return
+            }
+            let r = next_reg()
+            g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = call i64 @ichor_bytes_get_checked(ptr "); g_body.push_str(ov); g_body.push_str(", i64 "); g_body.push_str(iv); g_body.push_str(")\n")
+            g_last_reg = r; g_last_vt = VT_I64; return
+        }
+        if is_vec_vt(ovt) == 0 {
+            diag_err(e, "not_indexable", str.concat("cannot index into ", vt_name(ovt)))
+            g_last_reg = "0"; g_last_vt = VT_I64; return
+        }
+        let evt = vec_elem_vt(ovt)
         if g_oct_proved_bounds[e] == 1 {
             g_bounds_elided += 1
             let dp = next_reg(); let data = next_reg(); let ep = next_reg(); let val = next_reg()
@@ -1826,22 +3968,95 @@ fn cg_expr(e: i64) {
             g_body.push_str("  "); g_body.push_str(dp); g_body.push_str(" = getelementptr inbounds %struct.IchorVec, ptr "); g_body.push_str(ov); g_body.push_str(", i32 0, i32 0\n")
             g_body.push_str("  "); g_body.push_str(data); g_body.push_str(" = load ptr, ptr "); g_body.push_str(dp); g_body.push_str(", align 8\n")
             g_body.push_str("  "); g_body.push_str(ep); g_body.push_str(" = getelementptr inbounds i64, ptr "); g_body.push_str(data); g_body.push_str(", i64 "); g_body.push_str(iv); g_body.push_str("\n")
-            g_body.push_str("  "); g_body.push_str(val); g_body.push_str(" = load i64, ptr "); g_body.push_str(ep); g_body.push_str(", align 8\n")
-            g_last_reg = val; g_last_vt = VT_I64; return
+            g_body.push_str("  "); g_body.push_str(val); g_body.push_str(" = load "); g_body.push_str(vt_ll(evt)); g_body.push_str(", ptr "); g_body.push_str(ep); g_body.push_str(", align 8\n")
+            g_last_reg = val; g_last_vt = evt; return
         }
         let r = next_reg()
         g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = call i64 @ichor_vec_get_checked(ptr "); g_body.push_str(ov); g_body.push_str(", i64 "); g_body.push_str(iv); g_body.push_str(")\n")
+        if evt == VT_F64 {
+            let fr = next_reg()
+            g_body.push_str("  "); g_body.push_str(fr); g_body.push_str(" = bitcast i64 "); g_body.push_str(r); g_body.push_str(" to double\n")
+            g_last_reg = fr; g_last_vt = VT_F64; return
+        }
+        if evt != VT_I64 {
+            let pr = next_reg()
+            g_body.push_str("  "); g_body.push_str(pr); g_body.push_str(" = inttoptr i64 "); g_body.push_str(r); g_body.push_str(" to ptr\n")
+            g_last_reg = pr; g_last_vt = evt; return
+        }
         g_last_reg = r; g_last_vt = VT_I64; return
     }
     if k == NK_CALL {
         let cal = g_ni0[e]
-        let cn = g_ns0.get(cal)
+        // Indirect call through closure / function value (`f(x)` or `(|x| x+1)(5)`)!
+        var is_indirect: i64 = 0
+        if g_nk[cal] != NK_IDENT {
+            is_indirect = 1
+        } else {
+            let icn = g_ns0.get(cal)
+            if g_loc_map.contains(icn) == 1 && g_loc_vt[g_loc_map.get_or(icn, 0)] >= VT_FN_BASE { is_indirect = 1 }
+            else if g_glob_vt.contains(icn) == 1 && g_glob_vt.get_or(icn, 0) >= VT_FN_BASE { is_indirect = 1 }
+        }
+        if is_indirect == 1 {
+            cg_expr(cal)
+            let cls = g_last_reg
+            let cvt = g_last_vt
+            if cvt < VT_FN_BASE {
+                diag_err(e, "not_callable", str.concat("value of type ", str.concat(vt_name(cvt), " is not callable")))
+                g_last_reg = "0"; g_last_vt = VT_I64; return
+            }
+            let sid = cvt - VT_FN_BASE
+            let rvt = g_fsig_ret[sid]
+            let pcnt = g_fsig_pcnt[sid]
+            let poff = g_fsig_poff[sid]
+            if g_nc_len[e] != pcnt {
+                diag_err(e, "arity_mismatch", "closure call argument count mismatch")
+            }
+            let fp = next_reg()
+            let ep = next_reg()
+            let env = next_reg()
+            g_body.push_str("  "); g_body.push_str(fp); g_body.push_str(" = load ptr, ptr "); g_body.push_str(cls); g_body.push_str(", align 8\n")
+            g_body.push_str("  "); g_body.push_str(ep); g_body.push_str(" = getelementptr inbounds i8, ptr "); g_body.push_str(cls); g_body.push_str(", i64 8\n")
+            g_body.push_str("  "); g_body.push_str(env); g_body.push_str(" = load ptr, ptr "); g_body.push_str(ep); g_body.push_str(", align 8\n")
+            var asb_c = StringBuilder.with_capacity(64)
+            asb_c.push_str("ptr "); asb_c.push_str(env)
+            var ci: i64 = 0
+            while ci < g_nc_len[e] {
+                cg_expr(child_at(e, ci))
+                if ci < pcnt && vt_compatible(g_fsig_pvts[poff + ci], g_last_vt) == 0 {
+                    diag_err(child_at(e, ci), "type_mismatch", str.concat("closure argument expects ", str.concat(vt_name(g_fsig_pvts[poff + ci]), str.concat(", got ", vt_name(g_last_vt)))))
+                }
+                asb_c.push_str(", "); asb_c.push_str(vt_ll(g_last_vt)); asb_c.push_str(" "); asb_c.push_str(g_last_reg)
+                ci += 1
+            }
+            if rvt == VT_VOID {
+                g_body.push_str("  call fastcc void "); g_body.push_str(fp); g_body.push_str("("); g_body.push_str(asb_c.finish()); g_body.push_str(")\n")
+                g_last_reg = ""; g_last_vt = VT_VOID
+            } else {
+                let r = next_reg()
+                g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = call fastcc "); g_body.push_str(vt_ll(rvt)); g_body.push_str(" "); g_body.push_str(fp); g_body.push_str("("); g_body.push_str(asb_c.finish()); g_body.push_str(")\n")
+                g_last_reg = r; g_last_vt = rvt
+            }
+            return
+        }
+        var cn = g_ns0.get(cal)
+        // Resolve module-local helper calls & selective `use m.{f}` aliases!
+        if g_fn_ret.contains(cn) == 0 && str.len(g_cur_mod) > 0 {
+            let mod_fn = str.concat(g_cur_mod, str.concat("__", cn))
+            if g_fn_ret.contains(mod_fn) == 1 { cn = mod_fn }
+        }
+        if g_fn_ret.contains(cn) == 0 && g_sym_alias.contains(cn) == 1 {
+            cn = g_sym_target_v.get(g_sym_alias.get_or(cn, 0))
+        }
         if str.eq(cn, "println") == 1 || str.eq(cn, "eprintln") == 1 || str.eq(cn, "print") == 1 {
             cg_expr(child_at(e, 0))
             if g_last_vt == VT_STR {
                 if str.eq(cn, "eprintln") == 1 { g_body.push_str("  call void @ichor_eprintln_cstr(ptr ") }
                 else if str.eq(cn, "print") == 1 { g_body.push_str("  call void @ichor_print_cstr(ptr ") }
                 else { g_body.push_str("  call void @ichor_println_cstr(ptr ") }
+                g_body.push_str(g_last_reg); g_body.push_str(")\n")
+            } else if g_last_vt == VT_F64 {
+                if str.eq(cn, "print") == 1 { g_body.push_str("  call i32 (ptr, ...) @printf(ptr @.rt_fmt_f64, double ") }
+                else { g_body.push_str("  call i32 (ptr, ...) @printf(ptr @.rt_fmt_f64n, double ") }
                 g_body.push_str(g_last_reg); g_body.push_str(")\n")
             } else {
                 if str.eq(cn, "print") == 1 { g_body.push_str("  call void @ichor_print_i64(i64 ") }
@@ -1850,11 +4065,102 @@ fn cg_expr(e: i64) {
             }
             g_last_reg = ""; g_last_vt = VT_VOID; return
         }
+        // Auto-inferred generic function call `max_val(1.5, 2.5)` -> monomorphize!
+        if g_fn_ret.contains(cn) == 0 && g_gfn_map.contains(cn) == 1 {
+            let gid = g_gfn_map.get_or(cn, 0)
+            var aregs = StrVec.with_capacity(8)
+            var avts = Vec.with_capacity(8)
+            var ai: i64 = 0
+            while ai < g_nc_len[e] {
+                cg_expr(child_at(e, ai))
+                aregs.push(g_last_reg)
+                avts.push(g_last_vt)
+                ai += 1
+            }
+            // Infer type arguments by matching generic parameter signature at g_gfn_tpos[gid]
+            let pcnt = g_gfn_pcnt[gid]
+            let poff = g_gfn_poff[gid]
+            var targs = Vec.with_capacity(pcnt)
+            var ti: i64 = 0
+            while ti < pcnt { targs.push(VT_I64); ti += 1 }
+            let saved_p = g_tpos
+            g_tpos = g_gfn_tpos[gid]
+            let _ = eat(TK_LPAREN)
+            var pi: i64 = 0
+            while cur_k() != TK_RPAREN && cur_k() != TK_EOF {
+                let _ = eat_kw("mut"); let _ = eat_kw("take"); let _ = eat_kw("ref")
+                g_tpos += 1
+                if eat(TK_COLON) == 1 {
+                    let _ = eat_kw("ref"); let _ = eat_kw("mut")
+                    if cur_k() == TK_IDENT {
+                        let tnm = cur_s()
+                        var k2: i64 = 0
+                        while k2 < pcnt {
+                            if str.eq(g_gfn_pnames.get(poff + k2), tnm) == 1 && pi < avts.len() {
+                                targs[k2] = avts[pi]
+                            }
+                            k2 += 1
+                        }
+                    }
+                    g_tpos += 1
+                    if eat(TK_LBRACK) == 1 {
+                        var bd: i64 = 1
+                        while bd > 0 && cur_k() != TK_EOF {
+                            if cur_k() == TK_LBRACK { bd += 1 }
+                            else if cur_k() == TK_RBRACK { bd -= 1 }
+                            g_tpos += 1
+                        }
+                    }
+                }
+                let _ = eat(TK_COMMA)
+                pi += 1
+            }
+            g_tpos = saved_p
+            let mangled = inst_generic_fn(cn, targs)
+            var asb2 = StringBuilder.with_capacity(64)
+            ai = 0
+            while ai < avts.len() {
+                if ai > 0 { asb2.push_str(", ") }
+                asb2.push_str(vt_ll(avts[ai])); asb2.push_str(" "); asb2.push_str(aregs.get(ai))
+                ai += 1
+            }
+            let rvt2 = g_fn_ret.get_or(mangled, VT_VOID)
+            if rvt2 == VT_VOID {
+                g_body.push_str("  call fastcc void @ichor_fn_"); g_body.push_str(mangled); g_body.push_str("("); g_body.push_str(asb2.finish()); g_body.push_str(")\n")
+                g_last_reg = ""; g_last_vt = VT_VOID
+            } else {
+                let r2 = next_reg()
+                g_body.push_str("  "); g_body.push_str(r2); g_body.push_str(" = call fastcc "); g_body.push_str(vt_ll(rvt2)); g_body.push_str(" @ichor_fn_"); g_body.push_str(mangled); g_body.push_str("("); g_body.push_str(asb2.finish()); g_body.push_str(")\n")
+                g_last_reg = r2; g_last_vt = rvt2
+            }
+            return
+        }
+        if g_fn_ret.contains(cn) == 0 {
+            diag_err(e, "undefined_function", str.concat("call to undefined function `", str.concat(cn, "`")))
+            g_last_reg = "0"; g_last_vt = VT_I64; return
+        }
+        let exp_arity = g_fn_arity.get_or(cn, 0)
+        if g_nc_len[e] != exp_arity {
+            var am = StringBuilder.with_capacity(96)
+            am.push_str("function `"); am.push_str(cn); am.push_str("` expects "); am.push_i64(exp_arity)
+            am.push_str(" argument(s), got "); am.push_i64(g_nc_len[e])
+            diag_err(e, "arity_mismatch", am.finish())
+        }
+        let poff = g_fn_poff.get_or(cn, 0)
         var asb = StringBuilder.with_capacity(64)
         var i: i64 = 0
         while i < g_nc_len[e] {
             if i > 0 { asb.push_str(", ") }
             cg_expr(child_at(e, i))
+            if i < exp_arity {
+                let pvt = g_fn_pvts[poff + i]
+                if vt_compatible(pvt, g_last_vt) == 0 {
+                    var tm = StringBuilder.with_capacity(96)
+                    tm.push_str("argument "); tm.push_i64(i + 1); tm.push_str(" to `"); tm.push_str(cn)
+                    tm.push_str("` expects "); tm.push_str(vt_name(pvt)); tm.push_str(", got "); tm.push_str(vt_name(g_last_vt))
+                    diag_err(child_at(e, i), "type_mismatch", tm.finish())
+                }
+            }
             asb.push_str(vt_ll(g_last_vt)); asb.push_str(" "); asb.push_str(g_last_reg)
             i += 1
         }
@@ -1908,6 +4214,9 @@ fn cg_expr(e: i64) {
             if g_nk[g_ni0[e]] == NK_IDENT { skip = g_ns0.get(g_ni0[e]) }
             cg_expr(g_ni0[e])
             rv = g_last_reg; rvt = g_last_vt
+        }
+        if g_cur_ret != VT_VOID && g_ni0[e] >= 0 && vt_compatible(g_cur_ret, rvt) == 0 {
+            diag_err(e, "type_mismatch", str.concat("return value has type ", str.concat(vt_name(rvt), str.concat(", expected ", vt_name(g_cur_ret)))))
         }
         emit_drops_from(0, skip)
         emit_ret(rv, rvt)
@@ -2600,14 +4909,17 @@ fn cg_mcall(e: i64) {
                 g_last_reg = r; g_last_vt = VT_HEAP; return
             }
             if str.eq(ns, "sort") == 1 {
-                cg_expr(child_at(e, 0))
                 if str.eq(m, "asc") == 1 {
+                    cg_expr(child_at(e, 0))
                     g_body.push_str("  call void @ichor_sort_asc(ptr "); g_body.push_str(g_last_reg); g_body.push_str(")\n")
                     g_last_reg = ""; g_last_vt = VT_VOID; return
                 }
-                let r = next_reg()
-                g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = call i64 @ichor_sort_is_sorted(ptr "); g_body.push_str(g_last_reg); g_body.push_str(")\n")
-                g_last_reg = r; g_last_vt = VT_I64; return
+                if str.eq(m, "is_sorted") == 1 {
+                    cg_expr(child_at(e, 0))
+                    let r = next_reg()
+                    g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = call i64 @ichor_sort_is_sorted(ptr "); g_body.push_str(g_last_reg); g_body.push_str(")\n")
+                    g_last_reg = r; g_last_vt = VT_I64; return
+                }
             }
             if str.eq(ns, "hash") == 1 {
                 cg_expr(child_at(e, 0))
@@ -2685,6 +4997,71 @@ fn cg_mcall(e: i64) {
                     g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = call ptr @ichor_str_from_i64(i64 "); g_body.push_str(g_last_reg); g_body.push_str(")\n")
                     g_last_reg = r; g_last_vt = VT_STR; return
                 }
+                if str.eq(m, "to_i64") == 1 {
+                    cg_expr(child_at(e, 0)); let r = next_reg()
+                    g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = call i64 @ichor_str_to_i64(ptr "); g_body.push_str(g_last_reg); g_body.push_str(")\n")
+                    g_last_reg = r; g_last_vt = VT_I64; return
+                }
+                if str.eq(m, "starts_with") == 1 {
+                    cg_expr(child_at(e, 0)); let a0 = g_last_reg
+                    cg_expr(child_at(e, 1)); let a1 = g_last_reg
+                    let r = next_reg()
+                    g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = call i64 @ichor_str_starts_with(ptr "); g_body.push_str(a0); g_body.push_str(", ptr "); g_body.push_str(a1); g_body.push_str(")\n")
+                    g_last_reg = r; g_last_vt = VT_I64; return
+                }
+                if str.eq(m, "contains") == 1 {
+                    cg_expr(child_at(e, 0)); let a0 = g_last_reg
+                    cg_expr(child_at(e, 1)); let a1 = g_last_reg
+                    let r = next_reg()
+                    g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = call i64 @ichor_str_contains(ptr "); g_body.push_str(a0); g_body.push_str(", ptr "); g_body.push_str(a1); g_body.push_str(")\n")
+                    g_last_reg = r; g_last_vt = VT_I64; return
+                }
+                if str.eq(m, "from_f64") == 1 {
+                    cg_expr(child_at(e, 0)); let r = next_reg()
+                    g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = call ptr @__ichor_f64_to_str(double "); g_body.push_str(g_last_reg); g_body.push_str(")\n")
+                    g_last_reg = r; g_last_vt = VT_STR; return
+                }
+                if str.eq(m, "to_f64") == 1 {
+                    cg_expr(child_at(e, 0)); let r = next_reg()
+                    g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = call double @strtod(ptr "); g_body.push_str(g_last_reg); g_body.push_str(", ptr null)\n")
+                    g_last_reg = r; g_last_vt = VT_F64; return
+                }
+            }
+            if str.eq(ns, "math") == 1 {
+                if str.eq(m, "sqrt") == 1 || str.eq(m, "sin") == 1 || str.eq(m, "cos") == 1 ||
+                   str.eq(m, "abs") == 1 || str.eq(m, "floor") == 1 || str.eq(m, "ceil") == 1 ||
+                   str.eq(m, "exp") == 1 || str.eq(m, "log") == 1 {
+                    cg_expr(child_at(e, 0)); let a0 = g_last_reg
+                    let r = next_reg()
+                    var intr = m
+                    if str.eq(m, "abs") == 1 { intr = "fabs" }
+                    g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = call double @llvm."); g_body.push_str(intr); g_body.push_str(".f64(double "); g_body.push_str(a0); g_body.push_str(")\n")
+                    g_last_reg = r; g_last_vt = VT_F64; return
+                }
+                if str.eq(m, "pow") == 1 || str.eq(m, "min") == 1 || str.eq(m, "max") == 1 {
+                    cg_expr(child_at(e, 0)); let a0 = g_last_reg
+                    cg_expr(child_at(e, 1)); let a1 = g_last_reg
+                    let r = next_reg()
+                    var intr = "pow"
+                    if str.eq(m, "min") == 1 { intr = "minnum" }
+                    else if str.eq(m, "max") == 1 { intr = "maxnum" }
+                    g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = call double @llvm."); g_body.push_str(intr); g_body.push_str(".f64(double "); g_body.push_str(a0); g_body.push_str(", double "); g_body.push_str(a1); g_body.push_str(")\n")
+                    g_last_reg = r; g_last_vt = VT_F64; return
+                }
+            }
+            if str.eq(ns, "Arena") == 1 {
+                var cap = "65536"
+                if nargs > 0 { cg_expr(child_at(e, 0)); cap = g_last_reg }
+                let r = next_reg()
+                g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = call ptr @ichor_arena_new(i64 "); g_body.push_str(cap); g_body.push_str(")\n")
+                g_last_reg = r; g_last_vt = VT_ARENA; return
+            }
+            if str.eq(ns, "time") == 1 {
+                if str.eq(m, "now_ns") == 1 {
+                    let r = next_reg()
+                    g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = call i64 @__ichor_time_now_ns()\n")
+                    g_last_reg = r; g_last_vt = VT_I64; return
+                }
             }
             if str.eq(ns, "fs") == 1 {
                 if str.eq(m, "read_text") == 1 {
@@ -2723,6 +5100,54 @@ fn cg_mcall(e: i64) {
                     g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = call i64 @ichor_sys_exec(ptr "); g_body.push_str(g_last_reg); g_body.push_str(")\n")
                     g_last_reg = r; g_last_vt = VT_I64; return
                 }
+                if str.eq(m, "exec_timed") == 1 {
+                    cg_expr(child_at(e, 0)); let r = next_reg()
+                    g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = call i64 @__ichor_exec_timed(ptr "); g_body.push_str(g_last_reg); g_body.push_str(")\n")
+                    g_last_reg = r; g_last_vt = VT_I64; return
+                }
+                if str.eq(m, "last_time_ns") == 1 {
+                    let r = next_reg()
+                    g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = load i64, ptr @g_ichor_last_ns, align 8\n")
+                    g_last_reg = r; g_last_vt = VT_I64; return
+                }
+                if str.eq(m, "last_rss_kib") == 1 {
+                    let r = next_reg()
+                    g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = load i64, ptr @g_ichor_last_rss_kib, align 8\n")
+                    g_last_reg = r; g_last_vt = VT_I64; return
+                }
+            }
+            // Imported module qualified call: `mod_alias.fn_name(args...)`!
+            if g_mod_alias.contains(ns) == 1 {
+                let mpref = g_mod_prefix_v.get(g_mod_alias.get_or(ns, 0))
+                let mangled = str.concat(mpref, str.concat("__", m))
+                if g_fn_ret.contains(mangled) == 1 {
+                    let exp_ar = g_fn_arity.get_or(mangled, 0)
+                    let poff = g_fn_poff.get_or(mangled, 0)
+                    if nargs != exp_ar {
+                        diag_err(e, "arity_mismatch", str.concat("module call `", str.concat(ns, str.concat(".", str.concat(m, "` argument count mismatch")))))
+                    }
+                    var asb = StringBuilder.with_capacity(64)
+                    var ai: i64 = 0
+                    while ai < nargs {
+                        if ai > 0 { asb.push_str(", ") }
+                        cg_expr(child_at(e, ai))
+                        if ai < exp_ar && vt_compatible(g_fn_pvts[poff + ai], g_last_vt) == 0 {
+                            diag_err(child_at(e, ai), "type_mismatch", str.concat("module call argument expects ", str.concat(vt_name(g_fn_pvts[poff + ai]), str.concat(", got ", vt_name(g_last_vt)))))
+                        }
+                        asb.push_str(vt_ll(g_last_vt)); asb.push_str(" "); asb.push_str(g_last_reg)
+                        ai += 1
+                    }
+                    let ret_vt = g_fn_ret.get_or(mangled, VT_VOID)
+                    if ret_vt == VT_VOID {
+                        g_body.push_str("  call fastcc void @ichor_fn_"); g_body.push_str(mangled); g_body.push_str("("); g_body.push_str(asb.finish()); g_body.push_str(")\n")
+                        g_last_reg = ""; g_last_vt = VT_VOID
+                    } else {
+                        let r = next_reg()
+                        g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = call fastcc "); g_body.push_str(vt_ll(ret_vt)); g_body.push_str(" @ichor_fn_"); g_body.push_str(mangled); g_body.push_str("("); g_body.push_str(asb.finish()); g_body.push_str(")\n")
+                        g_last_reg = r; g_last_vt = ret_vt
+                    }
+                    return
+                }
             }
         }
     }
@@ -2731,10 +5156,14 @@ fn cg_mcall(e: i64) {
     cg_expr(recv)
     let rv = g_last_reg
     let rvt = g_last_vt
-    if rvt == VT_VEC {
+    if is_vec_vt(rvt) == 1 {
+        let evt = vec_elem_vt(rvt)
         if str.eq(m, "push") == 1 {
-            // Inline 5-instr fast path for Vec.push!
+            // Inline 5-instr fast path for typed Vec[T].push!
             cg_expr(child_at(e, 0)); let val = g_last_reg
+            if vt_compatible(evt, g_last_vt) == 0 {
+                diag_err(e, "type_mismatch", str.concat("cannot push ", str.concat(vt_name(g_last_vt), str.concat(" into ", vt_name(rvt)))))
+            }
             let lp = next_reg(); let cp = next_reg(); let lv = next_reg(); let cv = next_reg(); let fl = next_reg()
             let gL = next_lbl("vg"); let pL = next_lbl("vp")
             g_body.push_str("  "); g_body.push_str(lp); g_body.push_str(" = getelementptr inbounds %struct.IchorVec, ptr "); g_body.push_str(rv); g_body.push_str(", i32 0, i32 1\n")
@@ -2749,7 +5178,7 @@ fn cg_mcall(e: i64) {
             g_body.push_str("  "); g_body.push_str(dp); g_body.push_str(" = getelementptr inbounds %struct.IchorVec, ptr "); g_body.push_str(rv); g_body.push_str(", i32 0, i32 0\n")
             g_body.push_str("  "); g_body.push_str(data); g_body.push_str(" = load ptr, ptr "); g_body.push_str(dp); g_body.push_str(", align 8\n")
             g_body.push_str("  "); g_body.push_str(ep); g_body.push_str(" = getelementptr inbounds i64, ptr "); g_body.push_str(data); g_body.push_str(", i64 "); g_body.push_str(lv); g_body.push_str("\n")
-            g_body.push_str("  store i64 "); g_body.push_str(val); g_body.push_str(", ptr "); g_body.push_str(ep); g_body.push_str(", align 8\n")
+            g_body.push_str("  store "); g_body.push_str(vt_ll(evt)); g_body.push_str(" "); g_body.push_str(val); g_body.push_str(", ptr "); g_body.push_str(ep); g_body.push_str(", align 8\n")
             g_body.push_str("  "); g_body.push_str(nl); g_body.push_str(" = add nsw i64 "); g_body.push_str(lv); g_body.push_str(", 1\n")
             g_body.push_str("  store i64 "); g_body.push_str(nl); g_body.push_str(", ptr "); g_body.push_str(lp); g_body.push_str(", align 8\n")
             g_last_reg = ""; g_last_vt = VT_VOID; return
@@ -2757,6 +5186,16 @@ fn cg_mcall(e: i64) {
         if str.eq(m, "pop") == 1 {
             let r = next_reg()
             g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = call i64 @ichor_vec_pop(ptr "); g_body.push_str(rv); g_body.push_str(")\n")
+            if evt == VT_F64 {
+                let fr = next_reg()
+                g_body.push_str("  "); g_body.push_str(fr); g_body.push_str(" = bitcast i64 "); g_body.push_str(r); g_body.push_str(" to double\n")
+                g_last_reg = fr; g_last_vt = VT_F64; return
+            }
+            if evt != VT_I64 {
+                let pr = next_reg()
+                g_body.push_str("  "); g_body.push_str(pr); g_body.push_str(" = inttoptr i64 "); g_body.push_str(r); g_body.push_str(" to ptr\n")
+                g_last_reg = pr; g_last_vt = evt; return
+            }
             g_last_reg = r; g_last_vt = VT_I64; return
         }
         if str.eq(m, "len") == 1 {
@@ -2849,6 +5288,13 @@ fn cg_mcall(e: i64) {
             g_body.push_str("  call void @ichor_sb_push_i64(ptr "); g_body.push_str(rv); g_body.push_str(", i64 "); g_body.push_str(g_last_reg); g_body.push_str(")\n")
             g_last_reg = ""; g_last_vt = VT_VOID; return
         }
+        if str.eq(m, "push_f64") == 1 {
+            cg_expr(child_at(e, 0))
+            let fs = next_reg()
+            g_body.push_str("  "); g_body.push_str(fs); g_body.push_str(" = call ptr @__ichor_f64_to_str(double "); g_body.push_str(g_last_reg); g_body.push_str(")\n")
+            g_body.push_str("  call void @ichor_sb_push_str(ptr "); g_body.push_str(rv); g_body.push_str(", ptr "); g_body.push_str(fs); g_body.push_str(")\n")
+            g_last_reg = ""; g_last_vt = VT_VOID; return
+        }
         if str.eq(m, "finish") == 1 {
             let r = next_reg()
             g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = call ptr @ichor_sb_finish(ptr "); g_body.push_str(rv); g_body.push_str(")\n")
@@ -2911,6 +5357,45 @@ fn cg_mcall(e: i64) {
             let r = next_reg()
             g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = call i64 @ichor_json_len(ptr "); g_body.push_str(rv); g_body.push_str(")\n")
             g_last_reg = r; g_last_vt = VT_I64; return
+        }
+        if str.eq(m, "get_i64") == 1 {
+            cg_expr(child_at(e, 0)); let a0 = g_last_reg
+            cg_expr(child_at(e, 1)); let a1 = g_last_reg
+            let r = next_reg()
+            g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = call i64 @ichor_json_get_i64(ptr "); g_body.push_str(rv); g_body.push_str(", ptr "); g_body.push_str(a0); g_body.push_str(", i64 "); g_body.push_str(a1); g_body.push_str(")\n")
+            g_last_reg = r; g_last_vt = VT_I64; return
+        }
+        if str.eq(m, "get_str") == 1 {
+            cg_expr(child_at(e, 0)); let a0 = g_last_reg
+            let r = next_reg()
+            g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = call ptr @ichor_json_get_str(ptr "); g_body.push_str(rv); g_body.push_str(", ptr "); g_body.push_str(a0); g_body.push_str(")\n")
+            g_last_reg = r; g_last_vt = VT_STR; return
+        }
+        if str.eq(m, "at_get_i64") == 1 {
+            cg_expr(child_at(e, 0)); let a0 = g_last_reg
+            cg_expr(child_at(e, 1)); let a1 = g_last_reg
+            cg_expr(child_at(e, 2)); let a2 = g_last_reg
+            let r = next_reg()
+            g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = call i64 @ichor_json_at_get_i64(ptr "); g_body.push_str(rv); g_body.push_str(", i64 "); g_body.push_str(a0); g_body.push_str(", ptr "); g_body.push_str(a1); g_body.push_str(", i64 "); g_body.push_str(a2); g_body.push_str(")\n")
+            g_last_reg = r; g_last_vt = VT_I64; return
+        }
+        if str.eq(m, "at_get_str") == 1 {
+            cg_expr(child_at(e, 0)); let a0 = g_last_reg
+            cg_expr(child_at(e, 1)); let a1 = g_last_reg
+            let r = next_reg()
+            g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = call ptr @ichor_json_at_get_str(ptr "); g_body.push_str(rv); g_body.push_str(", i64 "); g_body.push_str(a0); g_body.push_str(", ptr "); g_body.push_str(a1); g_body.push_str(")\n")
+            g_last_reg = r; g_last_vt = VT_STR; return
+        }
+    }
+    if rvt == VT_ARENA {
+        if str.eq(m, "alloc") == 1 {
+            cg_expr(child_at(e, 0)); let r = next_reg()
+            g_body.push_str("  "); g_body.push_str(r); g_body.push_str(" = call ptr @ichor_arena_alloc(ptr "); g_body.push_str(rv); g_body.push_str(", i64 "); g_body.push_str(g_last_reg); g_body.push_str(")\n")
+            g_last_reg = r; g_last_vt = VT_PTR; return
+        }
+        if str.eq(m, "reset") == 1 {
+            g_body.push_str("  call void @ichor_arena_reset(ptr "); g_body.push_str(rv); g_body.push_str(")\n")
+            g_last_reg = ""; g_last_vt = VT_VOID; return
         }
     }
     if rvt >= VT_STRUCT_BASE {
@@ -3060,24 +5545,42 @@ fn cg_fn(fn_id: i64) {
     let is_rth = is_rt_helper_fn(fname)
     g_cur_ret = rvt
     g_cur_is_main = if str.eq(fname, "main") == 1 { 1 } else { 0 }
+    g_cur_is_rt = if is_rt == 1 || is_rth == 1 { 1 } else { 0 }
+    g_cur_mod = if g_fn_mod.contains(fname) == 1 { g_fn_mod_v.get(g_fn_mod.get_or(fname, 0)) } else { "" }
     g_reg = 0; g_lbl = 0; g_term = 0
     g_allocas.clear(); g_body.clear()
-    g_loc_addr.clear(); g_loc_vt.clear(); g_loc_map.clear()
+    g_loc_addr.clear(); g_loc_vt.clear(); g_loc_mut.clear(); g_loc_moved.clear(); g_loc_map.clear()
     g_own_addr.clear(); g_own_vt.clear(); g_own_name.clear()
 
     // Run real 2N x 2N Octagon DBM verifier over user functions before emitting IR!
     if is_rt == 0 && is_rth == 0 {
         g_cur_fn_name = fname
+        g_cur_fn_caps = if g_fn_caps.contains(fname) == 1 { g_fn_caps.get_or(fname, 0) } else { -1 }
         oct_reset()
-        if g_req_has.contains(fname) == 1 {
-            let rop = g_req_op.get_or(fname, 0)
-            let rval = g_req_val.get_or(fname, 0)
-            let pslot = g_req_pnm.get_or(fname, 0)
-            let pnm = g_req_pnm_v.get(pslot)
-            if rop == TK_GT { oct_add_ge(pnm, rval + 1) }
-            else if rop == TK_GE { oct_add_ge(pnm, rval) }
+        var ri: i64 = 0
+        while ri < g_req_fn.len() {
+            if str.eq(g_req_fn.get(ri), fname) == 1 {
+                let rop = g_req_op[ri]
+                let rval = g_req_val[ri]
+                let pnm = g_req_pnm_v.get(ri)
+                let rhs_pidx = g_req_rhs_pidx[ri]
+                if rhs_pidx >= 0 {
+                    let rnm = g_req_rhs_nm.get(ri)
+                    if rop == TK_LT { oct_add_diff(pnm, rnm, -1) }
+                    else if rop == TK_LE { oct_add_diff(pnm, rnm, 0) }
+                    else if rop == TK_GT { oct_add_diff(rnm, pnm, -1) }
+                    else if rop == TK_GE { oct_add_diff(rnm, pnm, 0) }
+                } else {
+                    if rop == TK_GT { oct_add_ge(pnm, rval + 1) }
+                    else if rop == TK_GE { oct_add_ge(pnm, rval) }
+                    else if rop == TK_LT { oct_add_le(pnm, rval - 1) }
+                    else if rop == TK_LE { oct_add_le(pnm, rval) }
+                }
+            }
+            ri += 1
         }
         oct_verify_block(body)
+        if g_ni0[body] >= 0 { oct_check_ensures(g_ni0[body]) }
     }
 
     if g_cur_is_main == 1 {
@@ -3096,8 +5599,9 @@ fn cg_fn(fn_id: i64) {
             let p = child_at(fn_id, pi)
             let pnm = g_ns0.get(p)
             let pvt = g_ni0[p]
+            let pmut = g_ni1[p]
             g_out.push_str(vt_ll(pvt)); g_out.push_str(" %arg_"); g_out.push_str(pnm)
-            let addr = loc_alloc(pnm, pvt)
+            let addr = loc_alloc_ex(pnm, pvt, pmut)
             g_body.push_str("  store "); g_body.push_str(vt_ll(pvt)); g_body.push_str(" %arg_"); g_body.push_str(pnm); g_body.push_str(", ptr "); g_body.push_str(addr); g_body.push_str(", align 8\n")
             pi += 1
         }
@@ -3111,6 +5615,9 @@ fn cg_fn(fn_id: i64) {
     }
     cg_block(body)
     if g_term == 0 {
+        if g_cur_ret != VT_VOID && g_ni0[body] >= 0 && vt_compatible(g_cur_ret, g_last_vt) == 0 {
+            diag_err(g_ni0[body], "type_mismatch", str.concat("function `", str.concat(fname, str.concat("` returns ", str.concat(vt_name(g_last_vt), str.concat(", expected ", vt_name(g_cur_ret)))))))
+        }
         emit_ret(g_last_reg, g_last_vt)
     }
     g_out.push_str(g_allocas.finish())
@@ -3118,18 +5625,96 @@ fn cg_fn(fn_id: i64) {
     g_out.push_str("}\n\n")
 }
 
+fn emit_closure_fn(ci: i64) {
+    let node = g_clos_nodes[ci]
+    let cname = g_clos_names.get(ci)
+    let rvt = g_ni0[node]
+    let body = g_ni1[node]
+    let coff = g_clos_coff[ci]
+    let ccnt = g_clos_ccnt[ci]
+    g_cur_ret = rvt
+    g_cur_is_main = 0
+    g_cur_is_rt = 0
+    g_cur_mod = ""
+    g_reg = 0; g_lbl = 0; g_term = 0
+    g_allocas.clear(); g_body.clear()
+    g_loc_addr.clear(); g_loc_vt.clear(); g_loc_mut.clear(); g_loc_moved.clear(); g_loc_map.clear()
+    g_own_addr.clear(); g_own_vt.clear(); g_own_name.clear()
+
+    g_out.push_str("define internal fastcc "); g_out.push_str(vt_ll(rvt)); g_out.push_str(" @ichor_fn_"); g_out.push_str(cname); g_out.push_str("(ptr %__env")
+    var pi: i64 = 0
+    while pi < g_nc_len[node] {
+        let p = child_at(node, pi)
+        let pnm = g_ns0.get(p)
+        let pvt = g_ni0[p]
+        g_out.push_str(", "); g_out.push_str(vt_ll(pvt)); g_out.push_str(" %arg_"); g_out.push_str(pnm)
+        let addr = loc_alloc_ex(pnm, pvt, 0)
+        g_body.push_str("  store "); g_body.push_str(vt_ll(pvt)); g_body.push_str(" %arg_"); g_body.push_str(pnm); g_body.push_str(", ptr "); g_body.push_str(addr); g_body.push_str(", align 8\n")
+        pi += 1
+    }
+    g_out.push_str(") {\nentry:\n")
+    // Unpack captured environment variables!
+    var k: i64 = 0
+    while k < ccnt {
+        let cnm = g_clos_cnames.get(coff + k)
+        let cvt = g_clos_cvts[coff + k]
+        let ep = next_reg()
+        let ev = next_reg()
+        g_body.push_str("  "); g_body.push_str(ep); g_body.push_str(" = getelementptr inbounds i8, ptr %__env, i64 "); g_body.push_i64(k * 8); g_body.push_str("\n")
+        g_body.push_str("  "); g_body.push_str(ev); g_body.push_str(" = load "); g_body.push_str(vt_ll(cvt)); g_body.push_str(", ptr "); g_body.push_str(ep); g_body.push_str(", align 8\n")
+        let addr = loc_alloc_ex(cnm, cvt, 0)
+        g_body.push_str("  store "); g_body.push_str(vt_ll(cvt)); g_body.push_str(" "); g_body.push_str(ev); g_body.push_str(", ptr "); g_body.push_str(addr); g_body.push_str(", align 8\n")
+        k += 1
+    }
+    if g_nk[body] == NK_BLOCK { cg_block(body) } else { cg_expr(body) }
+    if g_term == 0 { emit_ret(g_last_reg, g_last_vt) }
+    g_out.push_str(g_allocas.finish())
+    g_out.push_str(g_body.finish())
+    g_out.push_str("}\n\n")
+}
+
+fn emit_fn_thunk(fnm: str) {
+    let rvt = g_fn_ret.get_or(fnm, VT_VOID)
+    let ar = g_fn_arity.get_or(fnm, 0)
+    let po = g_fn_poff.get_or(fnm, 0)
+    g_out.push_str("define internal fastcc "); g_out.push_str(vt_ll(rvt)); g_out.push_str(" @ichor_fn___thunk_"); g_out.push_str(fnm); g_out.push_str("(ptr %__env")
+    var asb = StringBuilder.with_capacity(64)
+    var pi: i64 = 0
+    while pi < ar {
+        let pvt = g_fn_pvts[po + pi]
+        g_out.push_str(", "); g_out.push_str(vt_ll(pvt)); g_out.push_str(" %p"); g_out.push_i64(pi)
+        if pi > 0 { asb.push_str(", ") }
+        asb.push_str(vt_ll(pvt)); asb.push_str(" %p"); asb.push_i64(pi)
+        pi += 1
+    }
+    g_out.push_str(") {\nentry:\n")
+    if rvt == VT_VOID {
+        g_out.push_str("  call fastcc void @ichor_fn_"); g_out.push_str(fnm); g_out.push_str("("); g_out.push_str(asb.finish()); g_out.push_str(")\n  ret void\n}\n\n")
+    } else {
+        g_out.push_str("  %r = call fastcc "); g_out.push_str(vt_ll(rvt)); g_out.push_str(" @ichor_fn_"); g_out.push_str(fnm); g_out.push_str("("); g_out.push_str(asb.finish()); g_out.push_str(")\n  ret "); g_out.push_str(vt_ll(rvt)); g_out.push_str(" %r\n}\n\n")
+    }
+}
+
 fn compile_to_llvm(src: str) -> str {
     init_pools()
-    var full_src = src
+    g_cur_dir = dir_of_path(g_cur_file)
+    var items = Vec.with_capacity(256)
     if g_include_rt == 1 {
         let rtp = if str.len(g_rt_ichor_path) > 0 { g_rt_ichor_path } else { "runtime/runtime.ichor" }
         let rt_src = fs.read_text(rtp)
         if str.len(rt_src) > 0 {
-            full_src = str.concat(rt_src, str.concat("\n", src))
+            let rstart = g_tok_k.len()
+            lex_all(rt_src)
+            g_tpos = rstart
+            parse_items_into(items, "")
         }
     }
-    lex_all(full_src)
-    let prog = parse_program()
+    let ustart = g_tok_k.len()
+    lex_all(src)
+    g_tpos = ustart
+    parse_items_into(items, "")
+    let prog = new_node(NK_PROG, 0, 0, 0, "", "")
+    set_children(prog, items)
 
     // Pass 1: register consts, static mut globals, and function signatures
     var i: i64 = 0
@@ -3139,17 +5724,32 @@ fn compile_to_llvm(src: str) -> str {
         if ik == NK_CONST {
             let nm = g_ns0.get(it)
             let vnode = g_ni1[it]
-            var v: i64 = 0
-            if g_nk[vnode] == NK_INT { v = g_ni0[vnode] }
-            else if g_nk[vnode] == NK_UNARY && g_ni0[vnode] == TK_MINUS { v = -g_ni0[g_ni1[vnode]] }
-            g_const_val.insert(nm, v)
-            g_const_has.insert(nm, 1)
+            if g_nk[vnode] == NK_FLOAT {
+                g_const_fidx.insert(nm, g_const_fstr.len())
+                g_const_fstr.push(g_ns0.get(vnode))
+                g_const_vt.insert(nm, VT_F64)
+                g_const_has.insert(nm, 1)
+            } else if g_nk[vnode] == NK_UNARY && g_ni0[vnode] == TK_MINUS && g_nk[g_ni1[vnode]] == NK_FLOAT {
+                g_const_fidx.insert(nm, g_const_fstr.len())
+                g_const_fstr.push(str.concat("-", g_ns0.get(g_ni1[vnode])))
+                g_const_vt.insert(nm, VT_F64)
+                g_const_has.insert(nm, 1)
+            } else {
+                var v: i64 = 0
+                if g_nk[vnode] == NK_INT { v = g_ni0[vnode] }
+                else if g_nk[vnode] == NK_UNARY && g_ni0[vnode] == TK_MINUS { v = -g_ni0[g_ni1[vnode]] }
+                g_const_val.insert(nm, v)
+                g_const_vt.insert(nm, VT_I64)
+                g_const_has.insert(nm, 1)
+            }
         } else if ik == NK_STATIC {
             let nm = g_ns0.get(it)
             let vt = g_ni0[it]
             g_glob_vt.insert(nm, vt)
             if vt == VT_I64 {
                 g_glob_decl.push_str("@g_"); g_glob_decl.push_str(nm); g_glob_decl.push_str(" = internal global i64 0, align 8\n")
+            } else if vt == VT_F64 {
+                g_glob_decl.push_str("@g_"); g_glob_decl.push_str(nm); g_glob_decl.push_str(" = internal global double 0.0, align 8\n")
             } else if vt == VT_STR {
                 let sym = intern_str("")
                 g_glob_decl.push_str("@g_"); g_glob_decl.push_str(nm); g_glob_decl.push_str(" = internal global ptr "); g_glob_decl.push_str(sym); g_glob_decl.push_str(", align 8\n")
@@ -3157,12 +5757,12 @@ fn compile_to_llvm(src: str) -> str {
                 g_glob_decl.push_str("@g_"); g_glob_decl.push_str(nm); g_glob_decl.push_str(" = internal global ptr null, align 8\n")
             }
         } else if ik == NK_FN {
-            g_fn_ret.insert(g_ns0.get(it), g_ni0[it])
+            register_fn_sig(it)
         }
         i += 1
     }
 
-    // Pass 2: verify (Octagon DBM) & emit all functions
+    // Pass 2: verify (Octagon DBM) & emit all regular functions
     i = 0
     while i < g_nc_len[prog] {
         let it = child_at(prog, i)
@@ -3176,6 +5776,24 @@ fn compile_to_llvm(src: str) -> str {
             }
         }
         i += 1
+    }
+    // Pass 2b: drain monomorphized generic functions & generic impl methods until fixpoint!
+    var mqi: i64 = 0
+    while mqi < g_mono_queue.len() {
+        g_fn_count += 1
+        cg_fn(g_mono_queue[mqi])
+        mqi += 1
+    }
+    // Pass 2c: emit all capturing closures & first-class function thunks!
+    var ci: i64 = 0
+    while ci < g_clos_nodes.len() {
+        emit_closure_fn(ci)
+        ci += 1
+    }
+    var ti_th: i64 = 0
+    while ti_th < g_thunk_fns.len() {
+        emit_fn_thunk(g_thunk_fns.get(ti_th))
+        ti_th += 1
     }
 
     // If running `ichor test`, synthesize a native main() executing every test block
@@ -3212,7 +5830,22 @@ fn compile_to_llvm(src: str) -> str {
     full.push_str("%struct.IchorBytes = type { ptr, i64, i64 }\n")
     full.push_str("@.rt_fmt_i64 = private unnamed_addr constant [5 x i8] c\"%lld\\00\", align 1\n")
     full.push_str("@.rt_fmt_i64n = private unnamed_addr constant [6 x i8] c\"%lld\\0A\\00\", align 1\n")
+    full.push_str("@.rt_fmt_f64 = private unnamed_addr constant [6 x i8] c\"%.15g\\00\", align 1\n")
+    full.push_str("@.rt_fmt_f64n = private unnamed_addr constant [7 x i8] c\"%.15g\\0A\\00\", align 1\n")
     full.push_str("@.rt_fmt_s = private unnamed_addr constant [3 x i8] c\"%s\\00\", align 1\n")
+    full.push_str("declare double @strtod(ptr, ptr)\n")
+    full.push_str("declare double @llvm.sqrt.f64(double)\n")
+    full.push_str("declare double @llvm.sin.f64(double)\n")
+    full.push_str("declare double @llvm.cos.f64(double)\n")
+    full.push_str("declare double @llvm.fabs.f64(double)\n")
+    full.push_str("declare double @llvm.floor.f64(double)\n")
+    full.push_str("declare double @llvm.ceil.f64(double)\n")
+    full.push_str("declare double @llvm.exp.f64(double)\n")
+    full.push_str("declare double @llvm.log.f64(double)\n")
+    full.push_str("declare double @llvm.pow.f64(double, double)\n")
+    full.push_str("declare double @llvm.minnum.f64(double, double)\n")
+    full.push_str("declare double @llvm.maxnum.f64(double, double)\n")
+    full.push_str("define internal ptr @__ichor_f64_to_str(double %v) {\nentry:\n  %buf = call ptr @malloc(i64 48)\n  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 48, ptr @.rt_fmt_f64, double %v)\n  ret ptr %buf\n}\n")
     full.push_str("declare noalias ptr @malloc(i64)\n")
     full.push_str("declare noalias ptr @calloc(i64, i64)\n")
     full.push_str("declare ptr @realloc(ptr, i64)\n")
@@ -3232,13 +5865,46 @@ fn compile_to_llvm(src: str) -> str {
     full.push_str("declare i32 @fclose(ptr)\n")
     full.push_str("declare i32 @system(ptr)\n")
     full.push_str("declare void @exit(i32) noreturn\n")
+    full.push_str("declare void @_exit(i32) noreturn\n")
     full.push_str("declare void @abort() noreturn\n")
+    full.push_str("declare i32 @gettimeofday(ptr, ptr)\n")
+    full.push_str("declare i32 @clock_gettime(i32, ptr)\n")
+    full.push_str("declare i32 @fork()\n")
+    full.push_str("declare i32 @execl(ptr, ptr, ...)\n")
+    full.push_str("declare i32 @wait4(i32, ptr, i32, ptr)\n")
     full.push_str("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n")
     full.push_str("declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n")
     full.push_str("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n")
     full.push_str("declare i64 @llvm.cttz.i64(i64, i1)\n")
     full.push_str("declare i64 @llvm.ctlz.i64(i64, i1)\n")
-    full.push_str("declare void @llvm.prefetch.p0(ptr, i32, i32, i32)\n\n")
+    full.push_str("declare void @llvm.prefetch.p0(ptr, i32, i32, i32)\n")
+    full.push_str("@g_ichor_last_ns = internal global i64 0, align 8\n")
+    full.push_str("@g_ichor_last_rss_kib = internal global i64 0, align 8\n")
+    full.push_str("@.rt_sh_path = private unnamed_addr constant [8 x i8] c\"/bin/sh\\00\", align 1\n")
+    full.push_str("@.rt_sh_arg0 = private unnamed_addr constant [3 x i8] c\"sh\\00\", align 1\n")
+    full.push_str("@.rt_sh_arg1 = private unnamed_addr constant [3 x i8] c\"-c\\00\", align 1\n")
+    full.push_str("define internal i64 @__ichor_time_now_ns() {\nentry:\n")
+    if g_target_os == 1 {
+        full.push_str("  %ts = alloca [16 x i8], align 8\n  %rc = call i32 @clock_gettime(i32 6, ptr %ts)\n  %sec = load i64, ptr %ts, align 8\n  %np = getelementptr i8, ptr %ts, i64 8\n  %nsec = load i64, ptr %np, align 8\n  %ms = mul i64 %sec, 1000000000\n  %tot = add i64 %ms, %nsec\n  ret i64 %tot\n}\n")
+    } else if g_target_os == 2 {
+        full.push_str("  %ts = alloca [16 x i8], align 8\n  %rc = call i32 @clock_gettime(i32 1, ptr %ts)\n  %sec = load i64, ptr %ts, align 8\n  %np = getelementptr i8, ptr %ts, i64 8\n  %nsec = load i64, ptr %np, align 8\n  %ms = mul i64 %sec, 1000000000\n  %tot = add i64 %ms, %nsec\n  ret i64 %tot\n}\n")
+    } else {
+        full.push_str("  %tv = alloca [16 x i8], align 8\n  call void @llvm.memset.p0.i64(ptr %tv, i8 0, i64 16, i1 false)\n  %rc = call i32 @gettimeofday(ptr %tv, ptr null)\n  %sec = load i64, ptr %tv, align 8\n  %up = getelementptr i8, ptr %tv, i64 8\n  %u32 = load i32, ptr %up, align 4\n  %usec = zext i32 %u32 to i64\n  %ms = mul i64 %sec, 1000000000\n  %un = mul i64 %usec, 1000\n  %tot = add i64 %ms, %un\n  ret i64 %tot\n}\n")
+    }
+    full.push_str("define internal i64 @__ichor_exec_timed(ptr %cmd) {\nentry:\n")
+    full.push_str("  %st = alloca i32, align 4\n  %ru = alloca [160 x i8], align 8\n")
+    full.push_str("  store i32 0, ptr %st, align 4\n  call void @llvm.memset.p0.i64(ptr %ru, i8 0, i64 160, i1 false)\n")
+    full.push_str("  %t0 = call i64 @__ichor_time_now_ns()\n  %pid = call i32 @fork()\n  %is_ch = icmp eq i32 %pid, 0\n  br i1 %is_ch, label %child, label %parent\nchild:\n")
+    full.push_str("  %ex = call i32 (ptr, ptr, ...) @execl(ptr @.rt_sh_path, ptr @.rt_sh_arg0, ptr @.rt_sh_arg1, ptr %cmd, ptr null)\n  call void @_exit(i32 127)\n  unreachable\nparent:\n")
+    full.push_str("  %err = icmp slt i32 %pid, 0\n  br i1 %err, label %fail, label %wait\nfail:\n  ret i64 -1\nwait:\n")
+    full.push_str("  %wr = call i32 @wait4(i32 %pid, ptr %st, i32 0, ptr %ru)\n  %t1 = call i64 @__ichor_time_now_ns()\n  %dt = sub i64 %t1, %t0\n  store i64 %dt, ptr @g_ichor_last_ns, align 8\n")
+    full.push_str("  %rp = getelementptr i8, ptr %ru, i64 32\n  %raw_rss = load i64, ptr %rp, align 8\n")
+    if g_target_os == 1 {
+        full.push_str("  %rss_kib = lshr i64 %raw_rss, 10\n  store i64 %rss_kib, ptr @g_ichor_last_rss_kib, align 8\n")
+    } else {
+        full.push_str("  store i64 %raw_rss, ptr @g_ichor_last_rss_kib, align 8\n")
+    }
+    full.push_str("  %sv = load i32, ptr %st, align 4\n  %s64 = zext i32 %sv to i64\n  %sig = and i64 %s64, 127\n  %has_sig = icmp ne i64 %sig, 0\n  br i1 %has_sig, label %ret_sig, label %ret_code\nret_sig:\n  %sc = add i64 %sig, 128\n  ret i64 %sc\nret_code:\n  %sh = lshr i64 %s64, 8\n  %ec = and i64 %sh, 255\n  ret i64 %ec\n}\n\n")
     if g_target_arch == 1 {
         emit_arm64_helpers(full)
     } else if g_target_arch == 2 {
@@ -3899,6 +6565,7 @@ pub fn main() -> i64 {
     }
     if str.eq(cmd, "emit-llvm") == 1 && argc >= 4 {
         g_target_arch = 0
+        g_target_os = 0
         g_include_rt = 1
         var ai: i64 = 4
         while ai < argc {
@@ -3913,18 +6580,20 @@ pub fn main() -> i64 {
             if str.eq(a, "--rt") == 1 && ai + 1 < argc { g_rt_ichor_path = sys.arg(ai + 1); ai += 2; continue }
             ai += 1
         }
+        g_cur_file = sys.arg(2)
         let src = fs.read_text(sys.arg(2))
         let ir = compile_to_llvm(src)
-        if g_oct_errors > 0 { return 1 }
+        if g_oct_errors > 0 || g_type_errors > 0 { return 1 }
         let _ = fs.write_text(sys.arg(3), ir)
         return 0
     }
     if (str.eq(cmd, "verify") == 1 || str.eq(cmd, "check") == 1) && argc >= 3 {
         g_include_rt = 0
         g_target_arch = 0
+        g_cur_file = sys.arg(2)
         let src = fs.read_text(sys.arg(2))
         let _ = compile_to_llvm(src)
-        if g_oct_errors > 0 { return 1 }
+        if g_oct_errors > 0 || g_type_errors > 0 { return 1 }
         var msg = StringBuilder.with_capacity(160)
         msg.push_str("verified (octagon-dbm): fns=")
         msg.push_i64(g_fn_count)
@@ -3965,9 +6634,11 @@ pub fn main() -> i64 {
     if str.eq(cmd, "run") == 1 && argc >= 3 {
         g_include_rt = 1
         g_target_arch = detect_host_arch()
+        g_target_os = detect_host_os()
+        g_cur_file = sys.arg(2)
         let src = fs.read_text(sys.arg(2))
         let ir = compile_to_llvm(src)
-        if g_oct_errors > 0 { return 1 }
+        if g_oct_errors > 0 || g_type_errors > 0 { return 1 }
         let ll_path = "/tmp/ichor_run_tmp.ll"
         let bin_path = "/tmp/ichor_run_tmp"
         let _ = fs.write_text(ll_path, ir)
@@ -3980,11 +6651,13 @@ pub fn main() -> i64 {
     if str.eq(cmd, "test") == 1 && argc >= 3 {
         g_include_rt = 1
         g_target_arch = detect_host_arch()
+        g_target_os = detect_host_os()
+        g_cur_file = sys.arg(2)
         let src = fs.read_text(sys.arg(2))
         g_test_mode = 1
         let ir = compile_to_llvm(src)
         g_test_mode = 0
-        if g_oct_errors > 0 { return 1 }
+        if g_oct_errors > 0 || g_type_errors > 0 { return 1 }
         let ll_path = "/tmp/ichor_test_tmp.ll"
         let bin_path = "/tmp/ichor_test_tmp"
         let _ = fs.write_text(ll_path, ir)
@@ -4025,6 +6698,7 @@ pub fn main() -> i64 {
             eprintln("ichor build: missing input file")
             return 1
         }
+        g_cur_file = in_path
         let src = fs.read_text(in_path)
         if str.eq(target, "wasm32") == 1 {
             let wb = compile_to_wasm(src)
@@ -4033,9 +6707,14 @@ pub fn main() -> i64 {
             return 0
         }
         g_include_rt = 1
-        if arch_set == 0 { g_target_arch = detect_host_arch() }
+        if arch_set == 0 {
+            g_target_arch = detect_host_arch()
+            g_target_os = detect_host_os()
+        } else {
+            g_target_os = 0
+        }
         let ir = compile_to_llvm(src)
-        if g_oct_errors > 0 { return 1 }
+        if g_oct_errors > 0 || g_type_errors > 0 { return 1 }
         if emit_ir == 1 {
             let _ = fs.write_text(out_bin, ir)
             return 0

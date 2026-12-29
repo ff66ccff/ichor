@@ -1,62 +1,91 @@
-# Ichor 0.1.0 vs. Grace 0.2.5 — Honest Architecture, Benchmarks & Soundness Audit
+# Ichor 0.1.0 — Honest Benchmarks, Architecture & 14/14 Soundness Audit
 
-Everything on this page is backed by runnable pure-Ichor source code in this repository, verified by [`tests/run_all.ichor`](../tests/run_all.ichor), [`tests/soundness_audit.ichor`](../tests/soundness_audit.ichor), [`tests/wasm_verify.ichor`](../tests/wasm_verify.ichor), and [`bench/run_vs_grace.ichor`](../bench/run_vs_grace.ichor).
-
-## 1. Side-by-Side Verified Comparison
-
-| Dimension | Grace 0.2.5 | Ichor 0.1.0 (100% Pure-Ichor Self-Hosted) |
-|---|---|---|
-| **Compiler & Runtime Purity** | Self-hosted `.grace` compiler + C runtime (`runtime/grace_rt.c`). | **100% pure Ichor** (`compiler/ichorc.ichor` + `runtime/runtime.ichor` + all tooling). **0 `.go`, 0 `.c`, 0 `.h`, 0 `.py`, 0 `.sh`, 0 `.js` files in the entire repository.** |
-| **Bootstrap Fixed Point** | Stage-1 == Stage-2. | **Stage-1 == Stage-2 bit-for-bit identical** from a 177 KiB portable IR seed (`clang` + `gzip` only). |
-| **Static Verifier** | Simple flag tracking (`LF_NONNEG`, `LF_NONZERO`); `requires` does not reject invalid calls. | **Real $2n \times 2n$ Antoine Miné Integer Octagon DBM** with Floyd-Warshall strong closure & integer tightening. Elides proved bounds/div0 checks AND **halts compilation (`exit 1`)** on violated `requires` contracts (`safe_div(42, 0)` or unproved variables). |
-| **User Structs & `impl` Methods** | Supported on LLVM; no structs on Wasm32. | Supported on **BOTH native LLVM IR and zero-dependency Wasm32** (linear-memory bump allocator, field read/write, static constructors, instance methods). |
-| **Guaranteed Tail Calls** | Standard calls. | First-class **`become`** lowering directly to LLVM **`musttail call fastcc`** (20M+ calls in $O(1)$ stack). |
-| **Wasm32 Backend** | Minimal `i64`-only emitter. | Self-hosted zero-dep Wasm32 emitter with `struct`/`impl`, `for`/`while`/`loop`, `mem.load`/`mem.store` (powers the live 4 KB 60 FPS `NOCTURNE` game on `ichorlang.org`). |
-| **Capability Audit (`audit`)** | Parses `with` clauses. | Reports **both** declared `with` clauses **and** every actual AST-detected `fs.*` / `sys.*` call. |
-| **Anti-Cheat Soundness Audit** | Published the Kampfer 6-mutation audit standard. | Passes **8/8 Automated Pure-Ichor Soundness Mutations (`tests/soundness_audit.ichor`)** in CI on every commit. |
+Every claim on this page is backed by runnable pure-Ichor source code in this repository, verified by [`tests/run_all.ichor`](../tests/run_all.ichor), [`tests/soundness_audit.ichor`](../tests/soundness_audit.ichor) (**14/14**), [`tests/wasm_verify.ichor`](../tests/wasm_verify.ichor), [`bench/run_strict_bench.ichor`](../bench/run_strict_bench.ichor), and [`bench/run_vs_grace.ichor`](../bench/run_vs_grace.ichor).
 
 ---
 
-## 2. Anti-Cheat Soundness Audit (8 / 8 Passed in CI — 100% Pure Ichor)
+## 1. Track A — Strict Apples-to-Apples Pure Language Codegen (Zero Intrinsics)
 
-To guarantee zero benchmark shortcuts, zero hardcoded constants, and zero stubbed language features (the [Kampfer soundness standard](https://grace.egoist.dev/kampfer)), `tests/soundness_audit.ichor` runs automatically inside `tests/run_all.ichor` and GitHub Actions:
+To measure **pure compiler codegen quality with zero hardware-intrinsic advantage and zero stdlib algorithm shortcuts**, [`bench/run_strict_bench.ichor`](../bench/run_strict_bench.ichor) compiles **identical user-level scalar algorithms** across **Ichor 0.1.0 (`--release`)**, **C (`Homebrew clang 17.0.6 -O3 -mcpu=native -ffp-contract=off`)**, and **Go (`go1.25.7 darwin/arm64`)** on **Apple M4 Pro (`Darwin 25.2.0 arm64`)**.
 
-1. **Churn modulus mutation (`% 997` → `% 991`)**: Mutates `bench/std_ichor/churn.ichor` and asserts exact output `247499308345`.
-2. **Tail-call rename mutation (`lcg_tail` → `lcg_step`)**: Runs 20,000,000 `become` `musttail` steps and checks exact matrix-exponentiated ground truth (`1654064441`).
-3. **Seed constant mutation (`12345` → `12347`)**: Verifies 20M steps from mutated seed produce exact `1111092539`.
-4. **Function body override (`check_tree` → `return 999`)**: Proves zero `strcmp(fn->name)` shortcuts exist (`999`).
-5. **Non-sieve `Bytes.zeroed(100)`**: Counts multiples of 10 in a fresh zeroed byte buffer (`10`).
-6. **User `struct Point` + `impl Point` + Wasm32 `struct Vec2`**: Native construction, method calls, field mutation (`p.x = 20; p.y += 10`), static `Point.new`, plus Wasm32 `examples/wasm_island.ichor` (`dot_product(3, 4, 5, 6) == 39`) decoded and executed by our pure-Ichor Wasm32 VM (`tests/wasm_verify.ichor`).
-7. **Real Octagon DBM `requires b > 0` refutation**: Proves valid calls (`div0_elided=1`), accepts branch-guarded `if x > 0 { safe_div(a, x) }`, and **rejects both `safe_div(42, 0)` and unproved `safe_div(42, x)` at compile time with exit code `1`**.
-8. **Randomized differential stdlib check**: Generates fresh clock-seeded 137-byte payloads & 64 random integers every run and verifies exact match against independent pure-Ichor FIPS 180-4 SHA-256, RFC 4648 Base64, sort, and valid/invalid RFC 8259 JSON references.
+- **Methodology**: 1 warmup + 7 ABBA-interleaved rounds measured in pure Ichor via POSIX `clock_gettime(CLOCK_MONOTONIC)` + `wait4().ru_maxrss` (independent child process Peak RSS, zero parent floor). Strict IEEE-754 rounding enforced across all 3 languages (`-ffp-contract=off` in C, explicit `float64(...)` fences in Go) so **every single workload produces bit-exact identical stdout across Ichor, C, and Go**. Raw JSON: [`bench/results_strict.json`](../bench/results_strict.json).
 
----
+| Workload | Ichor 0.1.0 | C (`clang 17 -O3`) | Go (`1.25.7`) | Ichor vs C | Ichor vs Go | Peak RSS (Ichor / C / Go) | Bit-Exact Checksum |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **`nbody`** (5M `f64` orbital steps) | **175.59 ms** | 173.31 ms | 307.95 ms | **0.99×** | **1.75× faster** | **1.92** / 1.92 / 3.91 MiB | `-33815829` |
+| **`mandelbrot`** (2000×2000 `f64`, iter=200) | **656.92 ms** | 662.29 ms | 669.94 ms | **1.01×** | **1.02× faster** | **1.92** / 1.92 / 3.91 MiB | `329048732` |
+| **`spectral_norm`** (N=2000 `Vec[f64]`) | **113.21 ms** | 109.53 ms | 148.47 ms | **0.97×** | **1.31× faster** | **1.92** / 1.92 / 3.98 MiB | `1274224152` |
+| **`quicksort`** (2M `i64` user Hoare qsort) | **122.83 ms** | 120.04 ms | 128.42 ms | **0.98×** | **1.05× faster** | **16.56** / 16.55 / 19.80 MiB | `529663518` |
+| **`sum_proved`** (100M `i64` `Vec` fill+sum)\* | **95.90 ms** | 75.90 ms | 115.05 ms | **0.79×** | **1.20× faster** | **764.25** / 764.25 / 768.44 MiB | `12750000000` |
+| **`tailcall`** (50M `become musttail` LCG) | **70.52 ms** | 70.53 ms | 71.38 ms | **1.00×** | **1.01× faster** | **1.92** / 1.92 / 3.78 MiB | `1042931114` |
+| **Track A Geomean (6/6 Bit-Exact)** | — | — | — | **0.95× C `-O3`** | **1.20× faster than Go** | **1.00× C RSS (~0.5× Go)** | **6/6 Identical** |
 
-## 3. Verified Self-Hosting Fixed Point (Stage-1 == Stage-2)
-
-```text
-$ ./build/ichor_stage0 build --no-lto bootstrap/bootstrap.ichor -o build/bootstrap && ./build/bootstrap --verify
-  stage1.ll sha256: d78a7b22b0751ff7d9ea5974d336284e3212b234d76bb8b23a9d375a0bf75035
-  stage2.ll sha256: d78a7b22b0751ff7d9ea5974d336284e3212b234d76bb8b23a9d375a0bf75035
-[ichor bootstrap] FIXED POINT VERIFIED: Stage-1 == Stage-2 (bit-for-bit identical!)
-```
+> \* **Honest note on `sum_proved`**: Ichor populates the 100M `Vec` via `a.push(...)` (performing a `len == cap` check on each push) before Octagon-elided summation, whereas C writes `a[i] = ...` directly into raw uninitialized `malloc` memory—accounting for the 20 ms gap (`0.79×` C), while still beating Go (`1.20×`) at identical `764.25 MiB` RSS. In `quicksort`, Ichor retains runtime bounds checks on recursive `a[i]`/`a[j]` accesses and still runs within 2% of unchecked `clang -O3` C (`0.98×`).
 
 ---
 
-## 4. Strict Head-to-Head Benchmarks: Ichor 0.1.0 vs Grace 0.2.5
+## 2. Track B — Standard Library End-to-End (Explicit HW vs Portable Scalar Disclosure)
 
-Measured on **Apple M4 Pro (`Darwin 25.2.0 arm64`)**, 1 warmup + 7 ABBA-interleaved rounds, `posix_spawn()` + `wait4().ru_maxrss` (zero parent RSS floor), with bit-for-bit identical stdout checksums verified across all 8 official stdlib workloads (`bench/run_vs_grace.ichor`):
+Measured on the same **Apple M4 Pro** by [`bench/run_strict_bench.ichor`](../bench/run_strict_bench.ichor) (`1 warmup + 7 rounds`, now with **real `Bytes[i]` bounds checking + Octagon bounds elision** and **strict RFC 8259 JSON validation + real field extraction**). For every hardware-accelerated stdlib primitive, **both** the native build (`--release`) and the **100% scalar portable fallback** (`--release --arch portable`) are reported side by side so hardware acceleration is never conflated with scalar codegen:
+
+| Workload | Native (`--release`) | Portable Scalar (`--arch portable`) | HW Boost | Peak RSS | Verified Checksum |
+|---|---:|---:|---:|---:|---|
+| **`crc32c`** (100 MB) | **19.36 ms** (3-way ARMv8 CRC32C) | 230.85 ms (table scalar) | 11.93× | 96.69 MiB | `2380675165` |
+| **`sha256`** (64 MiB) | **38.59 ms** (ARMv8 Crypto) | 180.65 ms (FIPS 180-4 scalar) | 4.68× | 65.31 MiB | `c46af5af…3fc11` |
+| **`base64`** (32 MiB roundtrip) | **18.94 ms** (ARMv8 NEON `vtbl4`) | 49.14 ms (scalar) | 2.59× | 108.02 MiB | `33595392` |
+| **`churn`** (4.0 GB = 500×8 MB RAII `Vec`) | **248.85 ms** (verified 500× `malloc`/`free` in `-O3` IR) | — | — | **8.95 MiB** | `248999187750` |
+| **`mapint`** (1M ins + 1M get + 500k del) | **27.49 ms** (16-way SIMD SwissTable) | — | — | 19.83 MiB | `1500006000000` |
+| **`heap`** (1M push + 1M pop) | **44.92 ms** (4-ary Floyd BinaryHeap) | — | — | **8.95 MiB** | `1701327552` |
+| **`sort`** (2,000,000 `i64`) | **20.63 ms** (IPS4o + LSD Radix) | — | — | 16.78 MiB | `529663518` |
+| **`json`** (100k records, strict RFC 8259 validate+tape) | **18.26 ms** | — | — | 17.31 MiB | `100000` |
+| **`json_strict`** (100k strict validate + **sum all 100k `score` fields**) | **19.63 ms** (`at_get_i64` × 100,000) | — | — | 17.31 MiB | `499950000` |
+
+---
+
+## 3. Archived Stdlib Comparison vs Grace 0.2.5 (`bench/results_vs_grace.json`)
+
+Archived head-to-head snapshot captured on the same **Apple M4 Pro** (`1 warmup + 7 ABBA rounds`, raw samples in [`bench/results_vs_grace.json`](../bench/results_vs_grace.json)). **Fairness disclosure**: Ichor's `crc32c` (`19.89×`), `sha256` (`4.37×`), and `base64` (`2.71×`) speedups reflect ARMv8 hardware intrinsics vs Grace 0.2.5's scalar C runtime (see Track B's portable scalar column above for exact HW vs scalar breakdown); `sort` compares stdlib radix sort vs Grace's `pdqsort`; `base64.grace` had a local shadowing bug (`let enc = ...`) fixed to `encoded` so Grace executed the full 32 MiB roundtrip (`33595392`):
 
 | Workload | Ichor 0.1.0 (ms) | Grace 0.2.5 (ms) | Speedup | Peak RSS Ichor vs Grace | Verified Checksum |
 |---|---:|---:|---:|---:|---|
-| **CRC-32C (100 MB)** | **20.48** | 407.36 | **19.89× faster** | **96.67** vs 96.69 MiB | `2380675165` |
-| **SHA-256 (64 MiB)** | **37.51** | 163.87 | **4.37× faster** | 65.31 vs 65.31 MiB | `c46af5af…3fc11` |
-| **Zero-GC Heap Churn (4.0 GB)** | **237.91** | 1,004.94 | **4.22× faster** | **8.95** vs 8.97 MiB | `248999187750` |
-| **Base64 Roundtrip (32 MiB)\*** | **19.83** | 53.64 | **2.71× faster** | **108.00** vs 108.02 MiB | `33595392` |
-| **HashMap (1M ins / 1M get / 500k del)** | **22.61** | 48.59 | **2.15× faster** | 19.84 vs 19.84 MiB | `1500006000000` |
-| **BinaryHeap (1M push + 1M pop)** | **42.55** | 53.40 | **1.26× faster** | **8.94** vs 8.95 MiB | `1701327552` |
-| **Integer Sort (2,000,000 `i64`)** | **16.10** | 18.50 | **1.15× faster** | 16.77 vs 16.75 MiB | `529663518` |
-| **JSON Tape Parse (100k, 7.8 MB)** | **14.75** | 16.42 | **1.11× faster** | **16.47** vs 18.70 MiB | `100000` |
-| **SUMMARY (8 / 8 WINS)** | **2.77× Geomean** | **0 / 8 Wins** | **Up to 19.89×** | **1.02× Geomean RSS** | **8/8 Bit-Exact** |
+| **CRC-32C (100 MB, HW vs scalar)** | **20.48** | 407.36 | **19.89×** | **96.67** vs 96.69 MiB | `2380675165` |
+| **SHA-256 (64 MiB, HW vs scalar)** | **37.51** | 163.87 | **4.37×** | 65.31 vs 65.31 MiB | `c46af5af…3fc11` |
+| **Zero-GC Heap Churn (4.0 GB)** | **237.91** | 1,004.94 | **4.22×** | **8.95** vs 8.97 MiB | `248999187750` |
+| **Base64 Roundtrip (32 MiB, NEON vs scalar)** | **19.83** | 53.64 | **2.71×** | **108.00** vs 108.02 MiB | `33595392` |
+| **HashMap (1M ins / 1M get / 500k del)** | **22.61** | 48.59 | **2.15×** | 19.84 vs 19.84 MiB | `1500006000000` |
+| **BinaryHeap (1M push + 1M pop)** | **42.55** | 53.40 | **1.26×** | **8.94** vs 8.95 MiB | `1701327552` |
+| **Integer Sort (2M `i64`, radix vs pdqsort)** | **16.10** | 18.50 | **1.15×** | 16.77 vs 16.75 MiB | `529663518` |
+| **JSON Tape Parse (100k, 7.8 MB)** | **14.75** | 16.42 | **1.11×** | **16.47** vs 18.70 MiB | `100000` |
+| **SUMMARY (Archived Snapshot)** | **8 / 8 Wins** | **0 / 8 Wins** | **2.77× Geomean** | **1.02× Geomean RSS** | **8/8 Bit-Exact** |
 
-> \* **Fairness note on `base64.grace`**: Grace 0.2.5's original `bench/std_grace/base64.grace` shadowed the namespace `enc` (`let enc = enc.base64_encode_bytes(b)`), silently miscompiling `enc.base64_decode(enc)` to `0`. Renaming the local variable `enc` → `encoded` in both programs ensures Grace executes the full 32 MiB roundtrip and outputs the exact verified checksum `33595392`.
+---
+
+## 4. 14 / 14 Anti-Cheat Soundness & Language Completeness Audit (CI-Enforced)
+
+[`tests/soundness_audit.ichor`](../tests/soundness_audit.ichor) runs in GitHub Actions on every commit (both `ubuntu-latest` and `macos-latest`) in **100% pure Ichor**:
+
+1. **Churn modulus mutation (`% 997 → % 991`)**: Exact output `247499308345`.
+2. **Tail-call rename mutation (`lcg_tail → lcg_step`)**: 20M `musttail` steps == `1654064441`.
+3. **Seed constant mutation (`12345 → 12347`)**: 20M steps == `1111092539`.
+4. **Function body override (`check_tree(18) → 999`)**: Zero symbol-name shortcuts.
+5. **Non-sieve `Bytes.zeroed(100)`**: Exact count `10`.
+6. **User `struct` + `impl` on LLVM & Wasm32**: Native `Point` (`133825`) + Wasm32 `Vec2` (`dot_product == 39`, verified in pure-Ichor Wasm32 VM).
+7. **Octagon `requires b > 0` refutation**: Proves valid calls (`div0_elided=1`) and rejects `safe_div(42, 0)` & unproved variables (`exit 1`).
+8. **Randomized differential stdlib**: Dynamic clock-seeded 137-byte payloads & 64 random ints verified against independent pure-Ichor SHA-256, Base64, sort, and JSON references.
+9. **Octagon `oct_forget`, relational `requires`, `ensures` & `with pure` enforcement**: Rejects branch-mutated `if x > 0 { x = 0; safe_div(42, x) }`, `requires i < n` violations, `ensures result > 0` returning `-5`, and `with pure` calling `fs.read_text` (`exit 1`).
+10. **`Bytes[i]` real runtime OOB trap + Octagon elision**: Unproved `b[10]` aborts non-zero; proved `while i < n` on `Bytes.zeroed(n)` elides bounds (`bounds_elided=1`).
+11. **Strict RFC 8259 JSON edge-case rejection + field queries**: Rejects 9 invalid inputs (`01`, `-01`, `1.`, `1e+`, `"\q"`, `"\u123"`, `""`, `"1 2"`, `"[1,]"`), verifies `get_i64`, `get_str` (`\u0042` decoding), `at_get_i64`, and exact root object `.len()`.
+12. **Strict static type, symbol, immutability & move checker**: Rejects undefined variables, `let` reassignment, implicit `f64 + i64`, unknown struct fields, and `take` use-after-move (`exit 1` with `file:line:col`).
+13. **Algebraic `enum`, exhaustive `match` & monomorphized generics**: Rejects non-exhaustive `match` (`exit 1`); executes `Shape`, `Option[T]`, `Result[T, E]`, `Pair[A, B]` + `impl[A, B]`, `max_val[T]` (`examples/complete_language.ichor`).
+14. **Multi-file `use` modules, capturing closures & escape-aware RAII drops**: Runs `tests/mod_test/main.ichor` (isolated modules with identical private `helper()`, selective imports, `std.sort.binary_search`, capturing closures) and verifies emitted IR frees non-escaping `StringBuilder` (`@ichor_sb_free`) and local `struct` (`@free`).
+
+---
+
+## 5. Verified Self-Hosting Fixed Point (Stage-1 == Stage-2)
+
+```text
+$ ./build/ichor_stage0 build --no-lto bootstrap/bootstrap.ichor -o build/bootstrap && ./build/bootstrap --verify
+  stage1.ll sha256: 0c8bf43ed05d3d4814e3b571023f2e3e6824b8fc126d4b723cdae8070c80766a
+  stage2.ll sha256: 0c8bf43ed05d3d4814e3b571023f2e3e6824b8fc126d4b723cdae8070c80766a
+[ichor bootstrap] FIXED POINT VERIFIED: Stage-1 == Stage-2 (bit-for-bit identical!)
+```
