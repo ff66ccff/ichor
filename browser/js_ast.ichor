@@ -57,6 +57,8 @@ pub const NK_PAT_ARR: i64 = 51
 pub const NK_PAT_OBJ: i64 = 52
 pub const NK_SUPER: i64 = 53
 pub const NK_BIGINT: i64 = 54
+pub const NK_AWAIT: i64 = 55
+pub const NK_YIELD: i64 = 56
 
 // Token Kinds
 const TK_EOF: i64 = 0
@@ -100,6 +102,12 @@ static mut JP_STRICT: i64 = 0
 static mut JP_IN_FUNC: i64 = 0
 static mut JP_IN_LOOP: i64 = 0
 static mut JP_IN_SWITCH: i64 = 0
+static mut JP_IN_GEN: i64 = 0
+static mut JP_IN_ASYNC: i64 = 0
+static mut JP_IN_CLASS: i64 = 0
+static mut JP_COVER_DEPTH: i64 = 0
+static mut JP_ALLOW_SUPER_PROP: i64 = 0
+static mut JP_ALLOW_SUPER_CALL: i64 = 0
 static mut JP_DEPTH: i64 = 0
 
 pub fn reset() {
@@ -644,7 +652,10 @@ fn tokenize(src: str) {
                 i += 1
             }
             if (fmask & 32) != 0 && (fmask & 64) != 0 { set_err("Cannot combine u and v RegExp flags"); return }
-            lex_push(TK_REGEX, psb.finish(), str.slice(src, fs0, i), 0.0, had_nl, 0)
+            let rpat = psb.finish()
+            let rfl = str.slice(src, fs0, i)
+            if validate_regexp_pat(rpat) == 0 { return }
+            lex_push(TK_REGEX, rpat, rfl, 0.0, had_nl, 0)
             continue
         }
 
@@ -737,6 +748,8 @@ fn is_reserved_word(w: str) -> i64 {
            str.eq(w, "package") == 1 || str.eq(w, "private") == 1 || str.eq(w, "protected") == 1 ||
            str.eq(w, "public") == 1 || str.eq(w, "static") == 1 || str.eq(w, "yield") == 1 { return 1 }
     }
+    if JP_IN_GEN > 0 && str.eq(w, "yield") == 1 { return 1 }
+    if JP_IN_ASYNC > 0 && str.eq(w, "await") == 1 { return 1 }
     0
 }
 
@@ -758,6 +771,148 @@ fn is_valid_assign_lhs(id: i64) -> i64 {
     }
     if k == NK_MEMBER || k == NK_ARRAY || k == NK_OBJECT || k == NK_PAT_ARR || k == NK_PAT_OBJ { return 1 }
     0
+}
+
+fn validate_regexp_pat(pat: str) -> i64 {
+    let n = str.len(pat)
+    var i: i64 = 0; var in_cls: i64 = 0; var pdepth: i64 = 0
+    var can_quant: i64 = 0
+    var grp_names = StrMap.with_capacity(8)
+    var krefs = StrVec.with_capacity(4)
+    var grp_is_lb = Vec.with_capacity(16)
+    while i < n {
+        let c = str.byte_at(pat, i)
+        if c == 92 {
+            if i + 1 >= n { set_err("Invalid RegExp trailing escape"); return 0 }
+            let nx = str.byte_at(pat, i + 1)
+            if in_cls == 0 && nx == 107 && i + 2 < n && str.byte_at(pat, i + 2) == 60 {
+                var j = i + 3; var gn_s = j; var closed_k: i64 = 0
+                while j < n {
+                    let gc = str.byte_at(pat, j)
+                    if gc == 62 { closed_k = 1; break }
+                    if is_id_part(gc) == 0 && gc != 92 { set_err("Invalid RegExp group backreference name"); return 0 }
+                    j += 1
+                }
+                if closed_k == 0 || j == gn_s { set_err("Invalid RegExp \\k<...> backreference"); return 0 }
+                krefs.push(str.slice(pat, gn_s, j))
+                i = j + 1; can_quant = 1; continue
+            }
+            if in_cls == 0 && (nx == 98 || nx == 66) { can_quant = 0 } else { can_quant = 1 }
+            i += 2; continue
+        }
+        if in_cls == 1 {
+            if c == 93 { in_cls = 0; can_quant = 1 }
+            i += 1; continue
+        }
+        if c == 91 { in_cls = 1; can_quant = 0; i += 1; continue }
+        if c == 94 || c == 36 || c == 124 { can_quant = 0; i += 1; continue }
+        if c == 42 || c == 43 || c == 63 {
+            if can_quant == 0 { set_err("Nothing to repeat in RegExp"); return 0 }
+            if i + 1 < n && str.byte_at(pat, i + 1) == 63 { i += 1 }
+            can_quant = 0; i += 1; continue
+        }
+        if c == 123 {
+            // Check {m}, {m,}, {m,n} braced quantifier!
+            var j = i + 1; var d1: i64 = 0; var has1: i64 = 0
+            while j < n && str.byte_at(pat, j) >= 48 && str.byte_at(pat, j) <= 57 {
+                d1 = d1 * 10 + (str.byte_at(pat, j) - 48); has1 = 1; j += 1
+            }
+            if has1 == 1 && j < n && str.byte_at(pat, j) == 125 {
+                if can_quant == 0 { set_err("Nothing to repeat in RegExp"); return 0 }
+                i = j + 1; if i < n && str.byte_at(pat, i) == 63 { i += 1 }
+                can_quant = 0; continue
+            }
+            if has1 == 1 && j < n && str.byte_at(pat, j) == 44 {
+                j += 1; var d2: i64 = 0; var has2: i64 = 0
+                while j < n && str.byte_at(pat, j) >= 48 && str.byte_at(pat, j) <= 57 {
+                    d2 = d2 * 10 + (str.byte_at(pat, j) - 48); has2 = 1; j += 1
+                }
+                if j < n && str.byte_at(pat, j) == 125 {
+                    if can_quant == 0 { set_err("Nothing to repeat in RegExp"); return 0 }
+                    if has2 == 1 && d2 < d1 { set_err("Numbers out of order in {} quantifier"); return 0 }
+                    i = j + 1; if i < n && str.byte_at(pat, i) == 63 { i += 1 }
+                    can_quant = 0; continue
+                }
+            }
+            can_quant = 1; i += 1; continue
+        }
+        if c == 41 {
+            if pdepth == 0 { set_err("Unmatched ')' in RegExp"); return 0 }
+            pdepth -= 1
+            let was_lb = if grp_is_lb.len() > 0 { grp_is_lb.pop() } else { 0 }
+            can_quant = if was_lb == 1 { 0 } else { 1 }
+            i += 1; continue
+        }
+        if c == 40 {
+            pdepth += 1; can_quant = 0
+            if i + 1 < n && str.byte_at(pat, i + 1) == 63 {
+                if i + 2 >= n { set_err("Invalid RegExp group"); return 0 }
+                let g2 = str.byte_at(pat, i + 2)
+                if g2 == 58 || g2 == 61 || g2 == 33 {
+                    grp_is_lb.push(0); i += 3; continue
+                }
+                if g2 == 60 {
+                    if i + 3 >= n { set_err("Invalid RegExp group"); return 0 }
+                    let g3 = str.byte_at(pat, i + 3)
+                    if g3 == 61 || g3 == 33 {
+                        grp_is_lb.push(1); i += 4; continue
+                    }
+                    grp_is_lb.push(0)
+                    var j = i + 3; var ns = j; var closed_n: i64 = 0
+                    while j < n {
+                        let gc = str.byte_at(pat, j)
+                        if gc == 62 { closed_n = 1; break }
+                        if j == ns {
+                            if is_id_start(gc) == 0 && gc != 92 { set_err("Invalid RegExp capture group name"); return 0 }
+                        } else {
+                            if is_id_part(gc) == 0 && gc != 92 { set_err("Invalid RegExp capture group name"); return 0 }
+                        }
+                        j += 1
+                    }
+                    if closed_n == 0 || j == ns { set_err("Invalid RegExp capture group name"); return 0 }
+                    grp_names.set(str.slice(pat, ns, j), 1)
+                    i = j + 1; continue
+                }
+                grp_is_lb.push(0)
+                var j = i + 2
+                var add_m: i64 = 0; var rem_m: i64 = 0; var seen_dash: i64 = 0; var got_colon: i64 = 0
+                while j < n {
+                    let mc = str.byte_at(pat, j)
+                    if mc == 58 { got_colon = 1; j += 1; break }
+                    if mc == 45 {
+                        if seen_dash == 1 { set_err("Duplicate '-' in RegExp modifier"); return 0 }
+                        seen_dash = 1; j += 1; continue
+                    }
+                    var bit: i64 = 0
+                    if mc == 105 { bit = 1 }
+                    else if mc == 109 { bit = 2 }
+                    else if mc == 115 { bit = 4 }
+                    else { set_err("Invalid flag in RegExp modifier group"); return 0 }
+                    if seen_dash == 0 {
+                        if (add_m & bit) != 0 { set_err("Duplicate RegExp modifier flag"); return 0 }
+                        add_m = add_m | bit
+                    } else {
+                        if (rem_m & bit) != 0 || (add_m & bit) != 0 { set_err("Duplicate or conflicting RegExp modifier flag"); return 0 }
+                        rem_m = rem_m | bit
+                    }
+                    j += 1
+                }
+                if got_colon == 0 || (add_m == 0 && rem_m == 0) {
+                    set_err("Invalid RegExp modifier group"); return 0
+                }
+                i = j; continue
+            }
+            grp_is_lb.push(0); i += 1; continue
+        }
+        can_quant = 1; i += 1
+    }
+    if in_cls == 1 || pdepth != 0 { set_err("Unterminated group or class in RegExp"); return 0 }
+    var ki: i64 = 0
+    while ki < krefs.len() {
+        if grp_names.has(krefs.get(ki)) == 0 { set_err("Invalid named capture group backreference"); return 0 }
+        ki += 1
+    }
+    1
 }
 
 // ===========================================================================
@@ -839,22 +994,36 @@ fn parse_binding_pat() -> i64 {
 // ===========================================================================
 // Function Parameter & Body Parser
 // ===========================================================================
+fn collect_param_dup_check(pat: i64, seen: StrMap, has_dup: Vec) {
+    if pat < 0 { return }
+    let k = JA_KIND[pat]
+    if k == NK_IDENT {
+        let nm = JA_STR.get(pat)
+        if seen.has(nm) == 1 { has_dup[0] = 1 }
+        seen.set(nm, 1)
+    } else if k == NK_ASSIGN || k == NK_SPREAD {
+        collect_param_dup_check(JA_A[pat], seen, has_dup)
+    } else if k == NK_PAT_ARR || k == NK_ARRAY {
+        let st = JA_A[pat]; let ln = JA_B[pat]
+        var i: i64 = 0; while i < ln { collect_param_dup_check(JA_LIST[st + i], seen, has_dup); i += 1 }
+    } else if k == NK_PAT_OBJ || k == NK_OBJECT {
+        let st = JA_A[pat]; let ln = JA_B[pat]
+        var i: i64 = 0; while i < ln { collect_param_dup_check(JA_C[JA_LIST[st + i]], seen, has_dup); i += 1 }
+    }
+}
+
 fn parse_param_list(forbid_dup: i64) -> Vec {
     expect_p("(")
     var params = Vec.with_capacity(6)
     var seen_names = StrMap.with_capacity(16)
     var has_non_simple: i64 = 0
-    var has_dup: i64 = 0
+    var has_dup = Vec.with_capacity(1); has_dup.push(0)
     while pk() != TK_EOF && is_p(")") == 0 && JP_ERR == 0 {
         var is_rest: i64 = 0
         if is_p("...") == 1 { is_rest = 1; has_non_simple = 1; JP_POS += 1 }
         let pat = parse_binding_pat()
         if pat >= 0 && JA_KIND[pat] != NK_IDENT { has_non_simple = 1 }
-        if pat >= 0 && JA_KIND[pat] == NK_IDENT {
-            let pname = JA_STR.get(pat)
-            if seen_names.has(pname) == 1 { has_dup = 1 }
-            seen_names.set(pname, 1)
-        }
+        collect_param_dup_check(pat, seen_names, has_dup)
         var def_v: i64 = -1
         if is_rest == 0 && is_p("=") == 1 {
             has_non_simple = 1; JP_POS += 1
@@ -868,7 +1037,7 @@ fn parse_param_list(forbid_dup: i64) -> Vec {
         if is_p(",") == 1 { JP_POS += 1 } else { break }
     }
     expect_p(")")
-    if has_dup == 1 && (JP_STRICT == 1 || forbid_dup == 1 || has_non_simple == 1) {
+    if has_dup[0] == 1 && (JP_STRICT == 1 || forbid_dup == 1 || has_non_simple == 1) {
         set_err("Duplicate parameter name not allowed in this context")
     }
     params
@@ -889,17 +1058,25 @@ fn check_use_strict_prologue(stmts: Vec) -> i64 {
 }
 
 fn parse_func_body(is_arrow: i64, params: Vec) -> Vec {
+    parse_func_body_ex(is_arrow, params, 0, 0)
+}
+
+fn parse_func_body_ex(is_arrow: i64, params: Vec, is_gen: i64, is_async: i64) -> Vec {
     // Returns [body_node, is_strict, is_expr_body]
     var res = Vec.with_capacity(3)
     let saved_func = JP_IN_FUNC
     let saved_loop = JP_IN_LOOP
     let saved_sw = JP_IN_SWITCH
     let saved_strict = JP_STRICT
+    let saved_gen = JP_IN_GEN
+    let saved_async = JP_IN_ASYNC
     JP_IN_FUNC += 1; JP_IN_LOOP = 0; JP_IN_SWITCH = 0
+    JP_IN_GEN = is_gen; JP_IN_ASYNC = is_async
 
     if is_arrow == 1 && is_p("{") == 0 {
         let ex = parse_assign_expr(1)
         JP_IN_FUNC = saved_func; JP_IN_LOOP = saved_loop; JP_IN_SWITCH = saved_sw
+        JP_IN_GEN = saved_gen; JP_IN_ASYNC = saved_async
         res.push(ex); res.push(saved_strict); res.push(1)
         return res
     }
@@ -945,6 +1122,7 @@ fn parse_func_body(is_arrow: i64, params: Vec) -> Vec {
     }
     expect_p("}")
     JP_IN_FUNC = saved_func; JP_IN_LOOP = saved_loop; JP_IN_SWITCH = saved_sw; JP_STRICT = saved_strict
+    JP_IN_GEN = saved_gen; JP_IN_ASYNC = saved_async
     let st = push_list(stmts)
     let blk = new_node(NK_BLOCK, st, stmts.len(), 0, 0, 0.0, "", "")
     res.push(blk); res.push(body_strict); res.push(0)
@@ -966,10 +1144,10 @@ fn parse_expr(allow_in: i64) -> i64 {
     new_node(NK_SEQ, st, items.len(), 0, 0, 0.0, "", "")
 }
 
-// Lookahead to detect `(params) =>` arrow function!
-fn is_paren_arrow() -> i64 {
-    if is_p("(") == 0 { return 0 }
-    var i = JP_POS + 1
+// Lookahead to detect `(params) =>` arrow function at arbitrary start token!
+fn is_paren_arrow_at(start_pos: i64) -> i64 {
+    if start_pos >= JP_CNT || JL_TK[start_pos] != TK_PUNCT || str.eq(JL_TS.get(start_pos), "(") == 0 { return 0 }
+    var i = start_pos + 1
     var depth: i64 = 1
     while i < JP_CNT && depth > 0 {
         let k = JL_TK[i]
@@ -983,6 +1161,15 @@ fn is_paren_arrow() -> i64 {
     if depth == 0 && i < JP_CNT && JL_TK[i] == TK_PUNCT && str.eq(JL_TS.get(i), "=>") == 1 && JL_TNL[i] == 0 {
         return 1
     }
+    0
+}
+
+fn is_paren_arrow() -> i64 { is_paren_arrow_at(JP_POS) }
+
+fn has_cover_init(id: i64) -> i64 {
+    if id < 0 { return 0 }
+    let k = JA_KIND[id]
+    if k == NK_OBJECT || k == NK_ARRAY { return JA_D[id] }
     0
 }
 
@@ -1001,6 +1188,46 @@ fn parse_assign_expr(allow_in: i64) -> i64 {
     JP_DEPTH += 1
     if JP_DEPTH > 200 { set_err("Max parser recursion depth exceeded"); JP_DEPTH -= 1; return -1 }
 
+    // yield / yield* inside generator!
+    if JP_IN_GEN > 0 && is_kw("yield") == 1 {
+        JP_POS += 1
+        var is_del: i64 = 0
+        var arg: i64 = -1
+        if pnl() == 0 && pk() != TK_EOF && is_p(";") == 0 && is_p("}") == 0 &&
+           is_p(")") == 0 && is_p("]") == 0 && is_p(",") == 0 && is_p(":") == 0 {
+            if is_p("*") == 1 { is_del = 1; JP_POS += 1 }
+            arg = parse_assign_expr(allow_in)
+        }
+        JP_DEPTH -= 1
+        return new_node(NK_YIELD, arg, is_del, 0, 0, 0.0, "", "")
+    }
+    // Async single-ident arrow: `async x => ...`
+    if is_kw("async") == 1 && JP_POS + 2 < JP_CNT && JL_TNL[JP_POS + 1] == 0 &&
+       peek_k(1) == TK_ID && peek_k(2) == TK_PUNCT && str.eq(peek_s(2), "=>") == 1 && JL_TNL[JP_POS + 2] == 0 {
+        let pname = peek_s(1); JP_POS += 3
+        check_binding_id(pname)
+        let pid = new_node(NK_IDENT, 0, 0, 0, 0, 0.0, pname, "")
+        var params = Vec.with_capacity(1)
+        params.push(new_node(NK_PARAM, pid, -1, 0, 0, 0.0, "", ""))
+        let pst = push_list(params)
+        let fb = parse_func_body_ex(1, params, 0, 1)
+        let fl = 1 | 32 | (if fb[1] == 1 { 2 } else { 0 }) | (if fb[2] == 1 { 4 } else { 0 })
+        JP_DEPTH -= 1
+        return new_node(NK_FUNC, fb[0], pst, 1, fl, 0.0, "", "")
+    }
+    // Async paren arrow: `async (a, b) => ...`
+    if is_kw("async") == 1 && JP_POS + 1 < JP_CNT && JL_TNL[JP_POS + 1] == 0 && is_paren_arrow_at(JP_POS + 1) == 1 {
+        JP_POS += 1
+        let saved_as = JP_IN_ASYNC; JP_IN_ASYNC = 1
+        let params = parse_param_list(1)
+        JP_IN_ASYNC = saved_as
+        let pst = push_list(params)
+        expect_p("=>")
+        let fb = parse_func_body_ex(1, params, 0, 1)
+        let fl = 1 | 32 | (if fb[1] == 1 { 2 } else { 0 }) | (if fb[2] == 1 { 4 } else { 0 })
+        JP_DEPTH -= 1
+        return new_node(NK_FUNC, fb[0], pst, params.len(), fl, 0.0, "", "")
+    }
     // Single-ident arrow: `x => ...`
     if pk() == TK_ID && peek_k(1) == TK_PUNCT && str.eq(peek_s(1), "=>") == 1 &&
        (JP_POS + 1 < JP_CNT && JL_TNL[JP_POS + 1] == 0) {
@@ -1010,7 +1237,7 @@ fn parse_assign_expr(allow_in: i64) -> i64 {
         var params = Vec.with_capacity(1)
         params.push(new_node(NK_PARAM, pid, -1, 0, 0, 0.0, "", ""))
         let pst = push_list(params)
-        let fb = parse_func_body(1, params)
+        let fb = parse_func_body_ex(1, params, 0, 0)
         let fl = 1 | (if fb[1] == 1 { 2 } else { 0 }) | (if fb[2] == 1 { 4 } else { 0 })
         JP_DEPTH -= 1
         return new_node(NK_FUNC, fb[0], pst, 1, fl, 0.0, "", "")
@@ -1020,7 +1247,7 @@ fn parse_assign_expr(allow_in: i64) -> i64 {
         let params = parse_param_list(1)
         let pst = push_list(params)
         expect_p("=>")
-        let fb = parse_func_body(1, params)
+        let fb = parse_func_body_ex(1, params, 0, 0)
         let fl = 1 | (if fb[1] == 1 { 2 } else { 0 }) | (if fb[2] == 1 { 4 } else { 0 })
         JP_DEPTH -= 1
         return new_node(NK_FUNC, fb[0], pst, params.len(), fl, 0.0, "", "")
@@ -1033,9 +1260,18 @@ fn parse_assign_expr(allow_in: i64) -> i64 {
             set_err("Invalid left-hand side in assignment")
             JP_DEPTH -= 1; return -1
         }
+        if str.eq(op, "=") == 0 && has_cover_init(left) == 1 {
+            set_err("Invalid shorthand property initializer")
+            JP_DEPTH -= 1; return -1
+        }
         let right = parse_assign_expr(allow_in)
         JP_DEPTH -= 1
         return new_node(NK_ASSIGN, left, right, 0, 0, 0.0, op, "")
+    }
+    if has_cover_init(left) != 0 && JP_COVER_DEPTH == 0 {
+        if (has_cover_init(left) & 2) != 0 { set_err("Duplicate __proto__ fields are not allowed in object literals") }
+        else { set_err("Invalid shorthand property initializer") }
+        JP_DEPTH -= 1; return -1
     }
     JP_DEPTH -= 1
     left
@@ -1101,6 +1337,11 @@ fn parse_unary_expr() -> i64 {
         if is_valid_assign_lhs(arg) == 0 { set_err("Invalid prefix update target"); return -1 }
         return new_node(NK_UPDATE, arg, 1, 0, 0, 0.0, op, "")
     }
+    if JP_IN_ASYNC > 0 && is_kw("await") == 1 {
+        JP_POS += 1
+        let arg = parse_unary_expr()
+        return new_node(NK_AWAIT, arg, 0, 0, 0, 0.0, "", "")
+    }
     if is_p("+") == 1 || is_p("-") == 1 || is_p("!") == 1 || is_p("~") == 1 ||
        is_kw("typeof") == 1 || is_kw("void") == 1 || is_kw("delete") == 1 {
         let op = ps(); JP_POS += 1
@@ -1158,6 +1399,8 @@ fn parse_lhs_expr(allow_call: i64) -> i64 {
         if is_p(".") == 1 {
             JP_POS += 1
             if pk() != TK_ID { set_err("Expected property identifier after '.'"); return -1 }
+            if (pfl() & 8) != 0 && JP_IN_CLASS == 0 { set_err("Private field must be used inside a class"); return -1 }
+            if node >= 0 && JA_KIND[node] == NK_SUPER && JP_ALLOW_SUPER_PROP == 0 { set_err("super property access not allowed here"); return -1 }
             let prop = ps(); JP_POS += 1
             node = new_node(NK_MEMBER, node, -1, 0, 0, 0.0, prop, "")
             continue
@@ -1171,12 +1414,14 @@ fn parse_lhs_expr(allow_call: i64) -> i64 {
                 let args = parse_call_args(); let st = push_list(args)
                 node = new_node(NK_CALL, node, st, args.len(), 1, 0.0, "", "")
             } else if pk() == TK_ID {
+                if (pfl() & 8) != 0 && JP_IN_CLASS == 0 { set_err("Private field must be used inside a class"); return -1 }
                 let prop = ps(); JP_POS += 1
                 node = new_node(NK_MEMBER, node, -1, 0, 1, 0.0, prop, "")
             } else { set_err("Invalid optional chain"); return -1 }
             continue
         }
         if is_p("[") == 1 {
+            if node >= 0 && JA_KIND[node] == NK_SUPER && JP_ALLOW_SUPER_PROP == 0 { set_err("super property access not allowed here"); return -1 }
             JP_POS += 1
             let idx = parse_expr(1)
             expect_p("]")
@@ -1184,6 +1429,7 @@ fn parse_lhs_expr(allow_call: i64) -> i64 {
             continue
         }
         if allow_call == 1 && is_p("(") == 1 {
+            if node >= 0 && JA_KIND[node] == NK_SUPER && JP_ALLOW_SUPER_CALL == 0 { set_err("super() call not allowed here"); return -1 }
             let args = parse_call_args()
             let st = push_list(args)
             node = new_node(NK_CALL, node, st, args.len(), 0, 0.0, "", "")
@@ -1194,10 +1440,13 @@ fn parse_lhs_expr(allow_call: i64) -> i64 {
     node
 }
 
-fn parse_class_members() -> Vec {
+fn parse_class_members(has_super: i64) -> Vec {
     expect_p("{")
     var members = Vec.with_capacity(8)
     let saved_st = JP_STRICT; JP_STRICT = 1
+    let saved_sp = JP_ALLOW_SUPER_PROP; let saved_sc = JP_ALLOW_SUPER_CALL; let saved_cd = JP_COVER_DEPTH
+    JP_ALLOW_SUPER_PROP = 1; JP_ALLOW_SUPER_CALL = 0; JP_COVER_DEPTH = 0
+    JP_IN_CLASS += 1
     while pk() != TK_EOF && is_p("}") == 0 && JP_ERR == 0 {
         if is_p(";") == 1 { JP_POS += 1; continue }
         var is_static: i64 = 0
@@ -1217,11 +1466,14 @@ fn parse_class_members() -> Vec {
             }
         }
         var pkind: i64 = 3
-        if is_kw("async") == 1 && !(peek_k(1) == TK_PUNCT && (str.eq(peek_s(1), "(") == 1 || str.eq(peek_s(1), "=") == 1 || str.eq(peek_s(1), ";") == 1 || str.eq(peek_s(1), "}") == 1)) {
-            JP_POS += 1
+        var is_async: i64 = 0
+        var is_gen: i64 = 0
+        if is_kw("async") == 1 && (JP_POS + 1 < JP_CNT && JL_TNL[JP_POS + 1] == 0) &&
+           !(peek_k(1) == TK_PUNCT && (str.eq(peek_s(1), "(") == 1 || str.eq(peek_s(1), "=") == 1 || str.eq(peek_s(1), ";") == 1 || str.eq(peek_s(1), "}") == 1)) {
+            is_async = 1; JP_POS += 1
         }
-        if is_p("*") == 1 { JP_POS += 1 }
-        if (is_kw("get") == 1 || is_kw("set") == 1) && !(peek_k(1) == TK_PUNCT && (str.eq(peek_s(1), "(") == 1 || str.eq(peek_s(1), "=") == 1 || str.eq(peek_s(1), ";") == 1 || str.eq(peek_s(1), "}") == 1)) {
+        if is_p("*") == 1 { is_gen = 1; JP_POS += 1 }
+        if is_async == 0 && is_gen == 0 && (is_kw("get") == 1 || is_kw("set") == 1) && !(peek_k(1) == TK_PUNCT && (str.eq(peek_s(1), "(") == 1 || str.eq(peek_s(1), "=") == 1 || str.eq(peek_s(1), ";") == 1 || str.eq(peek_s(1), "}") == 1)) {
             pkind = if is_kw("get") == 1 { 1 } else { 2 }
             JP_POS += 1
         }
@@ -1232,12 +1484,18 @@ fn parse_class_members() -> Vec {
             ks = if pk() == TK_NUM { js_stdlib.js_num_to_str(pn(), 10) } else { ps() }
             JP_POS += 1
         } else { set_err("Expected class method name"); break }
-        if is_p("(") == 1 {
+        if is_p("(") == 1 || is_async == 1 || is_gen == 1 || pkind == 1 || pkind == 2 {
+            let is_ctor_m = if is_static == 0 && comp == 0 && str.eq(ks, "constructor") == 1 && is_async == 0 && is_gen == 0 && pkind == 3 { 1 } else { 0 }
+            let saved_g = JP_IN_GEN; let saved_a = JP_IN_ASYNC
+            JP_IN_GEN = is_gen; JP_IN_ASYNC = is_async
+            JP_ALLOW_SUPER_CALL = if is_ctor_m == 1 && has_super == 1 { 1 } else { 0 }
             let params = parse_param_list(1)
             let plen = params.len()
             let pst = push_list(params)
-            let cfb = parse_func_body(0, params)
-            let fn_node = new_node(NK_FUNC, cfb[0], pst, plen, 2, 0.0, ks, "")
+            let cfb = parse_func_body_ex(0, params, is_gen, is_async)
+            JP_IN_GEN = saved_g; JP_IN_ASYNC = saved_a; JP_ALLOW_SUPER_CALL = 0
+            let ffl = 2 | (if is_gen == 1 { 16 } else { 0 }) | (if is_async == 1 { 32 } else { 0 }) | (if is_ctor_m == 0 { 64 } else { 0 })
+            let fn_node = new_node(NK_FUNC, cfb[0], pst, plen, ffl, 0.0, ks, "")
             members.push(new_node(NK_PROP, pkind | (is_static << 4), kn, fn_node, comp, 0.0, ks, ""))
         } else {
             var init: i64 = -1
@@ -1246,6 +1504,8 @@ fn parse_class_members() -> Vec {
             members.push(new_node(NK_PROP, 0 | (is_static << 4), kn, init, comp, 0.0, ks, ""))
         }
     }
+    JP_IN_CLASS -= 1
+    JP_ALLOW_SUPER_PROP = saved_sp; JP_ALLOW_SUPER_CALL = saved_sc; JP_COVER_DEPTH = saved_cd
     JP_STRICT = saved_st
     expect_p("}")
     members
@@ -1304,15 +1564,36 @@ fn parse_primary_expr() -> i64 {
             if str.eq(w, "null") == 1  { JP_POS += 1; return new_node(NK_NULL, 0, 0, 0, 0, 0.0, "", "") }
             if str.eq(w, "this") == 1  { JP_POS += 1; return new_node(NK_THIS, 0, 0, 0, 0, 0.0, "", "") }
             if str.eq(w, "super") == 1 { JP_POS += 1; return new_node(NK_SUPER, 0, 0, 0, 0, 0.0, "", "") }
+            if str.eq(w, "async") == 1 && JP_POS + 1 < JP_CNT && JL_TNL[JP_POS + 1] == 0 &&
+               peek_k(1) == TK_ID && (JL_TFLAGS[JP_POS + 1] & 2) == 0 && str.eq(peek_s(1), "function") == 1 {
+                JP_POS += 2
+                var is_gen: i64 = 0
+                if is_p("*") == 1 { is_gen = 1; JP_POS += 1 }
+                var fname = ""
+                if pk() == TK_ID { fname = ps(); JP_POS += 1; check_binding_id(fname) }
+                let saved_g = JP_IN_GEN; let saved_a = JP_IN_ASYNC
+                let saved_sp = JP_ALLOW_SUPER_PROP; let saved_sc = JP_ALLOW_SUPER_CALL
+                JP_IN_GEN = is_gen; JP_IN_ASYNC = 1; JP_ALLOW_SUPER_PROP = 0; JP_ALLOW_SUPER_CALL = 0
+                let params = parse_param_list(1)
+                let pst = push_list(params)
+                let fb = parse_func_body_ex(0, params, is_gen, 1)
+                JP_IN_GEN = saved_g; JP_IN_ASYNC = saved_a; JP_ALLOW_SUPER_PROP = saved_sp; JP_ALLOW_SUPER_CALL = saved_sc
+                let ffl = 32 | (if fb[1] == 1 { 2 } else { 0 }) | (if is_gen == 1 { 16 } else { 0 })
+                return new_node(NK_FUNC, fb[0], pst, params.len(), ffl, 0.0, fname, "")
+            }
             if str.eq(w, "function") == 1 {
                 JP_POS += 1
                 var is_gen: i64 = 0
                 if is_p("*") == 1 { is_gen = 1; JP_POS += 1 }
                 var fname = ""
                 if pk() == TK_ID { fname = ps(); JP_POS += 1; check_binding_id(fname) }
+                let saved_g = JP_IN_GEN; let saved_a = JP_IN_ASYNC
+                let saved_sp = JP_ALLOW_SUPER_PROP; let saved_sc = JP_ALLOW_SUPER_CALL
+                JP_IN_GEN = is_gen; JP_IN_ASYNC = 0; JP_ALLOW_SUPER_PROP = 0; JP_ALLOW_SUPER_CALL = 0
                 let params = parse_param_list(0)
                 let pst = push_list(params)
-                let fb = parse_func_body(0, params)
+                let fb = parse_func_body_ex(0, params, is_gen, 0)
+                JP_IN_GEN = saved_g; JP_IN_ASYNC = saved_a; JP_ALLOW_SUPER_PROP = saved_sp; JP_ALLOW_SUPER_CALL = saved_sc
                 let ffl = (if fb[1] == 1 { 2 } else { 0 }) | (if is_gen == 1 { 16 } else { 0 })
                 return new_node(NK_FUNC, fb[0], pst, params.len(), ffl, 0.0, fname, "")
             }
@@ -1322,10 +1603,17 @@ fn parse_primary_expr() -> i64 {
                 if pk() == TK_ID && is_kw("extends") == 0 { cname = ps(); JP_POS += 1 }
                 var sup: i64 = -1
                 if is_kw("extends") == 1 { JP_POS += 1; sup = parse_lhs_expr(1) }
-                let mems = parse_class_members()
+                let mems = parse_class_members(if sup >= 0 { 1 } else { 0 })
                 let st = push_list(mems)
                 return new_node(NK_CLASS, sup, st, mems.len(), 0, 0.0, cname, "")
             }
+        }
+        if (fl & 8) != 0 {
+            if JP_IN_CLASS == 0 || !(peek_k(1) == TK_ID && str.eq(peek_s(1), "in") == 1) {
+                set_err("Unexpected private identifier"); return -1
+            }
+            JP_POS += 1
+            return new_node(NK_IDENT, 0, 0, 0, 8, 0.0, w, "")
         }
         if is_reserved_word(w) == 1 { set_err(str.concat("Unexpected keyword: ", w)); return -1 }
         JP_POS += 1
@@ -1342,24 +1630,34 @@ fn parse_primary_expr() -> i64 {
     }
     if is_p("[") == 1 {
         JP_POS += 1
+        JP_COVER_DEPTH += 1
         var els = Vec.with_capacity(8)
+        var cov_init: i64 = 0
         while pk() != TK_EOF && is_p("]") == 0 && JP_ERR == 0 {
             if is_p(",") == 1 { els.push(-1); JP_POS += 1; continue }
             if is_p("...") == 1 {
                 JP_POS += 1
-                els.push(new_node(NK_SPREAD, parse_assign_expr(1), 0, 0, 0, 0.0, "", ""))
+                let se = parse_assign_expr(1)
+                cov_init = cov_init | has_cover_init(se)
+                els.push(new_node(NK_SPREAD, se, 0, 0, 0, 0.0, "", ""))
             } else {
-                els.push(parse_assign_expr(1))
+                let ae = parse_assign_expr(1)
+                cov_init = cov_init | has_cover_init(ae)
+                els.push(ae)
             }
             if is_p(",") == 1 { JP_POS += 1 } else { break }
         }
+        JP_COVER_DEPTH -= 1
         expect_p("]")
         let st = push_list(els)
-        return new_node(NK_ARRAY, st, els.len(), 0, 0, 0.0, "", "")
+        return new_node(NK_ARRAY, st, els.len(), 0, cov_init, 0.0, "", "")
     }
     if is_p("{") == 1 {
         JP_POS += 1
+        JP_COVER_DEPTH += 1
         var props = Vec.with_capacity(8)
+        var has_proto_prop: i64 = 0
+        var cov_init: i64 = 0
         while pk() != TK_EOF && is_p("}") == 0 && JP_ERR == 0 {
             if is_p("...") == 1 {
                 JP_POS += 1
@@ -1369,7 +1667,14 @@ fn parse_primary_expr() -> i64 {
                 continue
             }
             var pkind: i64 = 0
-            if (is_kw("get") == 1 || is_kw("set") == 1) &&
+            var is_async: i64 = 0
+            var is_gen: i64 = 0
+            if is_kw("async") == 1 && (JP_POS + 1 < JP_CNT && JL_TNL[JP_POS + 1] == 0) &&
+               !(peek_k(1) == TK_PUNCT && (str.eq(peek_s(1), ":") == 1 || str.eq(peek_s(1), "(") == 1 || str.eq(peek_s(1), ",") == 1 || str.eq(peek_s(1), "}") == 1 || str.eq(peek_s(1), "=") == 1)) {
+                is_async = 1; pkind = 3; JP_POS += 1
+            }
+            if is_p("*") == 1 { is_gen = 1; pkind = 3; JP_POS += 1 }
+            if is_async == 0 && is_gen == 0 && (is_kw("get") == 1 || is_kw("set") == 1) &&
                !(peek_k(1) == TK_PUNCT && (str.eq(peek_s(1), ":") == 1 || str.eq(peek_s(1), "(") == 1 || str.eq(peek_s(1), ",") == 1 || str.eq(peek_s(1), "}") == 1)) {
                 pkind = if is_kw("get") == 1 { 1 } else { 2 }
                 JP_POS += 1
@@ -1388,34 +1693,47 @@ fn parse_primary_expr() -> i64 {
                 JP_POS += 1
             } else { set_err("Expected property name in object literal"); break }
 
-            if pkind == 1 || pkind == 2 || is_p("(") == 1 {
+            if pkind == 1 || pkind == 2 || pkind == 3 || is_p("(") == 1 {
                 if pkind == 0 { pkind = 3 }
+                let saved_g = JP_IN_GEN; let saved_a = JP_IN_ASYNC
+                let saved_sp = JP_ALLOW_SUPER_PROP; let saved_sc = JP_ALLOW_SUPER_CALL; let saved_cd = JP_COVER_DEPTH
+                JP_IN_GEN = is_gen; JP_IN_ASYNC = is_async
+                JP_ALLOW_SUPER_PROP = 1; JP_ALLOW_SUPER_CALL = 0; JP_COVER_DEPTH = 0
                 let params = parse_param_list(1)
                 let plen = params.len()
                 let pst = push_list(params)
-                let mfb = parse_func_body(0, params)
+                let mfb = parse_func_body_ex(0, params, is_gen, is_async)
+                JP_IN_GEN = saved_g; JP_IN_ASYNC = saved_a
+                JP_ALLOW_SUPER_PROP = saved_sp; JP_ALLOW_SUPER_CALL = saved_sc; JP_COVER_DEPTH = saved_cd
                 let f_b0 = mfb[0]; let f_b1 = mfb[1]
-                let fn_node = new_node(NK_FUNC, f_b0, pst, plen, if f_b1 == 1 { 2 } else { 0 }, 0.0, ks, "")
+                let ffl = 64 | (if f_b1 == 1 { 2 } else { 0 }) | (if is_gen == 1 { 16 } else { 0 }) | (if is_async == 1 { 32 } else { 0 })
+                let fn_node = new_node(NK_FUNC, f_b0, pst, plen, ffl, 0.0, ks, "")
                 props.push(new_node(NK_PROP, pkind, kn, fn_node, comp, 0.0, ks, ""))
             } else if is_p(":") == 1 {
                 JP_POS += 1
+                if comp == 0 && str.eq(ks, "__proto__") == 1 {
+                    if has_proto_prop == 1 { cov_init = cov_init | 2 }
+                    has_proto_prop = 1
+                }
                 let val = parse_assign_expr(1)
+                cov_init = cov_init | has_cover_init(val)
                 props.push(new_node(NK_PROP, 0, kn, val, comp, 0.0, ks, ""))
             } else {
-                // Shorthand property { a } or { a = def }
                 if comp == 1 { set_err("Expected ':' after computed property"); break }
                 var val = new_node(NK_IDENT, 0, 0, 0, 0, 0.0, ks, "")
                 if is_p("=") == 1 {
                     JP_POS += 1
+                    cov_init = cov_init | 1
                     val = new_node(NK_ASSIGN, val, parse_assign_expr(1), 0, 0, 0.0, "=", "")
                 }
                 props.push(new_node(NK_PROP, 0, -1, val, 0, 0.0, ks, ""))
             }
             if is_p(",") == 1 { JP_POS += 1 } else { break }
         }
+        JP_COVER_DEPTH -= 1
         expect_p("}")
         let st = push_list(props)
-        return new_node(NK_OBJECT, st, props.len(), 0, 0, 0.0, "", "")
+        return new_node(NK_OBJECT, st, props.len(), 0, cov_init, 0.0, "", "")
     }
     set_err(str.concat("Unexpected token: ", ps()))
     return -1
@@ -1442,6 +1760,51 @@ fn parse_var_decl(kind: i64, allow_in: i64, allow_uninit_const: i64) -> i64 {
     new_node(NK_VAR_DECL, st, decls.len(), kind, 0, 0.0, "", "")
 }
 
+fn check_pat_dup_lex(pat: i64, seen: StrMap) {
+    if pat < 0 || JP_ERR == 1 { return }
+    let k = JA_KIND[pat]
+    if k == NK_IDENT {
+        let nm = JA_STR.get(pat)
+        if seen.has(nm) == 1 { set_err(str.concat("Identifier already declared: ", nm)); return }
+        seen.set(nm, 1)
+    } else if k == NK_ASSIGN || k == NK_SPREAD {
+        check_pat_dup_lex(JA_A[pat], seen)
+    } else if k == NK_PAT_ARR || k == NK_ARRAY {
+        let st = JA_A[pat]; let ln = JA_B[pat]
+        var i: i64 = 0
+        while i < ln { check_pat_dup_lex(JA_LIST[st + i], seen); i += 1 }
+    } else if k == NK_PAT_OBJ || k == NK_OBJECT {
+        let st = JA_A[pat]; let ln = JA_B[pat]
+        var i: i64 = 0
+        while i < ln {
+            let p = JA_LIST[st + i]
+            check_pat_dup_lex(JA_C[p], seen)
+            i += 1
+        }
+    }
+}
+
+fn check_block_dup_lex(stmts: Vec) {
+    var seen_lex = StrMap.with_capacity(16)
+    var i: i64 = 0
+    while i < stmts.len() && JP_ERR == 0 {
+        let s = stmts[i]
+        if s >= 0 {
+            let sk = JA_KIND[s]
+            if sk == NK_VAR_DECL && JA_C[s] > 0 {
+                let dst = JA_A[s]; let dln = JA_B[s]
+                var j: i64 = 0
+                while j < dln { check_pat_dup_lex(JA_A[JA_LIST[dst + j]], seen_lex); j += 1 }
+            } else if sk == NK_CLASS && JA_D[s] == 1 {
+                let nm = JA_STR.get(s)
+                if seen_lex.has(nm) == 1 { set_err(str.concat("Identifier already declared: ", nm)) }
+                seen_lex.set(nm, 1)
+            }
+        }
+        i += 1
+    }
+}
+
 fn parse_block() -> i64 {
     expect_p("{")
     var stmts = Vec.with_capacity(12)
@@ -1449,6 +1812,7 @@ fn parse_block() -> i64 {
         stmts.push(parse_stmt())
     }
     expect_p("}")
+    if JP_ERR == 0 { check_block_dup_lex(stmts) }
     let st = push_list(stmts)
     new_node(NK_BLOCK, st, stmts.len(), 0, 0, 0.0, "", "")
 }
@@ -1475,15 +1839,36 @@ fn parse_stmt_inner() -> i64 {
     if is_kw("const") == 1 {
         JP_POS += 1; let d = parse_var_decl(2, 1, 0); eat_semi(); return d
     }
+    if is_kw("async") == 1 && JP_POS + 1 < JP_CNT && JL_TNL[JP_POS + 1] == 0 &&
+       peek_k(1) == TK_ID && (JL_TFLAGS[JP_POS + 1] & 2) == 0 && str.eq(peek_s(1), "function") == 1 {
+        JP_POS += 2
+        var is_gen: i64 = 0
+        if is_p("*") == 1 { is_gen = 1; JP_POS += 1 }
+        if pk() != TK_ID { set_err("Async function declaration requires a name"); return -1 }
+        let fname = ps(); JP_POS += 1; check_binding_id(fname)
+        let saved_g = JP_IN_GEN; let saved_a = JP_IN_ASYNC
+        let saved_sp = JP_ALLOW_SUPER_PROP; let saved_sc = JP_ALLOW_SUPER_CALL
+        JP_IN_GEN = is_gen; JP_IN_ASYNC = 1; JP_ALLOW_SUPER_PROP = 0; JP_ALLOW_SUPER_CALL = 0
+        let params = parse_param_list(1)
+        let pst = push_list(params)
+        let fb = parse_func_body_ex(0, params, is_gen, 1)
+        JP_IN_GEN = saved_g; JP_IN_ASYNC = saved_a; JP_ALLOW_SUPER_PROP = saved_sp; JP_ALLOW_SUPER_CALL = saved_sc
+        let ffl = 8 | 32 | (if fb[1] == 1 { 2 } else { 0 }) | (if is_gen == 1 { 16 } else { 0 })
+        return new_node(NK_FUNC, fb[0], pst, params.len(), ffl, 0.0, fname, "")
+    }
     if is_kw("function") == 1 {
         JP_POS += 1
         var is_gen: i64 = 0
         if is_p("*") == 1 { is_gen = 1; JP_POS += 1 }
         if pk() != TK_ID { set_err("Function declaration requires a name"); return -1 }
         let fname = ps(); JP_POS += 1; check_binding_id(fname)
+        let saved_g = JP_IN_GEN; let saved_a = JP_IN_ASYNC
+        let saved_sp = JP_ALLOW_SUPER_PROP; let saved_sc = JP_ALLOW_SUPER_CALL
+        JP_IN_GEN = is_gen; JP_IN_ASYNC = 0; JP_ALLOW_SUPER_PROP = 0; JP_ALLOW_SUPER_CALL = 0
         let params = parse_param_list(0)
         let pst = push_list(params)
-        let fb = parse_func_body(0, params)
+        let fb = parse_func_body_ex(0, params, is_gen, 0)
+        JP_IN_GEN = saved_g; JP_IN_ASYNC = saved_a; JP_ALLOW_SUPER_PROP = saved_sp; JP_ALLOW_SUPER_CALL = saved_sc
         let ffl = 8 | (if fb[1] == 1 { 2 } else { 0 }) | (if is_gen == 1 { 16 } else { 0 })
         return new_node(NK_FUNC, fb[0], pst, params.len(), ffl, 0.0, fname, "")
     }
@@ -1493,7 +1878,7 @@ fn parse_stmt_inner() -> i64 {
         let cname = ps(); JP_POS += 1; check_binding_id(cname)
         var sup: i64 = -1
         if is_kw("extends") == 1 { JP_POS += 1; sup = parse_lhs_expr(1) }
-        let mems = parse_class_members()
+        let mems = parse_class_members(if sup >= 0 { 1 } else { 0 })
         let st = push_list(mems)
         return new_node(NK_CLASS, sup, st, mems.len(), 1, 0.0, cname, "")
     }
@@ -1518,7 +1903,13 @@ fn parse_stmt_inner() -> i64 {
         return new_node(NK_DO_WHILE, body, test, 0, 0, 0.0, "", "")
     }
     if is_kw("for") == 1 {
-        JP_POS += 1; expect_p("(")
+        JP_POS += 1
+        var is_await_for: i64 = 0
+        if is_kw("await") == 1 {
+            if JP_IN_ASYNC == 0 { set_err("for-await-of is only valid in async functions"); return -1 }
+            is_await_for = 1; JP_POS += 1
+        }
+        expect_p("(")
         var init: i64 = -1
         var is_var_init: i64 = 0
         if is_p(";") == 0 {
@@ -1529,15 +1920,17 @@ fn parse_stmt_inner() -> i64 {
             else { init = parse_expr(0) }
         }
         if is_kw("in") == 1 || is_kw("of") == 1 {
-            let is_of = if is_kw("of") == 1 { 1 } else { 0 }
+            let is_of = if is_kw("of") == 1 { if is_await_for == 1 { 2 } else { 1 } } else { 0 }
+            if is_await_for == 1 && is_of == 0 { set_err("for-await requires 'of'"); return -1 }
             JP_POS += 1
             if is_var_init == 1 && init >= 0 && JA_B[init] != 1 { set_err("Invalid for-in/of declaration") }
             if is_var_init == 0 && is_valid_assign_lhs(init) == 0 { set_err("Invalid for-in/of left-hand side") }
-            let right = if is_of == 1 { parse_assign_expr(1) } else { parse_expr(1) }
+            let right = if is_of >= 1 { parse_assign_expr(1) } else { parse_expr(1) }
             expect_p(")")
             JP_IN_LOOP += 1; let body = parse_stmt(); JP_IN_LOOP -= 1
             return new_node(NK_FOR_IN, init, right, body, is_of, 0.0, "", "")
         }
+        if is_await_for == 1 { set_err("for-await requires 'of'"); return -1 }
         // Standard C-style for: check const initializer
         if is_var_init == 1 && init >= 0 && JA_C[init] == 2 {
             var ci: i64 = 0
@@ -1656,7 +2049,7 @@ fn parse_stmt_inner() -> i64 {
 pub fn parse_script(src: str, force_strict: i64) -> i64 {
     if JA_READY == 0 { reset() }
     JP_ERR = 0; JP_ERR_MSG = ""
-    JP_IN_FUNC = 0; JP_IN_LOOP = 0; JP_IN_SWITCH = 0; JP_DEPTH = 0
+    JP_IN_FUNC = 0; JP_IN_LOOP = 0; JP_IN_SWITCH = 0; JP_IN_GEN = 0; JP_IN_ASYNC = 0; JP_IN_CLASS = 0; JP_COVER_DEPTH = 0; JP_ALLOW_SUPER_PROP = 0; JP_ALLOW_SUPER_CALL = 0; JP_DEPTH = 0
     tokenize(src)
     if JP_ERR == 1 { return -1 }
 
@@ -1682,6 +2075,7 @@ pub fn parse_script(src: str, force_strict: i64) -> i64 {
     while pk() != TK_EOF && JP_ERR == 0 {
         stmts.push(parse_stmt())
     }
+    if JP_ERR == 0 { check_block_dup_lex(stmts) }
     if JP_ERR == 1 { return -1 }
     let st = push_list(stmts)
     new_node(NK_PROGRAM, st, stmts.len(), is_strict, 0, 0.0, "", "")

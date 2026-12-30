@@ -194,10 +194,106 @@ pub fn draw_box_shadow(cv: Canvas2D, x: f64, y: f64, w: f64, h: f64, rad: f64, s
 pub fn draw_borders(cv: Canvas2D, x: f64, y: f64, w: f64, h: f64,
                     bt: f64, br: f64, bb: f64, bl: f64,
                     btc: i64, brc: i64, bbc: i64, blc: i64, opacity: f64) {
-    if bt > 0.0 { fill_rect(cv, x, y, w, bt, btc, opacity) }
-    if bb > 0.0 { fill_rect(cv, x, y + h - bb, w, bb, bbc, opacity) }
-    if bl > 0.0 { fill_rect(cv, x, y, bl, h, blc, opacity) }
-    if br > 0.0 { fill_rect(cv, x + w - br, y, br, h, brc, opacity) }
+    if bt <= 0.0 && br <= 0.0 && bb <= 0.0 && bl <= 0.0 { return }
+    // Fast path when all visible borders share one color
+    var ref_c: i64 = -1
+    var same: i64 = 1
+    if bt > 0.0 { ref_c = btc }
+    if br > 0.0 { if ref_c < 0 { ref_c = brc } else if ref_c != brc { same = 0 } }
+    if bb > 0.0 { if ref_c < 0 { ref_c = bbc } else if ref_c != bbc { same = 0 } }
+    if bl > 0.0 { if ref_c < 0 { ref_c = blc } else if ref_c != blc { same = 0 } }
+    if same == 1 {
+        if bt > 0.0 { fill_rect(cv, x, y, w, bt, btc, opacity) }
+        if bb > 0.0 { fill_rect(cv, x, y + h - bb, w, bb, bbc, opacity) }
+        if bl > 0.0 { fill_rect(cv, x, y, bl, h, blc, opacity) }
+        if br > 0.0 { fill_rect(cv, x + w - br, y, br, h, brc, opacity) }
+        return
+    }
+    // True CSS2.1 mitered trapezoid/triangle borders when adjacent border colors differ!
+    var x0 = (x + 0.5) as i64; var y0 = (y + 0.5) as i64
+    var x1 = (x + w + 0.5) as i64; var y1 = (y + h + 0.5) as i64
+    if x0 < cv.clip_x0 { x0 = cv.clip_x0 }
+    if y0 < cv.clip_y0 { y0 = cv.clip_y0 }
+    if x1 > cv.clip_x1 { x1 = cv.clip_x1 }
+    if y1 > cv.clip_y1 { y1 = cv.clip_y1 }
+    if x0 >= x1 || y0 >= y1 { return }
+    var py = y0
+    while py < y1 {
+        let fy = (py as f64) + 0.5 - y
+        let by = (y + h) - ((py as f64) + 0.5)
+        let row_off = py * cv.w * 4
+        var px = x0
+        while px < x1 {
+            let fx = (px as f64) + 0.5 - x
+            let rx = (x + w) - ((px as f64) + 0.5)
+            let in_t = if bt > 0.0 && fy < bt { 1 } else { 0 }
+            let in_b = if bb > 0.0 && by < bb { 1 } else { 0 }
+            let in_l = if bl > 0.0 && fx < bl { 1 } else { 0 }
+            let in_r = if br > 0.0 && rx < br { 1 } else { 0 }
+            if in_t == 1 || in_b == 1 || in_l == 1 || in_r == 1 {
+                var col: i64 = 0
+                // Determine winning mitered side by normalized distance from outer edge
+                var best_d = 2.0
+                if in_t == 1 { let d = fy / bt; if d < best_d { best_d = d; col = btc } }
+                if in_b == 1 { let d = by / bb; if d < best_d { best_d = d; col = bbc } }
+                if in_l == 1 { let d = fx / bl; if d < best_d { best_d = d; col = blc } }
+                if in_r == 1 { let d = rx / br; if d < best_d { best_d = d; col = brc } }
+                let a = (((col & 255) as f64) * opacity + 0.5) as i64
+                if a > 0 {
+                    blend_pixel(cv.fb, row_off + px * 4, (col >> 24) & 255, (col >> 16) & 255, (col >> 8) & 255, a)
+                }
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+pub fn blit_bg_image(cv: Canvas2D, x: f64, y: f64, w: f64, h: f64,
+                     src_rgba: Bytes, src_w: i64, src_h: i64,
+                     attach: i64, repeat: i64, pos_x: f64, pos_y: f64, opacity: f64) {
+    if src_w <= 0 || src_h <= 0 || w <= 0.0 || h <= 0.0 || src_rgba.len() < src_w * src_h * 4 { return }
+    var x0 = (x + 0.5) as i64; var y0 = (y + 0.5) as i64
+    var x1 = (x + w + 0.5) as i64; var y1 = (y + h + 0.5) as i64
+    if x0 < cv.clip_x0 { x0 = cv.clip_x0 }
+    if y0 < cv.clip_y0 { y0 = cv.clip_y0 }
+    if x1 > cv.clip_x1 { x1 = cv.clip_x1 }
+    if y1 > cv.clip_y1 { y1 = cv.clip_y1 }
+    if x0 >= x1 || y0 >= y1 { return }
+    // Origin in screen coords: fixed uses viewport (pos_x, pos_y), scroll uses box (x+pos_x, y+pos_y)
+    let ox = if attach == 1 { (pos_x + 0.5) as i64 } else { (x + pos_x + 0.5) as i64 }
+    let oy = if attach == 1 { (pos_y + 0.5) as i64 } else { (y + pos_y + 0.5) as i64 }
+    var py = y0
+    while py < y1 {
+        let dy = py - oy
+        var sy = dy
+        if repeat == 0 || repeat == 3 {
+            sy = dy % src_h
+            if sy < 0 { sy += src_h }
+        } else {
+            if dy < 0 || dy >= src_h { py += 1; continue }
+        }
+        let srow = sy * src_w * 4
+        let drow = py * cv.w * 4
+        var px = x0
+        while px < x1 {
+            let dx = px - ox
+            var sx = dx
+            if repeat == 0 || repeat == 2 {
+                sx = dx % src_w
+                if sx < 0 { sx += src_w }
+            } else {
+                if dx < 0 || dx >= src_w { px += 1; continue }
+            }
+            let si = srow + sx * 4
+            let a = (((src_rgba[si + 3] as f64) * opacity) + 0.5) as i64
+            if a > 0 {
+                blend_pixel(cv.fb, drow + px * 4, src_rgba[si], src_rgba[si + 1], src_rgba[si + 2], a)
+            }
+            px += 1
+        }
+        py += 1
+    }
 }
 
 pub fn blit_rgba_scaled(cv: Canvas2D, dst_x: f64, dst_y: f64, dst_w: f64, dst_h: f64,
