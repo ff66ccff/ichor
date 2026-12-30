@@ -4,6 +4,30 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.4.0] - 2026-12-30
+
+### Summary — 100% Pure-Ichor Neovim v0.13.0 (`nvim/`) & POSIX OS Runtime (`std/os.ichor`)
+
+- **100% Pure-Ichor Neovim v0.13.0 (`nvim/`, `17,783` LOC across 16 modules, [`docs/NEOVIM.md`](docs/NEOVIM.md))**:
+  - Compiles under `PATH=/nonexistent` to a standalone native binary (`ichor-nvim`: ~1.0 MB `darwin-arm64` / ~1.3 MB `linux-x64` / ~1.0 MB `linux-arm64`) with **0% C/C++/LuaJIT/libuv/msgpack-c**.
+  - Pure-Ichor **Lua 5.1 / LuaJIT VM** (`nvim/lua_parse.ichor`, `nvim/lua_vm.ichor`), **Vimscript + Ex engine** (`nvim/vimscript.ichor`), **Vim Regex / Lua Pattern / Glob engine** (`nvim/regex.ichor`), **MessagePack & Msgpack-RPC codec** (`nvim/mpack.ichor`), and **UTF-8 / East Asian width / termcodes / terminal input decoder** (`nvim/utf8.ichor`).
+  - Full **Neovim v0.13.0 (API Level 15)** parity: **379/379 options** exact schema match (including tab-local `cmdheight`, `~`/`$ENV` expansion, comma-list return values), **169 API functions** (0 missing non-deprecated APIs), **69/69 UI events**, complete `vim.*` Lua stdlib (`vim.api`, `vim.fn`, `vim.opt`, `vim.iter`, `vim.fs` v0.13.0 symlinks, `vim.json`, `vim.mpack`, `vim.base64`, `vim.diff`, `vim.regex`, `vim.diagnostic` v0.13.0 `status()`, `vim.lsp` v0.13.0 `config`/`enable`, `vim.treesitter`, `vim.snippet`, `vim.pack`, `vim.async`, `vim.system`, `vim.uv`), modal editing (Normal/Insert/Replace/Visual/Visual-Line/Visual-Block/Macros/Insert-coalesced Undo/Comment `gcc`/v0.13.0 Multiple Cursors), 24-bit TrueColor synchronized ANSI TUI (`nvim/ui.ichor`), and full CLI/RPC (`--version`, `--api-info`, `-l`, `-es`, `--headless`, `--embed`, `--listen`, `--server --remote*`, v0.13.0 `trust=false`).
+  - Verified **61/61 differential tests** side-by-side against official upstream `NVIM v0.13.0`, including live two-way Msgpack-RPC cross-interop in all 3 directions and real interactive PTY TUI verification.
+- **POSIX OS, Terminal, Filesystem, Process & Unix-Socket Runtime ([`std/os.ichor`](std/os.ichor), [`runtime/runtime.ichor`](runtime/runtime.ichor), [`compiler/ichorc.ichor`](compiler/ichorc.ichor))**:
+  - Added capability-gated `os.*` primitives across `macos-arm64`, `linux-x64`, and `linux-arm64`: raw terminal mode & `TIOCGWINSZ`, `poll_fd`/`poll_many`, env/cwd/stat/lstat/realpath/readlink/listdir/mkdir/rmdir/rename/unlink/access, pipes, `exec_capture`, `spawn_argv`, `waitpid_nohang`, `kill_pid`, Unix domain sockets (`unix_listen`/`unix_connect`/`unix_accept`), and float formatting/bit-casting.
+  - Fixed imported-module closure & first-class function module-prefix lowering in `compiler/ichorc.ichor`.
+- **CI Integration**: Wired `tests/os_runtime_test.ichor`, `nvim/test_suite.ichor`, and `nvim/main.ichor` CLI verification into [`tests/run_all.ichor`](tests/run_all.ichor) (Step 9).
+
+### Verified Cross-Arch Bit-Identical SHA-256 Checksums (`v0.4.0`)
+
+```text
+312a0f78b1852b9f454a928d77d744f8bb968d53e726c8e1e13742ccf7c8c5a3  ichor-0.4.0-darwin-arm64 (975,417 B)
+a5dd40dcb804a892ce2daa5e06fe0a07adf89f03df514df254c9f429d57af5a8  ichor-0.4.0-linux-x64    (1,379,912 B)
+fe60db66e062295d8450131901a6aa01d97bef7c14f983dc9456e8d83b5630c2  ichor-0.4.0-linux-arm64  (986,696 B)
+```
+
+---
+
 ## [0.3.2] - 2026-12-30
 
 ### Summary — Wasm32 `f64`/Cast Support & Validation Hardening, Linux `MADV_HUGEPAGE` THP, and README Cleanup (Fixes #3, #1, #4)

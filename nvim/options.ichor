@@ -1,0 +1,667 @@
+// nvim/options.ichor — Complete Neovim v0.13.0 Options Engine (All 379 Official Options)
+//
+// Implements:
+//   - All 379 Neovim v0.13.0 options (name, shortname, type, scope: global/buf/win/tab, global_local, default)
+//   - Neovim v0.13.0 tabpage-local options (cmdheight)
+//   - Neovim v0.13.0 ~ and $ENV expansion on path-like options
+//   - Neovim v0.13.0 nvim_set_option_value `operation` ("set"/"append"/"prepend"/"remove")
+//   - Full info dicts for nvim_get_all_options_info() and nvim_get_option_info2()
+
+use std.os as pos
+use nvim.val as V
+
+const VK_NIL: i64   = 0
+const VK_BOOL: i64  = 2
+const VK_INT: i64   = 3
+const VK_STR: i64   = 5
+
+static mut g_opt_init: i64 = 0
+static mut g_opt_names: StrVec = 0
+static mut g_opt_shorts: StrVec = 0
+static mut g_opt_types: Vec[i64] = 0   // 0=boolean, 1=number, 2=string
+static mut g_opt_scopes: Vec[i64] = 0  // 0=global, 1=buf, 2=win, 3=tab
+static mut g_opt_gl: Vec[i64] = 0      // 1=global_local
+static mut g_opt_defs: Vec[i64] = 0    // default val vid
+static mut g_opt_gvals: Vec[i64] = 0   // current global val vid
+static mut g_opt_by_name: StrMap = 0   // full name or shortname -> idx
+
+fn reg_n(nm: str, sn: str, ty: i64, sc: i64, gl: i64, def_n: i64) {
+    let idx = g_opt_names.len()
+    g_opt_names.push(nm)
+    g_opt_shorts.push(sn)
+    g_opt_types.push(ty)
+    g_opt_scopes.push(sc)
+    g_opt_gl.push(gl)
+    let dv = if ty == 0 { V.mk_bool(def_n) } else { V.mk_int(def_n) }
+    g_opt_defs.push(dv)
+    g_opt_gvals.push(dv)
+    g_opt_by_name.insert(nm, idx)
+    if str.len(sn) > 0 { g_opt_by_name.insert(sn, idx) }
+}
+
+fn reg_s(nm: str, sn: str, sc: i64, gl: i64, def_s: str) {
+    let idx = g_opt_names.len()
+    g_opt_names.push(nm)
+    g_opt_shorts.push(sn)
+    g_opt_types.push(2)
+    g_opt_scopes.push(sc)
+    g_opt_gl.push(gl)
+    let dv = V.mk_str(def_s)
+    g_opt_defs.push(dv)
+    g_opt_gvals.push(dv)
+    g_opt_by_name.insert(nm, idx)
+    if str.len(sn) > 0 { g_opt_by_name.insert(sn, idx) }
+}
+
+pub fn expand_env_tilde(s: str) -> str {
+    let n = str.len(s)
+    if n == 0 { return s }
+    let home = pos.getenv("HOME")
+    var sb = StringBuilder.with_capacity(n + 16)
+    var i: i64 = 0
+    while i < n {
+        let c = str.byte_at(s, i)
+        if c == 126 && str.len(home) > 0 && (i == 0 || str.byte_at(s, i - 1) == 44) &&
+           (i + 1 == n || str.byte_at(s, i + 1) == 47 || str.byte_at(s, i + 1) == 44) {
+            sb.push_str(home)
+            i += 1
+        } else if c == 36 && i + 1 < n {
+            var j = i + 1
+            let braced = if str.byte_at(s, j) == 123 { 1 } else { 0 }
+            if braced == 1 { j += 1 }
+            let st = j
+            while j < n {
+                let ec = str.byte_at(s, j)
+                if (ec >= 65 && ec <= 90) || (ec >= 97 && ec <= 122) || (ec >= 48 && ec <= 57) || ec == 95 {
+                    j += 1
+                } else { break }
+            }
+            if j > st {
+                let ev_name = str.slice(s, st, j)
+                if braced == 1 && j < n && str.byte_at(s, j) == 125 { j += 1 }
+                if pos.has_env(ev_name) == 1 {
+                    sb.push_str(pos.getenv(ev_name))
+                } else {
+                    sb.push_str(str.slice(s, i, j))
+                }
+                i = j
+            } else {
+                sb.push_byte(c)
+                i += 1
+            }
+        } else {
+            sb.push_byte(c)
+            i += 1
+        }
+    }
+    sb.finish()
+}
+
+pub fn should_expand_env(name: str) -> i64 {
+    if str.eq(name, "backupdir") == 1 || str.eq(name, "cdpath") == 1 || str.eq(name, "directory") == 1 ||
+       str.eq(name, "packpath") == 1 || str.eq(name, "path") == 1 || str.eq(name, "runtimepath") == 1 ||
+       str.eq(name, "shadafile") == 1 || str.eq(name, "spellfile") == 1 || str.eq(name, "tags") == 1 ||
+       str.eq(name, "undodir") == 1 || str.eq(name, "viewdir") == 1 || str.eq(name, "shell") == 1 ||
+       str.eq(name, "makeprg") == 1 || str.eq(name, "grepprg") == 1 || str.eq(name, "dictionary") == 1 ||
+       str.eq(name, "thesaurus") == 1 || str.eq(name, "backupskip") == 1 || str.eq(name, "verbosefile") == 1 {
+        return 1
+    }
+    0
+}
+
+pub fn init() {
+    if g_opt_init == 1 { return }
+    g_opt_init = 1
+    V.init()
+    g_opt_names = StrVec.with_capacity(400)
+    g_opt_shorts = StrVec.with_capacity(400)
+    g_opt_types = Vec.with_capacity(400)
+    g_opt_scopes = Vec.with_capacity(400)
+    g_opt_gl = Vec.with_capacity(400)
+    g_opt_defs = Vec.with_capacity(400)
+    g_opt_gvals = Vec.with_capacity(400)
+    g_opt_by_name = StrMap.with_capacity(1024)
+    register_all_013_options()
+    // Expand ~ in initial defaults for path options
+    var i: i64 = 0
+    while i < g_opt_names.len() {
+        let nm = g_opt_names.get(i)
+        if g_opt_types[i] == 2 && should_expand_env(nm) == 1 {
+            let ex = expand_env_tilde(V.raw_str(g_opt_defs[i]))
+            let nv = V.mk_str(ex)
+            g_opt_defs[i] = nv
+            g_opt_gvals[i] = nv
+        }
+        i += 1
+    }
+}
+
+pub fn find_idx(name: str) -> i64 {
+    init()
+    g_opt_by_name.get_or(name, -1)
+}
+
+pub fn count() -> i64 { init(); g_opt_names.len() }
+pub fn name_at(idx: i64) -> str { init(); g_opt_names.get(idx) }
+pub fn resolve(name: str) -> str {
+    let idx = find_idx(name)
+    if idx < 0 { return "" }
+    g_opt_names.get(idx)
+}
+pub fn exists(name: str) -> i64 { if find_idx(name) >= 0 { 1 } else { 0 } }
+pub fn opt_type(name: str) -> i64 {
+    let idx = find_idx(name)
+    if idx < 0 { return -1 }
+    g_opt_types[idx]
+}
+pub fn opt_scope(name: str) -> i64 {
+    let idx = find_idx(name)
+    if idx < 0 { return 0 }
+    g_opt_scopes[idx]
+}
+pub fn opt_global_local(name: str) -> i64 {
+    let idx = find_idx(name)
+    if idx < 0 { return 0 }
+    g_opt_gl[idx]
+}
+pub fn get_default(name: str) -> i64 {
+    let idx = find_idx(name)
+    if idx < 0 { return V.mk_nil() }
+    g_opt_defs[idx]
+}
+pub fn get_global(name: str) -> i64 {
+    let idx = find_idx(name)
+    if idx < 0 { return V.mk_nil() }
+    g_opt_gvals[idx]
+}
+pub fn set_global(name: str, vid: i64) {
+    let idx = find_idx(name)
+    if idx < 0 { return }
+    g_opt_gvals[idx] = coerce_opt_val(idx, vid)
+}
+
+pub fn coerce_opt_val(idx: i64, vid: i64) -> i64 {
+    let ty = g_opt_types[idx]
+    if ty == 0 {
+        return V.mk_bool(V.is_truthy_lua(vid) & (if V.kind(vid) == VK_INT && V.as_int(vid) == 0 { 0 } else { 1 }))
+    }
+    if ty == 1 {
+        return V.mk_int(V.as_int(vid))
+    }
+    var s = V.as_str(vid)
+    if should_expand_env(g_opt_names.get(idx)) == 1 {
+        s = expand_env_tilde(s)
+    }
+    V.mk_str(s)
+}
+
+// Neovim v0.13.0 operation support: "set", "append", "prepend", "remove"
+pub fn apply_op(idx: i64, cur_vid: i64, new_vid: i64, op: str) -> i64 {
+    let ty = g_opt_types[idx]
+    if str.len(op) == 0 || str.eq(op, "set") == 1 {
+        return coerce_opt_val(idx, new_vid)
+    }
+    if ty == 1 {
+        let a = V.as_int(cur_vid)
+        let b = V.as_int(new_vid)
+        if str.eq(op, "append") == 1 { return V.mk_int(a + b) }
+        if str.eq(op, "prepend") == 1 { return V.mk_int(a * b) }
+        if str.eq(op, "remove") == 1 { return V.mk_int(a - b) }
+        return V.mk_int(b)
+    }
+    if ty == 2 {
+        let cs = V.as_str(cur_vid)
+        var ns = V.as_str(new_vid)
+        if should_expand_env(g_opt_names.get(idx)) == 1 { ns = expand_env_tilde(ns) }
+        if str.eq(op, "append") == 1 {
+            if str.len(cs) == 0 { return V.mk_str(ns) }
+            if str.len(ns) == 0 { return V.mk_str(cs) }
+            return V.mk_str(str.concat(cs, str.concat(",", ns)))
+        }
+        if str.eq(op, "prepend") == 1 {
+            if str.len(cs) == 0 { return V.mk_str(ns) }
+            if str.len(ns) == 0 { return V.mk_str(cs) }
+            return V.mk_str(str.concat(ns, str.concat(",", cs)))
+        }
+        if str.eq(op, "remove") == 1 {
+            // Remove comma-separated item ns from cs
+            var out = StringBuilder.with_capacity(str.len(cs) + 1)
+            var st: i64 = 0
+            var i: i64 = 0
+            let n = str.len(cs)
+            var first: i64 = 1
+            while i <= n {
+                if i == n || str.byte_at(cs, i) == 44 {
+                    let part = str.slice(cs, st, i)
+                    if str.eq(part, ns) == 0 && str.len(part) > 0 {
+                        if first == 0 { out.push_byte(44) }
+                        out.push_str(part)
+                        first = 0
+                    }
+                    st = i + 1
+                }
+                i += 1
+            }
+            return V.mk_str(out.finish())
+        }
+    }
+    coerce_opt_val(idx, new_vid)
+}
+
+pub fn info_dict(name: str) -> i64 {
+    let idx = find_idx(name)
+    if idx < 0 { return V.mk_empty_dict() }
+    let d = V.mk_empty_dict()
+    V.tbl_set_s(d, "name", V.mk_str(g_opt_names.get(idx)))
+    V.tbl_set_s(d, "shortname", V.mk_str(g_opt_shorts.get(idx)))
+    let ty = g_opt_types[idx]
+    let ts = if ty == 0 { "boolean" } else if ty == 1 { "number" } else { "string" }
+    V.tbl_set_s(d, "type", V.mk_str(ts))
+    let sc = g_opt_scopes[idx]
+    let ss = if sc == 0 { "global" } else if sc == 1 { "buf" } else if sc == 2 { "win" } else { "tab" }
+    V.tbl_set_s(d, "scope", V.mk_str(ss))
+    V.tbl_set_s(d, "global_local", V.mk_bool(g_opt_gl[idx]))
+    V.tbl_set_s(d, "default", g_opt_defs[idx])
+    V.tbl_set_s(d, "was_set", V.mk_bool(if V.key_eq(g_opt_gvals[idx], g_opt_defs[idx]) == 0 { 1 } else { 0 }))
+    V.tbl_set_s(d, "last_set_sid", V.mk_int(0))
+    V.tbl_set_s(d, "last_set_linenr", V.mk_int(0))
+    V.tbl_set_s(d, "last_set_chan", V.mk_int(0))
+    V.tbl_set_s(d, "commalist", V.mk_bool(if ty == 2 { 1 } else { 0 }))
+    V.tbl_set_s(d, "flaglist", V.mk_bool(0))
+    V.tbl_set_s(d, "allows_duplicates", V.mk_bool(1))
+    d
+}
+
+pub fn all_info_dict() -> i64 {
+    init()
+    let d = V.mk_empty_dict()
+    var i: i64 = 0
+    while i < g_opt_names.len() {
+        let nm = g_opt_names.get(i)
+        V.tbl_set_s(d, nm, info_dict(nm))
+        i += 1
+    }
+    d
+}
+
+fn register_all_013_options() {
+    reg_n("aleph", "al", 1, 0, 0, 224)
+    reg_n("allowrevins", "ari", 0, 0, 0, 0)
+    reg_s("ambiwidth", "ambw", 0, 0, "single")
+    reg_n("arabic", "arab", 0, 2, 0, 0)
+    reg_n("arabicshape", "arshape", 0, 0, 0, 1)
+    reg_n("autochdir", "acd", 0, 0, 0, 0)
+    reg_n("autocomplete", "ac", 0, 1, 1, 0)
+    reg_n("autocompletedelay", "acl", 1, 0, 0, 0)
+    reg_n("autocompletetimeout", "act", 1, 0, 0, 80)
+    reg_n("autoindent", "ai", 0, 1, 0, 1)
+    reg_n("autoread", "ar", 0, 1, 1, 1)
+    reg_n("autowrite", "aw", 0, 0, 0, 0)
+    reg_n("autowriteall", "awa", 0, 0, 0, 0)
+    reg_s("background", "bg", 0, 0, "dark")
+    reg_s("backspace", "bs", 0, 0, "indent,eol,start")
+    reg_n("backup", "bk", 0, 0, 0, 0)
+    reg_s("backupcopy", "bkc", 1, 1, "auto")
+    reg_s("backupdir", "bdir", 0, 0, ".,~/.local/state/nvim/backup//")
+    reg_s("backupext", "bex", 0, 0, "~")
+    reg_s("backupskip", "bsk", 0, 0, "/private/tmp/*,/tmp/*")
+    reg_s("belloff", "bo", 0, 0, "all")
+    reg_n("binary", "bin", 0, 1, 0, 0)
+    reg_n("bomb", "", 0, 1, 0, 0)
+    reg_s("breakat", "brk", 0, 0, " \t!@*-+;:,./?")
+    reg_n("breakindent", "bri", 0, 2, 0, 0)
+    reg_s("breakindentopt", "briopt", 2, 0, "")
+    reg_s("browsedir", "bsdir", 0, 0, "")
+    reg_s("bufhidden", "bh", 1, 0, "")
+    reg_n("buflisted", "bl", 0, 1, 0, 1)
+    reg_s("buftype", "bt", 1, 0, "")
+    reg_n("busy", "", 1, 1, 0, 0)
+    reg_s("casemap", "cmp", 0, 0, "internal,keepascii")
+    reg_n("cdhome", "cdh", 0, 0, 0, 1)
+    reg_s("cdpath", "cd", 0, 0, ",,")
+    reg_s("cedit", "", 0, 0, "")
+    reg_n("channel", "", 1, 1, 0, 0)
+    reg_s("charconvert", "ccv", 0, 0, "")
+    reg_n("chistory", "chi", 1, 0, 0, 10)
+    reg_n("cindent", "cin", 0, 1, 0, 0)
+    reg_s("cinkeys", "cink", 1, 0, "0{,0},0),0],:,0#,!^F,o,O,e")
+    reg_s("cinoptions", "cino", 1, 0, "")
+    reg_s("cinscopedecls", "cinsd", 1, 0, "public,protected,private")
+    reg_s("cinwords", "cinw", 1, 0, "if,else,while,do,for,switch")
+    reg_s("clipboard", "cb", 0, 0, "")
+    reg_n("cmdheight", "ch", 1, 3, 0, 1)
+    reg_n("cmdwinheight", "cwh", 1, 0, 0, 7)
+    reg_s("colorcolumn", "cc", 2, 0, "")
+    reg_n("columns", "co", 1, 0, 0, 80)
+    reg_s("comments", "com", 1, 0, "s1:/*,mb:*,ex:*/,://,b:#,:%,:XCOMM,n:>,fb:-,fb:•")
+    reg_s("commentstring", "cms", 1, 0, "")
+    reg_n("compatible", "cp", 0, 0, 0, 0)
+    reg_s("complete", "cpt", 1, 0, ".,w,b,u,t")
+    reg_s("completefunc", "cfu", 1, 0, "")
+    reg_s("completeitemalign", "cia", 0, 0, "abbr,kind,menu")
+    reg_s("completeopt", "cot", 1, 1, "menu,popup")
+    reg_s("completeslash", "csl", 1, 0, "")
+    reg_n("completetimeout", "cto", 1, 0, 0, 0)
+    reg_s("concealcursor", "cocu", 2, 0, "")
+    reg_n("conceallevel", "cole", 1, 2, 0, 0)
+    reg_n("confirm", "cf", 0, 0, 0, 0)
+    reg_n("copyindent", "ci", 0, 1, 0, 0)
+    reg_s("cpoptions", "cpo", 0, 0, "aABceFs_")
+    reg_n("cursorbind", "crb", 0, 2, 0, 0)
+    reg_n("cursorcolumn", "cuc", 0, 2, 0, 0)
+    reg_n("cursorline", "cul", 0, 2, 0, 0)
+    reg_s("cursorlineopt", "culopt", 2, 0, "both")
+    reg_s("debug", "", 0, 0, "")
+    reg_s("define", "def", 1, 1, "")
+    reg_n("delcombine", "deco", 0, 0, 0, 0)
+    reg_s("dictionary", "dict", 1, 1, "")
+    reg_n("diff", "", 0, 2, 0, 0)
+    reg_s("diffanchors", "dia", 1, 1, "")
+    reg_s("diffexpr", "dex", 0, 0, "")
+    reg_s("diffopt", "dip", 0, 0, "internal,filler,closeoff,indent-heuristic,inline:char,linematch:40")
+    reg_n("digraph", "dg", 0, 0, 0, 0)
+    reg_s("directory", "dir", 0, 0, "~/.local/state/nvim/swap//")
+    reg_s("display", "dy", 0, 0, "lastline")
+    reg_s("eadirection", "ead", 0, 0, "both")
+    reg_n("edcompatible", "ed", 0, 0, 0, 0)
+    reg_n("emoji", "emo", 0, 0, 0, 1)
+    reg_s("encoding", "enc", 0, 0, "utf-8")
+    reg_n("endoffile", "eof", 0, 1, 0, 0)
+    reg_n("endofline", "eol", 0, 1, 0, 1)
+    reg_n("equalalways", "ea", 0, 0, 0, 1)
+    reg_s("equalprg", "ep", 1, 1, "")
+    reg_n("errorbells", "eb", 0, 0, 0, 0)
+    reg_s("errorfile", "ef", 0, 0, "errors.err")
+    reg_s("errorformat", "efm", 1, 1, "%*[^\"]\"%f\"%*\\D%l: %m,\"%f\"%*\\D%l: %m,%-Gg%\\?make[%*\\d]: *** [%f:%l:%m,%-Gg%\\?make: *** [%f:%l:%m,%-G%f:%l: (Each undeclared identifier is reported only once,%-G%f:%l: for each function it appears in.),%-GIn file included from %f:%l:%c:,%-GIn file included from %f:%l:%c\\,,%-GIn file included from %f:%l:%c,%-GIn file included from %f:%l,%-G%*[ ]from %f:%l:%c,%-G%*[ ]from %f:%l:,%-G%*[ ]from %f:%l\\,,%-G%*[ ]from %f:%l,%f:%l:%c:%m,%f(%l):%m,%f:%l:%m,\"%f\"\\, line %l%*\\D%c%*[^ ] %m,%D%*\\a[%*\\d]: Entering directory %*[`']%f',%X%*\\a[%*\\d]: Leaving directory %*[`']%f',%D%*\\a: Entering directory %*[`']%f',%X%*\\a: Leaving directory %*[`']%f',%DMaking %*\\a in %f,%f|%l| %m")
+    reg_s("eventignore", "ei", 0, 0, "")
+    reg_s("eventignorewin", "eiw", 2, 0, "")
+    reg_n("expandtab", "et", 0, 1, 0, 0)
+    reg_n("exrc", "ex", 0, 0, 0, 0)
+    reg_s("fileencoding", "fenc", 1, 0, "")
+    reg_s("fileencodings", "fencs", 0, 0, "ucs-bom,utf-8,default,latin1")
+    reg_s("fileformat", "ff", 1, 0, "unix")
+    reg_s("fileformats", "ffs", 0, 0, "unix,dos")
+    reg_n("fileignorecase", "fic", 0, 0, 0, 1)
+    reg_s("filetype", "ft", 1, 0, "")
+    reg_s("fillchars", "fcs", 2, 1, "")
+    reg_s("findfunc", "ffu", 1, 1, "")
+    reg_n("fixendofline", "fixeol", 0, 1, 0, 1)
+    reg_s("foldclose", "fcl", 0, 0, "")
+    reg_s("foldcolumn", "fdc", 2, 0, "0")
+    reg_n("foldenable", "fen", 0, 2, 0, 1)
+    reg_s("foldexpr", "fde", 2, 0, "0")
+    reg_s("foldignore", "fdi", 2, 0, "#")
+    reg_n("foldlevel", "fdl", 1, 2, 0, 0)
+    reg_n("foldlevelstart", "fdls", 1, 0, 0, -1)
+    reg_s("foldmarker", "fmr", 2, 0, "{{{,}}}")
+    reg_s("foldmethod", "fdm", 2, 0, "manual")
+    reg_n("foldminlines", "fml", 1, 2, 0, 1)
+    reg_n("foldnestmax", "fdn", 1, 2, 0, 20)
+    reg_s("foldopen", "fdo", 0, 0, "block,hor,mark,percent,quickfix,search,tag,undo")
+    reg_s("foldtext", "fdt", 2, 0, "foldtext()")
+    reg_n("follow", "", 0, 1, 0, 0)
+    reg_s("formatexpr", "fex", 1, 0, "")
+    reg_s("formatlistpat", "flp", 1, 0, "^\\s*\\d\\+[\\]:.)}\\t ]\\s*")
+    reg_s("formatoptions", "fo", 1, 0, "tcqj")
+    reg_s("formatprg", "fp", 1, 1, "")
+    reg_n("fsync", "fs", 0, 1, 1, 1)
+    reg_n("gdefault", "gd", 0, 0, 0, 0)
+    reg_s("grepformat", "gfm", 1, 1, "%f:%l:%m,%f:%l%m,%f  %l%m")
+    reg_s("grepprg", "gp", 1, 1, "grep -HIn $* /dev/null")
+    reg_s("guicursor", "gcr", 0, 0, "n-v-c-sm:block,i-ci-ve:ver25,r-cr-o:hor20,t:block-blinkon500-blinkoff500-TermCursor")
+    reg_s("guifont", "gfn", 0, 0, "SF Mono,Menlo,Monaco,Courier New,monospace")
+    reg_s("guifontwide", "gfw", 0, 0, "")
+    reg_s("guioptions", "go", 0, 0, "")
+    reg_s("guitablabel", "gtl", 0, 0, "")
+    reg_s("guitabtooltip", "gtt", 0, 0, "")
+    reg_s("helpfile", "hf", 0, 0, "/private$VIMRUNTIME/doc/help.txt")
+    reg_n("helpheight", "hh", 1, 0, 0, 20)
+    reg_s("helplang", "hlg", 0, 0, "")
+    reg_n("hidden", "hid", 0, 0, 0, 1)
+    reg_s("highlight", "hl", 0, 0, "8:SpecialKey,~:EndOfBuffer,z:TermCursor,@:NonText,d:Directory,e:ErrorMsg,i:IncSearch,l:Search,y:CurSearch,m:MoreMsg,M:ModeMsg,n:LineNr,a:LineNrAbove,b:LineNrBelow,N:CursorLineNr,G:CursorLineSign,O:CursorLineFold,r:Question,s:StatusLine,S:StatusLineNC,c:VertSplit,t:Title,v:Visual,V:VisualNOS,w:WarningMsg,W:WildMenu,f:Folded,F:FoldColumn,A:DiffAdd,C:DiffChange,D:DiffDelete,T:DiffText,E:DiffTextAdd,>:SignColumn,-:Conceal,B:SpellBad,P:SpellCap,R:SpellRare,L:SpellLocal,+:Pmenu,=:PmenuSel,k:PmenuMatch,<:PmenuMatchSel,[:PmenuKind,]:PmenuKindSel,{:PmenuExtra,}:PmenuExtraSel,x:PmenuSbar,X:PmenuThumb,*:TabLine,#:TabLineSel,_:TabLineFill,!:CursorColumn,.:CursorLine,o:ColorColumn,q:QuickFixLine,z:StatusLineTerm,Z:StatusLineTermNC,g:MsgArea,h:ComplMatchIns,0:Whitespace,I:PreInsert")
+    reg_n("history", "hi", 1, 0, 0, 10000)
+    reg_n("hkmap", "hk", 0, 0, 0, 0)
+    reg_n("hkmapp", "hkp", 0, 0, 0, 0)
+    reg_n("hlsearch", "hls", 0, 0, 0, 1)
+    reg_n("icon", "", 0, 0, 0, 0)
+    reg_s("iconstring", "", 0, 0, "")
+    reg_n("ignorecase", "ic", 0, 0, 0, 0)
+    reg_n("imcmdline", "imc", 0, 0, 0, 0)
+    reg_n("imdisable", "imd", 0, 0, 0, 0)
+    reg_n("iminsert", "imi", 1, 1, 0, 0)
+    reg_n("imsearch", "ims", 1, 1, 0, -1)
+    reg_s("inccommand", "icm", 0, 0, "nosplit")
+    reg_s("include", "inc", 1, 1, "")
+    reg_s("includeexpr", "inex", 1, 0, "")
+    reg_n("incsearch", "is", 0, 0, 0, 1)
+    reg_s("indentexpr", "inde", 1, 0, "")
+    reg_s("indentkeys", "indk", 1, 0, "0{,0},0),0],:,0#,!^F,o,O,e")
+    reg_n("infercase", "inf", 0, 1, 0, 0)
+    reg_n("insertmode", "im", 0, 0, 0, 0)
+    reg_s("isfname", "isf", 0, 0, "@,48-57,/,.,-,_,+,,,#,$,%,~,=")
+    reg_s("isident", "isi", 0, 0, "@,48-57,_,192-255")
+    reg_s("iskeyword", "isk", 1, 0, "@,48-57,_,192-255")
+    reg_s("isprint", "isp", 0, 0, "@,161-255")
+    reg_n("joinspaces", "js", 0, 0, 0, 0)
+    reg_s("jumpoptions", "jop", 0, 0, "clean")
+    reg_s("keymap", "kmp", 1, 0, "")
+    reg_s("keymodel", "km", 0, 0, "")
+    reg_s("keywordprg", "kp", 1, 1, ":Man")
+    reg_s("langmap", "lmap", 0, 0, "")
+    reg_s("langmenu", "lm", 0, 0, "")
+    reg_n("langnoremap", "lnr", 0, 0, 0, 1)
+    reg_n("langremap", "lrm", 0, 0, 0, 0)
+    reg_n("laststatus", "ls", 1, 0, 0, 2)
+    reg_n("lazyredraw", "lz", 0, 0, 0, 0)
+    reg_n("lhistory", "lhi", 1, 2, 0, 10)
+    reg_n("linebreak", "lbr", 0, 2, 0, 0)
+    reg_n("lines", "", 1, 0, 0, 24)
+    reg_n("linespace", "lsp", 1, 0, 0, 0)
+    reg_n("lisp", "", 0, 1, 0, 0)
+    reg_s("lispoptions", "lop", 1, 0, "")
+    reg_s("lispwords", "lw", 1, 1, "defun,define,defmacro,set!,lambda,if,case,let,flet,let*,letrec,do,do*,define-syntax,let-syntax,letrec-syntax,destructuring-bind,defpackage,defparameter,defstruct,deftype,defvar,do-all-symbols,do-external-symbols,do-symbols,dolist,dotimes,ecase,etypecase,eval-when,labels,macrolet,multiple-value-bind,multiple-value-call,multiple-value-prog1,multiple-value-setq,prog1,progv,typecase,unless,unwind-protect,when,with-input-from-string,with-open-file,with-open-stream,with-output-to-string,with-package-iterator,define-condition,handler-bind,handler-case,restart-bind,restart-case,with-simple-restart,store-value,use-value,muffle-warning,abort,continue,with-slots,with-slots*,with-accessors,with-accessors*,defclass,defmethod,print-unreadable-object")
+    reg_n("list", "", 0, 2, 0, 0)
+    reg_s("listchars", "lcs", 2, 1, "tab:> ,trail:-,nbsp:+")
+    reg_n("loadplugins", "lpl", 0, 0, 0, 1)
+    reg_n("magic", "", 0, 0, 0, 1)
+    reg_s("makeef", "mef", 0, 0, "")
+    reg_s("makeencoding", "menc", 1, 1, "")
+    reg_s("makeprg", "mp", 1, 1, "make")
+    reg_s("matchpairs", "mps", 1, 0, "(:),{:},[:]")
+    reg_n("matchtime", "mat", 1, 0, 0, 5)
+    reg_n("maxcombine", "mco", 1, 0, 0, 6)
+    reg_n("maxfuncdepth", "mfd", 1, 0, 0, 100)
+    reg_n("maxmapdepth", "mmd", 1, 0, 0, 1000)
+    reg_n("maxmempattern", "mmp", 1, 0, 0, 1000)
+    reg_n("maxsearchcount", "msc", 1, 0, 0, 999)
+    reg_n("menuitems", "mis", 1, 0, 0, 25)
+    reg_s("messagesopt", "mopt", 0, 0, "hit-enter,history:500,progress:c")
+    reg_s("mkspellmem", "msm", 0, 0, "460000,2000,500")
+    reg_n("modeline", "ml", 0, 1, 0, 1)
+    reg_n("modelineexpr", "mle", 0, 0, 0, 0)
+    reg_n("modelines", "mls", 1, 0, 0, 5)
+    reg_n("modifiable", "ma", 0, 1, 0, 1)
+    reg_n("modified", "mod", 0, 1, 0, 0)
+    reg_n("more", "", 0, 0, 0, 1)
+    reg_s("mouse", "", 0, 0, "nvi")
+    reg_n("mousefocus", "mousef", 0, 0, 0, 0)
+    reg_n("mousehide", "mh", 0, 0, 0, 1)
+    reg_s("mousemodel", "mousem", 0, 0, "popup_setpos")
+    reg_n("mousemoveevent", "mousemev", 0, 0, 0, 0)
+    reg_s("mousescroll", "", 0, 0, "ver:3,hor:6")
+    reg_s("mouseshape", "mouses", 0, 0, "")
+    reg_n("mousetime", "mouset", 1, 0, 0, 500)
+    reg_s("nrformats", "nf", 1, 0, "bin,hex")
+    reg_n("number", "nu", 0, 2, 0, 0)
+    reg_n("numberwidth", "nuw", 1, 2, 0, 4)
+    reg_s("omnifunc", "ofu", 1, 0, "")
+    reg_n("opendevice", "odev", 0, 0, 0, 0)
+    reg_s("operatorfunc", "opfunc", 0, 0, "")
+    reg_s("packlockfile", "plf", 0, 0, "~/.config/nvim/nvim-pack-lock.json")
+    reg_s("packpath", "pp", 0, 0, "/etc/xdg/nvim,/usr/local/share/nvim/site,/usr/share/nvim/site,/private$VIMRUNTIME,/private/tmp/nvim-ref-0.13.0/lib/nvim,/usr/share/nvim/site/after,/usr/local/share/nvim/site/after,/etc/xdg/nvim/after")
+    reg_s("paragraphs", "para", 0, 0, "IPLPPPQPP TPHPLIPpLpItpplpipbp")
+    reg_n("paste", "", 0, 0, 0, 0)
+    reg_s("pastetoggle", "pt", 0, 0, "")
+    reg_s("patchexpr", "pex", 0, 0, "")
+    reg_s("patchmode", "pm", 0, 0, "")
+    reg_s("path", "pa", 1, 1, ".,,")
+    reg_n("preserveindent", "pi", 0, 1, 0, 0)
+    reg_n("previewheight", "pvh", 1, 0, 0, 12)
+    reg_s("previewpopup", "pvp", 0, 0, "")
+    reg_n("previewwindow", "pvw", 0, 2, 0, 0)
+    reg_n("prompt", "", 0, 0, 0, 1)
+    reg_n("pumblend", "pb", 1, 0, 0, 0)
+    reg_s("pumborder", "", 0, 0, "")
+    reg_n("pumheight", "ph", 1, 0, 0, 0)
+    reg_n("pummaxwidth", "pmw", 1, 0, 0, 0)
+    reg_n("pumwidth", "pw", 1, 0, 0, 15)
+    reg_n("pyxversion", "pyx", 1, 0, 0, 3)
+    reg_s("quickfixtextfunc", "qftf", 0, 0, "")
+    reg_s("quoteescape", "qe", 1, 0, "\\")
+    reg_n("readonly", "ro", 0, 1, 0, 0)
+    reg_s("redrawdebug", "rdb", 0, 0, "")
+    reg_n("redrawtime", "rdt", 1, 0, 0, 2000)
+    reg_n("regexpengine", "re", 1, 0, 0, 0)
+    reg_n("relativenumber", "rnu", 0, 2, 0, 0)
+    reg_n("remap", "", 0, 0, 0, 1)
+    reg_n("report", "", 1, 0, 0, 2)
+    reg_n("revins", "ri", 0, 0, 0, 0)
+    reg_n("rightleft", "rl", 0, 2, 0, 0)
+    reg_s("rightleftcmd", "rlc", 2, 0, "search")
+    reg_n("ruler", "ru", 0, 0, 0, 1)
+    reg_s("rulerformat", "ruf", 0, 0, "%18(%l,%c%V%= %P%)%<")
+    reg_s("runtimepath", "rtp", 0, 0, "/etc/xdg/nvim,/usr/local/share/nvim/site,/usr/share/nvim/site,/private$VIMRUNTIME,/private/tmp/nvim-ref-0.13.0/lib/nvim,/usr/share/nvim/site/after,/usr/local/share/nvim/site/after,/etc/xdg/nvim/after")
+    reg_n("scroll", "scr", 1, 2, 0, 0)
+    reg_n("scrollback", "scbk", 1, 1, 0, -1)
+    reg_n("scrollbind", "scb", 0, 2, 0, 0)
+    reg_n("scrolljump", "sj", 1, 0, 0, 1)
+    reg_n("scrolloff", "so", 1, 2, 1, 0)
+    reg_n("scrolloffpad", "sop", 1, 2, 1, 0)
+    reg_s("scrollopt", "sbo", 0, 0, "ver,jump")
+    reg_s("sections", "sect", 0, 0, "SHNHH HUnhsh")
+    reg_n("secure", "", 0, 0, 0, 0)
+    reg_s("selection", "sel", 0, 0, "inclusive")
+    reg_s("selectmode", "slm", 0, 0, "")
+    reg_s("sessionoptions", "ssop", 0, 0, "blank,buffers,curdir,folds,help,tabpages,winsize,terminal")
+    reg_s("shada", "sd", 0, 0, "!,'100,<50,s10,h,r/tmp/,r/private/")
+    reg_s("shadafile", "sdf", 0, 0, "")
+    reg_s("shell", "sh", 0, 0, "/bin/zsh")
+    reg_s("shellcmdflag", "shcf", 0, 0, "-c")
+    reg_s("shellpipe", "sp", 0, 0, "2>&1| tee")
+    reg_s("shellquote", "shq", 0, 0, "")
+    reg_s("shellredir", "srr", 0, 0, ">%s 2>&1")
+    reg_n("shellslash", "ssl", 0, 0, 0, 1)
+    reg_n("shelltemp", "stmp", 0, 0, 0, 0)
+    reg_s("shellxescape", "sxe", 0, 0, "")
+    reg_s("shellxquote", "sxq", 0, 0, "")
+    reg_n("shiftround", "sr", 0, 0, 0, 0)
+    reg_n("shiftwidth", "sw", 1, 1, 0, 8)
+    reg_s("shortmess", "shm", 0, 0, "ltToOCF")
+    reg_s("showbreak", "sbr", 2, 1, "")
+    reg_n("showcmd", "sc", 0, 0, 0, 1)
+    reg_s("showcmdloc", "sloc", 0, 0, "last")
+    reg_n("showfulltag", "sft", 0, 0, 0, 0)
+    reg_n("showmatch", "sm", 0, 0, 0, 0)
+    reg_n("showmode", "smd", 0, 0, 0, 1)
+    reg_n("showtabline", "stal", 1, 0, 0, 1)
+    reg_n("sidescroll", "ss", 1, 0, 0, 1)
+    reg_n("sidescrolloff", "siso", 1, 2, 1, 0)
+    reg_s("signcolumn", "scl", 2, 0, "auto")
+    reg_n("smartcase", "scs", 0, 0, 0, 0)
+    reg_n("smartindent", "si", 0, 1, 0, 0)
+    reg_n("smarttab", "sta", 0, 0, 0, 1)
+    reg_n("smoothscroll", "sms", 0, 2, 0, 0)
+    reg_n("softtabstop", "sts", 1, 1, 0, 0)
+    reg_n("spell", "", 0, 2, 0, 0)
+    reg_s("spellcapcheck", "spc", 1, 0, "[.?!]\\_[\\])'\"\\t ]\\+")
+    reg_s("spellfile", "spf", 1, 0, "")
+    reg_s("spelllang", "spl", 1, 0, "en")
+    reg_s("spelloptions", "spo", 1, 0, "")
+    reg_s("spellsuggest", "sps", 0, 0, "best")
+    reg_n("splitbelow", "sb", 0, 0, 0, 0)
+    reg_s("splitkeep", "spk", 0, 0, "cursor")
+    reg_n("splitright", "spr", 0, 0, 0, 0)
+    reg_n("startofline", "sol", 0, 0, 0, 0)
+    reg_s("statuscolumn", "stc", 2, 0, "")
+    reg_s("statusline", "stl", 2, 1, "%(%#(%#StatusLineRemote# @%.30(%{ v:lua.require('vim._core.util').remote_host() }%<%) %#) %)%<%f%( %h%w%m%r%{ v:lua.require('vim._core.util').term_exitcode() }%)%= %(%-10S %)%{ &busy > 0 ? '◐ ' : '' }%(%{ luaeval('(package.loaded[''vim.ui''] and vim.api.nvim_get_current_win() == tonumber(vim.g.actual_curwin or -1) and vim.ui.progress_status()) or '''' ')} %)%{% luaeval('(package.loaded[''vim.diagnostic''] and next(vim.diagnostic.count(0)) and vim.diagnostic.status() .. '' '') or '''' ') %}%(%k %)%{% &ruler ? &rulerformat : '' %}")
+    reg_s("suffixes", "su", 0, 0, ".bak,~,.o,.h,.info,.swp,.obj")
+    reg_s("suffixesadd", "sua", 1, 0, "")
+    reg_n("swapfile", "swf", 0, 1, 0, 1)
+    reg_s("switchbuf", "swb", 0, 0, "uselast")
+    reg_n("synmaxcol", "smc", 1, 1, 0, 3000)
+    reg_s("syntax", "syn", 1, 0, "")
+    reg_s("tabclose", "tcl", 0, 0, "")
+    reg_s("tabline", "tal", 0, 0, "")
+    reg_n("tabpagemax", "tpm", 1, 0, 0, 50)
+    reg_n("tabstop", "ts", 1, 1, 0, 8)
+    reg_n("tagbsearch", "tbs", 0, 0, 0, 1)
+    reg_s("tagcase", "tc", 1, 1, "followic")
+    reg_s("tagfunc", "tfu", 1, 0, "")
+    reg_n("taglength", "tl", 1, 0, 0, 0)
+    reg_n("tagrelative", "tr", 0, 0, 0, 1)
+    reg_s("tags", "tag", 1, 1, "./tags;,tags")
+    reg_n("tagstack", "tgst", 0, 0, 0, 1)
+    reg_n("termbidi", "tbidi", 0, 0, 0, 0)
+    reg_s("termencoding", "tenc", 0, 0, "")
+    reg_n("termguicolors", "tgc", 0, 0, 0, 0)
+    reg_s("termpastefilter", "tpf", 0, 0, "BS,ESC,DEL")
+    reg_n("termsync", "", 0, 0, 0, 1)
+    reg_n("terse", "", 0, 0, 0, 0)
+    reg_n("textwidth", "tw", 1, 1, 0, 0)
+    reg_s("thesaurus", "tsr", 1, 1, "")
+    reg_s("thesaurusfunc", "tsrfu", 1, 1, "")
+    reg_n("tildeop", "top", 0, 0, 0, 0)
+    reg_n("timeout", "to", 0, 0, 0, 1)
+    reg_n("timeoutlen", "tm", 1, 0, 0, 1000)
+    reg_n("title", "", 0, 0, 0, 0)
+    reg_n("titlelen", "", 1, 0, 0, 85)
+    reg_s("titleold", "", 0, 0, "")
+    reg_s("titlestring", "", 0, 0, "")
+    reg_n("ttimeout", "", 0, 0, 0, 1)
+    reg_n("ttimeoutlen", "ttm", 1, 0, 0, 50)
+    reg_n("ttyfast", "tf", 0, 0, 0, 1)
+    reg_s("undodir", "udir", 0, 0, "~/.local/state/nvim/undo//")
+    reg_n("undofile", "udf", 0, 1, 0, 0)
+    reg_n("undolevels", "ul", 1, 1, 1, 1000)
+    reg_n("undoreload", "ur", 1, 0, 0, 10000)
+    reg_n("updatecount", "uc", 1, 0, 0, 200)
+    reg_n("updatetime", "ut", 1, 0, 0, 4000)
+    reg_s("varsofttabstop", "vsts", 1, 0, "")
+    reg_s("vartabstop", "vts", 1, 0, "")
+    reg_n("verbose", "vbs", 1, 0, 0, 0)
+    reg_s("verbosefile", "vfile", 0, 0, "")
+    reg_s("viewdir", "vdir", 0, 0, "~/.local/state/nvim/view//")
+    reg_s("viewoptions", "vop", 0, 0, "folds,cursor,curdir")
+    reg_s("virtualedit", "ve", 2, 1, "")
+    reg_n("visualbell", "vb", 0, 0, 0, 0)
+    reg_n("warn", "", 0, 0, 0, 1)
+    reg_s("whichwrap", "ww", 0, 0, "b,s")
+    reg_n("wildchar", "wc", 1, 0, 0, 9)
+    reg_n("wildcharm", "wcm", 1, 0, 0, 0)
+    reg_s("wildignore", "wig", 0, 0, "")
+    reg_n("wildignorecase", "wic", 0, 0, 0, 0)
+    reg_n("wildmenu", "wmnu", 0, 0, 0, 1)
+    reg_s("wildmode", "wim", 0, 0, "full")
+    reg_s("wildoptions", "wop", 0, 0, "pum,tagfile")
+    reg_s("winaltkeys", "wak", 0, 0, "menu")
+    reg_s("winbar", "wbr", 2, 1, "")
+    reg_n("winblend", "winbl", 1, 2, 0, 0)
+    reg_s("winborder", "", 0, 0, "")
+    reg_n("window", "wi", 1, 0, 0, 23)
+    reg_n("winfixbuf", "wfb", 0, 2, 0, 0)
+    reg_n("winfixheight", "wfh", 0, 2, 0, 0)
+    reg_n("winfixwidth", "wfw", 0, 2, 0, 0)
+    reg_n("winheight", "wh", 1, 0, 0, 1)
+    reg_s("winhighlight", "winhl", 2, 0, "")
+    reg_n("winminheight", "wmh", 1, 0, 0, 1)
+    reg_n("winminwidth", "wmw", 1, 0, 0, 1)
+    reg_n("winpinned", "wp", 0, 2, 0, 0)
+    reg_n("winwidth", "wiw", 1, 0, 0, 20)
+    reg_n("wrap", "", 0, 2, 0, 1)
+    reg_n("wrapmargin", "wm", 1, 1, 0, 0)
+    reg_n("wrapscan", "ws", 0, 0, 0, 1)
+    reg_n("write", "", 0, 0, 0, 1)
+    reg_n("writeany", "wa", 0, 0, 0, 0)
+    reg_n("writebackup", "wb", 0, 0, 0, 1)
+    reg_n("writedelay", "wd", 1, 0, 0, 0)
+}

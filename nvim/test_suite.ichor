@@ -1,0 +1,292 @@
+// nvim/test_suite.ichor — Unit & Conformance Test Suite for 100% Pure-Ichor Neovim v0.13.0
+use nvim.val as V
+use nvim.utf8 as U
+use nvim.mpack as MP
+use nvim.regex as RX
+use nvim.options as OPT
+use nvim.state as ST
+use nvim.lua_vm as LUA
+use nvim.engine as ENG
+use nvim.ui as UI
+use nvim.rpc as RPC
+
+fn dummy_host(id: i64, args: i64) -> i64 { 0 }
+
+pub fn main() -> i64 {
+    V.init()
+
+    // 1. Dynamic values, tables, float/int key equivalence, JSON round-trip
+    let t = V.mk_table()
+    V.tbl_set_i(t, 1, V.mk_str("alpha"))
+    V.tbl_set_i(t, 2, V.mk_str("beta"))
+    assert V.tbl_len(t) == 2
+    assert V.tbl_is_list(t) == 1
+    assert str.eq(V.as_str(V.tbl_rawget(t, V.mk_float(1.0))), "alpha") == 1
+    V.tbl_set_s(t, "k", V.mk_int(42))
+    assert V.tbl_is_list(t) == 0
+    assert V.as_int(V.tbl_get_s(t, "k")) == 42
+    let d = V.json_decode("{\"a\":[1,2.5,true,null,\"hi\\n\"]}")
+    let a = V.tbl_get_s(d, "a")
+    assert V.tbl_len(a) == 5
+    assert V.as_int(V.tbl_get_i(a, 1)) == 1
+    assert V.as_float(V.tbl_get_i(a, 2)) == 2.5
+    assert V.as_bool_i64(V.tbl_get_i(a, 3)) == 1
+    assert V.kind(V.tbl_get_i(a, 4)) == 1
+    assert str.eq(V.as_str(V.tbl_get_i(a, 5)), "hi\n") == 1
+    let enc_j = V.json_encode(d)
+    assert V.deep_equal(d, V.json_decode(enc_j)) == 1
+
+    // 2. UTF-8, display width, keycodes & term input
+    assert U.strwidth("abc") == 3
+    assert U.strwidth("你好") == 4
+    assert U.strchars("a你b") == 3
+    assert U.str_utfindex("a你b", 4, 32) == 2
+    assert U.str_byteindex("a你b", 2, 32) == 4
+    let tc = U.replace_termcodes("<C-a><CR><Esc><Up><Cmd>w<CR>", 1, 1, " ", ",")
+    assert str.byte_at(tc, 0) == 1 && str.byte_at(tc, 1) == 13 && str.byte_at(tc, 2) == 27
+    assert str.contains(U.keytrans(tc), "<C-a><CR><Esc><Up><Cmd>w<CR>") == 1
+
+    // 3. MessagePack + Neovim Ext + v0.13.0 Lua func hint
+    let m_in = V.mk_table()
+    V.tbl_set_s(m_in, "buf", V.mk_ext(0, 7))
+    V.tbl_set_s(m_in, "pi", V.mk_float(3.14159))
+    V.tbl_set_s(m_in, "neg", V.mk_int(-123456))
+    V.tbl_set_s(m_in, "cb", V.mk_func(9, "fn"))
+    let mp_bytes = MP.encode(m_in)
+    let m_out = MP.decode(mp_bytes)
+    assert V.ext_type(V.tbl_get_s(m_out, "buf")) == 0
+    assert V.ext_handle(V.tbl_get_s(m_out, "buf")) == 7
+    assert V.as_int(V.tbl_get_s(m_out, "neg")) == -123456
+    assert str.eq(V.as_str(V.tbl_get_s(m_out, "cb")), "<Lua 9>") == 1
+
+    // 4. Vim regex + substitution + Lua patterns + globs
+    assert RX.vim_search("\\<foo\\>", "bar foo baz", 0, 0) == 1
+    assert RX.last_match_start(0) == 4 && RX.last_match_end(0) == 7
+    let sub1 = RX.vim_substitute("hello 123 world 456", "\\(\\d\\+\\)", "[\\1]", 1, 0)
+    assert str.eq(sub1, "hello [123] world [456]") == 1
+    let sub2 = RX.vim_substitute("foo bar", "\\v(foo) (bar)", "\\U\\2 \\l\\1", 0, 0)
+    assert str.eq(sub2, "BAR foo") == 1
+    var lo = Vec.with_capacity(2); lo.push(0); lo.push(0)
+    assert RX.lua_pat_find("abc (def (ghi)) xyz", "%b()", 0, lo) == 1
+    assert lo[0] == 4 && lo[1] == 15
+    assert RX.lua_pat_find("key = 42", "(%a+)%s*=%s*(%d+)", 0, lo) == 1
+    assert RX.lua_pat_ncap() == 2
+    assert RX.glob_match("*.{lua,vim}", "/a/b/init.lua") == 1
+    assert RX.glob_match("*.{lua,vim}", "/a/b/init.rs") == 0
+
+    println("PASS Layer 1 (val, utf8, mpack, regex)")
+
+    // 5. Options (all 379 Neovim v0.13.0 options, shortnames, tab-local cmdheight, ~/$ENV expansion)
+    ST.init()
+    assert OPT.count() == 379
+    assert str.eq(OPT.resolve("ts"), "tabstop") == 1
+    assert str.eq(OPT.resolve("ch"), "cmdheight") == 1
+    assert OPT.opt_scope("cmdheight") == 3 // v0.13.0 tabpage-local!
+    let _ = ST.set_option_val("tabstop", V.mk_int(4), 1, 0, "set")
+    assert V.as_int(ST.get_option_val("ts", 1, 0)) == 4
+    let new_p = ST.set_option_val("path", V.mk_str("~/src"), 1, 0, "set")
+    assert str.contains(V.as_str(new_p), "/") == 1 && str.byte_at(V.as_str(new_p), 0) != 126
+
+    // 6. Buffers, Undo/Redo, Windows/Floats, Tabs, Multicursors, Extmarks, Diff
+    let b1 = ST.cur_buf()
+    let lns = V.mk_list()
+    V.tbl_set_i(lns, 1, V.mk_str("line one"))
+    V.tbl_set_i(lns, 2, V.mk_str("line two"))
+    V.tbl_set_i(lns, 3, V.mk_str("line three"))
+    assert ST.buf_set_lines(b1, 0, -1, lns, 1) == 1
+    assert ST.buf_line_count(b1) == 3
+    assert str.eq(ST.buf_get_line(b1, 1), "line two") == 1
+    assert ST.buf_undo(b1) == 1
+    assert ST.buf_line_count(b1) == 1
+    assert ST.buf_redo(b1) == 1
+    assert ST.buf_line_count(b1) == 3
+    // v0.13.0 string argument to buf_set_lines!
+    assert ST.buf_set_lines(b1, 1, 2, V.mk_str("replaced A\nreplaced B"), 1) == 1
+    assert ST.buf_line_count(b1) == 4
+    assert str.eq(ST.buf_get_line(b1, 2), "replaced B") == 1
+    // Extmarks & gravity adjustment
+    let ns = ST.ns_create("test_ns")
+    let em_opts = V.mk_empty_dict()
+    V.tbl_set_s(em_opts, "hl_group", V.mk_str("DiagnosticError"))
+    let mid = ST.extmark_set(b1, ns, 3, 2, em_opts)
+    assert mid > 0
+    assert ST.buf_set_lines(b1, 0, 0, V.mk_str("prepended"), 1) == 1
+    let em_pos = ST.extmark_get_by_id(b1, ns, mid, 0)
+    assert V.as_int(V.tbl_get_i(em_pos, 1)) == 4 // shifted from 3 -> 4!
+    // Floating window & v0.13.0 win_resize
+    let fcfg = V.mk_empty_dict()
+    V.tbl_set_s(fcfg, "relative", V.mk_str("editor"))
+    V.tbl_set_s(fcfg, "row", V.mk_int(2)); V.tbl_set_s(fcfg, "col", V.mk_int(4))
+    V.tbl_set_s(fcfg, "width", V.mk_int(30)); V.tbl_set_s(fcfg, "height", V.mk_int(8))
+    let fw = ST.win_open(b1, 0, fcfg)
+    assert ST.win_is_float(fw) == 1 && ST.win_get_w(fw) == 30
+    let ro = V.mk_empty_dict(); V.tbl_set_s(ro, "width", V.mk_int(42))
+    assert ST.win_resize(fw, ro) == 1 && ST.win_get_w(fw) == 42
+    assert ST.win_close(fw, 1) == 1
+    // Multicursors (v0.13.0)
+    ST.mc_toggle(ST.cur_win(), 1, 0)
+    ST.mc_toggle(ST.cur_win(), 2, 0)
+    assert ST.mc_count(ST.cur_win()) == 2
+    ST.mc_clear(ST.cur_win())
+    assert ST.mc_count(ST.cur_win()) == 0
+    ST.mc_restore(ST.cur_win())
+    assert ST.mc_count(ST.cur_win()) == 2
+    ST.mc_clear(ST.cur_win())
+    // Myers/LCS Diff
+    let hks = ST.diff_lines("a\nb\nc\n", "a\nB\nc\nd\n", 1)
+    assert V.tbl_len(hks) == 2
+
+    println("PASS Layer 2 (379 options, buffers, undo/redo, extmarks, floats, multicursors, diff)")
+
+    // 7. Pure-Ichor Lua 5.1 / LuaJIT VM (closures, metatables, pcall, patterns, sort, bit, varargs)
+    let lr1 = LUA.run_code("local function make_ctr(n) return function(d) n = n + (d or 1); return n end end local c = make_ctr(10); return c() + c(5)", 0, dummy_host)
+    assert LUA.has_err() == 0 && V.as_int(lr1) == 27
+    let lr2 = LUA.run_code("local mt = { __add = function(a,b) return setmetatable({v=a.v+b.v}, getmetatable(a)) end, __call = function(self, k) return self.v * k end } local x = setmetatable({v=3}, mt); local y = setmetatable({v=4}, mt); return (x + y)(6)", 0, dummy_host)
+    assert LUA.has_err() == 0 && V.as_int(lr2) == 42
+    let lr3 = LUA.run_code("local ok, err = pcall(function() error('boom') end); local t = {3,1,4,1,5}; table.sort(t, function(a,b) return a > b end); local s = ('hello world'):gsub('(%w+)', function(w) return w:upper() end); local parts = {}; for w in ('a,b,c'):gmatch('[^,]+') do table.insert(parts, w) end; return (not ok) and err == 'boom' and table.concat(t,'') == '54311' and s == 'HELLO WORLD' and table.concat(parts,'-') == 'a-b-c' and bit.band(0xff, 0x0f) == 15 and string.format('%04d:%s', 7, 'ok') == '0007:ok'", 0, dummy_host)
+    assert LUA.has_err() == 0 && V.as_bool_i64(lr3) == 1
+    let lr4 = LUA.run_code("local f = loadstring('local a,b = ...; return a*10 + b'); return f(4, 2)", 0, dummy_host)
+    assert LUA.has_err() == 0 && V.as_int(lr4) == 42
+
+    println("PASS Layer 3 (Lua 5.1/LuaJIT VM: closures, metatables, pcall, gsub/gmatch, sort, bit, loadstring)")
+
+    // 8. Full Engine: vim.api (API v15), vim.fn, vim.opt/o/bo/wo, vim.cmd, vim.keymap, vim.iter, vim.fs,
+    //    vim.diagnostic, vim.lsp, vim.snippet, vim.pack, vim.async, Vimscript control flow, Modal Normal/Insert/Visual!
+    ENG.init()
+    let er1 = ENG.run_lua("
+      local info = vim.fn.api_info()
+      assert(info.version.major == 0 and info.version.minor == 13 and info.version.api_level == 15)
+      assert(vim.version().minor == 13)
+      assert(vim.fn.has('nvim-0.13') == 1)
+      -- Buffer editing + v0.13.0 optional opts + string buf_set_lines
+      vim.api.nvim_buf_set_lines(0, 0, -1, false, 'alpha beta gamma\\nfoo bar baz\\none two three')
+      assert(vim.api.nvim_buf_line_count(0) == 3)
+      -- v0.13.0 nvim_buf_call preserves multiple return values!
+      local a, b, c = vim.api.nvim_buf_call(0, function() return 10, 20, 30 end)
+      assert(a == 10 and b == 20 and c == 30)
+      -- vim.opt / vim.o / v0.13.0 tabpage-local cmdheight
+      vim.opt.tabstop = 2
+      assert(vim.bo.tabstop == 2)
+      local new_ch = vim.api.nvim_set_option_value('cmdheight', 2, { tab = 0 })
+      assert(new_ch == 2 and vim.api.nvim_get_option_value('cmdheight', { tab = 0 }) == 2)
+      -- vim.iter + vim.tbl_deep_extend + vim.base64 + vim.json + vim.mpack + vim.diff
+      local sum = vim.iter({1,2,3,4,5,6}):filter(function(x) return x % 2 == 0 end):map(function(x) return x * 10 end):fold(0, function(acc, x) return acc + x end)
+      assert(sum == 120)
+      assert(vim.base64.decode(vim.base64.encode('ichor-nvim-0.13')) == 'ichor-nvim-0.13')
+      assert(vim.mpack.decode(vim.mpack.encode({ok=true, n=42})).n == 42)
+      -- vim.diagnostic + v0.13.0 status()
+      local dns = vim.api.nvim_create_namespace('diag_test')
+      vim.diagnostic.set(dns, 0, {{ lnum = 0, col = 0, severity = vim.diagnostic.severity.ERROR, message = 'err1' }, { lnum = 1, col = 0, severity = vim.diagnostic.severity.WARN, message = 'warn1' }})
+      assert(vim.diagnostic.status(0) == 'E:1 W:1')
+      -- vim.lsp v0.13.0 config/enable + attached_buffers languageId
+      vim.lsp.config('ichor_ls', { cmd = {'true'}, filetypes = {'ichor'} })
+      vim.lsp.enable('ichor_ls')
+      assert(vim.lsp.is_enabled('ichor_ls') == true)
+      -- vim.system real subprocess
+      local sr = vim.system({'echo', 'hello_sys'}):wait()
+      assert(sr.code == 0 and vim.trim(sr.stdout) == 'hello_sys')
+      -- vim.snippet nested expansion (v0.13.0)
+      -- vim.async (v0.13.0)
+      local task = vim.async.run(function(x) return x * 2 end, 21)
+      assert(vim.async.await(task) == 42)
+      -- vim.pack (v0.12/v0.13)
+      vim.pack.add({'https://github.com/yetone/ichor'})
+      assert(#vim.pack.get() == 1)
+      return 1
+    ", 0)
+    if LUA.has_err() == 1 { eprintln(str.concat("LUA ERR: ", LUA.err_str())) }
+    assert LUA.has_err() == 0 && V.as_int(er1) == 1
+    println("  ok 8 (Lua vim.*)")
+
+    // 9. Vimscript control flow (:function, :for, :if, :try/:catch, :%s, :g, :sort, -> pipe)
+    let vsrc = ENG.exec_ex_script("
+      function! SumRange(n)
+        let s = 0
+        for i in range(1, a:n)
+          let s += i
+        endfor
+        return s
+      endfunction
+      let g:vs_sum = SumRange(10)
+      let g:pipe_res = '  hello  '->trim()->toupper()
+      %s/beta/BETA/g
+    ")
+    if vsrc != 0 { eprintln(str.concat("VS ERR: ", ST.last_err())) }
+    assert vsrc == 0
+    assert V.as_int(V.tbl_get_s(ST.vars_g(), "vs_sum")) == 55
+    assert str.eq(V.as_str(V.tbl_get_s(ST.vars_g(), "pipe_res")), "HELLO") == 1
+    assert str.eq(ST.buf_get_line(ST.cur_buf(), 0), "alpha BETA gamma") == 1
+    println("  ok 9 (Vimscript)")
+
+    // 10. Modal Editing: Normal motions, text objects (ciw, di"), Visual-Block, Macros, Undo/Redo, Keymaps!
+    ENG.feed_keys(U.replace_termcodes("ggwciwWORLD<Esc>", 1, 1, "\\", "\\"), 0)
+    if str.eq(ST.buf_get_line(ST.cur_buf(), 0), "alpha WORLD gamma") == 0 {
+        eprintln(str.concat("L10a got: ", ST.buf_get_line(ST.cur_buf(), 0)))
+    }
+    assert str.eq(ST.buf_get_line(ST.cur_buf(), 0), "alpha WORLD gamma") == 1
+    ENG.feed_keys("u", 0)
+    assert str.eq(ST.buf_get_line(ST.cur_buf(), 0), "alpha BETA gamma") == 1
+    // Record & replay macro qaA!q and @a
+    ENG.feed_keys(U.replace_termcodes("qaA!<Esc>qj@a", 1, 1, "\\", "\\"), 0)
+    assert str.eq(ST.buf_get_line(ST.cur_buf(), 0), "alpha BETA gamma!") == 1
+    assert str.eq(ST.buf_get_line(ST.cur_buf(), 1), "foo bar baz!") == 1
+    // Built-in Neovim comment toggle gcc!
+    ENG.feed_keys("gggcc", 0)
+    assert str.starts_with(ST.buf_get_line(ST.cur_buf(), 0), "// ") == 1
+    ENG.feed_keys("gcc", 0)
+    assert str.eq(ST.buf_get_line(ST.cur_buf(), 0), "alpha BETA gamma!") == 1
+
+    println("PASS Layer 4+5 (API v15, vim.*, diagnostic/LSP/async/pack, Vimscript, Modal Normal/Insert/Macros/gcc)")
+
+    // 11. Layer 6: UI Screen Compositor, redraw Event Batch, <leader> Keymaps, RPC Atomic & v0.13.0 Trust
+    let er6 = ENG.run_lua("
+      -- Multi-key <leader> keymap & expr callback
+      local hit = 0
+      vim.keymap.set('n', '<leader>k', function() hit = hit + 7 end)
+      vim.keymap.set('n', '<leader>e', function() return 'iOK<Esc>' end, { expr = true })
+      vim.api.nvim_buf_set_lines(0, 0, -1, false, {'base'})
+      vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('\\\\k\\\\e', true, false, true), 'tx', false)
+      assert(hit == 7 and vim.api.nvim_buf_get_lines(0, 0, 1, false)[1] == 'OKbase')
+      -- v0.13.0 nvim_win_resize(w, width, height) & comma-list option return
+      local fb = vim.api.nvim_create_buf(false, true)
+      local fw = vim.api.nvim_open_win(fb, false, { relative='editor', row=1, col=1, width=20, height=5 })
+      vim.api.nvim_win_resize(fw, 32, 8)
+      assert(vim.api.nvim_win_get_width(fw) == 32 and vim.api.nvim_win_get_height(fw) == 8)
+      vim.api.nvim_win_close(fw, true)
+      local sfx = vim.api.nvim_set_option_value('suffixes', '.a,.b', {})
+      assert(type(sfx) == 'table' and sfx[1] == '.a' and sfx[2] == '.b')
+      -- Built-in Vimscript string/list fns & %.2f format
+      assert(string.format('%.2f', 3.14159) == '3.14')
+      assert(vim.fn.strridx('ababa', 'ba') == 3)
+      assert(vim.fn.tr('abc', 'ac', 'AC') == 'AbC')
+      assert(vim.fn.printf('%s=%03d', 'k', 7) == 'k=007')
+      assert(table.concat(vim.fn.sort({'c','a','b'}), '') == 'abc')
+      return 1
+    ", 0)
+    if LUA.has_err() == 1 { eprintln(str.concat("L11 ERR: ", LUA.err_str())) }
+    assert LUA.has_err() == 0 && V.as_int(er6) == 1
+
+    // UI Screen Compositor & UI RPC redraw batch
+    ST.set_screen_size(12, 40)
+    UI.compose_screen()
+    assert UI.grid_rows() == 12 && UI.grid_cols() == 40
+    let rdev = UI.build_ui_redraw_events()
+    assert V.tbl_len(rdev) == 6
+    assert str.eq(V.as_str(V.tbl_get_i(V.tbl_get_i(rdev, 1), 1)), "default_colors_set") == 1
+    assert str.eq(V.as_str(V.tbl_get_i(V.tbl_get_i(rdev, 2), 1)), "grid_resize") == 1
+    assert str.eq(V.as_str(V.tbl_get_i(V.tbl_get_i(rdev, 3), 1)), "grid_line") == 1
+    assert str.eq(V.as_str(V.tbl_get_i(V.tbl_get_i(rdev, 6), 1)), "flush") == 1
+
+    // RPC v0.13.0 trust=false enforcement
+    RPC.init()
+    let tcid = ST.chan_create("socket", "rpc", -1, -1, -1, 0)
+    let topts = V.mk_empty_dict(); V.tbl_set_s(topts, "trust", V.mk_bool(0))
+    ST.chan_set_props(tcid, topts)
+    let _ = ENG.rpc_dispatch("nvim_eval", V.mk_list(), tcid)
+    assert str.contains(ST.last_err(), "not trusted") == 1
+    ST.clear_err()
+
+    println("PASS Layer 6 (UI Compositor, redraw Events, <leader> Keymaps, v0.13.0 Trust & Resize)")
+    println("ALL NEOVIM v0.13.0 PURE-ICHOR CONFORMANCE LAYERS PASSED")
+    0
+}

@@ -1,0 +1,939 @@
+// nvim/regex.ichor — 100% Pure-Ichor Vim Regex Engine, Lua 5.1 Pattern Engine & Glob Matcher
+//
+// Implements:
+//   1. Vim Regex Engine (\m, \M, \v, \V, \c, \C, ^, $, ., *, \+, \=, \?, \{n,m}, \|,
+//      \(...\), \%(...\), \zs, \ze, [...], [^...], \d\D\w\W\s\S\a\l\u\x\i\k\f\p\< \>, \1..\9)
+//      + Substitution engine (\0, &, \1..\9, \r, \n, \t, \U, \u, \L, \l, \E)
+//   2. Lua 5.1 Pattern Engine (%a %c %d %l %p %s %u %w %x %z + uppercase, %bxy, %f[set],
+//      ^ $ . * + - ? [...] [^...] (...) %1..%9 () empty captures)
+//   3. Glob Pattern Matcher (*, ?, **, [...], {a,b})
+
+fn is_alpha(c: i64) -> i64 { if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { 1 } else { 0 } }
+fn is_upper(c: i64) -> i64 { if c >= 65 && c <= 90 { 1 } else { 0 } }
+fn is_lower(c: i64) -> i64 { if c >= 97 && c <= 122 { 1 } else { 0 } }
+fn is_digit(c: i64) -> i64 { if c >= 48 && c <= 57 { 1 } else { 0 } }
+fn is_xdigit(c: i64) -> i64 { if is_digit(c) == 1 || (c >= 65 && c <= 70) || (c >= 97 && c <= 102) { 1 } else { 0 } }
+fn is_alnum(c: i64) -> i64 { if is_alpha(c) == 1 || is_digit(c) == 1 { 1 } else { 0 } }
+fn is_word(c: i64) -> i64 { if is_alnum(c) == 1 || c == 95 { 1 } else { 0 } }
+fn is_space(c: i64) -> i64 { if c == 32 || c == 9 || c == 10 || c == 11 || c == 12 || c == 13 { 1 } else { 0 } }
+fn is_cntrl(c: i64) -> i64 { if (c >= 0 && c < 32) || c == 127 { 1 } else { 0 } }
+fn is_punct(c: i64) -> i64 { if c > 32 && c < 127 && is_alnum(c) == 0 { 1 } else { 0 } }
+fn to_low(c: i64) -> i64 { if c >= 65 && c <= 90 { c + 32 } else { c } }
+fn to_up(c: i64) -> i64 { if c >= 97 && c <= 122 { c - 32 } else { c } }
+
+fn char_eq_ic(a: i64, b: i64, ic: i64) -> i64 {
+    if a == b { return 1 }
+    if ic == 1 && to_low(a) == to_low(b) { return 1 }
+    0
+}
+
+// ===========================================================================
+// 1. Vim Regex Engine (Backtracking AST / Compiled Node Matcher)
+// ===========================================================================
+// Node types:
+//   1=LIT, 2=ANY, 3=BOL, 4=EOL, 5=CLASS, 6=SET, 7=WB_START(\<), 8=WB_END(\>),
+//   9=SEQ, 10=ALT, 11=QUANT(min,max,greedy), 12=GROUP(gid), 13=ZS, 14=ZE, 15=BACKREF(gid)
+const RN_LIT: i64     = 1
+const RN_ANY: i64     = 2
+const RN_BOL: i64     = 3
+const RN_EOL: i64     = 4
+const RN_CLASS: i64   = 5
+const RN_SET: i64     = 6
+const RN_WBS: i64     = 7
+const RN_WBE: i64     = 8
+const RN_SEQ: i64     = 9
+const RN_ALT: i64     = 10
+const RN_QUANT: i64   = 11
+const RN_GROUP: i64   = 12
+const RN_ZS: i64      = 13
+const RN_ZE: i64      = 14
+const RN_BACKREF: i64 = 15
+
+static mut g_rx_init: i64 = 0
+static mut g_rk: Vec[i64] = 0
+static mut g_ra: Vec[i64] = 0
+static mut g_rb: Vec[i64] = 0
+static mut g_rc: Vec[i64] = 0
+static mut g_rs: StrVec = 0
+static mut g_rx_ic: i64 = 0
+static mut g_rx_magic: i64 = 1 // 0=\V, 1=\M, 2=\m(default), 3=\v
+static mut g_rx_ngrp: i64 = 0
+
+// Last match captures (0 = full match / \zs..\ze, 1..9 = submatches)
+static mut g_m_start: Vec[i64] = 0
+static mut g_m_end: Vec[i64] = 0
+static mut g_m_zs: i64 = -1
+static mut g_m_ze: i64 = -1
+static mut g_rx_steps: i64 = 0
+
+fn rx_init() {
+    if g_rx_init == 1 { return }
+    g_rx_init = 1
+    g_rk = Vec.with_capacity(512)
+    g_ra = Vec.with_capacity(512)
+    g_rb = Vec.with_capacity(512)
+    g_rc = Vec.with_capacity(512)
+    g_rs = StrVec.with_capacity(512)
+    g_m_start = Vec.with_capacity(16)
+    g_m_end = Vec.with_capacity(16)
+    var i: i64 = 0
+    while i < 16 { g_m_start.push(-1); g_m_end.push(-1); i += 1 }
+}
+
+fn rx_reset(default_ic: i64) {
+    rx_init()
+    g_rk.clear(); g_ra.clear(); g_rb.clear(); g_rc.clear(); g_rs.clear()
+    g_rx_ic = default_ic
+    g_rx_magic = 2
+    g_rx_ngrp = 0
+}
+
+fn rx_node(k: i64, a: i64, b: i64, c: i64, s: str) -> i64 {
+    let id = g_rk.len()
+    g_rk.push(k); g_ra.push(a); g_rb.push(b); g_rc.push(c); g_rs.push(s)
+    id
+}
+
+fn is_vim_special_unbs(ch: i64, magic: i64) -> i64 {
+    // Returns 1 if ch is meta WITHOUT backslash in current magic mode
+    if ch == 94 || ch == 36 { return if magic >= 1 { 1 } else { 0 } } // ^ $
+    if ch == 46 || ch == 42 || ch == 91 || ch == 126 { return if magic >= 2 { 1 } else { 0 } } // . * [ ~
+    if ch == 43 || ch == 63 || ch == 61 || ch == 40 || ch == 41 || ch == 124 || ch == 123 || ch == 125 {
+        return if magic >= 3 { 1 } else { 0 } // + ? = ( ) | { }
+    }
+    0
+}
+
+fn parse_vim_branch(pat: str, pv: Vec[i64], depth: i64) -> i64 {
+    if depth > 48 { return -1 }
+    let n = str.len(pat)
+    var seq = Vec.with_capacity(8)
+    while pv[0] < n {
+        let p = pv[0]
+        let ch = str.byte_at(pat, p)
+        // Check branch terminators: \| or \) (or | ) in \v)
+        if ch == 92 && p + 1 < n {
+            let nx = str.byte_at(pat, p + 1)
+            if nx == 124 || nx == 41 { break } // \| or \)
+        }
+        if g_rx_magic == 3 && (ch == 124 || ch == 41) { break }
+
+        var atom: i64 = -1
+        if ch == 92 && p + 1 < n {
+            let nx = str.byte_at(pat, p + 1)
+            pv[0] = p + 2
+            if nx == 99 { g_rx_ic = 1; continue }         // \c
+            if nx == 67 { g_rx_ic = 0; continue }         // \C
+            if nx == 118 { g_rx_magic = 3; continue }     // \v
+            if nx == 86 { g_rx_magic = 0; continue }      // \V
+            if nx == 109 { g_rx_magic = 2; continue }     // \m
+            if nx == 77 { g_rx_magic = 1; continue }      // \M
+            if nx == 60 { atom = rx_node(RN_WBS, 0, 0, 0, "") } // \<
+            else if nx == 62 { atom = rx_node(RN_WBE, 0, 0, 0, "") } // \>
+            else if nx == 122 && pv[0] < n {
+                let zc = str.byte_at(pat, pv[0])
+                if zc == 115 { pv[0] = pv[0] + 1; atom = rx_node(RN_ZS, 0, 0, 0, "") }
+                else if zc == 101 { pv[0] = pv[0] + 1; atom = rx_node(RN_ZE, 0, 0, 0, "") }
+                else { atom = rx_node(RN_LIT, 122, 0, 0, "") }
+            }
+            else if nx == 40 { // \( ... \)
+                g_rx_ngrp += 1
+                let gid = g_rx_ngrp
+                let inner = parse_vim_alt(pat, pv, depth + 1)
+                if pv[0] + 1 < n && str.byte_at(pat, pv[0]) == 92 && str.byte_at(pat, pv[0] + 1) == 41 {
+                    pv[0] = pv[0] + 2
+                }
+                atom = rx_node(RN_GROUP, inner, gid, 0, "")
+            } else if nx == 37 && pv[0] < n && str.byte_at(pat, pv[0]) == 40 { // \%(...)
+                pv[0] = pv[0] + 1
+                let inner = parse_vim_alt(pat, pv, depth + 1)
+                if pv[0] + 1 < n && str.byte_at(pat, pv[0]) == 92 && str.byte_at(pat, pv[0] + 1) == 41 {
+                    pv[0] = pv[0] + 2
+                }
+                atom = rx_node(RN_GROUP, inner, 0, 0, "")
+            } else if nx >= 49 && nx <= 57 { // \1..\9
+                atom = rx_node(RN_BACKREF, nx - 48, 0, 0, "")
+            } else if nx == 100 || nx == 68 || nx == 119 || nx == 87 ||
+                      nx == 115 || nx == 83 || nx == 97 || nx == 65 ||
+                      nx == 108 || nx == 76 || nx == 117 || nx == 85 ||
+                      nx == 120 || nx == 88 || nx == 105 || nx == 107 ||
+                      nx == 102 || nx == 112 {
+                atom = rx_node(RN_CLASS, nx, 0, 0, "")
+            } else if nx == 116 { atom = rx_node(RN_LIT, 9, 0, 0, "") }
+            else if nx == 114 { atom = rx_node(RN_LIT, 13, 0, 0, "") }
+            else if nx == 110 { atom = rx_node(RN_LIT, 10, 0, 0, "") }
+            else if nx == 94 && g_rx_magic == 0 { atom = rx_node(RN_BOL, 0, 0, 0, "") }
+            else if nx == 36 && g_rx_magic == 0 { atom = rx_node(RN_EOL, 0, 0, 0, "") }
+            else if nx == 46 && g_rx_magic < 2 { atom = rx_node(RN_ANY, 0, 0, 0, "") }
+            else if nx == 91 && g_rx_magic < 2 {
+                // \[...]
+                let st = pv[0]
+                var neg: i64 = 0
+                if pv[0] < n && str.byte_at(pat, pv[0]) == 94 { neg = 1; pv[0] = pv[0] + 1 }
+                let body_st = pv[0]
+                if pv[0] < n && str.byte_at(pat, pv[0]) == 93 { pv[0] = pv[0] + 1 }
+                while pv[0] < n && str.byte_at(pat, pv[0]) != 93 {
+                    if str.byte_at(pat, pv[0]) == 92 && pv[0] + 1 < n { pv[0] = pv[0] + 2 }
+                    else { pv[0] = pv[0] + 1 }
+                }
+                let set_s = str.slice(pat, body_st, pv[0])
+                if pv[0] < n { pv[0] = pv[0] + 1 }
+                atom = rx_node(RN_SET, neg, 0, 0, set_s)
+            } else {
+                atom = rx_node(RN_LIT, nx, 0, 0, "")
+            }
+        } else if ch == 94 && is_vim_special_unbs(94, g_rx_magic) == 1 {
+            pv[0] = p + 1; atom = rx_node(RN_BOL, 0, 0, 0, "")
+        } else if ch == 36 && is_vim_special_unbs(36, g_rx_magic) == 1 {
+            pv[0] = p + 1; atom = rx_node(RN_EOL, 0, 0, 0, "")
+        } else if ch == 46 && is_vim_special_unbs(46, g_rx_magic) == 1 {
+            pv[0] = p + 1; atom = rx_node(RN_ANY, 0, 0, 0, "")
+        } else if ch == 40 && g_rx_magic == 3 {
+            pv[0] = p + 1
+            g_rx_ngrp += 1
+            let gid = g_rx_ngrp
+            let inner = parse_vim_alt(pat, pv, depth + 1)
+            if pv[0] < n && str.byte_at(pat, pv[0]) == 41 { pv[0] = pv[0] + 1 }
+            atom = rx_node(RN_GROUP, inner, gid, 0, "")
+        } else if ch == 91 && is_vim_special_unbs(91, g_rx_magic) == 1 {
+            pv[0] = p + 1
+            var neg: i64 = 0
+            if pv[0] < n && str.byte_at(pat, pv[0]) == 94 { neg = 1; pv[0] = pv[0] + 1 }
+            let body_st = pv[0]
+            if pv[0] < n && str.byte_at(pat, pv[0]) == 93 { pv[0] = pv[0] + 1 }
+            while pv[0] < n && str.byte_at(pat, pv[0]) != 93 {
+                if str.byte_at(pat, pv[0]) == 92 && pv[0] + 1 < n { pv[0] = pv[0] + 2 }
+                else { pv[0] = pv[0] + 1 }
+            }
+            let set_s = str.slice(pat, body_st, pv[0])
+            if pv[0] < n { pv[0] = pv[0] + 1 }
+            atom = rx_node(RN_SET, neg, 0, 0, set_s)
+        } else {
+            pv[0] = p + 1
+            atom = rx_node(RN_LIT, ch, 0, 0, "")
+        }
+
+        // Check postfix quantifiers: *, \+, \=, \?, \{-}, \{n,m}
+        if atom >= 0 && pv[0] < n {
+            let qp = pv[0]
+            let qc = str.byte_at(pat, qp)
+            var qmin: i64 = -1
+            var qmax: i64 = -1
+            var greedy: i64 = 1
+            if qc == 42 && g_rx_magic >= 2 {
+                qmin = 0; qmax = 1000000; pv[0] = qp + 1
+            } else if g_rx_magic == 3 && qc == 43 {
+                qmin = 1; qmax = 1000000; pv[0] = qp + 1
+            } else if g_rx_magic == 3 && (qc == 63 || qc == 61) {
+                qmin = 0; qmax = 1; pv[0] = qp + 1
+            } else if qc == 92 && qp + 1 < n {
+                let qn = str.byte_at(pat, qp + 1)
+                if qn == 42 && g_rx_magic < 2 { qmin = 0; qmax = 1000000; pv[0] = qp + 2 }
+                else if qn == 43 { qmin = 1; qmax = 1000000; pv[0] = qp + 2 }
+                else if qn == 61 || qn == 63 { qmin = 0; qmax = 1; pv[0] = qp + 2 }
+                else if qn == 123 { // \{n,m} or \{-n,m}
+                    var k = qp + 2
+                    if k < n && str.byte_at(pat, k) == 45 { greedy = 0; k += 1 }
+                    var lo: i64 = 0
+                    var has_lo: i64 = 0
+                    while k < n && is_digit(str.byte_at(pat, k)) == 1 {
+                        lo = lo * 10 + (str.byte_at(pat, k) - 48); has_lo = 1; k += 1
+                    }
+                    var hi: i64 = if has_lo == 1 { lo } else { 1000000 }
+                    if k < n && str.byte_at(pat, k) == 44 {
+                        k += 1
+                        var h2: i64 = 0
+                        var has_hi: i64 = 0
+                        while k < n && is_digit(str.byte_at(pat, k)) == 1 {
+                            h2 = h2 * 10 + (str.byte_at(pat, k) - 48); has_hi = 1; k += 1
+                        }
+                        hi = if has_hi == 1 { h2 } else { 1000000 }
+                    }
+                    if k < n && str.byte_at(pat, k) == 92 { k += 1 }
+                    if k < n && str.byte_at(pat, k) == 125 { k += 1 }
+                    qmin = lo; qmax = hi; pv[0] = k
+                }
+            } else if g_rx_magic == 3 && qc == 123 {
+                var k = qp + 1
+                if k < n && str.byte_at(pat, k) == 45 { greedy = 0; k += 1 }
+                var lo: i64 = 0
+                var has_lo: i64 = 0
+                while k < n && is_digit(str.byte_at(pat, k)) == 1 {
+                    lo = lo * 10 + (str.byte_at(pat, k) - 48); has_lo = 1; k += 1
+                }
+                var hi: i64 = if has_lo == 1 { lo } else { 1000000 }
+                if k < n && str.byte_at(pat, k) == 44 {
+                    k += 1
+                    var h2: i64 = 0
+                    var has_hi: i64 = 0
+                    while k < n && is_digit(str.byte_at(pat, k)) == 1 {
+                        h2 = h2 * 10 + (str.byte_at(pat, k) - 48); has_hi = 1; k += 1
+                    }
+                    hi = if has_hi == 1 { h2 } else { 1000000 }
+                }
+                if k < n && str.byte_at(pat, k) == 125 { k += 1 }
+                qmin = lo; qmax = hi; pv[0] = k
+            }
+            if qmin >= 0 {
+                let pack = (qmin << 24) | ((qmax & 16777215) << 1) | greedy
+                atom = rx_node(RN_QUANT, atom, pack, 0, "")
+            }
+        }
+        if atom >= 0 { seq.push(atom) }
+    }
+    if seq.len() == 0 { return -1 }
+    if seq.len() == 1 { return seq[0] }
+    var cur = seq[seq.len() - 1]
+    var i = seq.len() - 2
+    while i >= 0 {
+        cur = rx_node(RN_SEQ, seq[i], cur, 0, "")
+        i -= 1
+    }
+    cur
+}
+
+fn parse_vim_alt(pat: str, pv: Vec[i64], depth: i64) -> i64 {
+    let left = parse_vim_branch(pat, pv, depth)
+    let n = str.len(pat)
+    if pv[0] + 1 < n && str.byte_at(pat, pv[0]) == 92 && str.byte_at(pat, pv[0] + 1) == 124 {
+        pv[0] = pv[0] + 2
+        let right = parse_vim_alt(pat, pv, depth + 1)
+        return rx_node(RN_ALT, left, right, 0, "")
+    }
+    if g_rx_magic == 3 && pv[0] < n && str.byte_at(pat, pv[0]) == 124 {
+        pv[0] = pv[0] + 1
+        let right = parse_vim_alt(pat, pv, depth + 1)
+        return rx_node(RN_ALT, left, right, 0, "")
+    }
+    left
+}
+
+fn match_vim_class(cls: i64, ch: i64) -> i64 {
+    if cls == 100 { return is_digit(ch) }
+    if cls == 68 { return 1 - is_digit(ch) }
+    if cls == 119 { return is_word(ch) }
+    if cls == 87 { return 1 - is_word(ch) }
+    if cls == 115 { return if ch == 32 || ch == 9 { 1 } else { 0 } }
+    if cls == 83 { return if ch == 32 || ch == 9 { 0 } else { 1 } }
+    if cls == 97 { return is_alpha(ch) }
+    if cls == 65 { return 1 - is_alpha(ch) }
+    if cls == 108 { return is_lower(ch) }
+    if cls == 76 { return 1 - is_lower(ch) }
+    if cls == 117 { return is_upper(ch) }
+    if cls == 85 { return 1 - is_upper(ch) }
+    if cls == 120 { return is_xdigit(ch) }
+    if cls == 88 { return 1 - is_xdigit(ch) }
+    if cls == 105 || cls == 107 { return is_word(ch) }
+    if cls == 102 { return if is_word(ch) == 1 || ch == 46 || ch == 47 || ch == 45 { 1 } else { 0 } }
+    if cls == 112 { return if ch >= 32 && ch < 127 { 1 } else { 0 } }
+    0
+}
+
+fn match_vim_set(set_s: str, neg: i64, ch: i64, ic: i64) -> i64 {
+    let n = str.len(set_s)
+    var i: i64 = 0
+    var hit: i64 = 0
+    while i < n {
+        let c0 = str.byte_at(set_s, i)
+        if c0 == 92 && i + 1 < n {
+            let e = str.byte_at(set_s, i + 1)
+            if e == 100 || e == 119 || e == 115 || e == 97 || e == 108 || e == 117 || e == 120 {
+                if match_vim_class(e, ch) == 1 { hit = 1; break }
+            } else if e == 116 { if ch == 9 { hit = 1; break } }
+            else if e == 110 { if ch == 10 { hit = 1; break } }
+            else if char_eq_ic(e, ch, ic) == 1 { hit = 1; break }
+            i += 2
+        } else if i + 2 < n && str.byte_at(set_s, i + 1) == 45 {
+            let c2 = str.byte_at(set_s, i + 2)
+            let tc = if ic == 1 { to_low(ch) } else { ch }
+            let lo = if ic == 1 { to_low(c0) } else { c0 }
+            let hi = if ic == 1 { to_low(c2) } else { c2 }
+            if tc >= lo && tc <= hi { hit = 1; break }
+            i += 3
+        } else {
+            if char_eq_ic(c0, ch, ic) == 1 { hit = 1; break }
+            i += 1
+        }
+    }
+    if neg == 1 { 1 - hit } else { hit }
+}
+
+// Continuation-passing backtracking matcher over AST node `nid` followed by continuation list `cont`
+fn rx_exec(nid: i64, text: str, pos: i64, cont: Vec[i64], ci: i64) -> i64 {
+    g_rx_steps += 1
+    if g_rx_steps > 200000 { return -1 }
+    if nid < 0 {
+        if ci < cont.len() {
+            return rx_exec(cont[ci], text, pos, cont, ci + 1)
+        }
+        return pos
+    }
+    let k = g_rk[nid]
+    let n = str.len(text)
+    if k == RN_LIT {
+        if pos < n && char_eq_ic(str.byte_at(text, pos), g_ra[nid], g_rx_ic) == 1 {
+            return rx_exec(-1, text, pos + 1, cont, ci)
+        }
+        return -1
+    }
+    if k == RN_ANY {
+        if pos < n && str.byte_at(text, pos) != 10 {
+            return rx_exec(-1, text, pos + 1, cont, ci)
+        }
+        return -1
+    }
+    if k == RN_BOL {
+        if pos == 0 || (pos > 0 && str.byte_at(text, pos - 1) == 10) {
+            return rx_exec(-1, text, pos, cont, ci)
+        }
+        return -1
+    }
+    if k == RN_EOL {
+        if pos == n || str.byte_at(text, pos) == 10 {
+            return rx_exec(-1, text, pos, cont, ci)
+        }
+        return -1
+    }
+    if k == RN_CLASS {
+        if pos < n && match_vim_class(g_ra[nid], str.byte_at(text, pos)) == 1 {
+            return rx_exec(-1, text, pos + 1, cont, ci)
+        }
+        return -1
+    }
+    if k == RN_SET {
+        if pos < n && match_vim_set(g_rs.get(nid), g_ra[nid], str.byte_at(text, pos), g_rx_ic) == 1 {
+            return rx_exec(-1, text, pos + 1, cont, ci)
+        }
+        return -1
+    }
+    if k == RN_WBS {
+        let cur_w = if pos < n { is_word(str.byte_at(text, pos)) } else { 0 }
+        let prev_w = if pos > 0 { is_word(str.byte_at(text, pos - 1)) } else { 0 }
+        if cur_w == 1 && prev_w == 0 { return rx_exec(-1, text, pos, cont, ci) }
+        return -1
+    }
+    if k == RN_WBE {
+        let cur_w = if pos < n { is_word(str.byte_at(text, pos)) } else { 0 }
+        let prev_w = if pos > 0 { is_word(str.byte_at(text, pos - 1)) } else { 0 }
+        if cur_w == 0 && prev_w == 1 { return rx_exec(-1, text, pos, cont, ci) }
+        return -1
+    }
+    if k == RN_ZS {
+        let old = g_m_zs
+        g_m_zs = pos
+        let r = rx_exec(-1, text, pos, cont, ci)
+        if r >= 0 { return r }
+        g_m_zs = old
+        return -1
+    }
+    if k == RN_ZE {
+        let old = g_m_ze
+        g_m_ze = pos
+        let r = rx_exec(-1, text, pos, cont, ci)
+        if r >= 0 { return r }
+        g_m_ze = old
+        return -1
+    }
+    if k == RN_SEQ {
+        var nc = Vec.with_capacity(cont.len() - ci + 2)
+        nc.push(g_rb[nid])
+        var j = ci
+        while j < cont.len() { nc.push(cont[j]); j += 1 }
+        return rx_exec(g_ra[nid], text, pos, nc, 0)
+    }
+    if k == RN_ALT {
+        let r1 = rx_exec(g_ra[nid], text, pos, cont, ci)
+        if r1 >= 0 { return r1 }
+        return rx_exec(g_rb[nid], text, pos, cont, ci)
+    }
+    if k == RN_GROUP {
+        let gid = g_rb[nid]
+        if gid >= 1 && gid <= 9 {
+            let os = g_m_start[gid]
+            let oe = g_m_end[gid]
+            g_m_start[gid] = pos
+            // Match inner with empty cont, then record end and run outer cont
+            var empty_c = Vec.with_capacity(1)
+            let mid = rx_exec(g_ra[nid], text, pos, empty_c, 0)
+            if mid >= 0 {
+                g_m_end[gid] = mid
+                let r = rx_exec(-1, text, mid, cont, ci)
+                if r >= 0 { return r }
+            }
+            g_m_start[gid] = os
+            g_m_end[gid] = oe
+            return -1
+        }
+        return rx_exec(g_ra[nid], text, pos, cont, ci)
+    }
+    if k == RN_BACKREF {
+        let gid = g_ra[nid]
+        if gid < 1 || gid > 9 || g_m_start[gid] < 0 || g_m_end[gid] < g_m_start[gid] { return -1 }
+        let sub = str.slice(text, g_m_start[gid], g_m_end[gid])
+        let sl = str.len(sub)
+        if pos + sl > n { return -1 }
+        var i: i64 = 0
+        while i < sl {
+            if char_eq_ic(str.byte_at(text, pos + i), str.byte_at(sub, i), g_rx_ic) == 0 { return -1 }
+            i += 1
+        }
+        return rx_exec(-1, text, pos + sl, cont, ci)
+    }
+    if k == RN_QUANT {
+        let inner = g_ra[nid]
+        let pack = g_rb[nid]
+        let qmin = (pack >> 24) & 16777215
+        let qmax = (pack >> 1) & 16777215
+        let greedy = pack & 1
+        // Collect all reachable positions after 0..qmax repetitions of inner
+        var positions = Vec.with_capacity(32)
+        positions.push(pos)
+        var cur = pos
+        var reps: i64 = 0
+        var empty_c = Vec.with_capacity(1)
+        while reps < qmax {
+            let nxt = rx_exec(inner, text, cur, empty_c, 0)
+            if nxt < 0 || nxt == cur { break }
+            cur = nxt
+            reps += 1
+            positions.push(cur)
+        }
+        if greedy == 1 {
+            var idx = positions.len() - 1
+            while idx >= qmin {
+                let r = rx_exec(-1, text, positions[idx], cont, ci)
+                if r >= 0 { return r }
+                idx -= 1
+            }
+        } else {
+            var idx = qmin
+            while idx < positions.len() {
+                let r = rx_exec(-1, text, positions[idx], cont, ci)
+                if r >= 0 { return r }
+                idx += 1
+            }
+        }
+        return -1
+    }
+    return -1
+}
+
+// Search `pat` in `text` starting at `start_off`. Returns 1 if matched, 0 otherwise.
+// Use `last_match_start(0)` / `last_match_end(0)` for full match, 1..9 for groups.
+pub fn vim_search(pat: str, text: str, start_off: i64, ignore_case: i64) -> i64 {
+    rx_reset(ignore_case)
+    var pv = Vec.with_capacity(2); pv.push(0)
+    let root = parse_vim_alt(pat, pv, 0)
+    let n = str.len(text)
+    var s = if start_off < 0 { 0 } else { start_off }
+    var empty_c = Vec.with_capacity(1)
+    while s <= n {
+        var i: i64 = 0
+        while i < 16 { g_m_start[i] = -1; g_m_end[i] = -1; i += 1 }
+        g_m_zs = -1; g_m_ze = -1
+        g_rx_steps = 0
+        let e = rx_exec(root, text, s, empty_c, 0)
+        if e >= 0 {
+            g_m_start[0] = if g_m_zs >= 0 { g_m_zs } else { s }
+            g_m_end[0] = if g_m_ze >= 0 { g_m_ze } else { e }
+            return 1
+        }
+        s += 1
+    }
+    0
+}
+
+pub fn last_match_start(grp: i64) -> i64 {
+    rx_init()
+    if grp < 0 || grp >= 16 { return -1 }
+    g_m_start[grp]
+}
+
+pub fn last_match_end(grp: i64) -> i64 {
+    rx_init()
+    if grp < 0 || grp >= 16 { return -1 }
+    g_m_end[grp]
+}
+
+pub fn vim_expand_repl(repl: str, text: str) -> str {
+    let n = str.len(repl)
+    var sb = StringBuilder.with_capacity(n + 16)
+    var case_mode: i64 = 0 // 0=normal, 1=next upper, 2=next lower, 3=all upper, 4=all lower
+    var i: i64 = 0
+    while i < n {
+        let c = str.byte_at(repl, i)
+        if c == 38 { // & = \0
+            let sub = if g_m_start[0] >= 0 { str.slice(text, g_m_start[0], g_m_end[0]) } else { "" }
+            push_cased(sb, sub, case_mode)
+            if case_mode == 1 || case_mode == 2 { case_mode = 0 }
+            i += 1
+        } else if c == 92 && i + 1 < n {
+            let e = str.byte_at(repl, i + 1)
+            i += 2
+            if e >= 48 && e <= 57 {
+                let g = e - 48
+                let sub = if g_m_start[g] >= 0 && g_m_end[g] >= g_m_start[g] {
+                    str.slice(text, g_m_start[g], g_m_end[g])
+                } else { "" }
+                push_cased(sb, sub, case_mode)
+                if case_mode == 1 || case_mode == 2 { case_mode = 0 }
+            } else if e == 114 { sb.push_byte(10) } // \r -> newline in Vim :s!
+            else if e == 110 { sb.push_byte(0) }    // \n -> NUL in Vim :s
+            else if e == 116 { sb.push_byte(9) }
+            else if e == 117 { case_mode = 1 }      // \u
+            else if e == 108 { case_mode = 2 }      // \l
+            else if e == 85 { case_mode = 3 }       // \U
+            else if e == 76 { case_mode = 4 }       // \L
+            else if e == 69 || e == 101 { case_mode = 0 } // \E \e
+            else { sb.push_byte(e) }
+        } else {
+            var out_c = c
+            if case_mode == 1 || case_mode == 3 { out_c = to_up(c) }
+            else if case_mode == 2 || case_mode == 4 { out_c = to_low(c) }
+            if case_mode == 1 || case_mode == 2 { case_mode = 0 }
+            sb.push_byte(out_c)
+            i += 1
+        }
+    }
+    sb.finish()
+}
+
+fn push_cased(sb: StringBuilder, s: str, mode: i64) {
+    var i: i64 = 0
+    while i < str.len(s) {
+        let c = str.byte_at(s, i)
+        if mode == 3 || (mode == 1 && i == 0) { sb.push_byte(to_up(c)) }
+        else if mode == 4 || (mode == 2 && i == 0) { sb.push_byte(to_low(c)) }
+        else { sb.push_byte(c) }
+        i += 1
+    }
+}
+
+pub fn vim_substitute(text: str, pat: str, repl: str, global: i64, ignore_case: i64) -> str {
+    var sb = StringBuilder.with_capacity(str.len(text) + 16)
+    var pos: i64 = 0
+    let n = str.len(text)
+    var count: i64 = 0
+    while pos <= n {
+        if vim_search(pat, text, pos, ignore_case) == 0 {
+            sb.push_str(str.slice(text, pos, n))
+            break
+        }
+        let ms = g_m_start[0]
+        let me = g_m_end[0]
+        sb.push_str(str.slice(text, pos, ms))
+        sb.push_str(vim_expand_repl(repl, text))
+        count += 1
+        if global == 0 {
+            sb.push_str(str.slice(text, me, n))
+            break
+        }
+        if me == pos {
+            if pos < n { sb.push_byte(str.byte_at(text, pos)) }
+            pos += 1
+        } else {
+            pos = me
+        }
+    }
+    sb.finish()
+}
+
+// ===========================================================================
+// 2. Lua 5.1 Pattern Engine (string.find / match / gmatch / gsub)
+// ===========================================================================
+static mut g_lp_init: i64 = 0
+static mut g_lp_cs: Vec[i64] = 0
+static mut g_lp_ce: Vec[i64] = 0
+static mut g_lp_ncap: i64 = 0
+static mut g_lp_steps: i64 = 0
+
+fn lp_init() {
+    if g_lp_init == 1 { return }
+    g_lp_init = 1
+    g_lp_cs = Vec.with_capacity(32)
+    g_lp_ce = Vec.with_capacity(32)
+    var i: i64 = 0
+    while i < 32 { g_lp_cs.push(-1); g_lp_ce.push(-1); i += 1 }
+}
+
+fn lp_match_class(c: i64, cl: i64) -> i64 {
+    let lc = to_low(cl)
+    var res: i64 = 0
+    if lc == 97 { res = is_alpha(c) }
+    else if lc == 99 { res = is_cntrl(c) }
+    else if lc == 100 { res = is_digit(c) }
+    else if lc == 108 { res = is_lower(c) }
+    else if lc == 112 { res = is_punct(c) }
+    else if lc == 115 { res = is_space(c) }
+    else if lc == 117 { res = is_upper(c) }
+    else if lc == 119 { res = is_alnum(c) }
+    else if lc == 120 { res = is_xdigit(c) }
+    else if lc == 122 { res = if c == 0 { 1 } else { 0 } }
+    else { return if c == cl { 1 } else { 0 } }
+    if is_upper(cl) == 1 { 1 - res } else { res }
+}
+
+fn lp_class_end(p: str, pi: i64) -> i64 {
+    let n = str.len(p)
+    if pi >= n { return n }
+    let c = str.byte_at(p, pi)
+    if c == 37 { // %
+        return if pi + 2 <= n { pi + 2 } else { n }
+    }
+    if c == 91 { // [...]
+        var j = pi + 1
+        if j < n && str.byte_at(p, j) == 94 { j += 1 }
+        if j < n && str.byte_at(p, j) == 93 { j += 1 }
+        while j < n && str.byte_at(p, j) != 93 {
+            if str.byte_at(p, j) == 37 && j + 1 < n { j += 2 } else { j += 1 }
+        }
+        return if j < n { j + 1 } else { n }
+    }
+    pi + 1
+}
+
+fn lp_match_bracket(c: i64, p: str, pi: i64, ep: i64) -> i64 {
+    var sig: i64 = 1
+    var i = pi + 1
+    if i < ep && str.byte_at(p, i) == 94 { sig = 0; i += 1 }
+    let lim = ep - 1
+    while i < lim {
+        let ch = str.byte_at(p, i)
+        if ch == 37 && i + 1 < lim {
+            if lp_match_class(c, str.byte_at(p, i + 1)) == 1 { return sig }
+            i += 2
+        } else if i + 2 < lim && str.byte_at(p, i + 1) == 45 {
+            if c >= ch && c <= str.byte_at(p, i + 2) { return sig }
+            i += 3
+        } else {
+            if c == ch { return sig }
+            i += 1
+        }
+    }
+    1 - sig
+}
+
+fn lp_single_match(c: i64, p: str, pi: i64, ep: i64) -> i64 {
+    let ch = str.byte_at(p, pi)
+    if ch == 46 { return 1 } // .
+    if ch == 37 { return lp_match_class(c, str.byte_at(p, pi + 1)) }
+    if ch == 91 { return lp_match_bracket(c, p, pi, ep) }
+    if c == ch { 1 } else { 0 }
+}
+
+fn lp_match(s: str, si: i64, p: str, pi: i64) -> i64 {
+    g_lp_steps += 1
+    if g_lp_steps > 200000 { return -1 }
+    let sn = str.len(s)
+    let pn = str.len(p)
+    if pi >= pn { return si }
+    let ch = str.byte_at(p, pi)
+
+    if ch == 40 { // '(' capture start
+        if pi + 1 < pn && str.byte_at(p, pi + 1) == 41 { // () position capture!
+            let idx = g_lp_ncap
+            g_lp_ncap += 1
+            g_lp_cs[idx] = si
+            g_lp_ce[idx] = -2 // sentinel for position capture
+            let r = lp_match(s, si, p, pi + 2)
+            if r < 0 { g_lp_ncap = idx }
+            return r
+        }
+        let idx = g_lp_ncap
+        g_lp_ncap += 1
+        g_lp_cs[idx] = si
+        g_lp_ce[idx] = -1
+        let r = lp_match(s, si, p, pi + 1)
+        if r < 0 { g_lp_ncap = idx }
+        return r
+    }
+    if ch == 41 { // ')' capture end
+        var idx = g_lp_ncap - 1
+        while idx >= 0 && g_lp_ce[idx] != -1 { idx -= 1 }
+        if idx < 0 { return -1 }
+        g_lp_ce[idx] = si
+        let r = lp_match(s, si, p, pi + 1)
+        if r < 0 { g_lp_ce[idx] = -1 }
+        return r
+    }
+    if ch == 36 && pi + 1 == pn { // trailing $
+        return if si == sn { si } else { -1 }
+    }
+    if ch == 37 && pi + 1 < pn {
+        let nx = str.byte_at(p, pi + 1)
+        if nx == 98 && pi + 3 < pn { // %bxy balanced
+            let ob = str.byte_at(p, pi + 2)
+            let cb = str.byte_at(p, pi + 3)
+            if si >= sn || str.byte_at(s, si) != ob { return -1 }
+            var cont: i64 = 1
+            var j = si + 1
+            while j < sn {
+                let sc = str.byte_at(s, j)
+                if sc == cb {
+                    cont -= 1
+                    if cont == 0 { return lp_match(s, j + 1, p, pi + 4) }
+                } else if sc == ob { cont += 1 }
+                j += 1
+            }
+            return -1
+        }
+        if nx == 102 && pi + 2 < pn && str.byte_at(p, pi + 2) == 91 { // %f[set] frontier
+            let ep = lp_class_end(p, pi + 2)
+            let prev_c = if si > 0 { str.byte_at(s, si - 1) } else { 0 }
+            let cur_c = if si < sn { str.byte_at(s, si) } else { 0 }
+            if lp_match_bracket(prev_c, p, pi + 2, ep) == 0 && lp_match_bracket(cur_c, p, pi + 2, ep) == 1 {
+                return lp_match(s, si, p, ep)
+            }
+            return -1
+        }
+        if nx >= 49 && nx <= 57 { // %1..%9 capture ref
+            let g = nx - 49
+            if g >= g_lp_ncap || g_lp_ce[g] < 0 { return -1 }
+            let ln = g_lp_ce[g] - g_lp_cs[g]
+            if si + ln > sn { return -1 }
+            if str.eq(str.slice(s, si, si + ln), str.slice(s, g_lp_cs[g], g_lp_ce[g])) == 1 {
+                return lp_match(s, si + ln, p, pi + 2)
+            }
+            return -1
+        }
+    }
+
+    let ep = lp_class_end(p, pi)
+    let m = if si < sn && lp_single_match(str.byte_at(s, si), p, pi, ep) == 1 { 1 } else { 0 }
+    let q = if ep < pn { str.byte_at(p, ep) } else { 0 }
+    if q == 63 { // ?
+        if m == 1 {
+            let r = lp_match(s, si + 1, p, ep + 1)
+            if r >= 0 { return r }
+        }
+        return lp_match(s, si, p, ep + 1)
+    }
+    if q == 42 || q == 43 { // * or +
+        if q == 43 && m == 0 { return -1 }
+        var j: i64 = 0
+        while si + j < sn && lp_single_match(str.byte_at(s, si + j), p, pi, ep) == 1 { j += 1 }
+        let min_j = if q == 43 { 1 } else { 0 }
+        while j >= min_j {
+            let r = lp_match(s, si + j, p, ep + 1)
+            if r >= 0 { return r }
+            j -= 1
+        }
+        return -1
+    }
+    if q == 45 { // - (non-greedy 0 or more)
+        var j = si
+        loop {
+            let r = lp_match(s, j, p, ep + 1)
+            if r >= 0 { return r }
+            if j < sn && lp_single_match(str.byte_at(s, j), p, pi, ep) == 1 { j += 1 }
+            else { return -1 }
+        }
+    }
+    if m == 1 { return lp_match(s, si + 1, p, ep) }
+    return -1
+}
+
+// Returns 1 on match, writes 0-based [start, end) into out[0], out[1]
+pub fn lua_pat_find(s: str, pat: str, init_0: i64, out: Vec[i64]) -> i64 {
+    lp_init()
+    let sn = str.len(s)
+    let pn = str.len(pat)
+    let anchor = if pn > 0 && str.byte_at(pat, 0) == 94 { 1 } else { 0 }
+    let p_off = if anchor == 1 { 1 } else { 0 }
+    var si = if init_0 < 0 { 0 } else { init_0 }
+    while si <= sn {
+        g_lp_ncap = 0
+        g_lp_steps = 0
+        let e = lp_match(s, si, pat, p_off)
+        if e >= 0 {
+            out[0] = si
+            out[1] = e
+            return 1
+        }
+        if anchor == 1 { break }
+        si += 1
+    }
+    0
+}
+
+pub fn lua_pat_ncap() -> i64 { lp_init(); g_lp_ncap }
+pub fn lua_pat_cap_start(i: i64) -> i64 { lp_init(); g_lp_cs[i] }
+pub fn lua_pat_cap_end(i: i64) -> i64 { lp_init(); g_lp_ce[i] }
+
+// ===========================================================================
+// 3. Glob Matcher (*, ?, **, [...], {a,b}, comma-separated autocmd patterns)
+// ===========================================================================
+fn glob_match_rec(pat: str, pi: i64, s: str, si: i64) -> i64 {
+    let pn = str.len(pat)
+    let sn = str.len(s)
+    if pi == pn { return if si == sn { 1 } else { 0 } }
+    let pc = str.byte_at(pat, pi)
+    if pc == 42 { // * or **
+        if pi + 1 < pn && str.byte_at(pat, pi + 1) == 42 {
+            var k = si
+            while k <= sn {
+                if glob_match_rec(pat, pi + 2, s, k) == 1 { return 1 }
+                k += 1
+            }
+            return 0
+        }
+        var k = si
+        while k <= sn {
+            if glob_match_rec(pat, pi + 1, s, k) == 1 { return 1 }
+            if k < sn && str.byte_at(s, k) == 47 { break }
+            k += 1
+        }
+        return 0
+    }
+    if pc == 63 { // ?
+        if si < sn && str.byte_at(s, si) != 47 { return glob_match_rec(pat, pi + 1, s, si + 1) }
+        return 0
+    }
+    if pc == 123 { // {a,b}
+        var depth: i64 = 0
+        var close_i = -1
+        var j = pi
+        while j < pn {
+            let c = str.byte_at(pat, j)
+            if c == 123 { depth += 1 }
+            else if c == 125 { depth -= 1; if depth == 0 { close_i = j; break } }
+            j += 1
+        }
+        if close_i > pi {
+            let rest = str.slice(pat, close_i + 1, pn)
+            var st = pi + 1
+            var k = pi + 1
+            depth = 0
+            while k <= close_i {
+                let c = if k < close_i { str.byte_at(pat, k) } else { 44 }
+                if c == 123 { depth += 1 }
+                else if c == 125 { depth -= 1 }
+                else if c == 44 && depth == 0 {
+                    let alt = str.concat(str.slice(pat, st, k), rest)
+                    if glob_match_rec(alt, 0, s, si) == 1 { return 1 }
+                    st = k + 1
+                }
+                k += 1
+            }
+            return 0
+        }
+    }
+    if si < sn && pc == str.byte_at(s, si) {
+        return glob_match_rec(pat, pi + 1, s, si + 1)
+    }
+    0
+}
+
+pub fn glob_match(pat: str, text: str) -> i64 {
+    if str.eq(pat, "*") == 1 { return 1 }
+    // If pat has no '/', also match basename of text (Vim autocmd pattern semantics!)
+    if glob_match_rec(pat, 0, text, 0) == 1 { return 1 }
+    if str.contains(pat, "/") == 0 {
+        var sl = str.len(text) - 1
+        while sl >= 0 && str.byte_at(text, sl) != 47 { sl -= 1 }
+        if sl >= 0 {
+            return glob_match_rec(pat, 0, str.slice(text, sl + 1, str.len(text)), 0)
+        }
+    }
+    0
+}

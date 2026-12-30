@@ -1,0 +1,453 @@
+// nvim/mpack.ichor — 100% Pure-Ichor MessagePack & Neovim Msgpack-RPC Binary Codec
+//
+// Full MessagePack specification encoder & incremental streaming decoder:
+//   - fixint, nil, bool, bin8/16/32, ext8/16/32, fixext1/2/4/8/16, float32/64,
+//     uint8/16/32/64, int8/16/32/64, fixstr/str8/16/32, fixarray/array16/32, fixmap/map16/32
+//   - Neovim Ext types: 0=Buffer, 1=Window, 2=Tabpage (with inner msgpack int payload)
+//   - Neovim v0.13.0 RPC Lua-function hint string serialization ("<Lua N>")
+//   - Msgpack-RPC framing: Request [0, msgid, method, params], Response [1, msgid, err, res],
+//     Notification [2, method, params]
+
+use std.os as pos
+use nvim.val as V
+
+const VK_NIL: i64     = 0
+const VK_VIM_NIL: i64 = 1
+const VK_BOOL: i64    = 2
+const VK_INT: i64     = 3
+const VK_FLOAT: i64   = 4
+const VK_STR: i64     = 5
+const VK_BLOB: i64    = 6
+const VK_TABLE: i64   = 7
+const VK_FUNC: i64    = 8
+const VK_EXT: i64     = 9
+const VID_NIL: i64    = 0
+const VID_VIM_NIL: i64 = 1
+const VID_FALSE: i64  = 2
+const VID_TRUE: i64   = 3
+
+fn push_u16_be(b: Bytes, v: i64) {
+    b.push((v >> 8) & 255)
+    b.push(v & 255)
+}
+
+fn push_u32_be(b: Bytes, v: i64) {
+    b.push((v >> 24) & 255)
+    b.push((v >> 16) & 255)
+    b.push((v >> 8) & 255)
+    b.push(v & 255)
+}
+
+fn push_u64_be(b: Bytes, v: i64) {
+    b.push((v >> 56) & 255)
+    b.push((v >> 48) & 255)
+    b.push((v >> 40) & 255)
+    b.push((v >> 32) & 255)
+    b.push((v >> 24) & 255)
+    b.push((v >> 16) & 255)
+    b.push((v >> 8) & 255)
+    b.push(v & 255)
+}
+
+pub fn encode_int_into(b: Bytes, n: i64) {
+    if n >= 0 && n <= 127 {
+        b.push(n)
+    } else if n < 0 && n >= -32 {
+        b.push(n & 255)
+    } else if n >= 0 && n <= 255 {
+        b.push(0xcc); b.push(n)
+    } else if n >= 0 && n <= 65535 {
+        b.push(0xcd); push_u16_be(b, n)
+    } else if n >= 0 && n <= 4294967295 {
+        b.push(0xce); push_u32_be(b, n)
+    } else if n >= -128 && n <= 127 {
+        b.push(0xd0); b.push(n & 255)
+    } else if n >= -32768 && n <= 32767 {
+        b.push(0xd1); push_u16_be(b, n & 65535)
+    } else if n >= -2147483648 && n <= 2147483647 {
+        b.push(0xd2); push_u32_be(b, n & 4294967295)
+    } else {
+        b.push(0xd3); push_u64_be(b, n)
+    }
+}
+
+pub fn encode_str_into(b: Bytes, s: str) {
+    let n = str.len(s)
+    if n <= 31 {
+        b.push(0xa0 | n)
+    } else if n <= 255 {
+        b.push(0xd9); b.push(n)
+    } else if n <= 65535 {
+        b.push(0xda); push_u16_be(b, n)
+    } else {
+        b.push(0xdb); push_u32_be(b, n)
+    }
+    var i: i64 = 0
+    while i < n {
+        b.push(str.byte_at(s, i))
+        i += 1
+    }
+}
+
+pub fn encode_bin_into(b: Bytes, data: Bytes) {
+    let n = data.len()
+    if n <= 255 {
+        b.push(0xc4); b.push(n)
+    } else if n <= 65535 {
+        b.push(0xc5); push_u16_be(b, n)
+    } else {
+        b.push(0xc6); push_u32_be(b, n)
+    }
+    b.append(data)
+}
+
+pub fn encode_array_hdr(b: Bytes, n: i64) {
+    if n <= 15 { b.push(0x90 | n) }
+    else if n <= 65535 { b.push(0xdc); push_u16_be(b, n) }
+    else { b.push(0xdd); push_u32_be(b, n) }
+}
+
+pub fn encode_map_hdr(b: Bytes, n: i64) {
+    if n <= 15 { b.push(0x80 | n) }
+    else if n <= 65535 { b.push(0xde); push_u16_be(b, n) }
+    else { b.push(0xdf); push_u32_be(b, n) }
+}
+
+fn encode_rec(vid: i64, b: Bytes, depth: i64) {
+    if depth > 64 { b.push(0xc0); return }
+    let k = V.kind(vid)
+    if k == VK_NIL || k == VK_VIM_NIL {
+        b.push(0xc0); return
+    }
+    if k == VK_BOOL {
+        b.push(if V.as_bool_i64(vid) != 0 { 0xc3 } else { 0xc2 }); return
+    }
+    if k == VK_INT {
+        encode_int_into(b, V.as_int(vid)); return
+    }
+    if k == VK_FLOAT {
+        b.push(0xcb)
+        push_u64_be(b, pos.f64_to_bits(V.as_float(vid)))
+        return
+    }
+    if k == VK_STR {
+        encode_str_into(b, V.raw_str(vid)); return
+    }
+    if k == VK_BLOB {
+        encode_bin_into(b, V.blob_bytes(vid)); return
+    }
+    if k == VK_FUNC {
+        // Neovim v0.13.0 breaking change: Lua functions serialize over RPC as "<Lua ...>" hint string!
+        let hint = str.concat("<Lua ", str.concat(str.from_i64(V.func_id(vid)), ">"))
+        encode_str_into(b, hint)
+        return
+    }
+    if k == VK_EXT {
+        let et = V.ext_type(vid)
+        let h = V.ext_handle(vid)
+        var inner = Bytes.with_capacity(16)
+        encode_int_into(inner, h)
+        let ilen = inner.len()
+        if ilen == 1 { b.push(0xd4); b.push(et & 255); b.push(inner[0]) }
+        else if ilen == 2 { b.push(0xd5); b.push(et & 255); b.append(inner) }
+        else if ilen == 4 { b.push(0xd6); b.push(et & 255); b.append(inner) }
+        else if ilen == 8 { b.push(0xd7); b.push(et & 255); b.append(inner) }
+        else { b.push(0xc7); b.push(ilen); b.push(et & 255); b.append(inner) }
+        return
+    }
+    if k == VK_TABLE {
+        let tk = V.tbl_kind(vid)
+        let cnt = V.tbl_count(vid)
+        let is_arr = if tk == 2 { 0 } else if cnt == 0 && tk == 1 { 1 } else if cnt == 0 { 0 } else { V.tbl_is_list(vid) }
+        if is_arr == 1 {
+            let n = V.tbl_len(vid)
+            encode_array_hdr(b, n)
+            var i: i64 = 1
+            while i <= n {
+                encode_rec(V.tbl_get_i(vid, i), b, depth + 1)
+                i += 1
+            }
+        } else {
+            encode_map_hdr(b, cnt)
+            var e = V.tbl_first_ent(vid)
+            while e >= 0 {
+                encode_rec(V.ent_key(e), b, depth + 1)
+                encode_rec(V.ent_val(e), b, depth + 1)
+                e = V.tbl_next_ent(e)
+            }
+        }
+        return
+    }
+    b.push(0xc0)
+}
+
+pub fn encode(vid: i64) -> Bytes {
+    var b = Bytes.with_capacity(64)
+    encode_rec(vid, b, 0)
+    b
+}
+
+pub fn encode_rpc_request(msgid: i64, method: str, params_vid: i64) -> Bytes {
+    var b = Bytes.with_capacity(64)
+    encode_array_hdr(b, 4)
+    encode_int_into(b, 0)
+    encode_int_into(b, msgid)
+    encode_str_into(b, method)
+    encode_rec(params_vid, b, 0)
+    b
+}
+
+pub fn encode_rpc_response(msgid: i64, err_vid: i64, res_vid: i64) -> Bytes {
+    var b = Bytes.with_capacity(64)
+    encode_array_hdr(b, 4)
+    encode_int_into(b, 1)
+    encode_int_into(b, msgid)
+    encode_rec(err_vid, b, 0)
+    encode_rec(res_vid, b, 0)
+    b
+}
+
+pub fn encode_rpc_notify(method: str, params_vid: i64) -> Bytes {
+    var b = Bytes.with_capacity(64)
+    encode_array_hdr(b, 3)
+    encode_int_into(b, 2)
+    encode_str_into(b, method)
+    encode_rec(params_vid, b, 0)
+    b
+}
+
+// ===========================================================================
+// Streaming Decoder (sets ok[0]=1 on complete frame, ok[0]=0 on incomplete/need more bytes)
+// ===========================================================================
+fn read_u16_be(b: Bytes, off: i64) -> i64 {
+    ((b[off] & 255) << 8) | (b[off + 1] & 255)
+}
+
+fn read_u32_be(b: Bytes, off: i64) -> i64 {
+    ((b[off] & 255) << 24) | ((b[off + 1] & 255) << 16) | ((b[off + 2] & 255) << 8) | (b[off + 3] & 255)
+}
+
+fn read_u64_be(b: Bytes, off: i64) -> i64 {
+    (read_u32_be(b, off) << 32) | (read_u32_be(b, off + 4) & 4294967295)
+}
+
+fn f32_bits_to_f64(u32: i64) -> f64 {
+    let sign = (u32 >> 31) & 1
+    let exp = (u32 >> 23) & 255
+    let frac = u32 & 8388607
+    if exp == 0 && frac == 0 {
+        return pos.f64_from_bits(sign << 63)
+    }
+    if exp == 255 {
+        let bits = (sign << 63) | (2047 << 52) | (frac << 29)
+        return pos.f64_from_bits(bits)
+    }
+    var e64 = exp - 127 + 1023
+    var f64m = frac << 29
+    if exp == 0 {
+        var fm = frac
+        e64 = 1023 - 126
+        while (fm & 8388608) == 0 { fm = fm << 1; e64 -= 1 }
+        f64m = (fm & 8388607) << 29
+    }
+    pos.f64_from_bits((sign << 63) | (e64 << 52) | f64m)
+}
+
+fn decode_rec(b: Bytes, st: Vec[i64], depth: i64) -> i64 {
+    // st[0] = cursor offset, st[1] = ok (1=ok, 0=incomplete/err)
+    let p = st[0]
+    let n = b.len()
+    if depth > 64 || p >= n { st[1] = 0; return VID_NIL }
+    let tag = b[p] & 255
+    st[0] = p + 1
+
+    if tag <= 0x7f { return V.mk_int(tag) }
+    if tag >= 0xe0 { return V.mk_int(tag - 256) }
+    if tag >= 0xa0 && tag <= 0xbf {
+        let ln = tag & 31
+        if p + 1 + ln > n { st[1] = 0; return VID_NIL }
+        let s = b.slice(p + 1, p + 1 + ln).to_str()
+        st[0] = p + 1 + ln
+        return V.mk_str(s)
+    }
+    if tag >= 0x90 && tag <= 0x9f {
+        let ln = tag & 15
+        let t = V.mk_list()
+        var i: i64 = 1
+        while i <= ln {
+            let v = decode_rec(b, st, depth + 1)
+            if st[1] == 0 { return VID_NIL }
+            V.tbl_set_i(t, i, v)
+            i += 1
+        }
+        return t
+    }
+    if tag >= 0x80 && tag <= 0x8f {
+        let ln = tag & 15
+        let t = V.mk_empty_dict()
+        var i: i64 = 0
+        while i < ln {
+            let k = decode_rec(b, st, depth + 1)
+            if st[1] == 0 { return VID_NIL }
+            let v = decode_rec(b, st, depth + 1)
+            if st[1] == 0 { return VID_NIL }
+            V.tbl_rawset(t, k, v)
+            i += 1
+        }
+        return t
+    }
+    if tag == 0xc0 { return VID_VIM_NIL }
+    if tag == 0xc2 { return VID_FALSE }
+    if tag == 0xc3 { return VID_TRUE }
+    if tag == 0xcc {
+        if p + 2 > n { st[1] = 0; return VID_NIL }
+        st[0] = p + 2; return V.mk_int(b[p + 1] & 255)
+    }
+    if tag == 0xcd {
+        if p + 3 > n { st[1] = 0; return VID_NIL }
+        st[0] = p + 3; return V.mk_int(read_u16_be(b, p + 1))
+    }
+    if tag == 0xce {
+        if p + 5 > n { st[1] = 0; return VID_NIL }
+        st[0] = p + 5; return V.mk_int(read_u32_be(b, p + 1))
+    }
+    if tag == 0xcf {
+        if p + 9 > n { st[1] = 0; return VID_NIL }
+        st[0] = p + 9; return V.mk_int(read_u64_be(b, p + 1))
+    }
+    if tag == 0xd0 {
+        if p + 2 > n { st[1] = 0; return VID_NIL }
+        var v = b[p + 1] & 255
+        if v >= 128 { v -= 256 }
+        st[0] = p + 2; return V.mk_int(v)
+    }
+    if tag == 0xd1 {
+        if p + 3 > n { st[1] = 0; return VID_NIL }
+        var v = read_u16_be(b, p + 1)
+        if v >= 32768 { v -= 65536 }
+        st[0] = p + 3; return V.mk_int(v)
+    }
+    if tag == 0xd2 {
+        if p + 5 > n { st[1] = 0; return VID_NIL }
+        var v = read_u32_be(b, p + 1)
+        if v >= 2147483648 { v -= 4294967296 }
+        st[0] = p + 5; return V.mk_int(v)
+    }
+    if tag == 0xd3 {
+        if p + 9 > n { st[1] = 0; return VID_NIL }
+        st[0] = p + 9; return V.mk_int(read_u64_be(b, p + 1))
+    }
+    if tag == 0xca { // float32
+        if p + 5 > n { st[1] = 0; return VID_NIL }
+        let u = read_u32_be(b, p + 1)
+        st[0] = p + 5
+        return V.mk_float(f32_bits_to_f64(u))
+    }
+    if tag == 0xcb { // float64
+        if p + 9 > n { st[1] = 0; return VID_NIL }
+        let u = read_u64_be(b, p + 1)
+        st[0] = p + 9
+        return V.mk_float(pos.f64_from_bits(u))
+    }
+    if tag == 0xd9 || tag == 0xc4 {
+        if p + 2 > n { st[1] = 0; return VID_NIL }
+        let ln = b[p + 1] & 255
+        if p + 2 + ln > n { st[1] = 0; return VID_NIL }
+        let sl = b.slice(p + 2, p + 2 + ln)
+        st[0] = p + 2 + ln
+        return if tag == 0xc4 { V.mk_blob(sl) } else { V.mk_str(sl.to_str()) }
+    }
+    if tag == 0xda || tag == 0xc5 {
+        if p + 3 > n { st[1] = 0; return VID_NIL }
+        let ln = read_u16_be(b, p + 1)
+        if p + 3 + ln > n { st[1] = 0; return VID_NIL }
+        let sl = b.slice(p + 3, p + 3 + ln)
+        st[0] = p + 3 + ln
+        return if tag == 0xc5 { V.mk_blob(sl) } else { V.mk_str(sl.to_str()) }
+    }
+    if tag == 0xdb || tag == 0xc6 {
+        if p + 5 > n { st[1] = 0; return VID_NIL }
+        let ln = read_u32_be(b, p + 1)
+        if p + 5 + ln > n { st[1] = 0; return VID_NIL }
+        let sl = b.slice(p + 5, p + 5 + ln)
+        st[0] = p + 5 + ln
+        return if tag == 0xc6 { V.mk_blob(sl) } else { V.mk_str(sl.to_str()) }
+    }
+    if tag == 0xdc || tag == 0xdd {
+        let hdr = if tag == 0xdc { 2 } else { 4 }
+        if p + 1 + hdr > n { st[1] = 0; return VID_NIL }
+        let ln = if tag == 0xdc { read_u16_be(b, p + 1) } else { read_u32_be(b, p + 1) }
+        st[0] = p + 1 + hdr
+        let t = V.mk_list()
+        var i: i64 = 1
+        while i <= ln {
+            let v = decode_rec(b, st, depth + 1)
+            if st[1] == 0 { return VID_NIL }
+            V.tbl_set_i(t, i, v)
+            i += 1
+        }
+        return t
+    }
+    if tag == 0xde || tag == 0xdf {
+        let hdr = if tag == 0xde { 2 } else { 4 }
+        if p + 1 + hdr > n { st[1] = 0; return VID_NIL }
+        let ln = if tag == 0xde { read_u16_be(b, p + 1) } else { read_u32_be(b, p + 1) }
+        st[0] = p + 1 + hdr
+        let t = V.mk_empty_dict()
+        var i: i64 = 0
+        while i < ln {
+            let k = decode_rec(b, st, depth + 1)
+            if st[1] == 0 { return VID_NIL }
+            let v = decode_rec(b, st, depth + 1)
+            if st[1] == 0 { return VID_NIL }
+            V.tbl_rawset(t, k, v)
+            i += 1
+        }
+        return t
+    }
+    // Ext types: fixext 1/2/4/8/16 (0xd4..0xd8) and ext 8/16/32 (0xc7..0xc9)
+    var ext_len: i64 = -1
+    var hdr_len: i64 = 0
+    if tag == 0xd4 { ext_len = 1; hdr_len = 1 }
+    else if tag == 0xd5 { ext_len = 2; hdr_len = 1 }
+    else if tag == 0xd6 { ext_len = 4; hdr_len = 1 }
+    else if tag == 0xd7 { ext_len = 8; hdr_len = 1 }
+    else if tag == 0xd8 { ext_len = 16; hdr_len = 1 }
+    else if tag == 0xc7 {
+        if p + 3 > n { st[1] = 0; return VID_NIL }
+        ext_len = b[p + 1] & 255; hdr_len = 2
+    } else if tag == 0xc8 {
+        if p + 4 > n { st[1] = 0; return VID_NIL }
+        ext_len = read_u16_be(b, p + 1); hdr_len = 3
+    } else if tag == 0xc9 {
+        if p + 6 > n { st[1] = 0; return VID_NIL }
+        ext_len = read_u32_be(b, p + 1); hdr_len = 5
+    }
+    if ext_len >= 0 {
+        if p + 1 + hdr_len + ext_len > n { st[1] = 0; return VID_NIL }
+        let et = b[p + hdr_len] & 255
+        let payload = b.slice(p + 1 + hdr_len, p + 1 + hdr_len + ext_len)
+        st[0] = p + 1 + hdr_len + ext_len
+        var ist = Vec.with_capacity(2); ist.push(0); ist.push(1)
+        let inner_v = decode_rec(payload, ist, depth + 1)
+        let handle = if ist[1] == 1 { V.as_int(inner_v) } else { 0 }
+        return V.mk_ext(et, handle)
+    }
+    st[1] = 0
+    VID_NIL
+}
+
+// Decode one frame starting at `off`. Writes new offset to `out_meta[0]` and ok(1/0) to `out_meta[1]`.
+pub fn decode_at(b: Bytes, off: i64, out_meta: Vec[i64]) -> i64 {
+    out_meta[0] = off
+    out_meta[1] = 1
+    let v = decode_rec(b, out_meta, 0)
+    if out_meta[1] == 0 { out_meta[0] = off }
+    v
+}
+
+pub fn decode(b: Bytes) -> i64 {
+    var st = Vec.with_capacity(2)
+    st.push(0); st.push(1)
+    decode_rec(b, st, 0)
+}

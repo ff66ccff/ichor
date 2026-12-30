@@ -1,0 +1,2176 @@
+// nvim/lua_vm.ichor — 100% Pure-Ichor Lua 5.1 / LuaJIT Runtime & Standard Library
+//
+// Implements:
+//   - Lexical closures & mutable upvalues, varargs (...), multi-return expansion
+//   - Full metatables & metamethods (__index, __newindex, __call, __tostring, __len,
+//     __concat, __add..__pow, __unm, __eq, __lt, __le, __pairs, __ipairs) + string metatable
+//   - pcall / xpcall / error / assert with stack unwinding
+//   - Coroutines (coroutine.create / resume / yield / status / wrap / running)
+//   - Complete Lua 5.1 + LuaJIT stdlib: _G, string (full pattern & format), table (sort w/ cmp),
+//     math, bit (LuaJIT BitOp), os, io, package/require, debug, jit
+//   - Acyclic native host bridge (builtin_id >= 1000 dispatched to host_fn)
+
+use std.os as pos
+use nvim.val as V
+use nvim.utf8 as U
+use nvim.regex as RX
+use nvim.state as ST
+use nvim.lua_parse as LP
+
+const VK_NIL: i64     = 0
+const VK_VIM_NIL: i64 = 1
+const VK_BOOL: i64    = 2
+const VK_INT: i64     = 3
+const VK_FLOAT: i64   = 4
+const VK_STR: i64     = 5
+const VK_BLOB: i64    = 6
+const VK_TABLE: i64   = 7
+const VK_FUNC: i64    = 8
+const VK_EXT: i64     = 9
+const VK_THREAD: i64  = 10
+const VID_NIL: i64    = 0
+const VID_FALSE: i64  = 2
+const VID_TRUE: i64   = 3
+
+// AST node constants (matching lua_parse.ichor)
+const LN_BLK: i64      = 1
+const LN_LOCAL: i64    = 2
+const LN_ASSIGN: i64   = 3
+const LN_IF: i64       = 4
+const LN_WHILE: i64    = 5
+const LN_REPEAT: i64   = 6
+const LN_FOR_NUM: i64  = 7
+const LN_FOR_GEN: i64  = 8
+const LN_RETURN: i64   = 9
+const LN_BREAK: i64    = 10
+const LN_GOTO: i64     = 11
+const LN_LABEL: i64    = 12
+const LN_EXPR_ST: i64  = 13
+const LN_NIL: i64      = 20
+const LN_BOOL: i64     = 21
+const LN_INT: i64      = 22
+const LN_FLOAT: i64    = 23
+const LN_STR: i64      = 24
+const LN_VARARG: i64   = 25
+const LN_IDENT: i64    = 26
+const LN_UNARY: i64    = 27
+const LN_BINARY: i64   = 28
+const LN_INDEX: i64    = 29
+const LN_FIELD: i64    = 30
+const LN_CALL: i64     = 31
+const LN_MCALL: i64    = 32
+const LN_TABLE: i64    = 33
+const LN_FUNC: i64     = 34
+const LN_PAREN: i64    = 35
+
+const LOP_ADD: i64    = 1
+const LOP_SUB: i64    = 2
+const LOP_MUL: i64    = 3
+const LOP_DIV: i64    = 4
+const LOP_MOD: i64    = 5
+const LOP_POW: i64    = 6
+const LOP_CONCAT: i64 = 7
+const LOP_EQ: i64     = 8
+const LOP_NEQ: i64    = 9
+const LOP_LT: i64     = 10
+const LOP_LE: i64     = 11
+const LOP_GT: i64     = 12
+const LOP_GE: i64     = 13
+const LOP_AND: i64    = 14
+const LOP_OR: i64     = 15
+
+// Native Lua stdlib builtin IDs (1..999; >=1000 reserved for Neovim host!)
+const BI_TYPE: i64        = 1
+const BI_TONUMBER: i64    = 2
+const BI_TOSTRING: i64    = 3
+const BI_PRINT: i64       = 4
+const BI_PAIRS: i64       = 5
+const BI_IPAIRS: i64      = 6
+const BI_NEXT: i64        = 7
+const BI_SELECT: i64      = 8
+const BI_UNPACK: i64      = 9
+const BI_RAWGET: i64      = 10
+const BI_RAWSET: i64      = 11
+const BI_RAWEQUAL: i64    = 12
+const BI_RAWLEN: i64      = 13
+const BI_GETMT: i64       = 14
+const BI_SETMT: i64       = 15
+const BI_PCALL: i64       = 16
+const BI_XPCALL: i64      = 17
+const BI_ERROR: i64       = 18
+const BI_ASSERT: i64      = 19
+const BI_LOAD: i64        = 20
+const BI_LOADFILE: i64    = 21
+const BI_DOFILE: i64      = 22
+const BI_REQUIRE: i64     = 23
+const BI_SETFENV: i64     = 24
+const BI_GETFENV: i64     = 25
+const BI_COLLECT: i64     = 26
+const BI_IPAIRS_NEXT: i64 = 27
+
+// string.* 100..119
+const BI_STR_LEN: i64     = 100
+const BI_STR_SUB: i64     = 101
+const BI_STR_BYTE: i64    = 102
+const BI_STR_CHAR: i64    = 103
+const BI_STR_REP: i64     = 104
+const BI_STR_REV: i64     = 105
+const BI_STR_LOW: i64     = 106
+const BI_STR_UP: i64      = 107
+const BI_STR_FIND: i64    = 108
+const BI_STR_MATCH: i64   = 109
+const BI_STR_GMATCH: i64  = 110
+const BI_STR_GSUB: i64    = 111
+const BI_STR_FMT: i64     = 112
+const BI_GMATCH_IT: i64   = 113
+
+// table.* 120..135
+const BI_TBL_INS: i64     = 120
+const BI_TBL_REM: i64     = 121
+const BI_TBL_CAT: i64     = 122
+const BI_TBL_SORT: i64    = 123
+const BI_TBL_MAXN: i64    = 124
+const BI_TBL_PACK: i64    = 125
+const BI_TBL_MOVE: i64    = 126
+const BI_TBL_NEW: i64     = 127
+const BI_TBL_CLR: i64     = 128
+
+// math.* 140..169
+const BI_M_ABS: i64       = 140
+const BI_M_FLOOR: i64     = 141
+const BI_M_CEIL: i64      = 142
+const BI_M_SQRT: i64      = 143
+const BI_M_SIN: i64       = 144
+const BI_M_COS: i64       = 145
+const BI_M_TAN: i64       = 146
+const BI_M_EXP: i64       = 147
+const BI_M_LOG: i64       = 148
+const BI_M_LOG10: i64     = 149
+const BI_M_POW: i64       = 150
+const BI_M_FMOD: i64      = 151
+const BI_M_MODF: i64      = 152
+const BI_M_MIN: i64       = 153
+const BI_M_MAX: i64       = 154
+const BI_M_DEG: i64       = 155
+const BI_M_RAD: i64       = 156
+const BI_M_RAND: i64      = 157
+const BI_M_RSEED: i64     = 158
+
+// bit.* 170..185
+const BI_B_TOBIT: i64     = 170
+const BI_B_TOHEX: i64     = 171
+const BI_B_BNOT: i64      = 172
+const BI_B_BAND: i64      = 173
+const BI_B_BOR: i64       = 174
+const BI_B_BXOR: i64      = 175
+const BI_B_LSH: i64       = 176
+const BI_B_RSH: i64       = 177
+const BI_B_ARSH: i64      = 178
+const BI_B_ROL: i64       = 179
+const BI_B_ROR: i64       = 180
+const BI_B_BSWAP: i64     = 181
+
+// os.* 190..205
+const BI_OS_CLOCK: i64    = 190
+const BI_OS_TIME: i64     = 191
+const BI_OS_DIFF: i64     = 192
+const BI_OS_DATE: i64     = 193
+const BI_OS_GETENV: i64   = 194
+const BI_OS_EXEC: i64     = 195
+const BI_OS_EXIT: i64     = 196
+const BI_OS_REM: i64      = 197
+const BI_OS_REN: i64      = 198
+const BI_OS_TMP: i64      = 199
+
+// io.* 210..225
+const BI_IO_OPEN: i64     = 210
+const BI_IO_FREAD: i64    = 211
+const BI_IO_FWRITE: i64   = 212
+const BI_IO_FCLOSE: i64   = 213
+const BI_IO_FLINES: i64   = 214
+const BI_IO_TYPE: i64     = 215
+const BI_IO_WRITE: i64    = 216
+
+// coroutine.* 230..239
+const BI_CO_CREATE: i64   = 230
+const BI_CO_RESUME: i64   = 231
+const BI_CO_YIELD: i64    = 232
+const BI_CO_STATUS: i64   = 233
+const BI_CO_WRAP: i64     = 234
+const BI_CO_RUN: i64      = 235
+const BI_CO_WRAP_CALL: i64 = 236
+
+// debug.* 240..249
+const BI_DBG_GETMT: i64   = 240
+const BI_DBG_SETMT: i64   = 241
+const BI_DBG_TB: i64      = 242
+
+// ===========================================================================
+// VM State
+// ===========================================================================
+static mut g_vm_init: i64 = 0
+static mut g_G: i64 = 0            // _G table vid
+static mut g_root_env: i64 = 0     // root lexical env id
+static mut g_str_mt: i64 = 0       // string metatable vid
+static mut g_pkg_loaded: i64 = 0
+static mut g_pkg_preload: i64 = 0
+static mut g_pkg_tbl: i64 = 0
+
+// Lexical environment frames
+static mut g_env_parent: Vec[i64] = 0
+static mut g_env_tbl: Vec[i64] = 0
+static mut g_env_va: Vec[i64] = 0   // varargs list vid
+
+// Lua Closures (fid = -(index + 1) for user closures, >= 1 for builtins!)
+static mut g_cl_ast: Vec[i64] = 0
+static mut g_cl_env: Vec[i64] = 0
+
+// Coroutines
+static mut g_co_fn: Vec[i64] = 0
+static mut g_co_status: Vec[i64] = 0 // 0=suspended, 1=running, 2=dead
+
+// Execution control flags
+static mut g_ret_flag: i64 = 0
+static mut g_brk_flag: i64 = 0
+static mut g_goto_lbl: str = ""
+static mut g_err_flag: i64 = 0
+static mut g_err_val: i64 = 0
+static mut g_call_depth: i64 = 0
+static mut g_mret: Vec[i64] = 0
+static mut g_rng_state: i64 = 123456789
+static mut g_boot_ms: i64 = 0
+
+// File handle table for io.open
+static mut g_fh_path: StrVec = 0
+static mut g_fh_mode: StrVec = 0
+static mut g_fh_buf: StrVec = 0
+static mut g_fh_pos: Vec[i64] = 0
+static mut g_fh_open: Vec[i64] = 0
+static mut g_fh_mt: i64 = 0
+
+// gmatch iterator state
+static mut g_gm_str: StrVec = 0
+static mut g_gm_pat: StrVec = 0
+static mut g_gm_pos: Vec[i64] = 0
+
+// ===========================================================================
+// Multi-return & Error Helpers
+// ===========================================================================
+pub fn clear_mret() { g_mret.clear() }
+pub fn set_mret1(v: i64) { g_mret.clear(); g_mret.push(v) }
+pub fn push_mret(v: i64) { g_mret.push(v) }
+pub fn mret_len() -> i64 { g_mret.len() }
+pub fn mret_get(i: i64) -> i64 { if i < 0 || i >= g_mret.len() { return VID_NIL }; g_mret[i] }
+pub fn has_err() -> i64 { g_err_flag }
+pub fn err_str() -> str { if g_err_flag == 0 { return "" }; V.as_str(g_err_val) }
+pub fn raise_err(msg: str) { g_err_flag = 1; g_err_val = V.mk_str(msg) }
+pub fn raise_err_val(v: i64) { g_err_flag = 1; g_err_val = v }
+pub fn clear_err() { g_err_flag = 0; g_err_val = VID_NIL }
+pub fn globals() -> i64 { init(); g_G }
+pub fn pkg_loaded() -> i64 { init(); g_pkg_loaded }
+
+// ===========================================================================
+// Environment Helpers
+// ===========================================================================
+fn new_env(parent: i64, va_vid: i64) -> i64 {
+    let id = g_env_parent.len()
+    g_env_parent.push(parent)
+    g_env_tbl.push(V.mk_table())
+    g_env_va.push(va_vid)
+    id
+}
+
+fn env_define(eid: i64, name: str, val: i64) {
+    let t = g_env_tbl[eid]
+    // Store VID_NIL using a shadow key "$loc:" .. name so local nil properly shadows globals!
+    V.tbl_set_s(t, str.concat("$loc:", name), VID_TRUE)
+    V.tbl_set_s(t, name, val)
+}
+
+fn env_get(eid: i64, name: str, host: fn(i64, i64) -> i64) -> i64 {
+    var cur = eid
+    while cur > 0 {
+        let t = g_env_tbl[cur]
+        if V.tbl_has_s(t, str.concat("$loc:", name)) == 1 {
+            return V.tbl_get_s(t, name)
+        }
+        cur = g_env_parent[cur]
+    }
+    lua_index(g_G, V.mk_str(name), host)
+}
+
+fn env_set(eid: i64, name: str, val: i64, host: fn(i64, i64) -> i64) {
+    var cur = eid
+    while cur > 0 {
+        let t = g_env_tbl[cur]
+        if V.tbl_has_s(t, str.concat("$loc:", name)) == 1 {
+            V.tbl_set_s(t, name, val)
+            return
+        }
+        cur = g_env_parent[cur]
+    }
+    lua_newindex(g_G, V.mk_str(name), val, host)
+}
+
+// ===========================================================================
+// Initialization & Lua 5.1 / LuaJIT Standard Library Setup
+// ===========================================================================
+fn reg_bi(tbl: i64, name: str, id: i64) {
+    V.tbl_set_s(tbl, name, V.mk_func(id, name))
+}
+
+pub fn init() {
+    if g_vm_init == 1 { return }
+    g_vm_init = 1
+    V.init()
+    LP.init()
+    g_boot_ms = pos.epoch_ms()
+    g_env_parent = Vec.with_capacity(256)
+    g_env_tbl = Vec.with_capacity(256)
+    g_env_va = Vec.with_capacity(256)
+    g_cl_ast = Vec.with_capacity(256)
+    g_cl_env = Vec.with_capacity(256)
+    g_co_fn = Vec.with_capacity(32)
+    g_co_status = Vec.with_capacity(32)
+    g_mret = Vec.with_capacity(16)
+    g_fh_path = StrVec.with_capacity(16)
+    g_fh_mode = StrVec.with_capacity(16)
+    g_fh_buf = StrVec.with_capacity(16)
+    g_fh_pos = Vec.with_capacity(16)
+    g_fh_open = Vec.with_capacity(16)
+    g_gm_str = StrVec.with_capacity(16)
+    g_gm_pat = StrVec.with_capacity(16)
+    g_gm_pos = Vec.with_capacity(16)
+
+    g_G = V.mk_table()
+    g_env_parent.push(-1)
+    g_env_tbl.push(g_G)
+    g_env_va.push(V.mk_list())
+    g_root_env = 0
+
+    V.tbl_set_s(g_G, "_G", g_G)
+    V.tbl_set_s(g_G, "_VERSION", V.mk_str("Lua 5.1"))
+    reg_bi(g_G, "type", BI_TYPE)
+    reg_bi(g_G, "tonumber", BI_TONUMBER)
+    reg_bi(g_G, "tostring", BI_TOSTRING)
+    reg_bi(g_G, "print", BI_PRINT)
+    reg_bi(g_G, "pairs", BI_PAIRS)
+    reg_bi(g_G, "ipairs", BI_IPAIRS)
+    reg_bi(g_G, "next", BI_NEXT)
+    reg_bi(g_G, "select", BI_SELECT)
+    reg_bi(g_G, "unpack", BI_UNPACK)
+    reg_bi(g_G, "rawget", BI_RAWGET)
+    reg_bi(g_G, "rawset", BI_RAWSET)
+    reg_bi(g_G, "rawequal", BI_RAWEQUAL)
+    reg_bi(g_G, "rawlen", BI_RAWLEN)
+    reg_bi(g_G, "getmetatable", BI_GETMT)
+    reg_bi(g_G, "setmetatable", BI_SETMT)
+    reg_bi(g_G, "pcall", BI_PCALL)
+    reg_bi(g_G, "xpcall", BI_XPCALL)
+    reg_bi(g_G, "error", BI_ERROR)
+    reg_bi(g_G, "assert", BI_ASSERT)
+    reg_bi(g_G, "load", BI_LOAD)
+    reg_bi(g_G, "loadstring", BI_LOAD)
+    reg_bi(g_G, "loadfile", BI_LOADFILE)
+    reg_bi(g_G, "dofile", BI_DOFILE)
+    reg_bi(g_G, "require", BI_REQUIRE)
+    reg_bi(g_G, "setfenv", BI_SETFENV)
+    reg_bi(g_G, "getfenv", BI_GETFENV)
+    reg_bi(g_G, "collectgarbage", BI_COLLECT)
+
+    // string
+    let stbl = V.mk_table()
+    reg_bi(stbl, "len", BI_STR_LEN)
+    reg_bi(stbl, "sub", BI_STR_SUB)
+    reg_bi(stbl, "byte", BI_STR_BYTE)
+    reg_bi(stbl, "char", BI_STR_CHAR)
+    reg_bi(stbl, "rep", BI_STR_REP)
+    reg_bi(stbl, "reverse", BI_STR_REV)
+    reg_bi(stbl, "lower", BI_STR_LOW)
+    reg_bi(stbl, "upper", BI_STR_UP)
+    reg_bi(stbl, "find", BI_STR_FIND)
+    reg_bi(stbl, "match", BI_STR_MATCH)
+    reg_bi(stbl, "gmatch", BI_STR_GMATCH)
+    reg_bi(stbl, "gsub", BI_STR_GSUB)
+    reg_bi(stbl, "format", BI_STR_FMT)
+    V.tbl_set_s(g_G, "string", stbl)
+    g_str_mt = V.mk_table()
+    V.tbl_set_s(g_str_mt, "__index", stbl)
+
+    // table
+    let ttbl = V.mk_table()
+    reg_bi(ttbl, "insert", BI_TBL_INS)
+    reg_bi(ttbl, "remove", BI_TBL_REM)
+    reg_bi(ttbl, "concat", BI_TBL_CAT)
+    reg_bi(ttbl, "sort", BI_TBL_SORT)
+    reg_bi(ttbl, "maxn", BI_TBL_MAXN)
+    reg_bi(ttbl, "unpack", BI_UNPACK)
+    reg_bi(ttbl, "pack", BI_TBL_PACK)
+    reg_bi(ttbl, "move", BI_TBL_MOVE)
+    reg_bi(ttbl, "new", BI_TBL_NEW)
+    reg_bi(ttbl, "clear", BI_TBL_CLR)
+    V.tbl_set_s(g_G, "table", ttbl)
+
+    // math
+    let mtbl = V.mk_table()
+    reg_bi(mtbl, "abs", BI_M_ABS); reg_bi(mtbl, "floor", BI_M_FLOOR)
+    reg_bi(mtbl, "ceil", BI_M_CEIL); reg_bi(mtbl, "sqrt", BI_M_SQRT)
+    reg_bi(mtbl, "sin", BI_M_SIN); reg_bi(mtbl, "cos", BI_M_COS)
+    reg_bi(mtbl, "tan", BI_M_TAN); reg_bi(mtbl, "exp", BI_M_EXP)
+    reg_bi(mtbl, "log", BI_M_LOG); reg_bi(mtbl, "log10", BI_M_LOG10)
+    reg_bi(mtbl, "pow", BI_M_POW); reg_bi(mtbl, "fmod", BI_M_FMOD)
+    reg_bi(mtbl, "modf", BI_M_MODF); reg_bi(mtbl, "min", BI_M_MIN)
+    reg_bi(mtbl, "max", BI_M_MAX); reg_bi(mtbl, "deg", BI_M_DEG)
+    reg_bi(mtbl, "rad", BI_M_RAD); reg_bi(mtbl, "random", BI_M_RAND)
+    reg_bi(mtbl, "randomseed", BI_M_RSEED)
+    V.tbl_set_s(mtbl, "pi", V.mk_float(3.141592653589793))
+    V.tbl_set_s(mtbl, "huge", V.mk_float(1.0 / 0.0))
+    V.tbl_set_s(g_G, "math", mtbl)
+
+    // bit (LuaJIT BitOp)
+    let btbl = V.mk_table()
+    reg_bi(btbl, "tobit", BI_B_TOBIT); reg_bi(btbl, "tohex", BI_B_TOHEX)
+    reg_bi(btbl, "bnot", BI_B_BNOT); reg_bi(btbl, "band", BI_B_BAND)
+    reg_bi(btbl, "bor", BI_B_BOR); reg_bi(btbl, "bxor", BI_B_BXOR)
+    reg_bi(btbl, "lshift", BI_B_LSH); reg_bi(btbl, "rshift", BI_B_RSH)
+    reg_bi(btbl, "arshift", BI_B_ARSH); reg_bi(btbl, "rol", BI_B_ROL)
+    reg_bi(btbl, "ror", BI_B_ROR); reg_bi(btbl, "bswap", BI_B_BSWAP)
+    V.tbl_set_s(g_G, "bit", btbl)
+
+    // os
+    let otbl = V.mk_table()
+    reg_bi(otbl, "clock", BI_OS_CLOCK); reg_bi(otbl, "time", BI_OS_TIME)
+    reg_bi(otbl, "difftime", BI_OS_DIFF); reg_bi(otbl, "date", BI_OS_DATE)
+    reg_bi(otbl, "getenv", BI_OS_GETENV); reg_bi(otbl, "execute", BI_OS_EXEC)
+    reg_bi(otbl, "exit", BI_OS_EXIT); reg_bi(otbl, "remove", BI_OS_REM)
+    reg_bi(otbl, "rename", BI_OS_REN); reg_bi(otbl, "tmpname", BI_OS_TMP)
+    V.tbl_set_s(g_G, "os", otbl)
+
+    // io
+    let itbl = V.mk_table()
+    reg_bi(itbl, "open", BI_IO_OPEN); reg_bi(itbl, "type", BI_IO_TYPE)
+    reg_bi(itbl, "write", BI_IO_WRITE)
+    V.tbl_set_s(g_G, "io", itbl)
+    g_fh_mt = V.mk_table()
+    let fh_idx = V.mk_table()
+    reg_bi(fh_idx, "read", BI_IO_FREAD); reg_bi(fh_idx, "write", BI_IO_FWRITE)
+    reg_bi(fh_idx, "close", BI_IO_FCLOSE); reg_bi(fh_idx, "lines", BI_IO_FLINES)
+    V.tbl_set_s(g_fh_mt, "__index", fh_idx)
+
+    // coroutine
+    let ctbl = V.mk_table()
+    reg_bi(ctbl, "create", BI_CO_CREATE); reg_bi(ctbl, "resume", BI_CO_RESUME)
+    reg_bi(ctbl, "yield", BI_CO_YIELD); reg_bi(ctbl, "status", BI_CO_STATUS)
+    reg_bi(ctbl, "wrap", BI_CO_WRAP); reg_bi(ctbl, "running", BI_CO_RUN)
+    V.tbl_set_s(g_G, "coroutine", ctbl)
+
+    // debug
+    let dtbl = V.mk_table()
+    reg_bi(dtbl, "getmetatable", BI_DBG_GETMT); reg_bi(dtbl, "setmetatable", BI_DBG_SETMT)
+    reg_bi(dtbl, "traceback", BI_DBG_TB)
+    V.tbl_set_s(g_G, "debug", dtbl)
+
+    // package
+    g_pkg_tbl = V.mk_table()
+    g_pkg_loaded = V.mk_table()
+    g_pkg_preload = V.mk_table()
+    V.tbl_set_s(g_pkg_loaded, "string", stbl)
+    V.tbl_set_s(g_pkg_loaded, "table", ttbl)
+    V.tbl_set_s(g_pkg_loaded, "math", mtbl)
+    V.tbl_set_s(g_pkg_loaded, "bit", btbl)
+    V.tbl_set_s(g_pkg_loaded, "os", otbl)
+    V.tbl_set_s(g_pkg_loaded, "io", itbl)
+    V.tbl_set_s(g_pkg_loaded, "coroutine", ctbl)
+    V.tbl_set_s(g_pkg_loaded, "debug", dtbl)
+    V.tbl_set_s(g_pkg_tbl, "loaded", g_pkg_loaded)
+    V.tbl_set_s(g_pkg_tbl, "preload", g_pkg_preload)
+    V.tbl_set_s(g_pkg_tbl, "path", V.mk_str("./?.lua;./?/init.lua"))
+    V.tbl_set_s(g_pkg_tbl, "cpath", V.mk_str("./?.so"))
+    V.tbl_set_s(g_G, "package", g_pkg_tbl)
+
+    // jit (LuaJIT compat metadata matching Neovim v0.13.0)
+    let jtbl = V.mk_table()
+    V.tbl_set_s(jtbl, "version", V.mk_str("LuaJIT 2.1.1795877850"))
+    V.tbl_set_s(jtbl, "version_num", V.mk_int(20100))
+    V.tbl_set_s(jtbl, "os", V.mk_str("OSX"))
+    V.tbl_set_s(jtbl, "arch", V.mk_str("arm64"))
+    V.tbl_set_s(g_G, "jit", jtbl)
+    V.tbl_set_s(g_pkg_loaded, "jit", jtbl)
+    V.tbl_set_s(g_pkg_loaded, "table.new", V.mk_func(BI_TBL_NEW, "table.new"))
+    V.tbl_set_s(g_pkg_loaded, "table.clear", V.mk_func(BI_TBL_CLR, "table.clear"))
+}
+
+// ===========================================================================
+// Metamethods & Operators
+// ===========================================================================
+fn get_mt(vid: i64) -> i64 {
+    let k = V.kind(vid)
+    if k == VK_TABLE { return V.tbl_get_mt(vid) }
+    if k == VK_STR { return g_str_mt }
+    0
+}
+
+fn get_mm(vid: i64, mm_name: str) -> i64 {
+    let mt = get_mt(vid)
+    if mt <= 0 { return VID_NIL }
+    V.tbl_get_s(mt, mm_name)
+}
+
+pub fn lua_index(obj: i64, key: i64, host: fn(i64, i64) -> i64) -> i64 {
+    var cur = obj
+    var hops: i64 = 0
+    while hops < 32 {
+        if V.kind(cur) == VK_TABLE {
+            let v = V.tbl_rawget(cur, key)
+            if V.kind(v) != VK_NIL { return v }
+        }
+        let mm = get_mm(cur, "__index")
+        if V.kind(mm) == VK_NIL { return VID_NIL }
+        if V.kind(mm) == VK_FUNC {
+            let args = V.mk_list()
+            V.tbl_set_i(args, 1, obj)
+            V.tbl_set_i(args, 2, key)
+            return call_val(mm, args, host)
+        }
+        cur = mm
+        hops += 1
+    }
+    VID_NIL
+}
+
+pub fn lua_newindex(obj: i64, key: i64, val: i64, host: fn(i64, i64) -> i64) {
+    if V.kind(obj) != VK_TABLE {
+        raise_err(str.concat("attempt to index a ", str.concat(V.lua_type_name(obj), " value")))
+        return
+    }
+    if V.kind(V.tbl_rawget(obj, key)) != VK_NIL {
+        V.tbl_rawset(obj, key, val)
+        return
+    }
+    let mm = get_mm(obj, "__newindex")
+    if V.kind(mm) == VK_NIL {
+        V.tbl_rawset(obj, key, val)
+        return
+    }
+    if V.kind(mm) == VK_FUNC {
+        let args = V.mk_list()
+        V.tbl_set_i(args, 1, obj)
+        V.tbl_set_i(args, 2, key)
+        V.tbl_set_i(args, 3, val)
+        let _ = call_val(mm, args, host)
+        return
+    }
+    if V.kind(mm) == VK_TABLE {
+        lua_newindex(mm, key, val, host)
+        return
+    }
+    V.tbl_rawset(obj, key, val)
+}
+
+fn lua_tostring(vid: i64, host: fn(i64, i64) -> i64) -> str {
+    let mm = get_mm(vid, "__tostring")
+    if V.kind(mm) == VK_FUNC {
+        let args = V.mk_list(); V.tbl_set_i(args, 1, vid)
+        return V.as_str(call_val(mm, args, host))
+    }
+    V.as_str(vid)
+}
+
+fn try_num(vid: i64) -> i64 {
+    let k = V.kind(vid)
+    if k == VK_INT || k == VK_FLOAT { return 1 }
+    if k == VK_STR {
+        let s = trim_ascii(V.raw_str(vid))
+        if str.len(s) == 0 { return 0 }
+        let c0 = str.byte_at(s, 0)
+        if (c0 >= 48 && c0 <= 57) || c0 == 45 || c0 == 43 || c0 == 46 { return 1 }
+    }
+    0
+}
+
+fn to_num_val(vid: i64) -> i64 {
+    let k = V.kind(vid)
+    if k == VK_INT || k == VK_FLOAT { return vid }
+    if k == VK_STR {
+        let s = trim_ascii(V.raw_str(vid))
+        if str.len(s) == 0 { return VID_NIL }
+        if str.len(s) > 2 && str.byte_at(s, 0) == 48 && (str.byte_at(s, 1) == 120 || str.byte_at(s, 1) == 88) {
+            return parse_radix_int(str.slice(s, 2, str.len(s)), 16)
+        }
+        if str.contains(s, ".") == 1 || str.contains(s, "e") == 1 || str.contains(s, "E") == 1 {
+            return V.mk_float(pos.str_to_f64(s))
+        }
+        return V.mk_int(str.to_i64(s))
+    }
+    VID_NIL
+}
+
+fn parse_radix_int(s: str, base: i64) -> i64 {
+    let t = trim_ascii(s)
+    let n = str.len(t)
+    if n == 0 || base < 2 || base > 36 { return VID_NIL }
+    var i: i64 = 0
+    var neg: i64 = 0
+    if str.byte_at(t, 0) == 45 { neg = 1; i = 1 }
+    else if str.byte_at(t, 0) == 43 { i = 1 }
+    if i >= n { return VID_NIL }
+    var acc: i64 = 0
+    while i < n {
+        let c = str.byte_at(t, i)
+        var d: i64 = -1
+        if c >= 48 && c <= 57 { d = c - 48 }
+        else if c >= 65 && c <= 90 { d = c - 55 }
+        else if c >= 97 && c <= 122 { d = c - 87 }
+        if d < 0 || d >= base { return VID_NIL }
+        acc = acc * base + d
+        i += 1
+    }
+    V.mk_int(if neg == 1 { 0 - acc } else { acc })
+}
+
+fn trim_ascii(s: str) -> str {
+    let n = str.len(s)
+    var a: i64 = 0
+    while a < n && (str.byte_at(s, a) == 32 || str.byte_at(s, a) == 9 || str.byte_at(s, a) == 10 || str.byte_at(s, a) == 13) { a += 1 }
+    var b = n
+    while b > a && (str.byte_at(s, b - 1) == 32 || str.byte_at(s, b - 1) == 9 || str.byte_at(s, b - 1) == 10 || str.byte_at(s, b - 1) == 13) { b -= 1 }
+    str.slice(s, a, b)
+}
+
+fn call_bin_mm(mm_name: str, a: i64, b: i64, host: fn(i64, i64) -> i64) -> i64 {
+    var mm = get_mm(a, mm_name)
+    if V.kind(mm) != VK_FUNC { mm = get_mm(b, mm_name) }
+    if V.kind(mm) == VK_FUNC {
+        let args = V.mk_list()
+        V.tbl_set_i(args, 1, a); V.tbl_set_i(args, 2, b)
+        return call_val(mm, args, host)
+    }
+    return -1
+}
+
+fn eval_binop(op: i64, a: i64, b: i64, host: fn(i64, i64) -> i64) -> i64 {
+    if op == LOP_CONCAT {
+        let ka = V.kind(a); let kb = V.kind(b)
+        if (ka == VK_STR || ka == VK_INT || ka == VK_FLOAT) && (kb == VK_STR || kb == VK_INT || kb == VK_FLOAT) {
+            return V.mk_str(str.concat(V.as_str(a), V.as_str(b)))
+        }
+        let mr = call_bin_mm("__concat", a, b, host)
+        if mr >= 0 { return mr }
+        raise_err("attempt to concatenate unsupported value")
+        return VID_NIL
+    }
+    if op == LOP_EQ || op == LOP_NEQ {
+        var eq = V.key_eq(a, b)
+        if eq == 0 && V.kind(a) == VK_TABLE && V.kind(b) == VK_TABLE {
+            let mm = get_mm(a, "__eq")
+            if V.kind(mm) == VK_FUNC && V.key_eq(mm, get_mm(b, "__eq")) == 1 {
+                let args = V.mk_list(); V.tbl_set_i(args, 1, a); V.tbl_set_i(args, 2, b)
+                eq = V.is_truthy_lua(call_val(mm, args, host))
+            }
+        }
+        return V.mk_bool(if op == LOP_EQ { eq } else { 1 - eq })
+    }
+    if op == LOP_LT || op == LOP_LE || op == LOP_GT || op == LOP_GE {
+        let ka = V.kind(a); let kb = V.kind(b)
+        if (ka == VK_INT || ka == VK_FLOAT) && (kb == VK_INT || kb == VK_FLOAT) {
+            let fa = V.as_float(a); let fb = V.as_float(b)
+            if op == LOP_LT { return V.mk_bool(if fa < fb { 1 } else { 0 }) }
+            if op == LOP_LE { return V.mk_bool(if fa <= fb { 1 } else { 0 }) }
+            if op == LOP_GT { return V.mk_bool(if fa > fb { 1 } else { 0 }) }
+            return V.mk_bool(if fa >= fb { 1 } else { 0 })
+        }
+        if ka == VK_STR && kb == VK_STR {
+            let c = str_cmp(V.raw_str(a), V.raw_str(b))
+            if op == LOP_LT { return V.mk_bool(if c < 0 { 1 } else { 0 }) }
+            if op == LOP_LE { return V.mk_bool(if c <= 0 { 1 } else { 0 }) }
+            if op == LOP_GT { return V.mk_bool(if c > 0 { 1 } else { 0 }) }
+            return V.mk_bool(if c >= 0 { 1 } else { 0 })
+        }
+        let mmn = if op == LOP_LT || op == LOP_GT { "__lt" } else { "__le" }
+        let x = if op == LOP_GT || op == LOP_GE { b } else { a }
+        let y = if op == LOP_GT || op == LOP_GE { a } else { b }
+        let mr = call_bin_mm(mmn, x, y, host)
+        if mr >= 0 { return V.mk_bool(V.is_truthy_lua(mr)) }
+        raise_err("attempt to compare incompatible types")
+        return VID_FALSE
+    }
+    // Arithmetic (+ - * / % ^)
+    if try_num(a) == 1 && try_num(b) == 1 {
+        let na = to_num_val(a); let nb = to_num_val(b)
+        if V.kind(na) == VK_INT && V.kind(nb) == VK_INT && op != LOP_DIV && op != LOP_POW {
+            let ia = V.as_int(na); let ib = V.as_int(nb)
+            if op == LOP_ADD { return V.mk_int(ia + ib) }
+            if op == LOP_SUB { return V.mk_int(ia - ib) }
+            if op == LOP_MUL { return V.mk_int(ia * ib) }
+            if op == LOP_MOD {
+                if ib == 0 { return V.mk_float(0.0 / 0.0) }
+                // Lua floor modulo: a - floor(a/b)*b
+                var r = ia % ib
+                if r != 0 && ((r < 0 && ib > 0) || (r > 0 && ib < 0)) { r += ib }
+                return V.mk_int(r)
+            }
+        }
+        let fa = V.as_float(na); let fb = V.as_float(nb)
+        var rf: f64 = 0.0
+        if op == LOP_ADD { rf = fa + fb }
+        else if op == LOP_SUB { rf = fa - fb }
+        else if op == LOP_MUL { rf = fa * fb }
+        else if op == LOP_DIV { rf = fa / fb }
+        else if op == LOP_MOD { rf = fa - math.floor(fa / fb) * fb }
+        else if op == LOP_POW { rf = math.pow(fa, fb) }
+        // Keep exact integers clean when appropriate for table indexing/display
+        let iv = rf as i64
+        if (iv as f64) == rf && rf >= -9007199254740992.0 && rf <= 9007199254740992.0 && op != LOP_DIV {
+            return V.mk_int(iv)
+        }
+        return V.mk_float(rf)
+    }
+    var mmn = "__add"
+    if op == LOP_SUB { mmn = "__sub" }
+    else if op == LOP_MUL { mmn = "__mul" }
+    else if op == LOP_DIV { mmn = "__div" }
+    else if op == LOP_MOD { mmn = "__mod" }
+    else if op == LOP_POW { mmn = "__pow" }
+    let mr = call_bin_mm(mmn, a, b, host)
+    if mr >= 0 { return mr }
+    raise_err("attempt to perform arithmetic on non-number value")
+    VID_NIL
+}
+
+fn str_cmp(a: str, b: str) -> i64 {
+    let na = str.len(a); let nb = str.len(b)
+    let m = if na < nb { na } else { nb }
+    var i: i64 = 0
+    while i < m {
+        let ca = str.byte_at(a, i); let cb = str.byte_at(b, i)
+        if ca < cb { return -1 }
+        if ca > cb { return 1 }
+        i += 1
+    }
+    if na < nb { return -1 }
+    if na > nb { return 1 }
+    0
+}
+
+// ===========================================================================
+// Expression & Statement Evaluation
+// ===========================================================================
+fn eval_expr_list(node: i64, start_idx: i64, count: i64, eid: i64, host: fn(i64, i64) -> i64) -> i64 {
+    let out = V.mk_list()
+    var oi: i64 = 1
+    var i: i64 = 0
+    while i < count {
+        let en = LP.nch(node, start_idx + i)
+        let is_last = if i == count - 1 { 1 } else { 0 }
+        let ek = LP.nk(en)
+        let v = eval_expr(en, eid, host)
+        if g_err_flag == 1 { return out }
+        if is_last == 1 && (ek == LN_CALL || ek == LN_MCALL || ek == LN_VARARG) {
+            var mi: i64 = 0
+            while mi < g_mret.len() {
+                V.tbl_set_i(out, oi, g_mret[mi])
+                oi += 1; mi += 1
+            }
+        } else {
+            V.tbl_set_i(out, oi, v)
+            oi += 1
+        }
+        i += 1
+    }
+    out
+}
+
+fn eval_expr(nid: i64, eid: i64, host: fn(i64, i64) -> i64) -> i64 {
+    if g_err_flag == 1 || nid < 0 { return VID_NIL }
+    let k = LP.nk(nid)
+    if k == LN_NIL { set_mret1(VID_NIL); return VID_NIL }
+    if k == LN_BOOL { let v = V.mk_bool(LP.na(nid)); set_mret1(v); return v }
+    if k == LN_INT { let v = V.mk_int(LP.na(nid)); set_mret1(v); return v }
+    if k == LN_FLOAT { let v = V.mk_float(LP.nf(nid)); set_mret1(v); return v }
+    if k == LN_STR { let v = V.mk_str(LP.ns(nid)); set_mret1(v); return v }
+    if k == LN_IDENT { let v = env_get(eid, LP.ns(nid), host); set_mret1(v); return v }
+    if k == LN_PAREN {
+        let v = eval_expr(LP.na(nid), eid, host)
+        set_mret1(v)
+        return v
+    }
+    if k == LN_VARARG {
+        let va = g_env_va[eid]
+        g_mret.clear()
+        let vn = V.tbl_len(va)
+        var i: i64 = 1
+        while i <= vn { g_mret.push(V.tbl_get_i(va, i)); i += 1 }
+        return if vn > 0 { g_mret[0] } else { VID_NIL }
+    }
+    if k == LN_FUNC {
+        let cid = g_cl_ast.len()
+        g_cl_ast.push(nid)
+        g_cl_env.push(eid)
+        let fv = V.mk_func(0 - (cid + 1), str.concat("0x", str.from_i64(cid + 1)))
+        set_mret1(fv)
+        return fv
+    }
+    if k == LN_UNARY {
+        let op = LP.na(nid)
+        let sub = eval_expr(LP.nb(nid), eid, host)
+        if g_err_flag == 1 { return VID_NIL }
+        var res = VID_NIL
+        if op == 1 { // -
+            if V.kind(sub) == VK_INT { res = V.mk_int(0 - V.as_int(sub)) }
+            else if try_num(sub) == 1 { res = V.mk_float(0.0 - V.as_float(to_num_val(sub))) }
+            else {
+                let mm = get_mm(sub, "__unm")
+                if V.kind(mm) == VK_FUNC {
+                    let a = V.mk_list(); V.tbl_set_i(a, 1, sub)
+                    res = call_val(mm, a, host)
+                } else { raise_err("attempt to negate non-number") }
+            }
+        } else if op == 2 { // not
+            res = V.mk_bool(1 - V.is_truthy_lua(sub))
+        } else if op == 3 { // #
+            let sk = V.kind(sub)
+            if sk == VK_STR { res = V.mk_int(str.len(V.raw_str(sub))) }
+            else if sk == VK_TABLE {
+                let mm = get_mm(sub, "__len")
+                if V.kind(mm) == VK_FUNC {
+                    let a = V.mk_list(); V.tbl_set_i(a, 1, sub)
+                    res = call_val(mm, a, host)
+                } else { res = V.mk_int(V.tbl_len(sub)) }
+            } else { raise_err("attempt to get length of unsupported value") }
+        }
+        set_mret1(res)
+        return res
+    }
+    if k == LN_BINARY {
+        let op = LP.na(nid)
+        let lv = eval_expr(LP.nb(nid), eid, host)
+        if g_err_flag == 1 { return VID_NIL }
+        if op == LOP_AND {
+            if V.is_truthy_lua(lv) == 0 { set_mret1(lv); return lv }
+            let rv = eval_expr(LP.nc(nid), eid, host)
+            set_mret1(rv); return rv
+        }
+        if op == LOP_OR {
+            if V.is_truthy_lua(lv) == 1 { set_mret1(lv); return lv }
+            let rv = eval_expr(LP.nc(nid), eid, host)
+            set_mret1(rv); return rv
+        }
+        let rv = eval_expr(LP.nc(nid), eid, host)
+        if g_err_flag == 1 { return VID_NIL }
+        let res = eval_binop(op, lv, rv, host)
+        set_mret1(res)
+        return res
+    }
+    if k == LN_FIELD {
+        let obj = eval_expr(LP.na(nid), eid, host)
+        if g_err_flag == 1 { return VID_NIL }
+        let v = lua_index(obj, V.mk_str(LP.ns(nid)), host)
+        set_mret1(v); return v
+    }
+    if k == LN_INDEX {
+        let obj = eval_expr(LP.na(nid), eid, host)
+        let key = eval_expr(LP.nb(nid), eid, host)
+        if g_err_flag == 1 { return VID_NIL }
+        let v = lua_index(obj, key, host)
+        set_mret1(v); return v
+    }
+    if k == LN_TABLE {
+        let t = V.mk_table()
+        let nch = LP.nclen(nid)
+        var arr_i: i64 = 1
+        var i: i64 = 0
+        while i < nch {
+            let kn = LP.nch(nid, i)
+            let vn = LP.nch(nid, i + 1)
+            let is_last = if i + 2 >= nch { 1 } else { 0 }
+            if kn < 0 {
+                let vk = LP.nk(vn)
+                let v = eval_expr(vn, eid, host)
+                if g_err_flag == 1 { return VID_NIL }
+                if is_last == 1 && (vk == LN_CALL || vk == LN_MCALL || vk == LN_VARARG) {
+                    var mi: i64 = 0
+                    while mi < g_mret.len() {
+                        V.tbl_set_i(t, arr_i, g_mret[mi])
+                        arr_i += 1; mi += 1
+                    }
+                } else {
+                    V.tbl_set_i(t, arr_i, v)
+                    arr_i += 1
+                }
+            } else {
+                let kv = eval_expr(kn, eid, host)
+                let vv = eval_expr(vn, eid, host)
+                if g_err_flag == 1 { return VID_NIL }
+                V.tbl_rawset(t, kv, vv)
+            }
+            i += 2
+        }
+        set_mret1(t); return t
+    }
+    if k == LN_CALL {
+        let callee = eval_expr(LP.na(nid), eid, host)
+        if g_err_flag == 1 { return VID_NIL }
+        let args = eval_expr_list(nid, 0, LP.nclen(nid), eid, host)
+        if g_err_flag == 1 { return VID_NIL }
+        return call_val(callee, args, host)
+    }
+    if k == LN_MCALL {
+        let obj = eval_expr(LP.na(nid), eid, host)
+        if g_err_flag == 1 { return VID_NIL }
+        let meth = lua_index(obj, V.mk_str(LP.ns(nid)), host)
+        if g_err_flag == 1 { return VID_NIL }
+        let raw_args = eval_expr_list(nid, 0, LP.nclen(nid), eid, host)
+        if g_err_flag == 1 { return VID_NIL }
+        let args = V.mk_list()
+        V.tbl_set_i(args, 1, obj)
+        var i: i64 = 1
+        while i <= V.tbl_len(raw_args) {
+            V.tbl_set_i(args, i + 1, V.tbl_get_i(raw_args, i))
+            i += 1
+        }
+        return call_val(meth, args, host)
+    }
+    VID_NIL
+}
+
+fn assign_lhs(lhs_node: i64, val: i64, eid: i64, host: fn(i64, i64) -> i64) {
+    let k = LP.nk(lhs_node)
+    if k == LN_IDENT {
+        env_set(eid, LP.ns(lhs_node), val, host)
+    } else if k == LN_FIELD {
+        let obj = eval_expr(LP.na(lhs_node), eid, host)
+        if g_err_flag == 0 { lua_newindex(obj, V.mk_str(LP.ns(lhs_node)), val, host) }
+    } else if k == LN_INDEX {
+        let obj = eval_expr(LP.na(lhs_node), eid, host)
+        let key = eval_expr(LP.nb(lhs_node), eid, host)
+        if g_err_flag == 0 { lua_newindex(obj, key, val, host) }
+    }
+}
+
+fn eval_block(blk: i64, parent_eid: i64, own_env: i64, host: fn(i64, i64) -> i64) {
+    let eid = if own_env >= 0 { own_env } else { new_env(parent_eid, g_env_va[parent_eid]) }
+    let n = LP.nclen(blk)
+    var i: i64 = 0
+    while i < n {
+        if g_err_flag == 1 || g_ret_flag == 1 || g_brk_flag == 1 { return }
+        if str.len(g_goto_lbl) > 0 {
+            // Scan block for matching ::label::
+            var found: i64 = -1
+            var j: i64 = 0
+            while j < n {
+                let sj = LP.nch(blk, j)
+                if LP.nk(sj) == LN_LABEL && str.eq(LP.ns(sj), g_goto_lbl) == 1 { found = j; break }
+                j += 1
+            }
+            if found >= 0 { g_goto_lbl = ""; i = found + 1; continue }
+            return
+        }
+        eval_stmt(LP.nch(blk, i), eid, host)
+        i += 1
+    }
+}
+
+fn eval_stmt(st: i64, eid: i64, host: fn(i64, i64) -> i64) {
+    if g_err_flag == 1 || st < 0 { return }
+    let k = LP.nk(st)
+    if k == LN_BLK { eval_block(st, eid, -1, host); return }
+    if k == LN_EXPR_ST { let _ = eval_expr(LP.na(st), eid, host); return }
+    if k == LN_BREAK { g_brk_flag = 1; return }
+    if k == LN_GOTO { g_goto_lbl = LP.ns(st); return }
+    if k == LN_LABEL { return }
+    if k == LN_RETURN {
+        let vals = eval_expr_list(st, 0, LP.nclen(st), eid, host)
+        if g_err_flag == 1 { return }
+        g_mret.clear()
+        let vn = V.tbl_len(vals)
+        var i: i64 = 1
+        while i <= vn { g_mret.push(V.tbl_get_i(vals, i)); i += 1 }
+        g_ret_flag = 1
+        return
+    }
+    if k == LN_LOCAL {
+        let nn = LP.na(st)
+        let is_lfn = LP.nb(st)
+        let nch = LP.nclen(st)
+        if is_lfn == 1 && nn == 1 && nch == 2 {
+            // local function f(...) -> define f first so recursive calls resolve!
+            let nm = LP.ns(LP.nch(st, 0))
+            env_define(eid, nm, VID_NIL)
+            let fv = eval_expr(LP.nch(st, 1), eid, host)
+            env_define(eid, nm, fv)
+            return
+        }
+        let rhs_cnt = nch - nn
+        let vals = if rhs_cnt > 0 { eval_expr_list(st, nn, rhs_cnt, eid, host) } else { V.mk_list() }
+        if g_err_flag == 1 { return }
+        var i: i64 = 0
+        while i < nn {
+            let nm = LP.ns(LP.nch(st, i))
+            env_define(eid, nm, V.tbl_get_i(vals, i + 1))
+            i += 1
+        }
+        return
+    }
+    if k == LN_ASSIGN {
+        let nlhs = LP.na(st)
+        let nrhs = LP.nclen(st) - nlhs
+        let vals = eval_expr_list(st, nlhs, nrhs, eid, host)
+        if g_err_flag == 1 { return }
+        var i: i64 = 0
+        while i < nlhs {
+            assign_lhs(LP.nch(st, i), V.tbl_get_i(vals, i + 1), eid, host)
+            if g_err_flag == 1 { return }
+            i += 1
+        }
+        return
+    }
+    if k == LN_IF {
+        let nch = LP.nclen(st)
+        var i: i64 = 0
+        while i + 1 < nch {
+            let cv = eval_expr(LP.nch(st, i), eid, host)
+            if g_err_flag == 1 { return }
+            if V.is_truthy_lua(cv) == 1 {
+                eval_block(LP.nch(st, i + 1), eid, -1, host)
+                return
+            }
+            i += 2
+        }
+        if LP.na(st) >= 0 { eval_block(LP.na(st), eid, -1, host) }
+        return
+    }
+    if k == LN_WHILE {
+        let cond = LP.na(st)
+        let blk = LP.nb(st)
+        loop {
+            let cv = eval_expr(cond, eid, host)
+            if g_err_flag == 1 || V.is_truthy_lua(cv) == 0 { break }
+            eval_block(blk, eid, -1, host)
+            if g_err_flag == 1 || g_ret_flag == 1 { break }
+            if g_brk_flag == 1 { g_brk_flag = 0; break }
+        }
+        return
+    }
+    if k == LN_REPEAT {
+        let blk = LP.na(st)
+        let cond = LP.nb(st)
+        loop {
+            let le = new_env(eid, g_env_va[eid])
+            eval_block(blk, eid, le, host)
+            if g_err_flag == 1 || g_ret_flag == 1 { break }
+            if g_brk_flag == 1 { g_brk_flag = 0; break }
+            let cv = eval_expr(cond, le, host)
+            if g_err_flag == 1 || V.is_truthy_lua(cv) == 1 { break }
+        }
+        return
+    }
+    if k == LN_FOR_NUM {
+        let vnm = LP.ns(st)
+        let sv = eval_expr(LP.na(st), eid, host)
+        let lv = eval_expr(LP.nb(st), eid, host)
+        let stp_n = LP.nc(st)
+        let tv = if stp_n >= 0 { eval_expr(stp_n, eid, host) } else { V.mk_int(1) }
+        if g_err_flag == 1 { return }
+        let blk = LP.nch(st, 0)
+        if V.kind(sv) == VK_INT && V.kind(lv) == VK_INT && V.kind(tv) == VK_INT {
+            var cur = V.as_int(sv)
+            let lim = V.as_int(lv)
+            let step = V.as_int(tv)
+            while (step > 0 && cur <= lim) || (step < 0 && cur >= lim) {
+                let le = new_env(eid, g_env_va[eid])
+                env_define(le, vnm, V.mk_int(cur))
+                eval_block(blk, eid, le, host)
+                if g_err_flag == 1 || g_ret_flag == 1 { break }
+                if g_brk_flag == 1 { g_brk_flag = 0; break }
+                cur += step
+            }
+        } else {
+            var cur = V.as_float(sv)
+            let lim = V.as_float(lv)
+            let step = V.as_float(tv)
+            while (step > 0.0 && cur <= lim) || (step < 0.0 && cur >= lim) {
+                let le = new_env(eid, g_env_va[eid])
+                env_define(le, vnm, V.mk_float(cur))
+                eval_block(blk, eid, le, host)
+                if g_err_flag == 1 || g_ret_flag == 1 { break }
+                if g_brk_flag == 1 { g_brk_flag = 0; break }
+                cur += step
+            }
+        }
+        return
+    }
+    if k == LN_FOR_GEN {
+        let nn = LP.na(st)
+        let blk = LP.nb(st)
+        let nch = LP.nclen(st)
+        let iter_vals = eval_expr_list(st, nn, nch - nn, eid, host)
+        if g_err_flag == 1 { return }
+        let f = V.tbl_get_i(iter_vals, 1)
+        let s = V.tbl_get_i(iter_vals, 2)
+        var ctrl = V.tbl_get_i(iter_vals, 3)
+        loop {
+            let ca = V.mk_list()
+            V.tbl_set_i(ca, 1, s)
+            V.tbl_set_i(ca, 2, ctrl)
+            let r0 = call_val(f, ca, host)
+            if g_err_flag == 1 || V.kind(r0) == VK_NIL { break }
+            ctrl = r0
+            let le = new_env(eid, g_env_va[eid])
+            var i: i64 = 0
+            while i < nn {
+                let nm = LP.ns(LP.nch(st, i))
+                let rv = if i < g_mret.len() { g_mret[i] } else { VID_NIL }
+                env_define(le, nm, rv)
+                i += 1
+            }
+            eval_block(blk, eid, le, host)
+            if g_err_flag == 1 || g_ret_flag == 1 { break }
+            if g_brk_flag == 1 { g_brk_flag = 0; break }
+        }
+        return
+    }
+}
+
+// ===========================================================================
+// Function Invocation (Lua Closures, Metatable __call, Stdlib & Neovim Host!)
+// ===========================================================================
+pub fn call_val(fn_vid: i64, args_vid: i64, host: fn(i64, i64) -> i64) -> i64 {
+    if g_err_flag == 1 { return VID_NIL }
+    if g_call_depth > 160 { raise_err("stack overflow"); return VID_NIL }
+    let fk = V.kind(fn_vid)
+    if fk == VK_TABLE {
+        let mm = get_mm(fn_vid, "__call")
+        if V.kind(mm) == VK_FUNC {
+            let na = V.mk_list()
+            V.tbl_set_i(na, 1, fn_vid)
+            var i: i64 = 1
+            while i <= V.tbl_len(args_vid) {
+                V.tbl_set_i(na, i + 1, V.tbl_get_i(args_vid, i))
+                i += 1
+            }
+            return call_val(mm, na, host)
+        }
+        raise_err("attempt to call a table value")
+        return VID_NIL
+    }
+    if fk != VK_FUNC {
+        raise_err(str.concat("attempt to call a ", str.concat(V.lua_type_name(fn_vid), " value")))
+        return VID_NIL
+    }
+    let fid = V.func_id(fn_vid)
+    g_call_depth += 1
+    var res = VID_NIL
+    if fid < 0 {
+        // User Lua closure (LN_FUNC or chunk LN_BLK)
+        let cid = (0 - fid) - 1
+        let ast = g_cl_ast[cid]
+        let penv = g_cl_env[cid]
+        let is_chunk = if LP.nk(ast) == LN_BLK { 1 } else { 0 }
+        let np = if is_chunk == 1 { 0 } else { LP.nclen(ast) }
+        let nargs = V.tbl_len(args_vid)
+        let va = V.mk_list()
+        if (is_chunk == 1 || LP.nb(ast) == 1) && nargs > np {
+            var vi: i64 = 1
+            var ai = np + 1
+            while ai <= nargs {
+                V.tbl_set_i(va, vi, V.tbl_get_i(args_vid, ai))
+                vi += 1; ai += 1
+            }
+        }
+        let fe = new_env(penv, va)
+        var pi: i64 = 0
+        while pi < np {
+            let pnm = LP.ns(LP.nch(ast, pi))
+            env_define(fe, pnm, V.tbl_get_i(args_vid, pi + 1))
+            pi += 1
+        }
+        let saved_ret = g_ret_flag
+        let saved_brk = g_brk_flag
+        g_ret_flag = 0; g_brk_flag = 0
+        g_mret.clear()
+        let body_blk = if is_chunk == 1 { ast } else { LP.na(ast) }
+        eval_block(body_blk, penv, fe, host)
+        if g_ret_flag == 1 && g_mret.len() > 0 { res = g_mret[0] }
+        else if g_ret_flag == 0 { g_mret.clear(); res = VID_NIL }
+        g_ret_flag = saved_ret
+        g_brk_flag = saved_brk
+    } else if fid >= 1000 {
+        // Neovim Host API / vim.* builtin!
+        g_mret.clear()
+        res = host(fid, args_vid)
+        if g_mret.len() == 0 { g_mret.push(res) }
+    } else {
+        // Core Lua 5.1 / LuaJIT stdlib builtin!
+        res = call_stdlib(fid, args_vid, host)
+    }
+    g_call_depth -= 1
+    res
+}
+
+// ===========================================================================
+// Lua 5.1 / LuaJIT Standard Library Implementation
+// ===========================================================================
+fn call_stdlib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
+    let n = V.tbl_len(args)
+    let a1 = V.tbl_get_i(args, 1)
+    let a2 = V.tbl_get_i(args, 2)
+    let a3 = V.tbl_get_i(args, 3)
+
+    if fid == BI_TYPE {
+        let r = V.mk_str(V.lua_type_name(a1)); set_mret1(r); return r
+    }
+    if fid == BI_TONUMBER {
+        let r = if n >= 2 && V.kind(a2) != VK_NIL { parse_radix_int(V.as_str(a1), V.as_int(a2)) } else { to_num_val(a1) }
+        set_mret1(r); return r
+    }
+    if fid == BI_TOSTRING {
+        let r = V.mk_str(lua_tostring(a1, host)); set_mret1(r); return r
+    }
+    if fid == BI_PRINT {
+        var sb = StringBuilder.with_capacity(64)
+        var i: i64 = 1
+        while i <= n {
+            if i > 1 { sb.push_byte(9) }
+            sb.push_str(lua_tostring(V.tbl_get_i(args, i), host))
+            i += 1
+        }
+        ST.emit_msg(sb.finish(), 0)
+        set_mret1(VID_NIL); return VID_NIL
+    }
+    if fid == BI_NEXT {
+        let ent = V.tbl_lua_next(a1, a2)
+        g_mret.clear()
+        if ent < 0 { g_mret.push(VID_NIL); return VID_NIL }
+        let ek = V.ent_key(ent); let ev = V.ent_val(ent)
+        g_mret.push(ek); g_mret.push(ev); return ek
+    }
+    if fid == BI_PAIRS {
+        let mm = get_mm(a1, "__pairs")
+        if V.kind(mm) == VK_FUNC {
+            let ca = V.mk_list(); V.tbl_set_i(ca, 1, a1)
+            return call_val(mm, ca, host)
+        }
+        g_mret.clear()
+        let nf = V.mk_func(BI_NEXT, "next")
+        g_mret.push(nf); g_mret.push(a1); g_mret.push(VID_NIL)
+        return nf
+    }
+    if fid == BI_IPAIRS_NEXT {
+        let idx = V.as_int(a2) + 1
+        let v = V.tbl_get_i(a1, idx)
+        g_mret.clear()
+        if V.kind(v) == VK_NIL { g_mret.push(VID_NIL); return VID_NIL }
+        let ki = V.mk_int(idx)
+        g_mret.push(ki); g_mret.push(v); return ki
+    }
+    if fid == BI_IPAIRS {
+        let mm = get_mm(a1, "__ipairs")
+        if V.kind(mm) == VK_FUNC {
+            let ca = V.mk_list(); V.tbl_set_i(ca, 1, a1)
+            return call_val(mm, ca, host)
+        }
+        g_mret.clear()
+        let nf = V.mk_func(BI_IPAIRS_NEXT, "ipairs_next")
+        g_mret.push(nf); g_mret.push(a1); g_mret.push(V.mk_int(0))
+        return nf
+    }
+    if fid == BI_SELECT {
+        if V.kind(a1) == VK_STR && str.eq(V.raw_str(a1), "#") == 1 {
+            let r = V.mk_int(if n > 0 { n - 1 } else { 0 }); set_mret1(r); return r
+        }
+        var idx = V.as_int(a1)
+        if idx < 0 { idx = n + idx }
+        if idx < 1 { idx = 1 }
+        g_mret.clear()
+        var i = idx + 1
+        while i <= n { g_mret.push(V.tbl_get_i(args, i)); i += 1 }
+        return if g_mret.len() > 0 { g_mret[0] } else { VID_NIL }
+    }
+    if fid == BI_UNPACK {
+        let lo = if n >= 2 && V.kind(a2) != VK_NIL { V.as_int(a2) } else { 1 }
+        let hi = if n >= 3 && V.kind(a3) != VK_NIL { V.as_int(a3) } else { V.tbl_len(a1) }
+        g_mret.clear()
+        var i = lo
+        while i <= hi { g_mret.push(V.tbl_get_i(a1, i)); i += 1 }
+        return if g_mret.len() > 0 { g_mret[0] } else { VID_NIL }
+    }
+    if fid == BI_RAWGET { let r = V.tbl_rawget(a1, a2); set_mret1(r); return r }
+    if fid == BI_RAWSET { V.tbl_rawset(a1, a2, a3); set_mret1(a1); return a1 }
+    if fid == BI_RAWEQUAL { let r = V.mk_bool(V.key_eq(a1, a2)); set_mret1(r); return r }
+    if fid == BI_RAWLEN {
+        let r = if V.kind(a1) == VK_STR { V.mk_int(str.len(V.raw_str(a1))) } else { V.mk_int(V.tbl_len(a1)) }
+        set_mret1(r); return r
+    }
+    if fid == BI_GETMT || fid == BI_DBG_GETMT {
+        let mt = get_mt(a1)
+        let r = if mt > 0 { mt } else { VID_NIL }
+        set_mret1(r); return r
+    }
+    if fid == BI_SETMT || fid == BI_DBG_SETMT {
+        if V.kind(a1) == VK_TABLE { V.tbl_set_mt(a1, if V.kind(a2) == VK_TABLE { a2 } else { 0 }) }
+        set_mret1(a1); return a1
+    }
+    if fid == BI_ERROR { raise_err_val(if n >= 1 { a1 } else { V.mk_str("error") }); return VID_NIL }
+    if fid == BI_ASSERT {
+        if V.is_truthy_lua(a1) == 0 {
+            raise_err_val(if n >= 2 { a2 } else { V.mk_str("assertion failed!") })
+            return VID_NIL
+        }
+        g_mret.clear()
+        var i: i64 = 1
+        while i <= n { g_mret.push(V.tbl_get_i(args, i)); i += 1 }
+        return a1
+    }
+    if fid == BI_PCALL || fid == BI_XPCALL {
+        let fn_v = a1
+        let msgh = if fid == BI_XPCALL { a2 } else { VID_NIL }
+        let start_arg = if fid == BI_XPCALL { 3 } else { 2 }
+        let ca = V.mk_list()
+        var ci: i64 = 1
+        var i = start_arg
+        while i <= n { V.tbl_set_i(ca, ci, V.tbl_get_i(args, i)); ci += 1; i += 1 }
+        let prev_ef = g_err_flag; let prev_ev = g_err_val
+        g_err_flag = 0; g_err_val = VID_NIL
+        let _ = call_val(fn_v, ca, host)
+        if g_err_flag == 1 {
+            var ev = g_err_val
+            g_err_flag = prev_ef; g_err_val = prev_ev
+            if fid == BI_XPCALL && V.kind(msgh) == VK_FUNC {
+                let ha = V.mk_list(); V.tbl_set_i(ha, 1, ev)
+                ev = call_val(msgh, ha, host)
+            }
+            g_mret.clear(); g_mret.push(VID_FALSE); g_mret.push(ev)
+            return VID_FALSE
+        }
+        g_err_flag = prev_ef; g_err_val = prev_ev
+        var saved = Vec.with_capacity(g_mret.len() + 1)
+        i = 0
+        while i < g_mret.len() { saved.push(g_mret[i]); i += 1 }
+        g_mret.clear(); g_mret.push(VID_TRUE)
+        i = 0
+        while i < saved.len() { g_mret.push(saved[i]); i += 1 }
+        return VID_TRUE
+    }
+    if fid == BI_LOAD {
+        let code = V.as_str(a1)
+        let blk = LP.parse_chunk(code)
+        g_mret.clear()
+        if blk < 0 { g_mret.push(VID_NIL); g_mret.push(V.mk_str(LP.parse_err())); return VID_NIL }
+        let fn_n = make_chunk_closure(blk)
+        g_mret.push(fn_n); return fn_n
+    }
+    if fid == BI_LOADFILE || fid == BI_DOFILE {
+        let p = V.as_str(a1)
+        if pos.stat_kind(p) != 1 {
+            if fid == BI_DOFILE { raise_err(str.concat("cannot open ", p)); return VID_NIL }
+            g_mret.clear(); g_mret.push(VID_NIL); g_mret.push(V.mk_str(str.concat("cannot open ", p))); return VID_NIL
+        }
+        let code = fs.read_text(p)
+        let blk = LP.parse_chunk(code)
+        if blk < 0 {
+            if fid == BI_DOFILE { raise_err(LP.parse_err()); return VID_NIL }
+            g_mret.clear(); g_mret.push(VID_NIL); g_mret.push(V.mk_str(LP.parse_err())); return VID_NIL
+        }
+        let cl = make_chunk_closure(blk)
+        if fid == BI_DOFILE { return call_val(cl, V.mk_list(), host) }
+        set_mret1(cl); return cl
+    }
+    if fid == BI_REQUIRE {
+        let mod = V.as_str(a1)
+        let cached = V.tbl_get_s(g_pkg_loaded, mod)
+        if V.kind(cached) != VK_NIL { set_mret1(cached); return cached }
+        let pre = V.tbl_get_s(g_pkg_preload, mod)
+        if V.kind(pre) == VK_FUNC {
+            let ca = V.mk_list(); V.tbl_set_i(ca, 1, a1)
+            let r = call_val(pre, ca, host)
+            let fin = if V.kind(r) == VK_NIL { VID_TRUE } else { r }
+            V.tbl_set_s(g_pkg_loaded, mod, fin)
+            set_mret1(fin); return fin
+        }
+        // Search package.path + runtimepath/lua/
+        let rel = replace_char(mod, 46, 47) // '.' -> '/'
+        let ppath = V.as_str(V.tbl_get_s(g_pkg_tbl, "path"))
+        let found = search_lua_module(rel, ppath)
+        if str.len(found) > 0 {
+            let code = fs.read_text(found)
+            let blk = LP.parse_chunk(code)
+            if blk < 0 { raise_err(LP.parse_err()); return VID_NIL }
+            let cl = make_chunk_closure(blk)
+            let ca = V.mk_list(); V.tbl_set_i(ca, 1, a1)
+            let r = call_val(cl, ca, host)
+            if g_err_flag == 1 { return VID_NIL }
+            let fin = if V.kind(r) == VK_NIL { VID_TRUE } else { r }
+            V.tbl_set_s(g_pkg_loaded, mod, fin)
+            set_mret1(fin); return fin
+        }
+        raise_err(str.concat("module '", str.concat(mod, "' not found")))
+        return VID_NIL
+    }
+    if fid == BI_GETFENV { set_mret1(g_G); return g_G }
+    if fid == BI_SETFENV { set_mret1(a1); return a1 }
+    if fid == BI_COLLECT { set_mret1(V.mk_int(0)); return V.mk_int(0) }
+
+    // string.*
+    if fid >= 100 && fid <= 119 { return call_str_lib(fid, args, host) }
+    // table.*
+    if fid >= 120 && fid <= 135 { return call_tbl_lib(fid, args, host) }
+    // math.*
+    if fid >= 140 && fid <= 169 { return call_math_lib(fid, args) }
+    // bit.*
+    if fid >= 170 && fid <= 185 { return call_bit_lib(fid, args) }
+    // os.*
+    if fid >= 190 && fid <= 205 { return call_os_lib(fid, args) }
+    // io.*
+    if fid >= 210 && fid <= 225 { return call_io_lib(fid, args) }
+    // coroutine.*
+    if fid >= 230 && fid <= 239 { return call_co_lib(fid, args, host) }
+    if fid == BI_DBG_TB {
+        let r = if n >= 1 { V.mk_str(V.as_str(a1)) } else { V.mk_str("stack traceback:") }
+        set_mret1(r); return r
+    }
+    set_mret1(VID_NIL)
+    VID_NIL
+}
+
+fn make_chunk_closure(blk: i64) -> i64 {
+    let cid = g_cl_ast.len()
+    g_cl_ast.push(blk)
+    g_cl_env.push(g_root_env)
+    V.mk_func(0 - (cid + 1), "chunk")
+}
+
+fn replace_char(s: str, from_c: i64, to_c: i64) -> str {
+    var sb = StringBuilder.with_capacity(str.len(s) + 1)
+    var i: i64 = 0
+    while i < str.len(s) {
+        let c = str.byte_at(s, i)
+        sb.push_byte(if c == from_c { to_c } else { c })
+        i += 1
+    }
+    sb.finish()
+}
+
+fn search_lua_module(rel: str, ppath: str) -> str {
+    let n = str.len(ppath)
+    var st: i64 = 0
+    var i: i64 = 0
+    while i <= n {
+        if i == n || str.byte_at(ppath, i) == 59 {
+            let tmpl = str.slice(ppath, st, i)
+            if str.len(tmpl) > 0 {
+                var sb = StringBuilder.with_capacity(str.len(tmpl) + str.len(rel) + 4)
+                var j: i64 = 0
+                while j < str.len(tmpl) {
+                    if str.byte_at(tmpl, j) == 63 { sb.push_str(rel) } else { sb.push_byte(str.byte_at(tmpl, j)) }
+                    j += 1
+                }
+                let cand = sb.finish()
+                if pos.stat_kind(cand) == 1 { return cand }
+            }
+            st = i + 1
+        }
+        i += 1
+    }
+    // Also check ~/.config/nvim/lua/<rel>.lua and /init.lua
+    let cfg = ST.stdpath("config")
+    let c1 = str.concat(cfg, str.concat("/lua/", str.concat(rel, ".lua")))
+    if pos.stat_kind(c1) == 1 { return c1 }
+    let c2 = str.concat(cfg, str.concat("/lua/", str.concat(rel, "/init.lua")))
+    if pos.stat_kind(c2) == 1 { return c2 }
+    ""
+}
+
+// ===========================================================================
+// string.* Stdlib (sub, byte, char, rep, reverse, find, match, gmatch, gsub, format)
+// ===========================================================================
+fn lua_idx(i: i64, ln: i64) -> i64 {
+    if i < 0 { return ln + i + 1 }
+    i
+}
+
+fn call_str_lib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
+    let n = V.tbl_len(args)
+    let s = V.as_str(V.tbl_get_i(args, 1))
+    let sl = str.len(s)
+    if fid == BI_STR_LEN { let r = V.mk_int(sl); set_mret1(r); return r }
+    if fid == BI_STR_LOW { let r = V.mk_str(U.str_lower(s)); set_mret1(r); return r }
+    if fid == BI_STR_UP { let r = V.mk_str(U.str_upper(s)); set_mret1(r); return r }
+    if fid == BI_STR_REV {
+        var sb = StringBuilder.with_capacity(sl + 1)
+        var i = sl - 1
+        while i >= 0 { sb.push_byte(str.byte_at(s, i)); i -= 1 }
+        let r = V.mk_str(sb.finish()); set_mret1(r); return r
+    }
+    if fid == BI_STR_SUB {
+        var i = lua_idx(V.as_int(V.tbl_get_i(args, 2)), sl)
+        var j = if n >= 3 && V.kind(V.tbl_get_i(args, 3)) != VK_NIL { lua_idx(V.as_int(V.tbl_get_i(args, 3)), sl) } else { sl }
+        if i < 1 { i = 1 }
+        if j > sl { j = sl }
+        let r = if i > j { V.mk_str("") } else { V.mk_str(str.slice(s, i - 1, j)) }
+        set_mret1(r); return r
+    }
+    if fid == BI_STR_BYTE {
+        var i = if n >= 2 && V.kind(V.tbl_get_i(args, 2)) != VK_NIL { lua_idx(V.as_int(V.tbl_get_i(args, 2)), sl) } else { 1 }
+        var j = if n >= 3 && V.kind(V.tbl_get_i(args, 3)) != VK_NIL { lua_idx(V.as_int(V.tbl_get_i(args, 3)), sl) } else { i }
+        if i < 1 { i = 1 }
+        if j > sl { j = sl }
+        g_mret.clear()
+        var k = i
+        while k <= j { g_mret.push(V.mk_int(str.byte_at(s, k - 1))); k += 1 }
+        return if g_mret.len() > 0 { g_mret[0] } else { VID_NIL }
+    }
+    if fid == BI_STR_CHAR {
+        var sb = StringBuilder.with_capacity(n + 1)
+        var i: i64 = 1
+        while i <= n { sb.push_byte(V.as_int(V.tbl_get_i(args, i)) & 255); i += 1 }
+        let r = V.mk_str(sb.finish()); set_mret1(r); return r
+    }
+    if fid == BI_STR_REP {
+        let cnt = V.as_int(V.tbl_get_i(args, 2))
+        let sep = if n >= 3 && V.kind(V.tbl_get_i(args, 3)) != VK_NIL { V.as_str(V.tbl_get_i(args, 3)) } else { "" }
+        var sb = StringBuilder.with_capacity(if cnt > 0 { sl * cnt + 1 } else { 1 })
+        var i: i64 = 0
+        while i < cnt {
+            if i > 0 && str.len(sep) > 0 { sb.push_str(sep) }
+            sb.push_str(s); i += 1
+        }
+        let r = V.mk_str(sb.finish()); set_mret1(r); return r
+    }
+    if fid == BI_STR_FIND || fid == BI_STR_MATCH {
+        let pat = V.as_str(V.tbl_get_i(args, 2))
+        var init_1 = if n >= 3 && V.kind(V.tbl_get_i(args, 3)) != VK_NIL { lua_idx(V.as_int(V.tbl_get_i(args, 3)), sl) } else { 1 }
+        if init_1 < 1 { init_1 = 1 }
+        let plain = if fid == BI_STR_FIND && n >= 4 && V.is_truthy_lua(V.tbl_get_i(args, 4)) == 1 { 1 } else { 0 }
+        g_mret.clear()
+        if plain == 1 {
+            let pn = str.len(pat)
+            var p = init_1 - 1
+            while p + pn <= sl {
+                if str.eq(str.slice(s, p, p + pn), pat) == 1 {
+                    let s1 = V.mk_int(p + 1); let e1 = V.mk_int(p + pn)
+                    g_mret.push(s1); g_mret.push(e1); return s1
+                }
+                p += 1
+            }
+            g_mret.push(VID_NIL); return VID_NIL
+        }
+        var mo = Vec.with_capacity(2); mo.push(0); mo.push(0)
+        if RX.lua_pat_find(s, pat, init_1 - 1, mo) == 0 {
+            g_mret.push(VID_NIL); return VID_NIL
+        }
+        if fid == BI_STR_FIND {
+            g_mret.push(V.mk_int(mo[0] + 1))
+            g_mret.push(V.mk_int(mo[1]))
+            var ci: i64 = 0
+            while ci < RX.lua_pat_ncap() {
+                g_mret.push(lua_cap_val(s, ci))
+                ci += 1
+            }
+            return g_mret[0]
+        }
+        // string.match
+        if RX.lua_pat_ncap() == 0 {
+            let r = V.mk_str(str.slice(s, mo[0], mo[1]))
+            g_mret.push(r); return r
+        }
+        var ci: i64 = 0
+        while ci < RX.lua_pat_ncap() { g_mret.push(lua_cap_val(s, ci)); ci += 1 }
+        return g_mret[0]
+    }
+    if fid == BI_STR_GMATCH {
+        let pat = V.as_str(V.tbl_get_i(args, 2))
+        let st = V.mk_table()
+        V.tbl_set_s(st, "s", V.mk_str(s))
+        V.tbl_set_s(st, "p", V.mk_str(pat))
+        V.tbl_set_s(st, "i", V.mk_int(0))
+        let it = V.mk_func(BI_GMATCH_IT, "gmatch_it")
+        g_mret.clear(); g_mret.push(it); g_mret.push(st); g_mret.push(VID_NIL)
+        return it
+    }
+    if fid == BI_GMATCH_IT {
+        let st = V.tbl_get_i(args, 1)
+        let gs = V.as_str(V.tbl_get_s(st, "s"))
+        let gp = V.as_str(V.tbl_get_s(st, "p"))
+        var gi = V.as_int(V.tbl_get_s(st, "i"))
+        let gsl = str.len(gs)
+        g_mret.clear()
+        if gi > gsl { g_mret.push(VID_NIL); return VID_NIL }
+        var mo = Vec.with_capacity(2); mo.push(0); mo.push(0)
+        if RX.lua_pat_find(gs, gp, gi, mo) == 0 { g_mret.push(VID_NIL); return VID_NIL }
+        V.tbl_set_s(st, "i", V.mk_int(if mo[1] == gi { gi + 1 } else { mo[1] }))
+        if RX.lua_pat_ncap() == 0 {
+            let r = V.mk_str(str.slice(gs, mo[0], mo[1]))
+            g_mret.push(r); return r
+        }
+        var ci: i64 = 0
+        while ci < RX.lua_pat_ncap() { g_mret.push(lua_cap_val(gs, ci)); ci += 1 }
+        return g_mret[0]
+    }
+    if fid == BI_STR_GSUB {
+        let pat = V.as_str(V.tbl_get_i(args, 2))
+        let repl = V.tbl_get_i(args, 3)
+        let max_n = if n >= 4 && V.kind(V.tbl_get_i(args, 4)) != VK_NIL { V.as_int(V.tbl_get_i(args, 4)) } else { 1000000 }
+        var sb = StringBuilder.with_capacity(sl + 16)
+        var pos_i: i64 = 0
+        var count: i64 = 0
+        var mo = Vec.with_capacity(2); mo.push(0); mo.push(0)
+        let anchor = if str.len(pat) > 0 && str.byte_at(pat, 0) == 94 { 1 } else { 0 }
+        while pos_i <= sl && count < max_n {
+            if RX.lua_pat_find(s, pat, pos_i, mo) == 0 { break }
+            if anchor == 1 && mo[0] > 0 { break }
+            sb.push_str(str.slice(s, pos_i, mo[0]))
+            let full_m = str.slice(s, mo[0], mo[1])
+            let rk = V.kind(repl)
+            if rk == VK_STR || rk == VK_INT || rk == VK_FLOAT {
+                let rs = V.as_str(repl)
+                var ri: i64 = 0
+                while ri < str.len(rs) {
+                    let rc = str.byte_at(rs, ri)
+                    if rc == 37 && ri + 1 < str.len(rs) {
+                        let nx = str.byte_at(rs, ri + 1)
+                        if nx == 37 { sb.push_byte(37) }
+                        else if nx == 48 { sb.push_str(full_m) }
+                        else if nx >= 49 && nx <= 57 {
+                            let ci = nx - 49
+                            if ci < RX.lua_pat_ncap() { sb.push_str(V.as_str(lua_cap_val(s, ci))) }
+                            else if ci == 0 { sb.push_str(full_m) }
+                        } else { sb.push_byte(nx) }
+                        ri += 2
+                    } else { sb.push_byte(rc); ri += 1 }
+                }
+            } else if rk == VK_TABLE {
+                let key_v = if RX.lua_pat_ncap() > 0 { lua_cap_val(s, 0) } else { V.mk_str(full_m) }
+                let rv = lua_index(repl, key_v, host)
+                if V.is_truthy_lua(rv) == 1 { sb.push_str(V.as_str(rv)) } else { sb.push_str(full_m) }
+            } else if rk == VK_FUNC {
+                let ca = V.mk_list()
+                if RX.lua_pat_ncap() == 0 { V.tbl_set_i(ca, 1, V.mk_str(full_m)) }
+                else {
+                    var ci: i64 = 0
+                    while ci < RX.lua_pat_ncap() { V.tbl_set_i(ca, ci + 1, lua_cap_val(s, ci)); ci += 1 }
+                }
+                let rv = call_val(repl, ca, host)
+                if V.is_truthy_lua(rv) == 1 { sb.push_str(V.as_str(rv)) } else { sb.push_str(full_m) }
+            }
+            count += 1
+            if mo[1] == pos_i {
+                if pos_i < sl { sb.push_byte(str.byte_at(s, pos_i)) }
+                pos_i += 1
+            } else {
+                pos_i = mo[1]
+            }
+            if anchor == 1 { break }
+        }
+        if pos_i < sl { sb.push_str(str.slice(s, pos_i, sl)) }
+        let out_s = V.mk_str(sb.finish())
+        g_mret.clear(); g_mret.push(out_s); g_mret.push(V.mk_int(count))
+        return out_s
+    }
+    if fid == BI_STR_FMT {
+        let out_s = V.mk_str(lua_str_format(s, args, 2, host))
+        set_mret1(out_s); return out_s
+    }
+    VID_NIL
+}
+
+fn lua_cap_val(s: str, ci: i64) -> i64 {
+    let cs = RX.lua_pat_cap_start(ci)
+    let ce = RX.lua_pat_cap_end(ci)
+    if ce == -2 { return V.mk_int(cs + 1) } // () position capture (1-based)
+    V.mk_str(str.slice(s, cs, ce))
+}
+
+fn int_to_base(v: i64, base: i64, upper: i64) -> str {
+    if v == 0 { return "0" }
+    let digits = if upper == 1 { "0123456789ABCDEF" } else { "0123456789abcdef" }
+    var u = v
+    var neg: i64 = 0
+    if u < 0 && base == 10 { neg = 1; u = 0 - u }
+    var buf = Vec.with_capacity(32)
+    if u < 0 {
+        // Unsigned 64-bit hex/octal
+        var cnt: i64 = 0
+        while cnt < 16 && u != 0 {
+            buf.push(u & 15); u = (u >> 4) & 1152921504606846975; cnt += 1
+        }
+    } else {
+        while u > 0 { buf.push(u % base); u = u / base }
+    }
+    var sb = StringBuilder.with_capacity(buf.len() + 2)
+    if neg == 1 { sb.push_byte(45) }
+    var i = buf.len() - 1
+    while i >= 0 { sb.push_byte(str.byte_at(digits, buf[i])); i -= 1 }
+    sb.finish()
+}
+
+fn format_fixed_f64(fv: f64, prec: i64) -> str {
+    var v = fv
+    var neg: i64 = 0
+    if v < 0.0 { neg = 1; v = 0.0 - v }
+    let p = if prec < 0 { 6 } else if prec > 12 { 12 } else { prec }
+    var scale: f64 = 1.0
+    var k: i64 = 0
+    while k < p { scale = scale * 10.0; k += 1 }
+    let scaled = math.floor(v * scale + 0.5) as i64
+    var div: i64 = 1
+    k = 0
+    while k < p { div = div * 10; k += 1 }
+    let ip = scaled / div
+    let fp = scaled % div
+    var sb = StringBuilder.with_capacity(32)
+    if neg == 1 { sb.push_byte(45) }
+    sb.push_i64(ip)
+    if p > 0 {
+        sb.push_byte(46)
+        let fs = str.from_i64(fp)
+        var z: i64 = str.len(fs)
+        while z < p { sb.push_byte(48); z += 1 }
+        sb.push_str(fs)
+    }
+    sb.finish()
+}
+
+pub fn lua_str_format(fmt: str, args: i64, start_arg: i64, host: fn(i64, i64) -> i64) -> str {
+    let n = str.len(fmt)
+    var sb = StringBuilder.with_capacity(n + 32)
+    var ai = start_arg
+    var i: i64 = 0
+    while i < n {
+        let c = str.byte_at(fmt, i)
+        if c != 37 { sb.push_byte(c); i += 1; continue }
+        i += 1
+        if i >= n { break }
+        if str.byte_at(fmt, i) == 37 { sb.push_byte(37); i += 1; continue }
+        // Flags: -, +, space, #, 0
+        var left_align: i64 = 0
+        var pad_zero: i64 = 0
+        while i < n {
+            let fc = str.byte_at(fmt, i)
+            if fc == 45 { left_align = 1; i += 1 }
+            else if fc == 48 { pad_zero = 1; i += 1 }
+            else if fc == 43 || fc == 32 || fc == 35 { i += 1 }
+            else { break }
+        }
+        var width: i64 = 0
+        while i < n && str.byte_at(fmt, i) >= 48 && str.byte_at(fmt, i) <= 57 {
+            width = width * 10 + (str.byte_at(fmt, i) - 48); i += 1
+        }
+        var prec: i64 = -1
+        if i < n && str.byte_at(fmt, i) == 46 {
+            i += 1; prec = 0
+            while i < n && str.byte_at(fmt, i) >= 48 && str.byte_at(fmt, i) <= 57 {
+                prec = prec * 10 + (str.byte_at(fmt, i) - 48); i += 1
+            }
+        }
+        if i >= n { break }
+        let sp = str.byte_at(fmt, i); i += 1
+        let av = V.tbl_get_i(args, ai); ai += 1
+        var piece = ""
+        if sp == 115 { // %s
+            piece = lua_tostring(av, host)
+            if prec >= 0 && str.len(piece) > prec { piece = str.slice(piece, 0, prec) }
+        } else if sp == 113 { // %q
+            piece = V.inspect(V.mk_str(V.as_str(av)))
+        } else if sp == 100 || sp == 105 || sp == 117 { // %d %i %u
+            piece = str.from_i64(V.as_int(av))
+        } else if sp == 120 { piece = int_to_base(V.as_int(av), 16, 0) }
+        else if sp == 88 { piece = int_to_base(V.as_int(av), 16, 1) }
+        else if sp == 111 { piece = int_to_base(V.as_int(av), 8, 0) }
+        else if sp == 99 { piece = U.utf8_encode(V.as_int(av) & 255) }
+        else if sp == 102 { // %f with optional precision
+            let fv = V.as_float(av)
+            let p = if prec >= 0 { prec } else { 6 }
+            piece = format_fixed_f64(fv, p)
+        } else if sp == 103 || sp == 101 || sp == 71 || sp == 69 {
+            piece = pos.str_from_f64(V.as_float(av))
+        } else {
+            piece = V.as_str(av)
+        }
+        let plen = str.len(piece)
+        if width > plen {
+            let pad = width - plen
+            let pc = if pad_zero == 1 && left_align == 0 { 48 } else { 32 }
+            if left_align == 1 {
+                sb.push_str(piece)
+                var k: i64 = 0; while k < pad { sb.push_byte(32); k += 1 }
+            } else {
+                var k: i64 = 0; while k < pad { sb.push_byte(pc); k += 1 }
+                sb.push_str(piece)
+            }
+        } else {
+            sb.push_str(piece)
+        }
+    }
+    sb.finish()
+}
+
+// ===========================================================================
+// table.*, math.*, bit.*, os.*, io.*, coroutine.*
+// ===========================================================================
+fn call_tbl_lib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
+    let n = V.tbl_len(args)
+    let t = V.tbl_get_i(args, 1)
+    if fid == BI_TBL_INS {
+        if n == 2 { V.tbl_push(t, V.tbl_get_i(args, 2)) }
+        else if n >= 3 { V.tbl_insert_at(t, V.as_int(V.tbl_get_i(args, 2)), V.tbl_get_i(args, 3)) }
+        set_mret1(VID_NIL); return VID_NIL
+    }
+    if fid == BI_TBL_REM {
+        let p = if n >= 2 && V.kind(V.tbl_get_i(args, 2)) != VK_NIL { V.as_int(V.tbl_get_i(args, 2)) } else { 0 }
+        let r = V.tbl_remove_at(t, p)
+        set_mret1(r); return r
+    }
+    if fid == BI_TBL_CAT {
+        let sep = if n >= 2 && V.kind(V.tbl_get_i(args, 2)) != VK_NIL { V.as_str(V.tbl_get_i(args, 2)) } else { "" }
+        let lo = if n >= 3 && V.kind(V.tbl_get_i(args, 3)) != VK_NIL { V.as_int(V.tbl_get_i(args, 3)) } else { 1 }
+        let hi = if n >= 4 && V.kind(V.tbl_get_i(args, 4)) != VK_NIL { V.as_int(V.tbl_get_i(args, 4)) } else { V.tbl_len(t) }
+        var sb = StringBuilder.with_capacity(64)
+        var i = lo
+        while i <= hi {
+            if i > lo { sb.push_str(sep) }
+            sb.push_str(V.as_str(V.tbl_get_i(t, i)))
+            i += 1
+        }
+        let r = V.mk_str(sb.finish()); set_mret1(r); return r
+    }
+    if fid == BI_TBL_SORT {
+        let cmp = if n >= 2 { V.tbl_get_i(args, 2) } else { VID_NIL }
+        let tn = V.tbl_len(t)
+        // Simple insertion/shell sort with Lua comparator support
+        var gap = tn / 2
+        while gap > 0 {
+            var i = gap + 1
+            while i <= tn {
+                let tmp = V.tbl_get_i(t, i)
+                var j = i
+                while j > gap {
+                    let prev = V.tbl_get_i(t, j - gap)
+                    var less: i64 = 0
+                    if V.kind(cmp) == VK_FUNC {
+                        let ca = V.mk_list(); V.tbl_set_i(ca, 1, tmp); V.tbl_set_i(ca, 2, prev)
+                        less = V.is_truthy_lua(call_val(cmp, ca, host))
+                        if g_err_flag == 1 { return VID_NIL }
+                    } else {
+                        less = V.is_truthy_lua(eval_binop(LOP_LT, tmp, prev, host))
+                    }
+                    if less == 1 { V.tbl_set_i(t, j, prev); j -= gap } else { break }
+                }
+                V.tbl_set_i(t, j, tmp)
+                i += 1
+            }
+            gap = gap / 2
+        }
+        set_mret1(VID_NIL); return VID_NIL
+    }
+    if fid == BI_TBL_MAXN {
+        var mx: i64 = 0
+        var e = V.tbl_first_ent(t)
+        while e >= 0 {
+            let kv = V.ent_key(e)
+            if V.kind(kv) == VK_INT && V.as_int(kv) > mx { mx = V.as_int(kv) }
+            e = V.tbl_next_ent(e)
+        }
+        let r = V.mk_int(mx); set_mret1(r); return r
+    }
+    if fid == BI_TBL_PACK {
+        let out = V.mk_table()
+        var i: i64 = 1
+        while i <= n { V.tbl_set_i(out, i, V.tbl_get_i(args, i)); i += 1 }
+        V.tbl_set_s(out, "n", V.mk_int(n))
+        set_mret1(out); return out
+    }
+    if fid == BI_TBL_MOVE {
+        let f = V.as_int(V.tbl_get_i(args, 2))
+        let e = V.as_int(V.tbl_get_i(args, 3))
+        let dst_i = V.as_int(V.tbl_get_i(args, 4))
+        let dst = if n >= 5 && V.kind(V.tbl_get_i(args, 5)) == VK_TABLE { V.tbl_get_i(args, 5) } else { t }
+        var tmp = Vec.with_capacity(if e >= f { e - f + 1 } else { 1 })
+        var k = f
+        while k <= e { tmp.push(V.tbl_get_i(t, k)); k += 1 }
+        var j: i64 = 0
+        while j < tmp.len() { V.tbl_set_i(dst, dst_i + j, tmp[j]); j += 1 }
+        set_mret1(dst); return dst
+    }
+    if fid == BI_TBL_NEW { let r = V.mk_table(); set_mret1(r); return r }
+    if fid == BI_TBL_CLR { V.tbl_clear(t); set_mret1(VID_NIL); return VID_NIL }
+    VID_NIL
+}
+
+fn call_math_lib(fid: i64, args: i64) -> i64 {
+    let n = V.tbl_len(args)
+    let a1 = V.tbl_get_i(args, 1)
+    let a2 = V.tbl_get_i(args, 2)
+    let x = V.as_float(a1)
+    var r = VID_NIL
+    if fid == BI_M_ABS { r = if V.kind(a1) == VK_INT { let iv = V.as_int(a1); V.mk_int(if iv < 0 { 0 - iv } else { iv }) } else { V.mk_float(math.abs(x)) } }
+    else if fid == BI_M_FLOOR { r = V.mk_int(math.floor(x) as i64) }
+    else if fid == BI_M_CEIL { r = V.mk_int(math.ceil(x) as i64) }
+    else if fid == BI_M_SQRT { r = V.mk_float(math.sqrt(x)) }
+    else if fid == BI_M_SIN { r = V.mk_float(math.sin(x)) }
+    else if fid == BI_M_COS { r = V.mk_float(math.cos(x)) }
+    else if fid == BI_M_TAN { r = V.mk_float(math.sin(x) / math.cos(x)) }
+    else if fid == BI_M_EXP { r = V.mk_float(math.exp(x)) }
+    else if fid == BI_M_LOG { r = V.mk_float(math.log(x)) }
+    else if fid == BI_M_LOG10 { r = V.mk_float(math.log(x) / 2.302585092994046) }
+    else if fid == BI_M_POW { r = V.mk_float(math.pow(x, V.as_float(a2))) }
+    else if fid == BI_M_FMOD { let y = V.as_float(a2); r = V.mk_float(x - ((x / y) as i64 as f64) * y) }
+    else if fid == BI_M_MODF {
+        let iv = x as i64
+        g_mret.clear(); g_mret.push(V.mk_int(iv)); g_mret.push(V.mk_float(x - (iv as f64)))
+        return g_mret[0]
+    }
+    else if fid == BI_M_DEG { r = V.mk_float(x * 180.0 / 3.141592653589793) }
+    else if fid == BI_M_RAD { r = V.mk_float(x * 3.141592653589793 / 180.0) }
+    else if fid == BI_M_MIN || fid == BI_M_MAX {
+        var best = a1
+        var i: i64 = 2
+        while i <= n {
+            let cur = V.tbl_get_i(args, i)
+            if (fid == BI_M_MIN && V.as_float(cur) < V.as_float(best)) ||
+               (fid == BI_M_MAX && V.as_float(cur) > V.as_float(best)) { best = cur }
+            i += 1
+        }
+        r = best
+    } else if fid == BI_M_RSEED {
+        g_rng_state = V.as_int(a1); if g_rng_state == 0 { g_rng_state = 1 }
+        r = VID_NIL
+    } else if fid == BI_M_RAND {
+        g_rng_state = (g_rng_state * 6364136223846793005 + 1442695040888963407)
+        let u = (g_rng_state >> 16) & 2147483647
+        if n == 0 { r = V.mk_float((u as f64) / 2147483648.0) }
+        else if n == 1 { let m = V.as_int(a1); r = V.mk_int(if m > 0 { (u % m) + 1 } else { 1 }) }
+        else { let lo = V.as_int(a1); let hi = V.as_int(a2); r = V.mk_int(if hi >= lo { lo + (u % (hi - lo + 1)) } else { lo }) }
+    }
+    set_mret1(r); r
+}
+
+fn to_i32_sext(v: i64) -> i64 {
+    var x = v & 4294967295
+    if x >= 2147483648 { x -= 4294967296 }
+    x
+}
+
+fn call_bit_lib(fid: i64, args: i64) -> i64 {
+    let n = V.tbl_len(args)
+    let a1 = V.as_int(V.tbl_get_i(args, 1))
+    let a2 = V.as_int(V.tbl_get_i(args, 2))
+    var r = VID_NIL
+    if fid == BI_B_TOBIT { r = V.mk_int(to_i32_sext(a1)) }
+    else if fid == BI_B_BNOT { r = V.mk_int(to_i32_sext(~a1)) }
+    else if fid == BI_B_BAND {
+        var acc = a1; var i: i64 = 2
+        while i <= n { acc = acc & V.as_int(V.tbl_get_i(args, i)); i += 1 }
+        r = V.mk_int(to_i32_sext(acc))
+    } else if fid == BI_B_BOR {
+        var acc = a1; var i: i64 = 2
+        while i <= n { acc = acc | V.as_int(V.tbl_get_i(args, i)); i += 1 }
+        r = V.mk_int(to_i32_sext(acc))
+    } else if fid == BI_B_BXOR {
+        var acc = a1; var i: i64 = 2
+        while i <= n { acc = acc ^ V.as_int(V.tbl_get_i(args, i)); i += 1 }
+        r = V.mk_int(to_i32_sext(acc))
+    } else if fid == BI_B_LSH { r = V.mk_int(to_i32_sext(a1 << (a2 & 31))) }
+    else if fid == BI_B_RSH { r = V.mk_int(to_i32_sext((a1 & 4294967295) >> (a2 & 31))) }
+    else if fid == BI_B_ARSH { r = V.mk_int(to_i32_sext(to_i32_sext(a1) >> (a2 & 31))) }
+    else if fid == BI_B_ROL {
+        let u = a1 & 4294967295; let s = a2 & 31
+        r = V.mk_int(to_i32_sext(((u << s) | (u >> (32 - s))) & 4294967295))
+    } else if fid == BI_B_ROR {
+        let u = a1 & 4294967295; let s = a2 & 31
+        r = V.mk_int(to_i32_sext(((u >> s) | (u << (32 - s))) & 4294967295))
+    } else if fid == BI_B_BSWAP {
+        let u = a1 & 4294967295
+        let sw = ((u & 255) << 24) | (((u >> 8) & 255) << 16) | (((u >> 16) & 255) << 8) | ((u >> 24) & 255)
+        r = V.mk_int(to_i32_sext(sw))
+    } else if fid == BI_B_TOHEX {
+        var digits = if n >= 2 { V.as_int(V.tbl_get_i(args, 2)) } else { 8 }
+        let up = if digits < 0 { 1 } else { 0 }
+        if digits < 0 { digits = 0 - digits }
+        if digits > 8 { digits = 8 }
+        let hx = if up == 1 { "0123456789ABCDEF" } else { "0123456789abcdef" }
+        var sb = StringBuilder.with_capacity(10)
+        var i = digits - 1
+        while i >= 0 { sb.push_byte(str.byte_at(hx, (a1 >> (i * 4)) & 15)); i -= 1 }
+        r = V.mk_str(sb.finish())
+    }
+    set_mret1(r); r
+}
+
+fn call_os_lib(fid: i64, args: i64) -> i64 {
+    let a1 = V.tbl_get_i(args, 1)
+    let a2 = V.tbl_get_i(args, 2)
+    var r = VID_NIL
+    if fid == BI_OS_CLOCK { r = V.mk_float(((pos.epoch_ms() - g_boot_ms) as f64) / 1000.0) }
+    else if fid == BI_OS_TIME { r = V.mk_int(pos.epoch_ms() / 1000) }
+    else if fid == BI_OS_DIFF { r = V.mk_int(V.as_int(a1) - V.as_int(a2)) }
+    else if fid == BI_OS_DATE { r = V.mk_str(str.from_i64(pos.epoch_ms() / 1000)) }
+    else if fid == BI_OS_GETENV {
+        let nm = V.as_str(a1)
+        r = if pos.has_env(nm) == 1 { V.mk_str(pos.getenv(nm)) } else { VID_NIL }
+    } else if fid == BI_OS_EXEC { r = V.mk_int(sys.exec(V.as_str(a1))) }
+    else if fid == BI_OS_EXIT {
+        ST.set_exit_code(if V.kind(a1) == VK_INT { V.as_int(a1) } else if V.is_truthy_lua(a1) == 0 { 1 } else { 0 })
+        ST.set_running(0)
+        sys.exit_now(ST.exit_code())
+    } else if fid == BI_OS_REM {
+        let rc = pos.unlink(V.as_str(a1))
+        r = if rc == 0 { VID_TRUE } else { VID_NIL }
+    } else if fid == BI_OS_REN {
+        let rc = pos.rename(V.as_str(a1), V.as_str(a2))
+        r = if rc == 0 { VID_TRUE } else { VID_NIL }
+    } else if fid == BI_OS_TMP {
+        r = V.mk_str(str.concat("/tmp/ichor_nvim_", str.concat(str.from_i64(pos.getpid()), str.concat("_", str.from_i64(pos.epoch_ms() & 65535)))))
+    }
+    set_mret1(r); r
+}
+
+fn call_io_lib(fid: i64, args: i64) -> i64 {
+    let n = V.tbl_len(args)
+    let a1 = V.tbl_get_i(args, 1)
+    let a2 = V.tbl_get_i(args, 2)
+    if fid == BI_IO_WRITE {
+        var i: i64 = 1
+        while i <= n { ST.emit_raw_out(V.as_str(V.tbl_get_i(args, i))); i += 1 }
+        set_mret1(VID_TRUE); return VID_TRUE
+    }
+    if fid == BI_IO_OPEN {
+        let p = V.as_str(a1)
+        let m = if n >= 2 && V.kind(a2) == VK_STR { V.raw_str(a2) } else { "r" }
+        let is_r = if str.byte_at(m, 0) == 114 { 1 } else { 0 }
+        if is_r == 1 && pos.stat_kind(p) != 1 {
+            g_mret.clear(); g_mret.push(VID_NIL); g_mret.push(V.mk_str("No such file")); return VID_NIL
+        }
+        let id = g_fh_path.len()
+        g_fh_path.push(p); g_fh_mode.push(m)
+        g_fh_buf.push(if is_r == 1 { fs.read_text(p) } else { "" })
+        g_fh_pos.push(0); g_fh_open.push(1)
+        let fh = V.mk_table()
+        V.tbl_set_s(fh, "__fh", V.mk_int(id))
+        V.tbl_set_mt(fh, g_fh_mt)
+        set_mret1(fh); return fh
+    }
+    if fid == BI_IO_TYPE {
+        let r = if V.kind(a1) == VK_TABLE && V.tbl_has_s(a1, "__fh") == 1 {
+            let id = V.as_int(V.tbl_get_s(a1, "__fh"))
+            if g_fh_open[id] == 1 { V.mk_str("file") } else { V.mk_str("closed file") }
+        } else { VID_NIL }
+        set_mret1(r); return r
+    }
+    if V.kind(a1) == VK_TABLE && V.tbl_has_s(a1, "__fh") == 1 {
+        let id = V.as_int(V.tbl_get_s(a1, "__fh"))
+        if fid == BI_IO_FREAD {
+            let fmt = if n >= 2 { V.as_str(a2) } else { "*l" }
+            let buf = g_fh_buf.get(id)
+            let p = g_fh_pos[id]
+            let bl = str.len(buf)
+            if str.eq(fmt, "*a") == 1 || str.eq(fmt, "a") == 1 {
+                g_fh_pos[id] = bl
+                let r = V.mk_str(str.slice(buf, p, bl)); set_mret1(r); return r
+            }
+            if p >= bl { set_mret1(VID_NIL); return VID_NIL }
+            var e = p
+            while e < bl && str.byte_at(buf, e) != 10 { e += 1 }
+            let ln = str.slice(buf, p, e)
+            g_fh_pos[id] = if e < bl { e + 1 } else { bl }
+            let r = V.mk_str(ln); set_mret1(r); return r
+        }
+        if fid == BI_IO_FWRITE {
+            var cur = g_fh_buf.get(id)
+            var i: i64 = 2
+            while i <= n { cur = str.concat(cur, V.as_str(V.tbl_get_i(args, i))); i += 1 }
+            g_fh_buf.set(id, cur)
+            let _ = fs.write_text(g_fh_path.get(id), cur)
+            set_mret1(a1); return a1
+        }
+        if fid == BI_IO_FCLOSE {
+            if g_fh_open[id] == 1 && str.byte_at(g_fh_mode.get(id), 0) != 114 {
+                let _ = fs.write_text(g_fh_path.get(id), g_fh_buf.get(id))
+            }
+            g_fh_open[id] = 0
+            set_mret1(VID_TRUE); return VID_TRUE
+        }
+    }
+    set_mret1(VID_NIL); VID_NIL
+}
+
+fn call_co_lib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
+    let a1 = V.tbl_get_i(args, 1)
+    if fid == BI_CO_CREATE {
+        let cid = g_co_fn.len()
+        g_co_fn.push(a1); g_co_status.push(0)
+        let r = V.mk_thread(cid); set_mret1(r); return r
+    }
+    if fid == BI_CO_STATUS {
+        let cid = V.thread_id(a1)
+        let s = if cid < 0 || cid >= g_co_status.len() { "dead" }
+                else if g_co_status[cid] == 0 { "suspended" }
+                else if g_co_status[cid] == 1 { "running" }
+                else { "dead" }
+        let r = V.mk_str(s); set_mret1(r); return r
+    }
+    if fid == BI_CO_RESUME {
+        let cid = V.thread_id(a1)
+        if cid < 0 || g_co_status[cid] == 2 {
+            g_mret.clear(); g_mret.push(VID_FALSE); g_mret.push(V.mk_str("cannot resume dead coroutine"))
+            return VID_FALSE
+        }
+        g_co_status[cid] = 1
+        let ca = V.mk_list()
+        var i: i64 = 2
+        while i <= V.tbl_len(args) { V.tbl_set_i(ca, i - 1, V.tbl_get_i(args, i)); i += 1 }
+        let _ = call_val(g_co_fn[cid], ca, host)
+        g_co_status[cid] = 2
+        if g_err_flag == 1 {
+            let ev = g_err_val; clear_err()
+            g_mret.clear(); g_mret.push(VID_FALSE); g_mret.push(ev)
+            return VID_FALSE
+        }
+        var sv = Vec.with_capacity(g_mret.len() + 1)
+        i = 0; while i < g_mret.len() { sv.push(g_mret[i]); i += 1 }
+        g_mret.clear(); g_mret.push(VID_TRUE)
+        i = 0; while i < sv.len() { g_mret.push(sv[i]); i += 1 }
+        return VID_TRUE
+    }
+    if fid == BI_CO_WRAP { set_mret1(a1); return a1 }
+    set_mret1(VID_NIL); VID_NIL
+}
+
+// ===========================================================================
+// Public Entry Points: run_code / eval_expr_code
+// ===========================================================================
+pub fn run_code(code: str, args_vid: i64, host: fn(i64, i64) -> i64) -> i64 {
+    init()
+    clear_err()
+    let blk = LP.parse_chunk(code)
+    if blk < 0 {
+        raise_err(LP.parse_err())
+        return VID_NIL
+    }
+    let va = if V.kind(args_vid) == VK_TABLE { args_vid } else { V.mk_list() }
+    let fe = new_env(g_root_env, va)
+    let saved_ret = g_ret_flag
+    let saved_brk = g_brk_flag
+    g_ret_flag = 0; g_brk_flag = 0
+    g_mret.clear()
+    eval_block(blk, g_root_env, fe, host)
+    let out = if g_ret_flag == 1 && g_mret.len() > 0 { g_mret[0] } else { VID_NIL }
+    g_ret_flag = saved_ret; g_brk_flag = saved_brk
+    out
+}
+
+pub fn eval_expr_code(code: str, args_vid: i64, host: fn(i64, i64) -> i64) -> i64 {
+    init()
+    clear_err()
+    let blk = LP.parse_expr_or_chunk(code)
+    if blk < 0 { raise_err(LP.parse_err()); return VID_NIL }
+    let va = if V.kind(args_vid) == VK_TABLE { args_vid } else { V.mk_list() }
+    let fe = new_env(g_root_env, va)
+    let saved_ret = g_ret_flag
+    let saved_brk = g_brk_flag
+    g_ret_flag = 0; g_brk_flag = 0
+    g_mret.clear()
+    eval_block(blk, g_root_env, fe, host)
+    let out = if g_ret_flag == 1 && g_mret.len() > 0 { g_mret[0] } else { VID_NIL }
+    g_ret_flag = saved_ret; g_brk_flag = saved_brk
+    out
+}

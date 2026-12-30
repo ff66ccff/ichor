@@ -1,0 +1,905 @@
+// nvim/val.ichor — Universal Dynamic Value System for 100% Pure-Ichor Neovim v0.13.0
+//
+// Shared across Lua 5.1/LuaJIT, Vimscript, Msgpack-RPC, JSON, and Neovim API Level 15.
+// Uses flat arena pools + O(1) chained hash index for Lua tables / Vimscript Lists & Dicts.
+
+use std.os as pos
+
+pub const VK_NIL: i64     = 0
+pub const VK_VIM_NIL: i64 = 1
+pub const VK_BOOL: i64    = 2
+pub const VK_INT: i64     = 3
+pub const VK_FLOAT: i64   = 4
+pub const VK_STR: i64     = 5
+pub const VK_BLOB: i64    = 6
+pub const VK_TABLE: i64   = 7
+pub const VK_FUNC: i64    = 8
+pub const VK_EXT: i64     = 9
+pub const VK_THREAD: i64  = 10
+
+pub const EXT_BUF: i64     = 0
+pub const EXT_WIN: i64     = 1
+pub const EXT_TABPAGE: i64 = 2
+
+const HBUCKETS: i64 = 65536
+const HMASK: i64    = 65535
+
+static mut g_val_init: i64 = 0
+static mut g_vk: Vec[i64] = 0
+static mut g_vi: Vec[i64] = 0
+static mut g_vf: Vec[f64] = 0
+static mut g_vs: StrVec = 0
+
+// Blob storage
+static mut g_blob_data: Bytes = 0
+static mut g_blob_off: Vec[i64] = 0
+static mut g_blob_len: Vec[i64] = 0
+
+// Table storage
+static mut g_tbl_head: Vec[i64] = 0
+static mut g_tbl_tail: Vec[i64] = 0
+static mut g_tbl_cnt: Vec[i64] = 0
+static mut g_tbl_kind: Vec[i64] = 0 // 0=table/dict, 1=list/array, 2=explicit empty_dict
+static mut g_tbl_mt: Vec[i64] = 0   // metatable vid (0 = none)
+
+// Table entry pool
+static mut g_ent_tid: Vec[i64] = 0
+static mut g_ent_k: Vec[i64] = 0
+static mut g_ent_v: Vec[i64] = 0
+static mut g_ent_next: Vec[i64] = 0
+static mut g_ent_hnext: Vec[i64] = 0
+static mut g_ent_dead: Vec[i64] = 0
+static mut g_hhead: Vec[i64] = 0
+
+// Singleton canonical value IDs
+pub const VID_NIL: i64     = 0
+pub const VID_VIM_NIL: i64 = 1
+pub const VID_FALSE: i64   = 2
+pub const VID_TRUE: i64    = 3
+pub const VID_ZERO: i64    = 4
+pub const VID_ONE: i64     = 5
+pub const VID_EMPTY_S: i64 = 6
+
+pub fn init() {
+    if g_val_init == 1 { return }
+    g_val_init = 1
+    g_vk = Vec.with_capacity(4096)
+    g_vi = Vec.with_capacity(4096)
+    g_vf = Vec.with_capacity(4096)
+    g_vs = StrVec.with_capacity(4096)
+
+    g_blob_data = Bytes.with_capacity(4096)
+    g_blob_off = Vec.with_capacity(256)
+    g_blob_len = Vec.with_capacity(256)
+
+    g_tbl_head = Vec.with_capacity(1024)
+    g_tbl_tail = Vec.with_capacity(1024)
+    g_tbl_cnt = Vec.with_capacity(1024)
+    g_tbl_kind = Vec.with_capacity(1024)
+    g_tbl_mt = Vec.with_capacity(1024)
+
+    g_ent_tid = Vec.with_capacity(4096)
+    g_ent_k = Vec.with_capacity(4096)
+    g_ent_v = Vec.with_capacity(4096)
+    g_ent_next = Vec.with_capacity(4096)
+    g_ent_hnext = Vec.with_capacity(4096)
+    g_ent_dead = Vec.with_capacity(4096)
+
+    g_hhead = Vec.with_capacity(HBUCKETS)
+    var i: i64 = 0
+    while i < HBUCKETS {
+        g_hhead.push(-1)
+        i += 1
+    }
+
+    // Reserve canonical IDs 0..6
+    let _ = raw_alloc(VK_NIL, 0, 0.0, "")
+    let _ = raw_alloc(VK_VIM_NIL, 0, 0.0, "")
+    let _ = raw_alloc(VK_BOOL, 0, 0.0, "")
+    let _ = raw_alloc(VK_BOOL, 1, 0.0, "")
+    let _ = raw_alloc(VK_INT, 0, 0.0, "")
+    let _ = raw_alloc(VK_INT, 1, 0.0, "")
+    let _ = raw_alloc(VK_STR, 0, 0.0, "")
+}
+
+fn raw_alloc(k: i64, iv: i64, fv: f64, sv: str) -> i64 {
+    let id = g_vk.len()
+    g_vk.push(k)
+    g_vi.push(iv)
+    g_vf.push(fv)
+    g_vs.push(sv)
+    id
+}
+
+pub fn mk_nil() -> i64 { VID_NIL }
+pub fn mk_vim_nil() -> i64 { VID_VIM_NIL }
+pub fn mk_bool(b: i64) -> i64 { if b != 0 { VID_TRUE } else { VID_FALSE } }
+
+pub fn mk_int(n: i64) -> i64 {
+    if n == 0 { return VID_ZERO }
+    if n == 1 { return VID_ONE }
+    raw_alloc(VK_INT, n, n as f64, "")
+}
+
+pub fn mk_float(f: f64) -> i64 {
+    raw_alloc(VK_FLOAT, 0, f, "")
+}
+
+pub fn mk_str(s: str) -> i64 {
+    if str.len(s) == 0 { return VID_EMPTY_S }
+    raw_alloc(VK_STR, str.len(s), 0.0, s)
+}
+
+pub fn mk_blob(b: Bytes) -> i64 {
+    let bid = g_blob_off.len()
+    let off = g_blob_data.len()
+    g_blob_off.push(off)
+    g_blob_len.push(b.len())
+    g_blob_data.append(b)
+    raw_alloc(VK_BLOB, bid, 0.0, "")
+}
+
+pub fn mk_func(fid: i64, name: str) -> i64 {
+    raw_alloc(VK_FUNC, fid, 0.0, name)
+}
+
+pub fn mk_ext(ext_type: i64, handle: i64) -> i64 {
+    let packed = (ext_type << 48) | (handle & 281474976710655)
+    raw_alloc(VK_EXT, packed, 0.0, "")
+}
+
+pub fn mk_thread(cid: i64) -> i64 {
+    raw_alloc(VK_THREAD, cid, 0.0, "")
+}
+
+pub fn mk_table_kind(tkind: i64) -> i64 {
+    let tid = g_tbl_head.len()
+    g_tbl_head.push(-1)
+    g_tbl_tail.push(-1)
+    g_tbl_cnt.push(0)
+    g_tbl_kind.push(tkind)
+    g_tbl_mt.push(0)
+    raw_alloc(VK_TABLE, tid, 0.0, "")
+}
+
+pub fn mk_table() -> i64 { mk_table_kind(0) }
+pub fn mk_list() -> i64 { mk_table_kind(1) }
+pub fn mk_empty_dict() -> i64 { mk_table_kind(2) }
+
+// Accessors
+pub fn kind(vid: i64) -> i64 {
+    if vid < 0 || vid >= g_vk.len() { return VK_NIL }
+    g_vk[vid]
+}
+
+pub fn as_bool_i64(vid: i64) -> i64 {
+    let k = kind(vid)
+    if k == VK_BOOL || k == VK_INT { return if g_vi[vid] != 0 { 1 } else { 0 } }
+    if k == VK_NIL || k == VK_VIM_NIL { return 0 }
+    1
+}
+
+pub fn is_truthy_lua(vid: i64) -> i64 {
+    let k = kind(vid)
+    if k == VK_NIL { return 0 }
+    if k == VK_BOOL && g_vi[vid] == 0 { return 0 }
+    1
+}
+
+pub fn is_truthy_vim(vid: i64) -> i64 {
+    let k = kind(vid)
+    if k == VK_NIL || k == VK_VIM_NIL { return 0 }
+    if k == VK_BOOL { return g_vi[vid] }
+    if k == VK_INT { return if g_vi[vid] != 0 { 1 } else { 0 } }
+    if k == VK_FLOAT { return if g_vf[vid] != 0.0 { 1 } else { 0 } }
+    if k == VK_STR { return if str.to_i64(g_vs.get(vid)) != 0 { 1 } else { 0 } }
+    0
+}
+
+pub fn as_int(vid: i64) -> i64 {
+    let k = kind(vid)
+    if k == VK_INT || k == VK_BOOL { return g_vi[vid] }
+    if k == VK_FLOAT { return g_vf[vid] as i64 }
+    if k == VK_STR { return str.to_i64(g_vs.get(vid)) }
+    if k == VK_EXT { return ext_handle(vid) }
+    0
+}
+
+pub fn as_float(vid: i64) -> f64 {
+    let k = kind(vid)
+    if k == VK_FLOAT { return g_vf[vid] }
+    if k == VK_INT || k == VK_BOOL { return g_vi[vid] as f64 }
+    if k == VK_STR { return pos.str_to_f64(g_vs.get(vid)) }
+    0.0
+}
+
+pub fn as_str(vid: i64) -> str {
+    let k = kind(vid)
+    if k == VK_STR { return g_vs.get(vid) }
+    if k == VK_INT { return str.from_i64(g_vi[vid]) }
+    if k == VK_FLOAT { return pos.str_from_f64(g_vf[vid]) }
+    if k == VK_BOOL { return if g_vi[vid] != 0 { "true" } else { "false" } }
+    if k == VK_NIL { return "nil" }
+    if k == VK_VIM_NIL { return "vim.NIL" }
+    if k == VK_BLOB { return blob_bytes(vid).to_str() }
+    if k == VK_FUNC { return str.concat("function: ", g_vs.get(vid)) }
+    if k == VK_TABLE { return str.concat("table: 0x", str.from_i64(g_vi[vid])) }
+    if k == VK_EXT { return str.from_i64(ext_handle(vid)) }
+    if k == VK_THREAD { return str.concat("thread: 0x", str.from_i64(g_vi[vid])) }
+    ""
+}
+
+pub fn raw_str(vid: i64) -> str {
+    if kind(vid) == VK_STR { return g_vs.get(vid) }
+    ""
+}
+
+pub fn func_id(vid: i64) -> i64 {
+    if kind(vid) == VK_FUNC { return g_vi[vid] }
+    0
+}
+
+pub fn func_name(vid: i64) -> str {
+    if kind(vid) == VK_FUNC { return g_vs.get(vid) }
+    ""
+}
+
+pub fn thread_id(vid: i64) -> i64 {
+    if kind(vid) == VK_THREAD { return g_vi[vid] }
+    return -1
+}
+
+pub fn ext_type(vid: i64) -> i64 {
+    if kind(vid) != VK_EXT { return -1 }
+    (g_vi[vid] >> 48) & 255
+}
+
+pub fn ext_handle(vid: i64) -> i64 {
+    if kind(vid) != VK_EXT { return 0 }
+    g_vi[vid] & 281474976710655
+}
+
+pub fn blob_bytes(vid: i64) -> Bytes {
+    if kind(vid) != VK_BLOB { return Bytes.with_capacity(1) }
+    let bid = g_vi[vid]
+    let off = g_blob_off[bid]
+    let ln = g_blob_len[bid]
+    g_blob_data.slice(off, off + ln)
+}
+
+pub fn is_number(vid: i64) -> i64 {
+    let k = kind(vid)
+    if k == VK_INT || k == VK_FLOAT { 1 } else { 0 }
+}
+
+pub fn lua_type_name(vid: i64) -> str {
+    let k = kind(vid)
+    if k == VK_NIL { return "nil" }
+    if k == VK_VIM_NIL { return "userdata" }
+    if k == VK_BOOL { return "boolean" }
+    if k == VK_INT || k == VK_FLOAT { return "number" }
+    if k == VK_STR || k == VK_BLOB { return "string" }
+    if k == VK_TABLE { return "table" }
+    if k == VK_FUNC { return "function" }
+    if k == VK_EXT { return "number" }
+    if k == VK_THREAD { return "thread" }
+    "nil"
+}
+
+// ===========================================================================
+// Table Key Hashing & Equality (Lua 5.1 semantics: float 1.0 == int 1)
+// ===========================================================================
+fn canonical_key(kvid: i64) -> i64 {
+    if kind(kvid) == VK_FLOAT {
+        let f = g_vf[kvid]
+        let iv = f as i64
+        if (iv as f64) == f {
+            return mk_int(iv)
+        }
+    }
+    kvid
+}
+
+fn fnv1a_str(s: str) -> i64 {
+    var h: i64 = 1469598103934665603
+    let n = str.len(s)
+    var i: i64 = 0
+    while i < n {
+        h = (h ^ str.byte_at(s, i)) * 1099511628211
+        i += 1
+    }
+    h
+}
+
+fn key_hash(tid: i64, kvid: i64) -> i64 {
+    let k = kind(kvid)
+    var kh: i64 = k * 31
+    if k == VK_INT {
+        kh = g_vi[kvid] * 2654435761
+    } else if k == VK_STR {
+        kh = fnv1a_str(g_vs.get(kvid))
+    } else if k == VK_BOOL {
+        kh = 9001 + g_vi[kvid]
+    } else if k == VK_FLOAT {
+        kh = pos.f64_to_bits(g_vf[kvid])
+    } else if k == VK_TABLE || k == VK_FUNC || k == VK_EXT || k == VK_THREAD {
+        kh = (k * 1000003) ^ (g_vi[kvid] * 2654435761)
+    }
+    let mixed = ((tid * 1000003) ^ kh) ^ (((tid * 1000003) ^ kh) >> 16)
+    mixed & HMASK
+}
+
+pub fn key_eq(a: i64, b: i64) -> i64 {
+    if a == b { return 1 }
+    let ka = kind(a)
+    let kb = kind(b)
+    if ka == VK_INT && kb == VK_INT { return if g_vi[a] == g_vi[b] { 1 } else { 0 } }
+    if ka == VK_FLOAT && kb == VK_INT { return if g_vf[a] == (g_vi[b] as f64) { 1 } else { 0 } }
+    if ka == VK_INT && kb == VK_FLOAT { return if (g_vi[a] as f64) == g_vf[b] { 1 } else { 0 } }
+    if ka == VK_FLOAT && kb == VK_FLOAT { return if g_vf[a] == g_vf[b] { 1 } else { 0 } }
+    if ka != kb { return 0 }
+    if ka == VK_STR { return str.eq(g_vs.get(a), g_vs.get(b)) }
+    if ka == VK_BOOL { return if g_vi[a] == g_vi[b] { 1 } else { 0 } }
+    if ka == VK_NIL || ka == VK_VIM_NIL { return 1 }
+    if ka == VK_TABLE || ka == VK_FUNC || ka == VK_EXT || ka == VK_THREAD {
+        return if g_vi[a] == g_vi[b] { 1 } else { 0 }
+    }
+    if ka == VK_BLOB {
+        return str.eq(blob_bytes(a).to_str(), blob_bytes(b).to_str())
+    }
+    0
+}
+
+// ===========================================================================
+// Table Operations (O(1) rawget/rawset, ordered iteration, list helpers)
+// ===========================================================================
+pub fn tbl_id(vid: i64) -> i64 {
+    if kind(vid) != VK_TABLE { return -1 }
+    g_vi[vid]
+}
+
+pub fn tbl_get_mt(vid: i64) -> i64 {
+    let tid = tbl_id(vid)
+    if tid < 0 { return 0 }
+    g_tbl_mt[tid]
+}
+
+pub fn tbl_set_mt(vid: i64, mt_vid: i64) {
+    let tid = tbl_id(vid)
+    if tid < 0 { return }
+    g_tbl_mt[tid] = mt_vid
+}
+
+pub fn tbl_kind(vid: i64) -> i64 {
+    let tid = tbl_id(vid)
+    if tid < 0 { return 0 }
+    g_tbl_kind[tid]
+}
+
+pub fn tbl_set_kind(vid: i64, tk: i64) {
+    let tid = tbl_id(vid)
+    if tid < 0 { return }
+    g_tbl_kind[tid] = tk
+}
+
+pub fn tbl_count(vid: i64) -> i64 {
+    let tid = tbl_id(vid)
+    if tid < 0 { return 0 }
+    g_tbl_cnt[tid]
+}
+
+pub fn tbl_rawget(vid: i64, kvid: i64) -> i64 {
+    let tid = tbl_id(vid)
+    if tid < 0 || kind(kvid) == VK_NIL { return VID_NIL }
+    let ck = canonical_key(kvid)
+    let b = key_hash(tid, ck)
+    var e = g_hhead[b]
+    while e >= 0 {
+        if g_ent_tid[e] == tid && g_ent_dead[e] == 0 && key_eq(g_ent_k[e], ck) == 1 {
+            return g_ent_v[e]
+        }
+        e = g_ent_hnext[e]
+    }
+    VID_NIL
+}
+
+pub fn tbl_rawset(vid: i64, kvid: i64, vvid: i64) {
+    let tid = tbl_id(vid)
+    if tid < 0 || kind(kvid) == VK_NIL { return }
+    let ck = canonical_key(kvid)
+    let b = key_hash(tid, ck)
+    var e = g_hhead[b]
+    while e >= 0 {
+        if g_ent_tid[e] == tid && key_eq(g_ent_k[e], ck) == 1 {
+            if kind(vvid) == VK_NIL {
+                if g_ent_dead[e] == 0 {
+                    g_ent_dead[e] = 1
+                    g_ent_v[e] = VID_NIL
+                    g_tbl_cnt[tid] = g_tbl_cnt[tid] - 1
+                }
+            } else {
+                if g_ent_dead[e] == 1 {
+                    g_ent_dead[e] = 0
+                    g_tbl_cnt[tid] = g_tbl_cnt[tid] + 1
+                }
+                g_ent_v[e] = vvid
+            }
+            return
+        }
+        e = g_ent_hnext[e]
+    }
+    if kind(vvid) == VK_NIL { return }
+    let ne = g_ent_tid.len()
+    g_ent_tid.push(tid)
+    g_ent_k.push(ck)
+    g_ent_v.push(vvid)
+    g_ent_next.push(-1)
+    g_ent_hnext.push(g_hhead[b])
+    g_ent_dead.push(0)
+    g_hhead[b] = ne
+    let tail = g_tbl_tail[tid]
+    if tail < 0 {
+        g_tbl_head[tid] = ne
+        g_tbl_tail[tid] = ne
+    } else {
+        g_ent_next[tail] = ne
+        g_tbl_tail[tid] = ne
+    }
+    g_tbl_cnt[tid] = g_tbl_cnt[tid] + 1
+}
+
+pub fn tbl_get_s(vid: i64, key: str) -> i64 {
+    tbl_rawget(vid, mk_str(key))
+}
+
+pub fn tbl_set_s(vid: i64, key: str, vvid: i64) {
+    tbl_rawset(vid, mk_str(key), vvid)
+}
+
+pub fn tbl_has_s(vid: i64, key: str) -> i64 {
+    if kind(tbl_get_s(vid, key)) != VK_NIL { 1 } else { 0 }
+}
+
+pub fn tbl_get_i(vid: i64, idx: i64) -> i64 {
+    tbl_rawget(vid, mk_int(idx))
+}
+
+pub fn tbl_set_i(vid: i64, idx: i64, vvid: i64) {
+    tbl_rawset(vid, mk_int(idx), vvid)
+}
+
+pub fn tbl_len(vid: i64) -> i64 {
+    let tid = tbl_id(vid)
+    if tid < 0 { return 0 }
+    var n: i64 = 0
+    while kind(tbl_get_i(vid, n + 1)) != VK_NIL {
+        n += 1
+    }
+    n
+}
+
+pub fn tbl_push(vid: i64, vvid: i64) {
+    let n = tbl_len(vid)
+    tbl_set_i(vid, n + 1, vvid)
+}
+
+pub fn tbl_insert_at(vid: i64, pos_i: i64, vvid: i64) {
+    let n = tbl_len(vid)
+    var p = pos_i
+    if p < 1 { p = 1 }
+    if p > n + 1 { p = n + 1 }
+    var i = n
+    while i >= p {
+        tbl_set_i(vid, i + 1, tbl_get_i(vid, i))
+        i -= 1
+    }
+    tbl_set_i(vid, p, vvid)
+}
+
+pub fn tbl_remove_at(vid: i64, pos_i: i64) -> i64 {
+    let n = tbl_len(vid)
+    if n == 0 { return VID_NIL }
+    var p = pos_i
+    if p <= 0 { p = n }
+    if p < 1 || p > n { return VID_NIL }
+    let old = tbl_get_i(vid, p)
+    var i = p
+    while i < n {
+        tbl_set_i(vid, i, tbl_get_i(vid, i + 1))
+        i += 1
+    }
+    tbl_set_i(vid, n, VID_NIL)
+    old
+}
+
+pub fn tbl_clear(vid: i64) {
+    let tid = tbl_id(vid)
+    if tid < 0 { return }
+    var e = g_tbl_head[tid]
+    while e >= 0 {
+        g_ent_dead[e] = 1
+        g_ent_v[e] = VID_NIL
+        e = g_ent_next[e]
+    }
+    g_tbl_cnt[tid] = 0
+}
+
+// Iteration helpers: returns entry id or -1
+pub fn tbl_first_ent(vid: i64) -> i64 {
+    let tid = tbl_id(vid)
+    if tid < 0 { return -1 }
+    var e = g_tbl_head[tid]
+    while e >= 0 && g_ent_dead[e] == 1 { e = g_ent_next[e] }
+    e
+}
+
+pub fn tbl_next_ent(e: i64) -> i64 {
+    if e < 0 { return -1 }
+    var ne = g_ent_next[e]
+    while ne >= 0 && g_ent_dead[ne] == 1 { ne = g_ent_next[ne] }
+    ne
+}
+
+pub fn ent_key(e: i64) -> i64 { g_ent_k[e] }
+pub fn ent_val(e: i64) -> i64 { g_ent_v[e] }
+
+// Lua next(t, k) -> returns entry id of next live pair, or -1
+pub fn tbl_lua_next(vid: i64, kvid: i64) -> i64 {
+    let tid = tbl_id(vid)
+    if tid < 0 { return -1 }
+    if kind(kvid) == VK_NIL {
+        return tbl_first_ent(vid)
+    }
+    let ck = canonical_key(kvid)
+    let b = key_hash(tid, ck)
+    var e = g_hhead[b]
+    while e >= 0 {
+        if g_ent_tid[e] == tid && key_eq(g_ent_k[e], ck) == 1 {
+            return tbl_next_ent(e)
+        }
+        e = g_ent_hnext[e]
+    }
+    return -1
+}
+
+// Is table a pure sequential 1..N list? (Neovim vim.islist / vim.isarray semantics)
+pub fn tbl_is_list(vid: i64) -> i64 {
+    let tid = tbl_id(vid)
+    if tid < 0 { return 0 }
+    if g_tbl_kind[tid] == 2 { return 0 } // vim.empty_dict()
+    let cnt = g_tbl_cnt[tid]
+    if cnt == 0 { return 1 }
+    var e = g_tbl_head[tid]
+    var max_i: i64 = 0
+    while e >= 0 {
+        if g_ent_dead[e] == 0 {
+            let k = g_ent_k[e]
+            if kind(k) != VK_INT { return 0 }
+            let iv = g_vi[k]
+            if iv < 1 { return 0 }
+            if iv > max_i { max_i = iv }
+        }
+        e = g_ent_next[e]
+    }
+    if max_i == cnt { 1 } else { 0 }
+}
+
+// ===========================================================================
+// Deep Copy, Deep Equal & Inspect
+// ===========================================================================
+fn deepcopy_rec(vid: i64, depth: i64) -> i64 {
+    if depth > 64 { return vid }
+    if kind(vid) != VK_TABLE { return vid }
+    let out = mk_table_kind(tbl_kind(vid))
+    tbl_set_mt(out, tbl_get_mt(vid))
+    var e = tbl_first_ent(vid)
+    while e >= 0 {
+        tbl_rawset(out, deepcopy_rec(ent_key(e), depth + 1), deepcopy_rec(ent_val(e), depth + 1))
+        e = tbl_next_ent(e)
+    }
+    out
+}
+
+pub fn deepcopy(vid: i64) -> i64 { deepcopy_rec(vid, 0) }
+
+fn deep_equal_rec(a: i64, b: i64, depth: i64) -> i64 {
+    if a == b { return 1 }
+    if depth > 64 { return 0 }
+    let ka = kind(a)
+    let kb = kind(b)
+    if ka == VK_TABLE && kb == VK_TABLE {
+        if tbl_count(a) != tbl_count(b) { return 0 }
+        var e = tbl_first_ent(a)
+        while e >= 0 {
+            let k = ent_key(e)
+            let va = ent_val(e)
+            let vb = tbl_rawget(b, k)
+            if kind(vb) == VK_NIL { return 0 }
+            if deep_equal_rec(va, vb, depth + 1) == 0 { return 0 }
+            e = tbl_next_ent(e)
+        }
+        return 1
+    }
+    key_eq(a, b)
+}
+
+pub fn deep_equal(a: i64, b: i64) -> i64 { deep_equal_rec(a, b, 0) }
+
+fn escape_quoted_str(s: str) -> str {
+    var sb = StringBuilder.with_capacity(str.len(s) + 8)
+    sb.push_byte(34)
+    var i: i64 = 0
+    while i < str.len(s) {
+        let ch = str.byte_at(s, i)
+        if ch == 34 { sb.push_str("\\\"") }
+        else if ch == 92 { sb.push_str("\\\\") }
+        else if ch == 10 { sb.push_str("\\n") }
+        else if ch == 13 { sb.push_str("\\r") }
+        else if ch == 9 { sb.push_str("\\t") }
+        else if ch < 32 {
+            sb.push_str("\\u00")
+            let hx = "0123456789abcdef"
+            sb.push_byte(str.byte_at(hx, (ch >> 4) & 15))
+            sb.push_byte(str.byte_at(hx, ch & 15))
+        } else {
+            sb.push_byte(ch)
+        }
+        i += 1
+    }
+    sb.push_byte(34)
+    sb.finish()
+}
+
+fn inspect_rec(vid: i64, depth: i64) -> str {
+    if depth > 24 { return "{...}" }
+    let k = kind(vid)
+    if k == VK_NIL { return "nil" }
+    if k == VK_VIM_NIL { return "vim.NIL" }
+    if k == VK_BOOL { return if g_vi[vid] != 0 { "true" } else { "false" } }
+    if k == VK_INT { return str.from_i64(g_vi[vid]) }
+    if k == VK_FLOAT { return pos.str_from_f64(g_vf[vid]) }
+    if k == VK_STR { return escape_quoted_str(g_vs.get(vid)) }
+    if k == VK_BLOB { return escape_quoted_str(blob_bytes(vid).to_str()) }
+    if k == VK_FUNC { return str.concat("<function ", str.concat(g_vs.get(vid), ">")) }
+    if k == VK_EXT { return str.from_i64(ext_handle(vid)) }
+    if k == VK_TABLE {
+        if tbl_count(vid) == 0 { return "{}" }
+        var sb = StringBuilder.with_capacity(64)
+        sb.push_str("{ ")
+        if tbl_is_list(vid) == 1 {
+            let n = tbl_len(vid)
+            var i: i64 = 1
+            while i <= n {
+                if i > 1 { sb.push_str(", ") }
+                sb.push_str(inspect_rec(tbl_get_i(vid, i), depth + 1))
+                i += 1
+            }
+        } else {
+            var first: i64 = 1
+            var e = tbl_first_ent(vid)
+            while e >= 0 {
+                if first == 0 { sb.push_str(", ") }
+                first = 0
+                let kv = ent_key(e)
+                if kind(kv) == VK_STR {
+                    sb.push_str(g_vs.get(kv))
+                    sb.push_str(" = ")
+                } else {
+                    sb.push_str("[")
+                    sb.push_str(inspect_rec(kv, depth + 1))
+                    sb.push_str("] = ")
+                }
+                sb.push_str(inspect_rec(ent_val(e), depth + 1))
+                e = tbl_next_ent(e)
+            }
+        }
+        sb.push_str(" }")
+        return sb.finish()
+    }
+    "nil"
+}
+
+pub fn inspect(vid: i64) -> str { inspect_rec(vid, 0) }
+
+// ===========================================================================
+// RFC 8259 JSON Encode & Decode (for vim.json.* and json_encode/json_decode)
+// ===========================================================================
+fn json_enc_rec(vid: i64, sb: StringBuilder, depth: i64) {
+    if depth > 64 { sb.push_str("null"); return }
+    let k = kind(vid)
+    if k == VK_NIL || k == VK_VIM_NIL { sb.push_str("null"); return }
+    if k == VK_BOOL { sb.push_str(if g_vi[vid] != 0 { "true" } else { "false" }); return }
+    if k == VK_INT { sb.push_i64(g_vi[vid]); return }
+    if k == VK_FLOAT { sb.push_str(pos.str_from_f64(g_vf[vid])); return }
+    if k == VK_STR { sb.push_str(escape_quoted_str(g_vs.get(vid))); return }
+    if k == VK_BLOB { sb.push_str(escape_quoted_str(blob_bytes(vid).to_str())); return }
+    if k == VK_EXT { sb.push_i64(ext_handle(vid)); return }
+    if k == VK_TABLE {
+        let tk = tbl_kind(vid)
+        let cnt = tbl_count(vid)
+        let is_arr = if tk == 2 { 0 } else if cnt == 0 && tk == 1 { 1 } else if cnt == 0 { 0 } else { tbl_is_list(vid) }
+        if is_arr == 1 {
+            sb.push_byte(91)
+            let n = tbl_len(vid)
+            var i: i64 = 1
+            while i <= n {
+                if i > 1 { sb.push_byte(44) }
+                json_enc_rec(tbl_get_i(vid, i), sb, depth + 1)
+                i += 1
+            }
+            sb.push_byte(93)
+        } else {
+            sb.push_byte(123)
+            var first: i64 = 1
+            var e = tbl_first_ent(vid)
+            while e >= 0 {
+                if first == 0 { sb.push_byte(44) }
+                first = 0
+                sb.push_str(escape_quoted_str(as_str(ent_key(e))))
+                sb.push_byte(58)
+                json_enc_rec(ent_val(e), sb, depth + 1)
+                e = tbl_next_ent(e)
+            }
+            sb.push_byte(125)
+        }
+        return
+    }
+    sb.push_str("null")
+}
+
+pub fn json_encode(vid: i64) -> str {
+    var sb = StringBuilder.with_capacity(128)
+    json_enc_rec(vid, sb, 0)
+    sb.finish()
+}
+
+fn j_skip_ws(s: str, p: i64) -> i64 {
+    var i = p
+    let n = str.len(s)
+    while i < n {
+        let c = str.byte_at(s, i)
+        if c == 32 || c == 9 || c == 10 || c == 13 { i += 1 } else { break }
+    }
+    i
+}
+
+fn j_hex_val(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    0
+}
+
+fn j_push_utf8(sb: StringBuilder, cp: i64) {
+    if cp < 0x80 { sb.push_byte(cp) }
+    else if cp < 0x800 {
+        sb.push_byte(0xc0 | (cp >> 6))
+        sb.push_byte(0x80 | (cp & 0x3f))
+    } else if cp < 0x10000 {
+        sb.push_byte(0xe0 | (cp >> 12))
+        sb.push_byte(0x80 | ((cp >> 6) & 0x3f))
+        sb.push_byte(0x80 | (cp & 0x3f))
+    } else {
+        sb.push_byte(0xf0 | (cp >> 18))
+        sb.push_byte(0x80 | ((cp >> 12) & 0x3f))
+        sb.push_byte(0x80 | ((cp >> 6) & 0x3f))
+        sb.push_byte(0x80 | (cp & 0x3f))
+    }
+}
+
+fn j_parse_str(s: str, pos_v: Vec[i64]) -> str {
+    var i = pos_v[0] + 1 // skip opening "
+    let n = str.len(s)
+    var sb = StringBuilder.with_capacity(32)
+    while i < n {
+        let c = str.byte_at(s, i)
+        if c == 34 { i += 1; break }
+        if c == 92 && i + 1 < n {
+            i += 1
+            let e = str.byte_at(s, i)
+            if e == 34 { sb.push_byte(34) }
+            else if e == 92 { sb.push_byte(92) }
+            else if e == 47 { sb.push_byte(47) }
+            else if e == 98 { sb.push_byte(8) }
+            else if e == 102 { sb.push_byte(12) }
+            else if e == 110 { sb.push_byte(10) }
+            else if e == 114 { sb.push_byte(13) }
+            else if e == 116 { sb.push_byte(9) }
+            else if e == 117 && i + 4 < n {
+                let cp = (j_hex_val(str.byte_at(s, i + 1)) << 12) |
+                         (j_hex_val(str.byte_at(s, i + 2)) << 8) |
+                         (j_hex_val(str.byte_at(s, i + 3)) << 4) |
+                         j_hex_val(str.byte_at(s, i + 4))
+                j_push_utf8(sb, cp)
+                i += 4
+            } else { sb.push_byte(e) }
+            i += 1
+        } else {
+            sb.push_byte(c)
+            i += 1
+        }
+    }
+    pos_v[0] = i
+    sb.finish()
+}
+
+fn j_parse_val(s: str, pos_v: Vec[i64], depth: i64) -> i64 {
+    if depth > 64 { return VID_NIL }
+    var i = j_skip_ws(s, pos_v[0])
+    pos_v[0] = i
+    let n = str.len(s)
+    if i >= n { return VID_NIL }
+    let c = str.byte_at(s, i)
+    if c == 34 {
+        return mk_str(j_parse_str(s, pos_v))
+    }
+    if c == 123 { // {
+        pos_v[0] = i + 1
+        let t = mk_empty_dict()
+        var j = j_skip_ws(s, pos_v[0])
+        if j < n && str.byte_at(s, j) == 125 { pos_v[0] = j + 1; return t }
+        while j < n {
+            pos_v[0] = j
+            if str.byte_at(s, j) != 34 { break }
+            let k = j_parse_str(s, pos_v)
+            j = j_skip_ws(s, pos_v[0])
+            if j < n && str.byte_at(s, j) == 58 { j += 1 }
+            pos_v[0] = j
+            let v = j_parse_val(s, pos_v, depth + 1)
+            tbl_set_s(t, k, v)
+            j = j_skip_ws(s, pos_v[0])
+            if j < n && str.byte_at(s, j) == 44 { j = j_skip_ws(s, j + 1) }
+            else if j < n && str.byte_at(s, j) == 125 { pos_v[0] = j + 1; break }
+            else { pos_v[0] = j; break }
+        }
+        return t
+    }
+    if c == 91 { // [
+        pos_v[0] = i + 1
+        let t = mk_list()
+        var j = j_skip_ws(s, pos_v[0])
+        if j < n && str.byte_at(s, j) == 93 { pos_v[0] = j + 1; return t }
+        var idx: i64 = 1
+        while j < n {
+            pos_v[0] = j
+            let v = j_parse_val(s, pos_v, depth + 1)
+            tbl_set_i(t, idx, v)
+            idx += 1
+            j = j_skip_ws(s, pos_v[0])
+            if j < n && str.byte_at(s, j) == 44 { j = j_skip_ws(s, j + 1) }
+            else if j < n && str.byte_at(s, j) == 93 { pos_v[0] = j + 1; break }
+            else { pos_v[0] = j; break }
+        }
+        return t
+    }
+    if c == 116 && i + 4 <= n && str.eq(str.slice(s, i, i + 4), "true") == 1 {
+        pos_v[0] = i + 4; return VID_TRUE
+    }
+    if c == 102 && i + 5 <= n && str.eq(str.slice(s, i, i + 5), "false") == 1 {
+        pos_v[0] = i + 5; return VID_FALSE
+    }
+    if c == 110 && i + 4 <= n && str.eq(str.slice(s, i, i + 4), "null") == 1 {
+        pos_v[0] = i + 4; return VID_VIM_NIL
+    }
+    // Number
+    let st = i
+    var is_f: i64 = 0
+    if c == 45 { i += 1 }
+    while i < n {
+        let ch = str.byte_at(s, i)
+        if ch >= 48 && ch <= 57 { i += 1 }
+        else if ch == 46 || ch == 101 || ch == 69 { is_f = 1; i += 1 }
+        else if (ch == 43 || ch == 45) && i > st && (str.byte_at(s, i - 1) == 101 || str.byte_at(s, i - 1) == 69) { i += 1 }
+        else { break }
+    }
+    pos_v[0] = i
+    let num_s = str.slice(s, st, i)
+    if is_f == 1 { return mk_float(pos.str_to_f64(num_s)) }
+    mk_int(str.to_i64(num_s))
+}
+
+pub fn json_decode(s: str) -> i64 {
+    var pv = Vec.with_capacity(2)
+    pv.push(0)
+    j_parse_val(s, pv, 0)
+}

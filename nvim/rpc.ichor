@@ -1,0 +1,325 @@
+// nvim/rpc.ichor — 100% Pure-Ichor Neovim v0.13.0 Msgpack-RPC Server, Embed & Remote Client
+//
+// Supports full two-way wire compatibility with official Neovim v0.13.0, pynvim, nvim-rs, etc.:
+//   - `--embed`: streaming Msgpack-RPC server over stdin/stdout (fd 0 / fd 1)
+//   - `--listen <unix_sock|host:port>`: Unix domain socket or TCP Msgpack-RPC server (`v:servername`)
+//   - `--server <unix_sock|host:port>` + `--remote` / `--remote-silent` / `--remote-send` / `--remote-expr`
+//   - Neovim Ext handle wrapping on wire (Ext 0=Buffer, 1=Window, 2=Tabpage)
+//   - Neovim v0.13.0 `nvim_chan_set(chan, { trust = false })` enforcement
+//   - UI RPC `redraw` notifications for attached remote UIs
+
+use std.os as pos
+use nvim.val as V
+use nvim.mpack as MP
+use nvim.state as ST
+use nvim.api_core as AC
+use nvim.engine as ENG
+use nvim.ui as UI
+
+const VK_NIL: i64     = 0
+const VK_VIM_NIL: i64 = 1
+const VK_INT: i64     = 3
+const VK_TABLE: i64   = 7
+const VID_NIL: i64    = 0
+
+static mut g_rpc_init: i64 = 0
+static mut g_listen_fd: i64 = -1
+static mut g_listen_is_tcp: i64 = 0
+static mut g_listen_path: str = ""
+static mut g_cli_chans: Vec[i64] = 0
+static mut g_cli_fds: Vec[i64] = 0
+static mut g_rx_blobs: Vec[i64] = 0
+static mut g_next_client_msgid: i64 = 1
+
+pub fn init() {
+    if g_rpc_init == 1 { return }
+    g_rpc_init = 1
+    g_cli_chans = Vec.with_capacity(16)
+    g_cli_fds = Vec.with_capacity(16)
+    g_rx_blobs = Vec.with_capacity(16)
+}
+
+pub fn listen_fd() -> i64 { g_listen_fd }
+
+// Wrap Buffer/Window/Tabpage handle returns into Neovim Msgpack Ext(0/1/2, h) on wire!
+fn wrap_rpc_result(method: str, res: i64) -> i64 {
+    if str.eq(method, "nvim_get_current_buf") == 1 || str.eq(method, "nvim_create_buf") == 1 ||
+       str.eq(method, "nvim_win_get_buf") == 1 {
+        if V.kind(res) == VK_INT { return V.mk_ext(0, V.as_int(res)) }
+    }
+    if str.eq(method, "nvim_get_current_win") == 1 || str.eq(method, "nvim_open_win") == 1 ||
+       str.eq(method, "nvim_tabpage_get_win") == 1 {
+        if V.kind(res) == VK_INT { return V.mk_ext(1, V.as_int(res)) }
+    }
+    if str.eq(method, "nvim_get_current_tabpage") == 1 || str.eq(method, "nvim_open_tabpage") == 1 ||
+       str.eq(method, "nvim_win_get_tabpage") == 1 {
+        if V.kind(res) == VK_INT { return V.mk_ext(2, V.as_int(res)) }
+    }
+    if str.eq(method, "nvim_list_bufs") == 1 && V.kind(res) == VK_TABLE {
+        let out = V.mk_list()
+        var i: i64 = 1; while i <= V.tbl_len(res) { V.tbl_push(out, V.mk_ext(0, V.as_int(V.tbl_get_i(res, i)))); i += 1 }
+        return out
+    }
+    if (str.eq(method, "nvim_list_wins") == 1 || str.eq(method, "nvim_tabpage_list_wins") == 1) && V.kind(res) == VK_TABLE {
+        let out = V.mk_list()
+        var i: i64 = 1; while i <= V.tbl_len(res) { V.tbl_push(out, V.mk_ext(1, V.as_int(V.tbl_get_i(res, i)))); i += 1 }
+        return out
+    }
+    if str.eq(method, "nvim_list_tabpages") == 1 && V.kind(res) == VK_TABLE {
+        let out = V.mk_list()
+        var i: i64 = 1; while i <= V.tbl_len(res) { V.tbl_push(out, V.mk_ext(2, V.as_int(V.tbl_get_i(res, i)))); i += 1 }
+        return out
+    }
+    res
+}
+
+fn send_ui_redraw(out_fd: i64) {
+    let evs = UI.build_ui_redraw_events()
+    let pkt = MP.encode_rpc_notify("redraw", evs)
+    let _ = pos.write_fd(out_fd, pkt)
+}
+
+pub fn handle_rpc_message(chan_id: i64, out_fd: i64, msg: i64) {
+    if V.kind(msg) != VK_TABLE { return }
+    let mtype = V.as_int(V.tbl_get_i(msg, 1))
+    if mtype == 0 {
+        // Request: [0, msgid, method, params]
+        let msgid = V.as_int(V.tbl_get_i(msg, 2))
+        let method = V.as_str(V.tbl_get_i(msg, 3))
+        let params = V.tbl_get_i(msg, 4)
+        let res = ENG.rpc_dispatch(method, params, chan_id)
+        let err_s = AC.api_err()
+        if str.len(err_s) > 0 {
+            let err_arr = V.mk_list()
+            V.tbl_set_i(err_arr, 1, V.mk_int(0))
+            V.tbl_set_i(err_arr, 2, V.mk_str(err_s))
+            let pkt = MP.encode_rpc_response(msgid, err_arr, VID_NIL)
+            let _ = pos.write_fd(out_fd, pkt)
+        } else {
+            let wire_res = wrap_rpc_result(method, res)
+            let pkt = MP.encode_rpc_response(msgid, VID_NIL, wire_res)
+            let _ = pos.write_fd(out_fd, pkt)
+            if str.eq(method, "nvim_ui_attach") == 1 || str.eq(method, "nvim_ui_try_resize") == 1 {
+                send_ui_redraw(out_fd)
+            }
+        }
+        ENG.flush_scheduled()
+        return
+    }
+    if mtype == 2 {
+        // Notification: [2, method, params]
+        let method = V.as_str(V.tbl_get_i(msg, 2))
+        let params = V.tbl_get_i(msg, 3)
+        let _ = ENG.rpc_dispatch(method, params, chan_id)
+        if str.eq(method, "nvim_ui_attach") == 1 || str.eq(method, "nvim_ui_try_resize") == 1 {
+            send_ui_redraw(out_fd)
+        }
+        ENG.flush_scheduled()
+        return
+    }
+}
+
+fn process_rx_buffer(chan_id: i64, out_fd: i64, buf: Bytes) -> Bytes {
+    var meta = Vec.with_capacity(2); meta.push(0); meta.push(1)
+    var off: i64 = 0
+    let n = buf.len()
+    while off < n && ST.is_running() == 1 {
+        let msg = MP.decode_at(buf, off, meta)
+        if meta[1] == 0 { break }
+        off = meta[0]
+        handle_rpc_message(chan_id, out_fd, msg)
+    }
+    if off == 0 { return buf }
+    var rem = Bytes.with_capacity(if n - off > 64 { n - off } else { 64 })
+    var i = off
+    while i < n { rem.push(buf[i]); i += 1 }
+    rem
+}
+
+// Parse host:port for TCP addresses; returns port (>0) if host:port, else -1 (Unix socket path)
+fn parse_tcp_port(addr: str) -> i64 {
+    if str.starts_with(addr, "/") == 1 || str.starts_with(addr, ".") == 1 { return -1 }
+    var colon: i64 = -1
+    var i: i64 = str.len(addr) - 1
+    while i >= 0 {
+        if str.byte_at(addr, i) == 58 { colon = i; break }
+        i -= 1
+    }
+    if colon <= 0 || colon + 1 >= str.len(addr) { return -1 }
+    let ps = str.slice(addr, colon + 1, str.len(addr))
+    var k: i64 = 0
+    while k < str.len(ps) {
+        let b = str.byte_at(ps, k)
+        if b < 48 || b > 57 { return -1 }
+        k += 1
+    }
+    let p = str.to_i64(ps)
+    if p > 0 && p <= 65535 { return p }
+    return -1
+}
+
+fn parse_tcp_host(addr: str) -> str {
+    var i: i64 = str.len(addr) - 1
+    while i >= 0 {
+        if str.byte_at(addr, i) == 58 { return str.slice(addr, 0, i) }
+        i -= 1
+    }
+    "127.0.0.1"
+}
+
+pub fn listen_start(addr_in: str) -> i64 {
+    init()
+    var addr = addr_in
+    if str.len(addr) == 0 {
+        let xdg = pos.getenv("XDG_RUNTIME_DIR")
+        let base = if str.len(xdg) > 0 { xdg } else { "/tmp" }
+        addr = str.concat(base, str.concat("/nvim.ichor.", str.concat(str.from_i64(pos.getpid()), ".0")))
+    }
+    let port = parse_tcp_port(addr)
+    var fd: i64 = -1
+    if port > 0 {
+        let host = parse_tcp_host(addr)
+        fd = net.tcp_listen(host, port)
+        g_listen_is_tcp = 1
+    } else {
+        let _ = pos.unlink(addr)
+        fd = pos.unix_listen(addr)
+        g_listen_is_tcp = 0
+        g_listen_path = addr
+    }
+    if fd >= 0 {
+        g_listen_fd = fd
+        ST.set_servername(addr)
+        let _ = pos.setenv("NVIM", addr)
+        return 1
+    }
+    0
+}
+
+pub fn listen_cleanup() {
+    if g_listen_fd >= 0 {
+        let _ = pos.close_fd(g_listen_fd)
+        g_listen_fd = -1
+    }
+    if g_listen_is_tcp == 0 && str.len(g_listen_path) > 0 {
+        let _ = pos.unlink(g_listen_path)
+        g_listen_path = ""
+    }
+}
+
+fn accept_new_client() {
+    if g_listen_fd < 0 { return }
+    let cfd = if g_listen_is_tcp == 1 { net.tcp_accept(g_listen_fd) } else { pos.unix_accept(g_listen_fd) }
+    if cfd >= 0 {
+        let cid = ST.chan_create("socket", "rpc", cfd, cfd, -1, 0)
+        g_cli_chans.push(cid)
+        g_cli_fds.push(cfd)
+        g_rx_blobs.push(V.mk_blob(Bytes.with_capacity(256)))
+    }
+}
+
+fn service_client_slot(idx: i64) {
+    let cfd = g_cli_fds[idx]
+    if cfd < 0 { return }
+    let chunk = pos.read_fd(cfd, 65536)
+    if chunk.len() <= 0 {
+        let rc = pos.last_read_rc()
+        if rc <= 0 {
+            let _ = pos.close_fd(cfd)
+            let _ = ST.chan_close(g_cli_chans[idx])
+            g_cli_fds[idx] = -1
+        }
+        return
+    }
+    var cur = V.blob_bytes(g_rx_blobs[idx])
+    cur.append(chunk)
+    let rem = process_rx_buffer(g_cli_chans[idx], cfd, cur)
+    g_rx_blobs[idx] = V.mk_blob(rem)
+    UI.mark_dirty()
+}
+
+// Multiplex listen_fd + all connected RPC clients + optional stdin fd 0.
+// Returns 1 if stdin (fd 0) is readable, 0 otherwise.
+pub fn poll_and_service(timeout_ms: i64, include_stdin: i64) -> i64 {
+    init()
+    var fds = Vec.with_capacity(16)
+    var kinds = Vec.with_capacity(16) // 0=stdin, 1=listen, 2=client
+    var slots = Vec.with_capacity(16)
+    if include_stdin == 1 { fds.push(0); kinds.push(0); slots.push(-1) }
+    if g_listen_fd >= 0 { fds.push(g_listen_fd); kinds.push(1); slots.push(-1) }
+    var i: i64 = 0
+    while i < g_cli_fds.len() {
+        if g_cli_fds[i] >= 0 { fds.push(g_cli_fds[i]); kinds.push(2); slots.push(i) }
+        i += 1
+    }
+    if fds.len() == 0 { return 0 }
+    let ready_idx = pos.poll_many(fds, timeout_ms)
+    if ready_idx < 0 || ready_idx >= fds.len() { return 0 }
+    let k = kinds[ready_idx]
+    if k == 0 { return 1 }
+    if k == 1 { accept_new_client(); return 0 }
+    if k == 2 { service_client_slot(slots[ready_idx]); return 0 }
+    0
+}
+
+// Blocking `--embed` Msgpack-RPC server loop over stdin (0) / stdout (1) + optional --listen socket
+pub fn run_embed_loop() {
+    init()
+    let stdio_cid = ST.chan_create("stdio", "rpc", 0, 1, -1, 0)
+    var stdio_rx = Bytes.with_capacity(1024)
+    while ST.is_running() == 1 {
+        let stdin_rdy = poll_and_service(50, 1)
+        if stdin_rdy == 1 {
+            let chunk = pos.read_fd(0, 65536)
+            if chunk.len() <= 0 {
+                // EOF on stdin terminates --embed cleanly!
+                break
+            }
+            stdio_rx.append(chunk)
+            stdio_rx = process_rx_buffer(stdio_cid, 1, stdio_rx)
+        }
+    }
+}
+
+// ===========================================================================
+// Remote Client (`--server <addr>` + `--remote` / `--remote-send` / `--remote-expr`)
+// ===========================================================================
+pub fn remote_connect(addr: str) -> i64 {
+    let port = parse_tcp_port(addr)
+    if port > 0 { return net.tcp_connect(parse_tcp_host(addr), port) }
+    pos.unix_connect(addr)
+}
+
+pub fn remote_request(fd: i64, method: str, params: i64, out_err: StrVec) -> i64 {
+    let mid = g_next_client_msgid
+    g_next_client_msgid += 1
+    let pkt = MP.encode_rpc_request(mid, method, params)
+    let _ = pos.write_fd(fd, pkt)
+    var rbuf = Bytes.with_capacity(256)
+    var meta = Vec.with_capacity(2); meta.push(0); meta.push(1)
+    var tries: i64 = 0
+    while tries < 200 {
+        if pos.poll_fd(fd, 50) > 0 {
+            let chunk = pos.read_fd(fd, 65536)
+            if chunk.len() <= 0 { break }
+            rbuf.append(chunk)
+            var off: i64 = 0
+            while off < rbuf.len() {
+                let msg = MP.decode_at(rbuf, off, meta)
+                if meta[1] == 0 { break }
+                off = meta[0]
+                if V.as_int(V.tbl_get_i(msg, 1)) == 1 && V.as_int(V.tbl_get_i(msg, 2)) == mid {
+                    let ev = V.tbl_get_i(msg, 3)
+                    if V.kind(ev) != VK_NIL && V.kind(ev) != VK_VIM_NIL {
+                        out_err.push(V.as_str(ev))
+                        return VID_NIL
+                    }
+                    return V.tbl_get_i(msg, 4)
+                }
+            }
+        }
+        tries += 1
+    }
+    out_err.push("RPC timeout")
+    VID_NIL
+}

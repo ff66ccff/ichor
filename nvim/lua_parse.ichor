@@ -1,0 +1,838 @@
+// nvim/lua_parse.ichor — 100% Pure-Ichor Lua 5.1 / LuaJIT Lexer & AST Parser
+//
+// Full Lua 5.1 + LuaJIT syntax:
+//   - Long strings [[...]] / [=[...]=], long comments --[[...]], all string escapes
+//   - Decimal, float, scientific, hex numbers
+//   - All statements: local, multi-assign, if/elseif/else, while, repeat/until,
+//     numeric for, generic for, do/end, return, break, goto/::label::, function a.b:c()
+//   - All expressions, Pratt operator precedence, right-assoc .. and ^, varargs ...,
+//     table constructors, method calls, call sugar f"s" / f{...}, parenthesized (e)
+
+use std.os as pos
+
+// Token kinds
+const LT_EOF: i64     = 0
+const LT_IDENT: i64   = 1
+const LT_INT: i64     = 2
+const LT_FLOAT: i64   = 3
+const LT_STR: i64     = 4
+// Keywords 10..31
+const LT_AND: i64     = 10
+const LT_BREAK: i64   = 11
+const LT_DO: i64      = 12
+const LT_ELSE: i64    = 13
+const LT_ELSEIF: i64  = 14
+const LT_END: i64     = 15
+const LT_FALSE: i64   = 16
+const LT_FOR: i64     = 17
+const LT_FUNC: i64    = 18
+const LT_IF: i64      = 19
+const LT_IN: i64      = 20
+const LT_LOCAL: i64   = 21
+const LT_NIL: i64     = 22
+const LT_NOT: i64     = 23
+const LT_OR: i64      = 24
+const LT_REPEAT: i64  = 25
+const LT_RETURN: i64  = 26
+const LT_THEN: i64    = 27
+const LT_TRUE: i64    = 28
+const LT_UNTIL: i64   = 29
+const LT_WHILE: i64   = 30
+const LT_GOTO: i64    = 31
+// Punctuation & Ops 40..75
+const LT_LPAREN: i64  = 40
+const LT_RPAREN: i64  = 41
+const LT_LBRACE: i64  = 42
+const LT_RBRACE: i64  = 43
+const LT_LBRACK: i64  = 44
+const LT_RBRACK: i64  = 45
+const LT_SEMI: i64    = 46
+const LT_COLON: i64   = 47
+const LT_DCOLON: i64  = 48
+const LT_COMMA: i64   = 49
+const LT_DOT: i64     = 50
+const LT_DOTDOT: i64  = 51
+const LT_DOTS: i64    = 52
+const LT_PLUS: i64    = 53
+const LT_MINUS: i64   = 54
+const LT_STAR: i64    = 55
+const LT_SLASH: i64   = 56
+const LT_PCT: i64     = 57
+const LT_CARET: i64   = 58
+const LT_HASH: i64    = 59
+const LT_EQ: i64      = 60
+const LT_EQEQ: i64    = 61
+const LT_NEQ: i64     = 62
+const LT_LT: i64      = 63
+const LT_LE: i64      = 64
+const LT_GT: i64      = 65
+const LT_GE: i64      = 66
+
+// AST Node Kinds (exported via accessors & consistent numeric constants)
+pub const LN_BLK: i64      = 1
+pub const LN_LOCAL: i64    = 2  // children: [n_names] name-ident nodes, then rhs exprs; a=n_names
+pub const LN_ASSIGN: i64   = 3  // children: [a] lhs nodes, then rhs exprs
+pub const LN_IF: i64       = 4  // children: cond0, blk0, cond1, blk1, ...; a=else_blk (-1 if none)
+pub const LN_WHILE: i64    = 5  // a=cond, b=blk
+pub const LN_REPEAT: i64   = 6  // a=blk, b=cond
+pub const LN_FOR_NUM: i64  = 7  // s=var, a=start, b=limit, c=step (-1 if default 1), children=[blk]
+pub const LN_FOR_GEN: i64  = 8  // a=n_names, b=blk, children=[names..., iter_exprs...]
+pub const LN_RETURN: i64   = 9  // children=[exprs...]
+pub const LN_BREAK: i64    = 10
+pub const LN_GOTO: i64     = 11 // s=label
+pub const LN_LABEL: i64    = 12 // s=label
+pub const LN_EXPR_ST: i64  = 13 // a=expr
+pub const LN_NIL: i64      = 20
+pub const LN_BOOL: i64     = 21 // a=0/1
+pub const LN_INT: i64      = 22 // a=int val
+pub const LN_FLOAT: i64    = 23 // f=float val
+pub const LN_STR: i64      = 24 // s=str val
+pub const LN_VARARG: i64   = 25
+pub const LN_IDENT: i64    = 26 // s=name
+pub const LN_UNARY: i64    = 27 // a=op (1=-, 2=not, 3=#), b=expr
+pub const LN_BINARY: i64   = 28 // a=op, b=lhs, c=rhs
+pub const LN_INDEX: i64    = 29 // a=obj, b=key_expr
+pub const LN_FIELD: i64    = 30 // a=obj, s=field_name
+pub const LN_CALL: i64     = 31 // a=callee, children=[args...]
+pub const LN_MCALL: i64    = 32 // a=obj, s=method, children=[args...]
+pub const LN_TABLE: i64    = 33 // children: pairs of (key_node_or_-1, val_node)
+pub const LN_FUNC: i64     = 34 // a=body_blk, b=is_vararg, c=is_method, children=[param ident nodes...]
+pub const LN_PAREN: i64    = 35 // a=expr (truncates multi-return to 1 value!)
+
+// Binary op codes (matching LN_BINARY.a)
+pub const LOP_ADD: i64    = 1
+pub const LOP_SUB: i64    = 2
+pub const LOP_MUL: i64    = 3
+pub const LOP_DIV: i64    = 4
+pub const LOP_MOD: i64    = 5
+pub const LOP_POW: i64    = 6
+pub const LOP_CONCAT: i64 = 7
+pub const LOP_EQ: i64     = 8
+pub const LOP_NEQ: i64    = 9
+pub const LOP_LT: i64     = 10
+pub const LOP_LE: i64     = 11
+pub const LOP_GT: i64     = 12
+pub const LOP_GE: i64     = 13
+pub const LOP_AND: i64    = 14
+pub const LOP_OR: i64     = 15
+
+// Persistent AST arena across all parsed chunks (closures hold AST node IDs!)
+static mut g_lp_inited: i64 = 0
+static mut g_nk: Vec[i64] = 0
+static mut g_na: Vec[i64] = 0
+static mut g_nb: Vec[i64] = 0
+static mut g_nc: Vec[i64] = 0
+static mut g_nf: Vec[f64] = 0
+static mut g_ns: StrVec = 0
+static mut g_nc_off: Vec[i64] = 0
+static mut g_nc_len: Vec[i64] = 0
+static mut g_nch: Vec[i64] = 0
+
+// Per-parse lexer token stream
+static mut g_tk: Vec[i64] = 0
+static mut g_ti: Vec[i64] = 0
+static mut g_tf: Vec[f64] = 0
+static mut g_ts: StrVec = 0
+static mut g_tp: i64 = 0
+static mut g_parse_err: str = ""
+static mut g_parse_depth: i64 = 0
+
+pub fn init() {
+    if g_lp_inited == 1 { return }
+    g_lp_inited = 1
+    g_nk = Vec.with_capacity(2048)
+    g_na = Vec.with_capacity(2048)
+    g_nb = Vec.with_capacity(2048)
+    g_nc = Vec.with_capacity(2048)
+    g_nf = Vec.with_capacity(2048)
+    g_ns = StrVec.with_capacity(2048)
+    g_nc_off = Vec.with_capacity(2048)
+    g_nc_len = Vec.with_capacity(2048)
+    g_nch = Vec.with_capacity(4096)
+    g_tk = Vec.with_capacity(512)
+    g_ti = Vec.with_capacity(512)
+    g_tf = Vec.with_capacity(512)
+    g_ts = StrVec.with_capacity(512)
+}
+
+pub fn nk(id: i64) -> i64 { g_nk[id] }
+pub fn na(id: i64) -> i64 { g_na[id] }
+pub fn nb(id: i64) -> i64 { g_nb[id] }
+pub fn nc(id: i64) -> i64 { g_nc[id] }
+pub fn nf(id: i64) -> f64 { g_nf[id] }
+pub fn ns(id: i64) -> str { g_ns.get(id) }
+pub fn nclen(id: i64) -> i64 { g_nc_len[id] }
+pub fn nch(id: i64, idx: i64) -> i64 { g_nch[g_nc_off[id] + idx] }
+pub fn parse_err() -> str { g_parse_err }
+
+fn mk_node(k: i64, a: i64, b: i64, c: i64, fv: f64, sv: str) -> i64 {
+    let id = g_nk.len()
+    g_nk.push(k); g_na.push(a); g_nb.push(b); g_nc.push(c)
+    g_nf.push(fv); g_ns.push(sv)
+    g_nc_off.push(0); g_nc_len.push(0)
+    id
+}
+
+fn attach_children(id: i64, ch: Vec[i64]) {
+    let off = g_nch.len()
+    var i: i64 = 0
+    while i < ch.len() { g_nch.push(ch[i]); i += 1 }
+    g_nc_off[id] = off
+    g_nc_len[id] = ch.len()
+}
+
+fn fail_parse(msg: str) {
+    if str.len(g_parse_err) == 0 { g_parse_err = msg }
+}
+
+// ===========================================================================
+// Lexer
+// ===========================================================================
+fn is_id_start(c: i64) -> i64 {
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 { 1 } else { 0 }
+}
+fn is_id_cont(c: i64) -> i64 {
+    if is_id_start(c) == 1 || (c >= 48 && c <= 57) { 1 } else { 0 }
+}
+fn is_dig(c: i64) -> i64 { if c >= 48 && c <= 57 { 1 } else { 0 } }
+fn is_hex(c: i64) -> i64 {
+    if (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102) { 1 } else { 0 }
+}
+fn hex_d(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    c - 87
+}
+
+fn kw_kind(s: str) -> i64 {
+    if str.eq(s, "and") == 1 { return LT_AND }
+    if str.eq(s, "break") == 1 { return LT_BREAK }
+    if str.eq(s, "do") == 1 { return LT_DO }
+    if str.eq(s, "else") == 1 { return LT_ELSE }
+    if str.eq(s, "elseif") == 1 { return LT_ELSEIF }
+    if str.eq(s, "end") == 1 { return LT_END }
+    if str.eq(s, "false") == 1 { return LT_FALSE }
+    if str.eq(s, "for") == 1 { return LT_FOR }
+    if str.eq(s, "function") == 1 { return LT_FUNC }
+    if str.eq(s, "if") == 1 { return LT_IF }
+    if str.eq(s, "in") == 1 { return LT_IN }
+    if str.eq(s, "local") == 1 { return LT_LOCAL }
+    if str.eq(s, "nil") == 1 { return LT_NIL }
+    if str.eq(s, "not") == 1 { return LT_NOT }
+    if str.eq(s, "or") == 1 { return LT_OR }
+    if str.eq(s, "repeat") == 1 { return LT_REPEAT }
+    if str.eq(s, "return") == 1 { return LT_RETURN }
+    if str.eq(s, "then") == 1 { return LT_THEN }
+    if str.eq(s, "true") == 1 { return LT_TRUE }
+    if str.eq(s, "until") == 1 { return LT_UNTIL }
+    if str.eq(s, "while") == 1 { return LT_WHILE }
+    if str.eq(s, "goto") == 1 { return LT_GOTO }
+    LT_IDENT
+}
+
+fn push_tok(k: i64, iv: i64, fv: f64, sv: str) {
+    g_tk.push(k); g_ti.push(iv); g_tf.push(fv); g_ts.push(sv)
+}
+
+// Check long bracket starting at `pos`: returns number of '=' (>=0), or -1 if not `[=*[`
+fn long_brack_eqs(src: str, pos_i: i64) -> i64 {
+    let n = str.len(src)
+    if pos_i >= n || str.byte_at(src, pos_i) != 91 { return -1 }
+    var j = pos_i + 1
+    while j < n && str.byte_at(src, j) == 61 { j += 1 }
+    if j < n && str.byte_at(src, j) == 91 { return j - (pos_i + 1) }
+    return -1
+}
+
+fn read_long_str(src: str, pos_v: Vec[i64], eqs: i64) -> str {
+    let n = str.len(src)
+    var i = pos_v[0] + eqs + 2 // skip [==[
+    if i < n && str.byte_at(src, i) == 13 { i += 1 }
+    if i < n && str.byte_at(src, i) == 10 { i += 1 }
+    let st = i
+    while i < n {
+        if str.byte_at(src, i) == 93 {
+            var j = i + 1
+            while j < n && str.byte_at(src, j) == 61 && j - (i + 1) < eqs { j += 1 }
+            if j - (i + 1) == eqs && j < n && str.byte_at(src, j) == 93 {
+                pos_v[0] = j + 1
+                return str.slice(src, st, i)
+            }
+        }
+        i += 1
+    }
+    fail_parse("unfinished long string")
+    pos_v[0] = n
+    str.slice(src, st, n)
+}
+
+fn lex_lua(src: str) {
+    g_tk.clear(); g_ti.clear(); g_tf.clear(); g_ts.clear()
+    let n = str.len(src)
+    var i: i64 = 0
+    // Skip Unix shebang #! on line 1
+    if n >= 2 && str.byte_at(src, 0) == 35 && str.byte_at(src, 1) == 33 {
+        while i < n && str.byte_at(src, i) != 10 { i += 1 }
+    }
+    var pv = Vec.with_capacity(2); pv.push(0)
+    while i < n {
+        let c = str.byte_at(src, i)
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11 { i += 1; continue }
+        // Comments --
+        if c == 45 && i + 1 < n && str.byte_at(src, i + 1) == 45 {
+            i += 2
+            let eqs = long_brack_eqs(src, i)
+            if eqs >= 0 {
+                pv[0] = i
+                let _ = read_long_str(src, pv, eqs)
+                i = pv[0]
+            } else {
+                while i < n && str.byte_at(src, i) != 10 { i += 1 }
+            }
+            continue
+        }
+        // Long string [[...]]
+        if c == 91 {
+            let eqs = long_brack_eqs(src, i)
+            if eqs >= 0 {
+                pv[0] = i
+                let s = read_long_str(src, pv, eqs)
+                i = pv[0]
+                push_tok(LT_STR, 0, 0.0, s)
+                continue
+            }
+        }
+        // Quoted string '...' or "..."
+        if c == 34 || c == 39 {
+            let q = c
+            i += 1
+            var sb = StringBuilder.with_capacity(32)
+            while i < n && str.byte_at(src, i) != q {
+                let sc = str.byte_at(src, i)
+                if sc == 92 && i + 1 < n {
+                    i += 1
+                    let e = str.byte_at(src, i)
+                    if e == 97 { sb.push_byte(7); i += 1 }
+                    else if e == 98 { sb.push_byte(8); i += 1 }
+                    else if e == 102 { sb.push_byte(12); i += 1 }
+                    else if e == 110 { sb.push_byte(10); i += 1 }
+                    else if e == 114 { sb.push_byte(13); i += 1 }
+                    else if e == 116 { sb.push_byte(9); i += 1 }
+                    else if e == 118 { sb.push_byte(11); i += 1 }
+                    else if e == 10 { sb.push_byte(10); i += 1 }
+                    else if e == 122 { // \z skip whitespace
+                        i += 1
+                        while i < n && (str.byte_at(src, i) == 32 || str.byte_at(src, i) == 9 || str.byte_at(src, i) == 10 || str.byte_at(src, i) == 13) { i += 1 }
+                    } else if e == 120 && i + 2 < n && is_hex(str.byte_at(src, i + 1)) == 1 && is_hex(str.byte_at(src, i + 2)) == 1 {
+                        sb.push_byte((hex_d(str.byte_at(src, i + 1)) << 4) | hex_d(str.byte_at(src, i + 2)))
+                        i += 3
+                    } else if is_dig(e) == 1 {
+                        var dv: i64 = 0
+                        var cnt: i64 = 0
+                        while i < n && cnt < 3 && is_dig(str.byte_at(src, i)) == 1 {
+                            dv = dv * 10 + (str.byte_at(src, i) - 48)
+                            i += 1; cnt += 1
+                        }
+                        sb.push_byte(dv & 255)
+                    } else {
+                        sb.push_byte(e); i += 1
+                    }
+                } else {
+                    sb.push_byte(sc); i += 1
+                }
+            }
+            if i < n { i += 1 } else { fail_parse("unfinished string") }
+            push_tok(LT_STR, 0, 0.0, sb.finish())
+            continue
+        }
+        // Numbers
+        if is_dig(c) == 1 || (c == 46 && i + 1 < n && is_dig(str.byte_at(src, i + 1)) == 1) {
+            let st = i
+            if c == 48 && i + 1 < n && (str.byte_at(src, i + 1) == 120 || str.byte_at(src, i + 1) == 88) {
+                i += 2
+                var hv: i64 = 0
+                while i < n && is_hex(str.byte_at(src, i)) == 1 {
+                    hv = (hv << 4) | hex_d(str.byte_at(src, i))
+                    i += 1
+                }
+                // Optional LuaJIT ULL/LL suffix
+                while i < n && (str.byte_at(src, i) == 76 || str.byte_at(src, i) == 108 || str.byte_at(src, i) == 85 || str.byte_at(src, i) == 117) { i += 1 }
+                push_tok(LT_INT, hv, hv as f64, "")
+                continue
+            }
+            var is_fl: i64 = 0
+            while i < n && is_dig(str.byte_at(src, i)) == 1 { i += 1 }
+            if i < n && str.byte_at(src, i) == 46 && (i + 1 >= n || str.byte_at(src, i + 1) != 46) {
+                is_fl = 1; i += 1
+                while i < n && is_dig(str.byte_at(src, i)) == 1 { i += 1 }
+            }
+            if i < n && (str.byte_at(src, i) == 101 || str.byte_at(src, i) == 69) {
+                is_fl = 1; i += 1
+                if i < n && (str.byte_at(src, i) == 43 || str.byte_at(src, i) == 45) { i += 1 }
+                while i < n && is_dig(str.byte_at(src, i)) == 1 { i += 1 }
+            }
+            let num_s = str.slice(src, st, i)
+            while i < n && (str.byte_at(src, i) == 76 || str.byte_at(src, i) == 108 || str.byte_at(src, i) == 85 || str.byte_at(src, i) == 117) { i += 1 }
+            if is_fl == 1 {
+                push_tok(LT_FLOAT, 0, pos.str_to_f64(num_s), num_s)
+            } else {
+                let iv = str.to_i64(num_s)
+                push_tok(LT_INT, iv, iv as f64, num_s)
+            }
+            continue
+        }
+        // Identifiers & Keywords
+        if is_id_start(c) == 1 {
+            let st = i
+            while i < n && is_id_cont(str.byte_at(src, i)) == 1 { i += 1 }
+            let word = str.slice(src, st, i)
+            push_tok(kw_kind(word), 0, 0.0, word)
+            continue
+        }
+        // Multi-char operators
+        let c1 = if i + 1 < n { str.byte_at(src, i + 1) } else { 0 }
+        let c2 = if i + 2 < n { str.byte_at(src, i + 2) } else { 0 }
+        if c == 46 && c1 == 46 && c2 == 46 { push_tok(LT_DOTS, 0, 0.0, "..."); i += 3; continue }
+        if c == 46 && c1 == 46 { push_tok(LT_DOTDOT, 0, 0.0, ".."); i += 2; continue }
+        if c == 61 && c1 == 61 { push_tok(LT_EQEQ, 0, 0.0, "=="); i += 2; continue }
+        if c == 126 && c1 == 61 { push_tok(LT_NEQ, 0, 0.0, "~="); i += 2; continue }
+        if c == 60 && c1 == 61 { push_tok(LT_LE, 0, 0.0, "<="); i += 2; continue }
+        if c == 62 && c1 == 61 { push_tok(LT_GE, 0, 0.0, ">="); i += 2; continue }
+        if c == 58 && c1 == 58 { push_tok(LT_DCOLON, 0, 0.0, "::"); i += 2; continue }
+        // Single-char tokens
+        i += 1
+        if c == 40 { push_tok(LT_LPAREN, 0, 0.0, "(") }
+        else if c == 41 { push_tok(LT_RPAREN, 0, 0.0, ")") }
+        else if c == 123 { push_tok(LT_LBRACE, 0, 0.0, "{") }
+        else if c == 125 { push_tok(LT_RBRACE, 0, 0.0, "}") }
+        else if c == 91 { push_tok(LT_LBRACK, 0, 0.0, "[") }
+        else if c == 93 { push_tok(LT_RBRACK, 0, 0.0, "]") }
+        else if c == 59 { push_tok(LT_SEMI, 0, 0.0, ";") }
+        else if c == 58 { push_tok(LT_COLON, 0, 0.0, ":") }
+        else if c == 44 { push_tok(LT_COMMA, 0, 0.0, ",") }
+        else if c == 46 { push_tok(LT_DOT, 0, 0.0, ".") }
+        else if c == 43 { push_tok(LT_PLUS, 0, 0.0, "+") }
+        else if c == 45 { push_tok(LT_MINUS, 0, 0.0, "-") }
+        else if c == 42 { push_tok(LT_STAR, 0, 0.0, "*") }
+        else if c == 47 { push_tok(LT_SLASH, 0, 0.0, "/") }
+        else if c == 37 { push_tok(LT_PCT, 0, 0.0, "%") }
+        else if c == 94 { push_tok(LT_CARET, 0, 0.0, "^") }
+        else if c == 35 { push_tok(LT_HASH, 0, 0.0, "#") }
+        else if c == 61 { push_tok(LT_EQ, 0, 0.0, "=") }
+        else if c == 60 { push_tok(LT_LT, 0, 0.0, "<") }
+        else if c == 62 { push_tok(LT_GT, 0, 0.0, ">") }
+        else { fail_parse("unexpected character in Lua source") }
+    }
+    push_tok(LT_EOF, 0, 0.0, "")
+}
+
+// ===========================================================================
+// Parser
+// ===========================================================================
+fn cur_k() -> i64 { if g_tp < g_tk.len() { g_tk[g_tp] } else { LT_EOF } }
+fn cur_s() -> str { if g_tp < g_ts.len() { g_ts.get(g_tp) } else { "" } }
+fn cur_i() -> i64 { if g_tp < g_ti.len() { g_ti[g_tp] } else { 0 } }
+fn cur_f() -> f64 { if g_tp < g_tf.len() { g_tf[g_tp] } else { 0.0 } }
+fn adv() { if g_tp + 1 < g_tk.len() { g_tp += 1 } }
+fn expect(k: i64, msg: str) {
+    if cur_k() == k { adv() } else { fail_parse(msg) }
+}
+
+fn is_blk_end(k: i64) -> i64 {
+    if k == LT_EOF || k == LT_END || k == LT_ELSE || k == LT_ELSEIF || k == LT_UNTIL { 1 } else { 0 }
+}
+
+fn parse_func_body(is_method: i64) -> i64 {
+    expect(LT_LPAREN, "expected '(' in function")
+    var params = Vec.with_capacity(8)
+    var is_va: i64 = 0
+    if is_method == 1 {
+        params.push(mk_node(LN_IDENT, 0, 0, 0, 0.0, "self"))
+    }
+    if cur_k() != LT_RPAREN {
+        loop {
+            if cur_k() == LT_DOTS {
+                is_va = 1; adv(); break
+            }
+            if cur_k() == LT_IDENT {
+                params.push(mk_node(LN_IDENT, 0, 0, 0, 0.0, cur_s())); adv()
+            } else {
+                fail_parse("expected parameter name"); break
+            }
+            if cur_k() == LT_COMMA { adv() } else { break }
+        }
+    }
+    expect(LT_RPAREN, "expected ')' after params")
+    let body = parse_block()
+    expect(LT_END, "expected 'end' closing function")
+    let fn_n = mk_node(LN_FUNC, body, is_va, is_method, 0.0, "")
+    attach_children(fn_n, params)
+    fn_n
+}
+
+fn parse_table_ctor() -> i64 {
+    expect(LT_LBRACE, "expected '{'")
+    var ch = Vec.with_capacity(16)
+    while cur_k() != LT_RBRACE && cur_k() != LT_EOF {
+        if cur_k() == LT_LBRACK {
+            adv()
+            let k = parse_expr(0)
+            expect(LT_RBRACK, "expected ']' in table key")
+            expect(LT_EQ, "expected '=' after table key")
+            let v = parse_expr(0)
+            ch.push(k); ch.push(v)
+        } else if cur_k() == LT_IDENT && g_tp + 1 < g_tk.len() && g_tk[g_tp + 1] == LT_EQ {
+            let kn = mk_node(LN_STR, 0, 0, 0, 0.0, cur_s())
+            adv(); adv()
+            let v = parse_expr(0)
+            ch.push(kn); ch.push(v)
+        } else {
+            let v = parse_expr(0)
+            ch.push(-1); ch.push(v)
+        }
+        if cur_k() == LT_COMMA || cur_k() == LT_SEMI { adv() } else { break }
+    }
+    expect(LT_RBRACE, "expected '}'")
+    let tn = mk_node(LN_TABLE, 0, 0, 0, 0.0, "")
+    attach_children(tn, ch)
+    tn
+}
+
+fn parse_call_args() -> Vec[i64] {
+    var args = Vec.with_capacity(4)
+    if cur_k() == LT_LPAREN {
+        adv()
+        if cur_k() != LT_RPAREN {
+            loop {
+                args.push(parse_expr(0))
+                if cur_k() == LT_COMMA { adv() } else { break }
+            }
+        }
+        expect(LT_RPAREN, "expected ')' after arguments")
+    } else if cur_k() == LT_STR {
+        args.push(mk_node(LN_STR, 0, 0, 0, 0.0, cur_s())); adv()
+    } else if cur_k() == LT_LBRACE {
+        args.push(parse_table_ctor())
+    }
+    args
+}
+
+fn parse_primary() -> i64 {
+    g_parse_depth += 1
+    if g_parse_depth > 200 { fail_parse("nesting too deep"); g_parse_depth -= 1; return mk_node(LN_NIL, 0, 0, 0, 0.0, "") }
+    let k = cur_k()
+    var base: i64 = -1
+    if k == LT_NIL { adv(); base = mk_node(LN_NIL, 0, 0, 0, 0.0, "") }
+    else if k == LT_FALSE { adv(); base = mk_node(LN_BOOL, 0, 0, 0, 0.0, "") }
+    else if k == LT_TRUE { adv(); base = mk_node(LN_BOOL, 1, 0, 0, 0.0, "") }
+    else if k == LT_INT { let v = cur_i(); adv(); base = mk_node(LN_INT, v, 0, 0, v as f64, "") }
+    else if k == LT_FLOAT { let v = cur_f(); adv(); base = mk_node(LN_FLOAT, 0, 0, 0, v, "") }
+    else if k == LT_STR { let s = cur_s(); adv(); base = mk_node(LN_STR, 0, 0, 0, 0.0, s) }
+    else if k == LT_DOTS { adv(); base = mk_node(LN_VARARG, 0, 0, 0, 0.0, "") }
+    else if k == LT_IDENT { let s = cur_s(); adv(); base = mk_node(LN_IDENT, 0, 0, 0, 0.0, s) }
+    else if k == LT_LBRACE { base = parse_table_ctor() }
+    else if k == LT_FUNC { adv(); base = parse_func_body(0) }
+    else if k == LT_LPAREN {
+        adv()
+        let inner = parse_expr(0)
+        expect(LT_RPAREN, "expected ')'")
+        base = mk_node(LN_PAREN, inner, 0, 0, 0.0, "")
+    } else {
+        fail_parse(str.concat("unexpected token in expression: ", cur_s()))
+        adv()
+        base = mk_node(LN_NIL, 0, 0, 0, 0.0, "")
+    }
+
+    // Postfix chain: .field, [idx], :method(args), (args), "str", {...}
+    loop {
+        let pk = cur_k()
+        if pk == LT_DOT {
+            adv()
+            let fnm = cur_s()
+            expect(LT_IDENT, "expected field name after '.'")
+            base = mk_node(LN_FIELD, base, 0, 0, 0.0, fnm)
+        } else if pk == LT_LBRACK {
+            adv()
+            let idx = parse_expr(0)
+            expect(LT_RBRACK, "expected ']'")
+            base = mk_node(LN_INDEX, base, idx, 0, 0.0, "")
+        } else if pk == LT_COLON {
+            adv()
+            let mnm = cur_s()
+            expect(LT_IDENT, "expected method name after ':'")
+            let args = parse_call_args()
+            let mc = mk_node(LN_MCALL, base, 0, 0, 0.0, mnm)
+            attach_children(mc, args)
+            base = mc
+        } else if pk == LT_LPAREN || pk == LT_STR || pk == LT_LBRACE {
+            let args = parse_call_args()
+            let cn = mk_node(LN_CALL, base, 0, 0, 0.0, "")
+            attach_children(cn, args)
+            base = cn
+        } else {
+            break
+        }
+    }
+    g_parse_depth -= 1
+    base
+}
+
+fn binop_code(tk: i64) -> i64 {
+    if tk == LT_OR { return LOP_OR }
+    if tk == LT_AND { return LOP_AND }
+    if tk == LT_EQEQ { return LOP_EQ }
+    if tk == LT_NEQ { return LOP_NEQ }
+    if tk == LT_LT { return LOP_LT }
+    if tk == LT_LE { return LOP_LE }
+    if tk == LT_GT { return LOP_GT }
+    if tk == LT_GE { return LOP_GE }
+    if tk == LT_DOTDOT { return LOP_CONCAT }
+    if tk == LT_PLUS { return LOP_ADD }
+    if tk == LT_MINUS { return LOP_SUB }
+    if tk == LT_STAR { return LOP_MUL }
+    if tk == LT_SLASH { return LOP_DIV }
+    if tk == LT_PCT { return LOP_MOD }
+    if tk == LT_CARET { return LOP_POW }
+    0
+}
+
+fn binop_prec(op: i64) -> i64 {
+    if op == LOP_OR { return 1 }
+    if op == LOP_AND { return 2 }
+    if op >= LOP_EQ && op <= LOP_GE { return 3 }
+    if op == LOP_CONCAT { return 4 }
+    if op == LOP_ADD || op == LOP_SUB { return 5 }
+    if op == LOP_MUL || op == LOP_DIV || op == LOP_MOD { return 6 }
+    if op == LOP_POW { return 8 }
+    0
+}
+
+fn parse_expr(min_prec: i64) -> i64 {
+    g_parse_depth += 1
+    if g_parse_depth > 200 { fail_parse("expr nesting too deep"); g_parse_depth -= 1; return mk_node(LN_NIL, 0, 0, 0, 0.0, "") }
+    var lhs: i64 = -1
+    let k = cur_k()
+    if k == LT_MINUS { adv(); lhs = mk_node(LN_UNARY, 1, parse_expr(7), 0, 0.0, "") }
+    else if k == LT_NOT { adv(); lhs = mk_node(LN_UNARY, 2, parse_expr(7), 0, 0.0, "") }
+    else if k == LT_HASH { adv(); lhs = mk_node(LN_UNARY, 3, parse_expr(7), 0, 0.0, "") }
+    else { lhs = parse_primary() }
+
+    loop {
+        let op = binop_code(cur_k())
+        if op == 0 { break }
+        let pr = binop_prec(op)
+        if pr < min_prec { break }
+        adv()
+        let next_min = if op == LOP_CONCAT || op == LOP_POW { pr } else { pr + 1 }
+        let rhs = parse_expr(next_min)
+        lhs = mk_node(LN_BINARY, op, lhs, rhs, 0.0, "")
+    }
+    g_parse_depth -= 1
+    lhs
+}
+
+fn parse_stmt() -> i64 {
+    let k = cur_k()
+    if k == LT_SEMI { adv(); return -1 }
+    if k == LT_BREAK { adv(); return mk_node(LN_BREAK, 0, 0, 0, 0.0, "") }
+    if k == LT_GOTO {
+        adv(); let lbl = cur_s(); expect(LT_IDENT, "expected label after goto")
+        return mk_node(LN_GOTO, 0, 0, 0, 0.0, lbl)
+    }
+    if k == LT_DCOLON {
+        adv(); let lbl = cur_s(); expect(LT_IDENT, "expected label name")
+        expect(LT_DCOLON, "expected '::'")
+        return mk_node(LN_LABEL, 0, 0, 0, 0.0, lbl)
+    }
+    if k == LT_DO {
+        adv(); let b = parse_block(); expect(LT_END, "expected 'end' after do"); return b
+    }
+    if k == LT_WHILE {
+        adv(); let cond = parse_expr(0); expect(LT_DO, "expected 'do' in while")
+        let b = parse_block(); expect(LT_END, "expected 'end' in while")
+        return mk_node(LN_WHILE, cond, b, 0, 0.0, "")
+    }
+    if k == LT_REPEAT {
+        adv(); let b = parse_block(); expect(LT_UNTIL, "expected 'until'")
+        let cond = parse_expr(0)
+        return mk_node(LN_REPEAT, b, cond, 0, 0.0, "")
+    }
+    if k == LT_IF {
+        adv()
+        var ch = Vec.with_capacity(8)
+        ch.push(parse_expr(0))
+        expect(LT_THEN, "expected 'then'")
+        ch.push(parse_block())
+        while cur_k() == LT_ELSEIF {
+            adv()
+            ch.push(parse_expr(0))
+            expect(LT_THEN, "expected 'then' after elseif")
+            ch.push(parse_block())
+        }
+        var else_b: i64 = -1
+        if cur_k() == LT_ELSE { adv(); else_b = parse_block() }
+        expect(LT_END, "expected 'end' after if")
+        let n = mk_node(LN_IF, else_b, 0, 0, 0.0, "")
+        attach_children(n, ch)
+        return n
+    }
+    if k == LT_FOR {
+        adv()
+        let v0 = cur_s(); expect(LT_IDENT, "expected loop variable")
+        if cur_k() == LT_EQ {
+            adv()
+            let st = parse_expr(0)
+            expect(LT_COMMA, "expected ',' in numeric for")
+            let lim = parse_expr(0)
+            var step: i64 = -1
+            if cur_k() == LT_COMMA { adv(); step = parse_expr(0) }
+            expect(LT_DO, "expected 'do' in for")
+            let b = parse_block()
+            expect(LT_END, "expected 'end' in for")
+            let fn_n = mk_node(LN_FOR_NUM, st, lim, step, 0.0, v0)
+            var ch = Vec.with_capacity(1); ch.push(b)
+            attach_children(fn_n, ch)
+            return fn_n
+        }
+        var ch = Vec.with_capacity(8)
+        ch.push(mk_node(LN_IDENT, 0, 0, 0, 0.0, v0))
+        var n_names: i64 = 1
+        while cur_k() == LT_COMMA {
+            adv(); ch.push(mk_node(LN_IDENT, 0, 0, 0, 0.0, cur_s())); expect(LT_IDENT, "expected var in for")
+            n_names += 1
+        }
+        expect(LT_IN, "expected 'in' in generic for")
+        loop {
+            ch.push(parse_expr(0))
+            if cur_k() == LT_COMMA { adv() } else { break }
+        }
+        expect(LT_DO, "expected 'do' in generic for")
+        let b = parse_block()
+        expect(LT_END, "expected 'end' in generic for")
+        let fg = mk_node(LN_FOR_GEN, n_names, b, 0, 0.0, "")
+        attach_children(fg, ch)
+        return fg
+    }
+    if k == LT_RETURN {
+        adv()
+        var ch = Vec.with_capacity(4)
+        if is_blk_end(cur_k()) == 0 && cur_k() != LT_SEMI {
+            loop {
+                ch.push(parse_expr(0))
+                if cur_k() == LT_COMMA { adv() } else { break }
+            }
+        }
+        if cur_k() == LT_SEMI { adv() }
+        let rn = mk_node(LN_RETURN, 0, 0, 0, 0.0, "")
+        attach_children(rn, ch)
+        return rn
+    }
+    if k == LT_LOCAL {
+        adv()
+        if cur_k() == LT_FUNC {
+            adv()
+            let fnm = cur_s(); expect(LT_IDENT, "expected function name")
+            let flit = parse_func_body(0)
+            let ln = mk_node(LN_LOCAL, 1, 1, 0, 0.0, "") // b=1 marks local func (recursive binding!)
+            var ch = Vec.with_capacity(2)
+            ch.push(mk_node(LN_IDENT, 0, 0, 0, 0.0, fnm))
+            ch.push(flit)
+            attach_children(ln, ch)
+            return ln
+        }
+        var ch = Vec.with_capacity(8)
+        var n_names: i64 = 0
+        loop {
+            let nm = cur_s(); expect(LT_IDENT, "expected local name")
+            ch.push(mk_node(LN_IDENT, 0, 0, 0, 0.0, nm))
+            n_names += 1
+            if cur_k() == LT_COMMA { adv() } else { break }
+        }
+        if cur_k() == LT_EQ {
+            adv()
+            loop {
+                ch.push(parse_expr(0))
+                if cur_k() == LT_COMMA { adv() } else { break }
+            }
+        }
+        let ln = mk_node(LN_LOCAL, n_names, 0, 0, 0.0, "")
+        attach_children(ln, ch)
+        return ln
+    }
+    if k == LT_FUNC {
+        adv()
+        var target = mk_node(LN_IDENT, 0, 0, 0, 0.0, cur_s())
+        expect(LT_IDENT, "expected function name")
+        while cur_k() == LT_DOT {
+            adv(); let f = cur_s(); expect(LT_IDENT, "expected field name")
+            target = mk_node(LN_FIELD, target, 0, 0, 0.0, f)
+        }
+        var is_m: i64 = 0
+        if cur_k() == LT_COLON {
+            adv(); let m = cur_s(); expect(LT_IDENT, "expected method name")
+            target = mk_node(LN_FIELD, target, 0, 0, 0.0, m)
+            is_m = 1
+        }
+        let flit = parse_func_body(is_m)
+        let an = mk_node(LN_ASSIGN, 1, 0, 0, 0.0, "")
+        var ch = Vec.with_capacity(2); ch.push(target); ch.push(flit)
+        attach_children(an, ch)
+        return an
+    }
+    // Assignment or function call statement
+    let e0 = parse_primary()
+    if cur_k() == LT_EQ || cur_k() == LT_COMMA {
+        var ch = Vec.with_capacity(8)
+        ch.push(e0)
+        var nlhs: i64 = 1
+        while cur_k() == LT_COMMA {
+            adv(); ch.push(parse_primary()); nlhs += 1
+        }
+        expect(LT_EQ, "expected '=' in assignment")
+        loop {
+            ch.push(parse_expr(0))
+            if cur_k() == LT_COMMA { adv() } else { break }
+        }
+        let an = mk_node(LN_ASSIGN, nlhs, 0, 0, 0.0, "")
+        attach_children(an, ch)
+        return an
+    }
+    mk_node(LN_EXPR_ST, e0, 0, 0, 0.0, "")
+}
+
+fn parse_block() -> i64 {
+    g_parse_depth += 1
+    var stmts = Vec.with_capacity(16)
+    while is_blk_end(cur_k()) == 0 && str.len(g_parse_err) == 0 {
+        let prev_tp = g_tp
+        let st = parse_stmt()
+        if st >= 0 { stmts.push(st) }
+        if g_tp == prev_tp { adv() }
+    }
+    g_parse_depth -= 1
+    let b = mk_node(LN_BLK, 0, 0, 0, 0.0, "")
+    attach_children(b, stmts)
+    b
+}
+
+pub fn parse_chunk(src: str) -> i64 {
+    init()
+    g_parse_err = ""
+    g_parse_depth = 0
+    lex_lua(src)
+    g_tp = 0
+    if str.len(g_parse_err) > 0 { return -1 }
+    let blk = parse_block()
+    if cur_k() != LT_EOF && str.len(g_parse_err) == 0 {
+        fail_parse(str.concat("unexpected token: ", cur_s()))
+    }
+    if str.len(g_parse_err) > 0 { return -1 }
+    blk
+}
+
+// Try parsing as `return <src>` first (for `:= expr` / `luaeval()`), fallback to chunk
+pub fn parse_expr_or_chunk(src: str) -> i64 {
+    let r1 = parse_chunk(str.concat("return ", src))
+    if r1 >= 0 { return r1 }
+    parse_chunk(src)
+}

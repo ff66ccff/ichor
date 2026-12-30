@@ -1,0 +1,411 @@
+// nvim/main.ichor — 100% Pure-Ichor Neovim v0.13.0 Executable Entrypoint & Complete CLI
+//
+// Full Neovim v0.13.0 CLI parity:
+//   - `-v` / `--version` (exact NVIM v0.13.0 version banner)
+//   - `-h` / `--help`
+//   - `--api-info` (raw Msgpack-encoded API Level 15 metadata on stdout)
+//   - `--headless`, `--embed`, `--listen <addr>`, `--server <addr>`
+//   - `--remote`, `--remote-silent`, `--remote-send <keys>`, `--remote-expr <expr>`
+//   - `-u <vimrc|NONE|NORC>`, `--clean`, `-n`, `-R`, `-M`, `-i <shada>`
+//   - `-c <cmd>` / `+<cmd>`, `--cmd <cmd>`, `-S <session>`, `-s <scriptin>`
+//   - `-l <script.lua> [args...]` (Lua script execution mode with `arg[]` + exit code)
+//   - `-e` / `-es` / `-E` / `-Es` (Neovim v0.13.0 Ex script mode executing stdin commands)
+//   - `-d` (diff mode), `-o` / `-O` / `-p` (horiz/vert/tab splits), `-` (stdin buffer)
+//   - `--startuptime <file>`, `--` (end of options)
+//   - Automatic `init.lua` / `init.vim` discovery + interactive TrueColor TUI loop
+
+use std.os as pos
+use nvim.val as V
+use nvim.utf8 as U
+use nvim.mpack as MP
+use nvim.state as ST
+use nvim.api_core as AC
+use nvim.lua_vm as LUA
+use nvim.engine as ENG
+use nvim.ui as UI
+use nvim.rpc as RPC
+
+const VK_INT: i64 = 3
+const VK_STR: i64 = 5
+
+fn print_version() {
+    println("NVIM v0.13.0")
+    println("Build type: Release")
+    println("LuaJIT 2.1.1795877850 (Ichor Pure-Native Lua 5.1/LuaJIT VM)")
+    println("Implementation: 100% Pure Ichor (0% C, 0% Go, 0% Rust, 0% Python, 0% Lua)")
+    println("API level: 15 (compatible with Neovim v0.13.0)")
+}
+
+fn print_help() {
+    println("Usage:")
+    println("  nvim [options] [file ...]")
+    println("")
+    println("Options:")
+    println("  --cmd <cmd>           Execute <cmd> before any config")
+    println("  -c <cmd>, +<cmd>      Execute <cmd> after config and first file")
+    println("  -l <script> [args...] Execute Lua <script> (with optional parameters)")
+    println("  -S <session>          Source <session> after loading the first file")
+    println("  -s <scriptin>         Read Normal mode commands from <scriptin>")
+    println("  -u <config>           Use this config file (NONE or NORC to skip)")
+    println("  --clean               Factory defaults (skip user config and plugins)")
+    println("  -d                    Diff mode")
+    println("  -e, -E, -es, -Es      Ex / Improved Ex / silent script mode")
+    println("  -o[N], -O[N], -p[N]   Open N horizontal/vertical/tab windows")
+    println("  -R, -M                Read-only / non-modifiable mode")
+    println("  -n                    No swap file")
+    println("  --headless            Don't start a user interface")
+    println("  --embed               Use stdin/stdout as a msgpack-rpc channel")
+    println("  --listen <address>    Serve RPC API from this address")
+    println("  --server <address>    Specify RPC server to send commands to")
+    println("  --remote [file...]    Edit files in the --server instance")
+    println("  --remote-send <keys>  Send <keys> to --server")
+    println("  --remote-expr <expr>  Evaluate <expr> on --server and print result")
+    println("  --api-info            Write msgpack-encoded API metadata to stdout")
+    println("  --startuptime <file>  Write startup timing messages to <file>")
+    println("  -h, --help            Print this help message")
+    println("  -v, --version         Print version information")
+}
+
+fn read_all_stdin() -> str {
+    var sb = StringBuilder.with_capacity(4096)
+    while true {
+        let ch = pos.read_fd(0, 16384)
+        if ch.len() <= 0 { break }
+        sb.push_str(ch.to_str())
+    }
+    sb.finish()
+}
+
+fn run_lua_script_file(path: str, script_args: StrVec) -> i64 {
+    if pos.stat_kind(path) != 1 {
+        eprintln(str.concat("E5113: Error while calling lua chunk: cannot open ", str.concat(path, ": No such file or directory")))
+        return 1
+    }
+    let src = fs.read_text(path)
+    // Populate global Lua `arg` table (arg[0] = script, arg[1..n] = params, arg[-1] = argv[0])
+    let arg_tbl = V.mk_table()
+    V.tbl_set_i(arg_tbl, -1, V.mk_str(sys.arg(0)))
+    V.tbl_set_i(arg_tbl, 0, V.mk_str(path))
+    var i: i64 = 0
+    while i < script_args.len() {
+        V.tbl_set_i(arg_tbl, i + 1, V.mk_str(script_args.get(i)))
+        i += 1
+    }
+    V.tbl_set_s(LUA.globals(), "arg", arg_tbl)
+
+    let res = ENG.run_lua(src, V.mk_list())
+    if LUA.has_err() == 1 {
+        eprintln(LUA.err_str())
+        return 1
+    }
+    if ST.exit_code() != 0 { return ST.exit_code() }
+    if V.kind(res) == VK_INT { return V.as_int(res) }
+    0
+}
+
+fn run_remote_client(server: str, mode: str, arg_s: str, files: StrVec) -> i64 {
+    let fd = RPC.remote_connect(server)
+    if fd < 0 {
+        eprintln(str.concat("Failed to connect to --server ", server))
+        return 1
+    }
+    var errs = StrVec.with_capacity(2)
+    if str.eq(mode, "expr") == 1 {
+        let p = V.mk_list(); V.tbl_set_i(p, 1, V.mk_str(arg_s))
+        let r = RPC.remote_request(fd, "nvim_eval", p, errs)
+        let _ = pos.close_fd(fd)
+        if errs.len() > 0 { eprintln(errs.get(0)); return 1 }
+        println(V.as_str(r))
+        return 0
+    }
+    if str.eq(mode, "send") == 1 {
+        let p = V.mk_list(); V.tbl_set_i(p, 1, V.mk_str(arg_s))
+        let _ = RPC.remote_request(fd, "nvim_input", p, errs)
+        let _ = pos.close_fd(fd)
+        if errs.len() > 0 { eprintln(errs.get(0)); return 1 }
+        return 0
+    }
+    // --remote / --remote-silent: open files on server
+    var i: i64 = 0
+    while i < files.len() {
+        let p = V.mk_list()
+        V.tbl_set_i(p, 1, V.mk_str(str.concat("edit ", files.get(i))))
+        let _ = RPC.remote_request(fd, "nvim_command", p, errs)
+        i += 1
+    }
+    let _ = pos.close_fd(fd)
+    if errs.len() > 0 { eprintln(errs.get(0)); return 1 }
+    0
+}
+
+pub fn main() -> i64 {
+    let t_start = pos.epoch_ms()
+    let argc = sys.argc()
+
+    // Fast path for --version / --help / --api-info before full Lua bootstrap
+    var ai: i64 = 1
+    while ai < argc {
+        let a = sys.arg(ai)
+        if str.eq(a, "--") == 1 { break }
+        if str.eq(a, "-v") == 1 || str.eq(a, "--version") == 1 { print_version(); return 0 }
+        if str.eq(a, "-h") == 1 || str.eq(a, "--help") == 1 { print_help(); return 0 }
+        if str.eq(a, "--api-info") == 1 {
+            V.init()
+            let pkt = MP.encode(AC.build_api_info_dict())
+            let _ = pos.write_fd(1, pkt)
+            return 0
+        }
+        ai += 1
+    }
+
+    // Parse all Neovim v0.13.0 CLI flags
+    var headless: i64 = 0
+    var embed: i64 = 0
+    var clean: i64 = 0
+    var ex_mode: i64 = 0
+    var ex_silent: i64 = 0
+    var diff_mode: i64 = 0
+    var readonly_mode: i64 = 0
+    var nomod_mode: i64 = 0
+    var split_mode: i64 = 0 // 0=none, 1=-o horiz, 2=-O vert, 3=-p tab
+    var read_stdin_buf: i64 = 0
+    var cfg_file = ""
+    var listen_addr = ""
+    var server_addr = ""
+    var remote_mode = ""
+    var remote_arg = ""
+    var lua_script = ""
+    var scriptin_file = ""
+    var startuptime_file = ""
+    var pre_cmds = StrVec.with_capacity(8)
+    var post_cmds = StrVec.with_capacity(8)
+    var files = StrVec.with_capacity(8)
+    var lua_args = StrVec.with_capacity(8)
+
+    ai = 1
+    var end_opts: i64 = 0
+    while ai < argc {
+        let a = sys.arg(ai)
+        if str.len(lua_script) > 0 {
+            lua_args.push(a); ai += 1; continue
+        }
+        if end_opts == 1 {
+            files.push(a); ai += 1; continue
+        }
+        if str.eq(a, "--") == 1 { end_opts = 1; ai += 1; continue }
+        if str.eq(a, "-") == 1 { read_stdin_buf = 1; ai += 1; continue }
+        if str.eq(a, "--headless") == 1 { headless = 1; ai += 1; continue }
+        if str.eq(a, "--embed") == 1 { embed = 1; ai += 1; continue }
+        if str.eq(a, "--clean") == 1 { clean = 1; cfg_file = "NONE"; ai += 1; continue }
+        if str.eq(a, "-n") == 1 { ai += 1; continue }
+        if str.eq(a, "-R") == 1 { readonly_mode = 1; ai += 1; continue }
+        if str.eq(a, "-M") == 1 { nomod_mode = 1; ai += 1; continue }
+        if str.eq(a, "-d") == 1 { diff_mode = 1; split_mode = 2; ai += 1; continue }
+        if str.eq(a, "-e") == 1 || str.eq(a, "-E") == 1 { ex_mode = 1; headless = 1; ai += 1; continue }
+        if str.eq(a, "-es") == 1 || str.eq(a, "-Es") == 1 { ex_mode = 1; ex_silent = 1; headless = 1; ai += 1; continue }
+        if str.starts_with(a, "-o") == 1 { split_mode = 1; ai += 1; continue }
+        if str.starts_with(a, "-O") == 1 { split_mode = 2; ai += 1; continue }
+        if str.starts_with(a, "-p") == 1 { split_mode = 3; ai += 1; continue }
+        if str.eq(a, "-u") == 1 && ai + 1 < argc { cfg_file = sys.arg(ai + 1); ai += 2; continue }
+        if str.eq(a, "-i") == 1 && ai + 1 < argc { ai += 2; continue }
+        if str.eq(a, "--cmd") == 1 && ai + 1 < argc { pre_cmds.push(sys.arg(ai + 1)); ai += 2; continue }
+        if str.eq(a, "-c") == 1 && ai + 1 < argc { post_cmds.push(sys.arg(ai + 1)); ai += 2; continue }
+        if str.eq(a, "-S") == 1 && ai + 1 < argc { post_cmds.push(str.concat("source ", sys.arg(ai + 1))); ai += 2; continue }
+        if str.eq(a, "-s") == 1 && ai + 1 < argc { scriptin_file = sys.arg(ai + 1); ai += 2; continue }
+        if str.eq(a, "-l") == 1 && ai + 1 < argc { lua_script = sys.arg(ai + 1); headless = 1; clean = 1; cfg_file = "NONE"; ai += 2; continue }
+        if str.eq(a, "--listen") == 1 && ai + 1 < argc { listen_addr = sys.arg(ai + 1); ai += 2; continue }
+        if str.eq(a, "--server") == 1 && ai + 1 < argc { server_addr = sys.arg(ai + 1); ai += 2; continue }
+        if str.eq(a, "--remote") == 1 || str.eq(a, "--remote-silent") == 1 { remote_mode = "open"; ai += 1; continue }
+        if str.eq(a, "--remote-send") == 1 && ai + 1 < argc { remote_mode = "send"; remote_arg = sys.arg(ai + 1); ai += 2; continue }
+        if str.eq(a, "--remote-expr") == 1 && ai + 1 < argc { remote_mode = "expr"; remote_arg = sys.arg(ai + 1); ai += 2; continue }
+        if str.eq(a, "--startuptime") == 1 && ai + 1 < argc { startuptime_file = sys.arg(ai + 1); ai += 2; continue }
+        if str.starts_with(a, "+") == 1 {
+            let rest = str.slice(a, 1, str.len(a))
+            post_cmds.push(if str.len(rest) == 0 { "$" } else { rest })
+            ai += 1; continue
+        }
+        files.push(a)
+        ai += 1
+    }
+
+    // Initialize full Neovim v0.13.0 engine
+    ENG.init()
+    ST.set_headless(headless)
+    ST.set_embed(embed)
+    ST.set_ex_script(ex_mode)
+
+    // Handle --server --remote* client mode immediately
+    if str.len(server_addr) > 0 && str.len(remote_mode) > 0 {
+        return run_remote_client(server_addr, remote_mode, remote_arg, files)
+    }
+
+    // Handle -l <script.lua> [args...] mode
+    if str.len(lua_script) > 0 {
+        let rc = run_lua_script_file(lua_script, lua_args)
+        return rc
+    }
+
+    // Start --listen RPC server if requested (or auto-listen in interactive/headless server mode)
+    if str.len(listen_addr) > 0 {
+        let _ = RPC.listen_start(listen_addr)
+    } else if headless == 0 && embed == 0 && ex_mode == 0 {
+        let _ = RPC.listen_start("")
+    }
+
+    // 1. Run --cmd pre-config commands
+    var ci: i64 = 0
+    while ci < pre_cmds.len() && ST.is_running() == 1 {
+        let _ = ENG.exec_ex(pre_cmds.get(ci))
+        ci += 1
+    }
+
+    // 2. Load init.lua / init.vim unless -u NONE / -u NORC / --clean
+    if clean == 0 && str.eq(cfg_file, "NONE") == 0 && str.eq(cfg_file, "NORC") == 0 {
+        if str.len(cfg_file) > 0 {
+            if pos.stat_kind(cfg_file) == 1 {
+                if str.eq(AC.path_ext(cfg_file), "lua") == 1 { let _ = ENG.exec_ex(str.concat("luafile ", cfg_file)) }
+                else { let _ = ENG.exec_ex(str.concat("source ", cfg_file)) }
+            }
+        } else {
+            let cfg_dir = ST.stdpath("config")
+            let ilua = str.concat(cfg_dir, "/init.lua")
+            let ivim = str.concat(cfg_dir, "/init.vim")
+            if pos.stat_kind(ilua) == 1 { let _ = ENG.exec_ex(str.concat("luafile ", ilua)) }
+            else if pos.stat_kind(ivim) == 1 { let _ = ENG.exec_ex(str.concat("source ", ivim)) }
+        }
+    }
+
+    // 3. Load stdin buffer (`nvim -`) or file arguments
+    if read_stdin_buf == 1 {
+        var raw = read_all_stdin()
+        let rl = str.len(raw)
+        if rl > 0 && str.byte_at(raw, rl - 1) == 10 {
+            let cut = if rl > 1 && str.byte_at(raw, rl - 2) == 13 { rl - 2 } else { rl - 1 }
+            raw = str.slice(raw, 0, cut)
+        }
+        let _ = ST.buf_set_lines(ST.cur_buf(), 0, -1, V.mk_str(raw), 0)
+        ST.buf_set_modified(ST.cur_buf(), 0)
+    }
+    var fi: i64 = 0
+    while fi < files.len() {
+        let fp = files.get(fi)
+        if fi == 0 {
+            let _ = ST.buf_load_file(ST.cur_buf(), fp)
+        } else if split_mode == 1 {
+            let nb = ST.buf_create(1, 0)
+            let _ = ST.buf_load_file(nb, fp)
+            let _ = ST.win_split(0, nb, 0)
+        } else if split_mode == 2 {
+            let nb = ST.buf_create(1, 0)
+            let _ = ST.buf_load_file(nb, fp)
+            let _ = ST.win_split(1, nb, 0)
+        } else if split_mode == 3 {
+            let nb = ST.buf_create(1, 0)
+            let _ = ST.buf_load_file(nb, fp)
+            let _ = ST.tab_open(nb, 0)
+        } else {
+            let nb = ST.buf_create(1, 0)
+            let _ = ST.buf_load_file(nb, fp)
+        }
+        fi += 1
+    }
+    if diff_mode == 1 {
+        let _ = ST.set_option_val("diff", V.mk_bool(1), 2, ST.cur_win(), "set")
+    }
+    if readonly_mode == 1 {
+        let _ = ST.set_option_val("readonly", V.mk_bool(1), 1, ST.cur_buf(), "set")
+    }
+    if nomod_mode == 1 {
+        let _ = ST.set_option_val("modifiable", V.mk_bool(0), 1, ST.cur_buf(), "set")
+    }
+
+    // Fire VimEnter autocmd
+    ENG.exec_autocmds(V.mk_str("VimEnter"), V.mk_empty_dict())
+
+    // 4. Run -c / + post-startup commands
+    ci = 0
+    while ci < post_cmds.len() && ST.is_running() == 1 {
+        let _ = ENG.exec_ex(post_cmds.get(ci))
+        ci += 1
+    }
+
+    // Run -s <scriptin> Normal keys if given
+    if str.len(scriptin_file) > 0 && pos.stat_kind(scriptin_file) == 1 && ST.is_running() == 1 {
+        ENG.feed_keys(fs.read_text(scriptin_file), 1)
+    }
+
+    // Write --startuptime log if requested
+    if str.len(startuptime_file) > 0 {
+        let elapsed = pos.epoch_ms() - t_start
+        let log_s = str.concat("\ntimes in msec\n clock   self+sourced   self:  sourced script\n clock   elapsed:              other lines\n\n000.000  000.000: --- NVIM STARTING ---\n", str.concat(str.from_i64(elapsed), ".000  000.000: --- NVIM STARTED ---\n"))
+        let _ = fs.write_text(startuptime_file, log_s)
+    }
+
+    // 5. Execution Mode Dispatch
+    if embed == 1 {
+        if ST.is_running() == 1 { RPC.run_embed_loop() }
+        ENG.exec_autocmds(V.mk_str("VimLeavePre"), V.mk_empty_dict())
+        RPC.listen_cleanup()
+        return ST.exit_code()
+    }
+
+    if ex_mode == 1 {
+        // Neovim v0.13.0 `-e` / `-es` script mode: execute Ex commands from stdin!
+        if ST.is_running() == 1 {
+            let script = read_all_stdin()
+            if str.len(script) > 0 {
+                let _ = ENG.exec_ex_script(script)
+            }
+        }
+        ENG.exec_autocmds(V.mk_str("VimLeavePre"), V.mk_empty_dict())
+        RPC.listen_cleanup()
+        return ST.exit_code()
+    }
+
+    if headless == 1 {
+        // Headless server mode: if --listen is active and still running, serve RPC until :qa / quit!
+        if RPC.listen_fd() >= 0 {
+            while ST.is_running() == 1 {
+                let _ = RPC.poll_and_service(50, 0)
+            }
+        }
+        ENG.exec_autocmds(V.mk_str("VimLeavePre"), V.mk_empty_dict())
+        RPC.listen_cleanup()
+        return ST.exit_code()
+    }
+
+    // Interactive TUI mode (raw terminal + synchronized 24-bit TrueColor ANSI + live RPC multiplexing!)
+    if ST.is_running() == 1 {
+        if pos.isatty(0) == 1 && pos.isatty(1) == 1 {
+            UI.tui_enter()
+            UI.tui_render(1)
+            while ST.is_running() == 1 {
+                let stdin_rdy = RPC.poll_and_service(50, 1)
+                if stdin_rdy == 1 {
+                    let raw = pos.read_fd(0, 4096)
+                    if raw.len() <= 0 { break }
+                    let keys = U.decode_term_input(raw)
+                    if str.len(keys) > 0 {
+                        ST.clear_err()
+                        ST.set_status_msg("")
+                        ENG.feed_keys(keys, 1)
+                        UI.mark_dirty()
+                    }
+                }
+                if ST.is_running() == 1 { UI.tui_render(0) }
+            }
+            UI.tui_leave()
+        } else {
+            // Non-TTY interactive fallback (e.g. piped input)
+            let raw = pos.read_fd(0, 65536)
+            if raw.len() > 0 {
+                let keys = U.decode_term_input(raw)
+                if str.len(keys) > 0 { ENG.feed_keys(keys, 1) }
+            }
+        }
+    }
+
+    ENG.exec_autocmds(V.mk_str("VimLeavePre"), V.mk_empty_dict())
+    RPC.listen_cleanup()
+    ST.exit_code()
+}

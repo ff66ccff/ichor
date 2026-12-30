@@ -12,6 +12,7 @@
   <a href="https://ichorlang.org">Website</a> ·
   <a href="docs/SPEC.md">Language Spec</a> ·
   <a href="docs/VS_GRACE.md">Benchmarks &amp; Audit</a> ·
+  <a href="docs/NEOVIM.md">Neovim v0.13.0</a> ·
   <a href="docs/BROWSER.md">Browser Engine</a> ·
   <a href="CHANGELOG.md">Changelog</a>
 </p>
@@ -80,6 +81,8 @@ See [`docs/SPEC.md`](docs/SPEC.md) for the full language specification and [`exa
 | **Database Clients** | [`std/sqlite.ichor`](std/sqlite.ichor), [`std/pg.ichor`](std/pg.ichor), [`std/mysql.ichor`](std/mysql.ichor), [`std/redis.ichor`](std/redis.ichor) | Runtime-`dlopen` SQLite3 (`with fs.Read, fs.Write`); pure-Ichor PostgreSQL v3 SCRAM-SHA-256 + Extended Query, MySQL v10 `caching_sha2_password`, and Redis RESP2/3 (`with net.Connect`). Tested in CI against live `postgres:16`, `mysql:8.0`, `redis:7`, and `libsqlite3`. |
 | **HTTP, Net & Crypto** | [`std/http.ichor`](std/http.ichor), [`std/net.ichor`](std/net.ichor), [`std/crypto.ichor`](std/crypto.ichor), [`std/json.ichor`](std/json.ichor) | HTTP/1.1 client & server (chunked encoding), POSIX TCP sockets, SHA-256/HMAC/PBKDF2/SHA-1/MD5/CSPRNG, strict RFC 8259 JSON parser. |
 | **Wasm32 UI & Website** | [`std/ui.ichor`](std/ui.ichor), [`site/app.ichor`](site/app.ichor) | Declarative binary-DOM Wasm32 UI library powering [ichorlang.org](https://ichorlang.org). |
+| **POSIX OS &amp; Terminal** | [`std/os.ichor`](std/os.ichor) | Capability-gated POSIX terminal raw mode &amp; `TIOCGWINSZ`, `poll`, filesystem (`stat`/`lstat`/`realpath`/`readlink`/`listdir`), pipes, `spawn_argv`, Unix domain sockets (`macos-arm64`, `linux-x64`, `linux-arm64`). |
+| **Neovim v0.13.0** | [`nvim/`](nvim/), [`docs/NEOVIM.md`](docs/NEOVIM.md) | 100% pure-Ichor Neovim v0.13.0 (API Level 15, `17,783` LOC): pure-Ichor Lua 5.1/LuaJIT VM, `vim.*` stdlib, Vimscript, **379/379 options**, **169 API functions**, **69/69 UI events**, modal editing + v0.13.0 Multiple Cursors, 24-bit TrueColor TUI, and two-way Msgpack-RPC (`--embed`, `--listen`, `--server --remote*`) verified **61/61 differentially against official Neovim v0.13.0**. |
 | **Web Browser Engine** | [`browser/`](browser/), [`docs/BROWSER.md`](docs/BROWSER.md) | Pure-Ichor browser engine (TLS 1.3, HTML5, CSS4/Flex/Grid/Tables, JS/Wasm32 VM, TrueType CJK, macOS AppKit GUI). |
 
 <p align="center">
@@ -90,19 +93,20 @@ See [`docs/SPEC.md`](docs/SPEC.md) for the full language specification and [`exa
   <sub><a href="https://ichorlang.org"><strong>ichorlang.org — Rendered Directly by <code>std/ui.ichor</code> in WebAssembly</strong></a> · <a href="https://ichorlang.org/ichor_promo.mp4">Direct 4K MP4</a></sub>
 </p>
 
-## Verification & Reproducible Builds (`v0.3.2`)
+## Verification & Reproducible Builds (`v0.4.0`)
 
 Every commit runs on `ubuntu-latest` and `macos-latest` with zero Clang/LLVM installed:
 
 - **31/31 Soundness & Fuzzing Suite** ([`tests/soundness_audit.ichor`](tests/soundness_audit.ichor)): Anti-cheat mutation tests, strict parser/type/move/capability checks, Wasm32 `f64`/cast VM execution & validation, **211** crash-fuzz cases ([`tests/compiler_fuzz.ichor`](tests/compiler_fuzz.ichor)), **256** differential codegen kernels ([`tests/diff_fuzz.ichor`](tests/diff_fuzz.ichor)), live DB/HTTP suites, and a **machine-checkable randomized verifier soundness oracle** ([`tests/verifier_fuzz.ichor`](tests/verifier_fuzz.ichor): 46 crafted exploits + 256 random programs, `0` unsound accepts).
+- **Neovim v0.13.0 Conformance & POSIX OS Suite** ([`nvim/test_suite.ichor`](nvim/test_suite.ichor), [`tests/os_runtime_test.ichor`](tests/os_runtime_test.ichor)): 6-layer pure-Ichor Neovim v0.13.0 CI suite + **61/61 differential oracle parity** against official upstream `NVIM v0.13.0` (379/379 options, 169 APIs, 69/69 UI events, 3-direction live Msgpack-RPC cross-interop, interactive PTY TUI).
 - **18/18 Bit-Exact Benchmarks**: Compile-time (`14–22 ms` single builds, `~264 ms` full self-host on Apple Silicon) and honest zero-LLVM runtime timings vs archived LLVM `-O3` baselines are published in [`docs/VS_GRACE.md`](docs/VS_GRACE.md).
-- **Cross-Arch Bit-Identical Seeds**: All three `v0.3.2` compiler binaries match bit-for-bit across native macOS ARM64 and Linux x86-64 builds (and can be independently reproduced via Diverse Double-Compiling from `v0.1.1`'s text LLVM IR seed; see [`docs/VS_GRACE.md`](docs/VS_GRACE.md#5-verified-self-hosting-fixed-point--ddc-trusting-trust-audit)):
+- **Cross-Arch Bit-Identical Seeds**: All three `v0.4.0` compiler binaries match bit-for-bit across native macOS ARM64 and Linux x86-64 builds (and can be independently reproduced via Diverse Double-Compiling from `v0.1.1`'s text LLVM IR seed; see [`docs/VS_GRACE.md`](docs/VS_GRACE.md#5-verified-self-hosting-fixed-point--ddc-trusting-trust-audit)):
 
-| Target | Binary Size | Bootstrap Seed | Verified `v0.3.2` SHA-256 |
+| Target | Binary Size | Bootstrap Seed | Verified `v0.4.0` SHA-256 |
 |---|---:|---|---|
-| **`macos-arm64`** | 925,513 B | [`bootstrap/ichor_stage0.macos-arm64.gz`](bootstrap/ichor_stage0.macos-arm64.gz) | `67e700a60a1b9c2702d991f65905abbb8f9b729f4c58d7bdbe613bd246a9ab34` |
-| **`linux-x64`** | 1,314,104 B | [`bootstrap/ichor_stage0.linux-x64.gz`](bootstrap/ichor_stage0.linux-x64.gz) | `4b2b3383ea6b0cc2b09a6293860ea7a4a965f2a7a3be8861a8ae959118125baa` |
-| **`linux-arm64`** | 920,888 B | [`bootstrap/ichor_stage0.linux-arm64.gz`](bootstrap/ichor_stage0.linux-arm64.gz) | `0f2ea320ce3b75413fc78618d6945c627f915928195b59bdbfaae071b7c23ceb` |
+| **`macos-arm64`** | 975,417 B | [`bootstrap/ichor_stage0.macos-arm64.gz`](bootstrap/ichor_stage0.macos-arm64.gz) | `312a0f78b1852b9f454a928d77d744f8bb968d53e726c8e1e13742ccf7c8c5a3` |
+| **`linux-x64`** | 1,379,912 B | [`bootstrap/ichor_stage0.linux-x64.gz`](bootstrap/ichor_stage0.linux-x64.gz) | `a5dd40dcb804a892ce2daa5e06fe0a07adf89f03df514df254c9f429d57af5a8` |
+| **`linux-arm64`** | 986,696 B | [`bootstrap/ichor_stage0.linux-arm64.gz`](bootstrap/ichor_stage0.linux-arm64.gz) | `fe60db66e062295d8450131901a6aa01d97bef7c14f983dc9456e8d83b5630c2` |
 
 ## Current Scope & Limitations
 

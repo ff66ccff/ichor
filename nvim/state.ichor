@@ -1,0 +1,2988 @@
+// nvim/state.ichor — Core Neovim v0.13.0 Editor State Engine (100% Pure Ichor)
+//
+// Manages:
+//   - Buffers (1-based handles), lines, changedtick, branching Undo Tree, file I/O, :bcd
+//   - Windows (1000-based handles), split layout, floating windows, v0.13.0 nvim_win_resize
+//   - Tabpages (1-based handles), tab-local options (v0.13.0 cmdheight), :tcd
+//   - Multiple Cursors (Neovim v0.13.0: Q, v_Q, <C-l>, gQ, q=, zq)
+//   - Registers, Marks, Jump list, Change list, History, Messages, Macros, Dot-Repeat
+//   - Namespaces, Extmarks (with edit gravity), Highlights (with X11 colors & v0.13.0 font/Dimmed)
+//   - Keymaps, Autocmds & Augroups (v0.13.0 exact semantics), User Commands
+//   - Diagnostics store, Quickfix/Loclist, Folds, Myers Diff Engine, Channels/Jobs, stdpath()
+
+use std.os as pos
+use nvim.val as V
+use nvim.utf8 as U
+use nvim.regex as RX
+use nvim.options as OPT
+
+const VK_NIL: i64   = 0
+const VK_BOOL: i64  = 2
+const VK_INT: i64   = 3
+const VK_STR: i64   = 5
+const VK_TABLE: i64 = 7
+const VK_FUNC: i64  = 8
+
+const VID_NIL: i64  = 0
+
+// ===========================================================================
+// Global Editor State
+// ===========================================================================
+static mut g_st_init: i64 = 0
+static mut g_running: i64 = 1
+static mut g_exit_code: i64 = 0
+static mut g_headless: i64 = 0
+static mut g_embed: i64 = 0
+static mut g_ex_script_mode: i64 = 0 // -es mode (v0.13.0)
+static mut g_screen_rows: i64 = 24
+static mut g_screen_cols: i64 = 80
+static mut g_cur_cwd: str = ""
+static mut g_servername: str = ""
+
+// Mode: "n", "i", "v", "V", "\x16", "R", "c", "t", "s", "no", "cv"
+static mut g_mode: str = "n"
+static mut g_vis_anchor_row: i64 = 1
+static mut g_vis_anchor_col: i64 = 0
+static mut g_last_vis_mode: str = ""
+static mut g_last_vis_srow: i64 = 1
+static mut g_last_vis_scol: i64 = 0
+static mut g_last_vis_erow: i64 = 1
+static mut g_last_vis_ecol: i64 = 0
+
+// Global / Vim variables (V.VK_TABLE vids)
+static mut g_vars_g: i64 = 0
+static mut g_vars_v: i64 = 0
+static mut g_err_msg: str = ""
+static mut g_status_msg: str = ""
+static mut g_messages: StrVec = 0
+static mut g_echo_capture: StringBuilder = 0
+static mut g_echo_capturing: i64 = 0
+static mut g_stdout_lines: StrVec = 0
+
+// Command-line state
+static mut g_cmd_prefix: i64 = 58 // ':' = 58, '/' = 47, '?' = 63
+static mut g_cmd_buf: str = ""
+static mut g_cmd_pos: i64 = 0
+static mut g_hist_cmd: StrVec = 0
+static mut g_hist_search: StrVec = 0
+static mut g_hist_expr: StrVec = 0
+static mut g_hist_input: StrVec = 0
+static mut g_last_search: str = ""
+static mut g_last_search_dir: i64 = 1 // 1=forward, -1=backward
+static mut g_hlsearch_active: i64 = 0
+static mut g_last_subst_pat: str = ""
+static mut g_last_subst_rep: str = ""
+
+// Macro & Dot-Repeat & Scheduled Callbacks
+static mut g_rec_reg: i64 = 0 // 0=not recording, else ASCII reg letter
+static mut g_rec_buf: str = ""
+static mut g_last_exec_reg: i64 = 0
+static mut g_dot_keys: str = ""
+static mut g_last_ins_keys: str = ""
+static mut g_sched_cbs: Vec[i64] = 0
+static mut g_on_key_cbs: Vec[i64] = 0
+static mut g_on_key_ns: Vec[i64] = 0
+
+// Buffers (indexed by slot; handle = slot + 1)
+static mut g_buf_valid: Vec[i64] = 0
+static mut g_buf_loaded: Vec[i64] = 0
+static mut g_buf_listed: Vec[i64] = 0
+static mut g_buf_mod: Vec[i64] = 0
+static mut g_buf_tick: Vec[i64] = 0
+static mut g_buf_name: StrVec = 0
+static mut g_buf_dir: StrVec = 0        // v0.13.0 :bcd buffer-local dir
+static mut g_buf_lines_vid: Vec[i64] = 0 // V.mk_list of V.mk_str
+static mut g_buf_lcnt: Vec[i64] = 0
+static mut g_buf_vars: Vec[i64] = 0     // b: dict vid
+static mut g_buf_opts: Vec[i64] = 0     // bo: dict vid
+static mut g_buf_marks: Vec[i64] = 0    // local marks dict vid
+static mut g_buf_undo_cur: Vec[i64] = 0 // current undo node id (-1 = root)
+static mut g_buf_undo_last: Vec[i64] = 0
+static mut g_buf_undo_seq: Vec[i64] = 0
+static mut g_buf_save_seq: Vec[i64] = 0
+
+// Branching Undo Node Pool
+static mut g_un_buf: Vec[i64] = 0
+static mut g_un_parent: Vec[i64] = 0
+static mut g_un_alt_next: Vec[i64] = 0 // child pointer for redo branch
+static mut g_un_seq: Vec[i64] = 0
+static mut g_un_time: Vec[i64] = 0
+static mut g_un_start: Vec[i64] = 0
+static mut g_un_old: Vec[i64] = 0   // V.mk_list of old lines
+static mut g_un_new: Vec[i64] = 0   // V.mk_list of new lines
+static mut g_un_row: Vec[i64] = 0
+static mut g_un_col: Vec[i64] = 0
+static mut g_un_group: Vec[i64] = 0
+static mut g_undo_group_id: i64 = 0
+static mut g_undo_grouping: i64 = 0
+
+// Windows (handle = 1000 + slot)
+static mut g_win_valid: Vec[i64] = 0
+static mut g_win_tab: Vec[i64] = 0     // tabpage handle (1-based)
+static mut g_win_buf: Vec[i64] = 0     // buffer handle (1-based)
+static mut g_win_crow: Vec[i64] = 0    // 1-based cursor row
+static mut g_win_ccol: Vec[i64] = 0    // 0-based cursor byte col
+static mut g_win_want: Vec[i64] = 0    // desired col
+static mut g_win_top: Vec[i64] = 0     // 1-based topline
+static mut g_win_left: Vec[i64] = 0    // 0-based leftcol
+static mut g_win_x: Vec[i64] = 0       // screen col
+static mut g_win_y: Vec[i64] = 0       // screen row
+static mut g_win_w: Vec[i64] = 0       // width
+static mut g_win_h: Vec[i64] = 0       // height
+static mut g_win_vars: Vec[i64] = 0    // w: dict vid
+static mut g_win_opts: Vec[i64] = 0    // wo: dict vid
+static mut g_win_hl_ns: Vec[i64] = 0
+static mut g_win_dir: StrVec = 0       // :lcd window-local dir
+static mut g_win_is_float: Vec[i64] = 0
+static mut g_win_cfg: Vec[i64] = 0     // floating config dict vid
+static mut g_win_split_dir: Vec[i64] = 0 // 0=horiz, 1=vert
+
+// Multiple Cursors (Neovim v0.13.0!)
+static mut g_mc_win: Vec[i64] = 0
+static mut g_mc_row: Vec[i64] = 0
+static mut g_mc_col: Vec[i64] = 0
+static mut g_mc_saved_row: Vec[i64] = 0
+static mut g_mc_saved_col: Vec[i64] = 0
+static mut g_mc_follow: i64 = 0
+
+// Tabpages (handle = 1 + slot)
+static mut g_tab_valid: Vec[i64] = 0
+static mut g_tab_curwin: Vec[i64] = 0
+static mut g_tab_vars: Vec[i64] = 0    // t: dict vid
+static mut g_tab_opts: Vec[i64] = 0    // v0.13.0 tab-local options (cmdheight)
+static mut g_tab_dir: StrVec = 0       // :tcd tab-local dir
+
+static mut g_cur_tab: i64 = 1
+static mut g_cur_win: i64 = 1000
+static mut g_prev_win: i64 = 1000
+static mut g_alt_buf: i64 = 0
+
+// Registers (indexed by ASCII code 0..127)
+static mut g_reg_text: StrVec = 0
+static mut g_reg_type: Vec[i64] = 0 // 0='v' charwise, 1='V' linewise, 2=blockwise
+
+// Global Marks ('A'..'Z', '0'..'9', etc.)
+static mut g_gmark_buf: Vec[i64] = 0
+static mut g_gmark_row: Vec[i64] = 0
+static mut g_gmark_col: Vec[i64] = 0
+
+// Jump list
+static mut g_jmp_buf: Vec[i64] = 0
+static mut g_jmp_row: Vec[i64] = 0
+static mut g_jmp_col: Vec[i64] = 0
+static mut g_jmp_idx: i64 = 0
+
+// Namespaces
+static mut g_ns_names: StrVec = 0 // ns_id = index + 1
+static mut g_ns_by_name: StrMap = 0
+static mut g_active_hl_ns: i64 = 0
+
+// Extmarks
+static mut g_em_id: Vec[i64] = 0
+static mut g_em_buf: Vec[i64] = 0
+static mut g_em_ns: Vec[i64] = 0
+static mut g_em_row: Vec[i64] = 0
+static mut g_em_col: Vec[i64] = 0
+static mut g_em_erow: Vec[i64] = 0
+static mut g_em_ecol: Vec[i64] = 0
+static mut g_em_opts: Vec[i64] = 0 // dict vid storing hl_group, virt_text, virt_lines, sign_text, conceal, priority, gravity...
+static mut g_em_dead: Vec[i64] = 0
+static mut g_em_next_id: i64 = 1
+
+// Highlights (keyed by "<ns>:<name>" -> dict vid; id table 1..N)
+static mut g_hl_map: StrMap = 0       // "<ns>:<name>" -> dict vid
+static mut g_hl_id_by_name: StrMap = 0 // name -> hl_id (1-based)
+static mut g_hl_names: StrVec = 0     // hl_id - 1 -> name
+static mut g_color_map: StrMap = 0    // X11 color name -> 24-bit RGB
+
+// Keymaps
+static mut g_km_buf: Vec[i64] = 0     // 0=global, >0=buf handle
+static mut g_km_mode: StrVec = 0      // single mode char: "n","i","v","x","s","o","c","t","l"
+static mut g_km_lhs: StrVec = 0
+static mut g_km_rhs: StrVec = 0
+static mut g_km_cb: Vec[i64] = 0      // Lua callback vid (0 if none)
+static mut g_km_noremap: Vec[i64] = 0
+static mut g_km_silent: Vec[i64] = 0
+static mut g_km_expr: Vec[i64] = 0
+static mut g_km_nowait: Vec[i64] = 0
+static mut g_km_desc: StrVec = 0
+static mut g_km_dead: Vec[i64] = 0
+
+// Augroups & Autocmds
+static mut g_aug_names: StrVec = 0    // id = index + 1
+static mut g_aug_by_name: StrMap = 0
+static mut g_aug_cur: i64 = 0
+static mut g_au_id: Vec[i64] = 0
+static mut g_au_group: Vec[i64] = 0
+static mut g_au_event: StrVec = 0
+static mut g_au_pat: StrVec = 0
+static mut g_au_buf: Vec[i64] = 0     // 0=pattern-based, >0=buffer-local
+static mut g_au_cmd: StrVec = 0
+static mut g_au_cb: Vec[i64] = 0      // Lua callback vid
+static mut g_au_once: Vec[i64] = 0
+static mut g_au_nested: Vec[i64] = 0
+static mut g_au_desc: StrVec = 0
+static mut g_au_dead: Vec[i64] = 0
+static mut g_au_next_id: i64 = 1
+
+// User Commands
+static mut g_uc_buf: Vec[i64] = 0     // 0=global, >0=buf handle
+static mut g_uc_name: StrVec = 0
+static mut g_uc_cmd: StrVec = 0
+static mut g_uc_cb: Vec[i64] = 0      // Lua callback vid
+static mut g_uc_opts: Vec[i64] = 0    // opts dict vid
+static mut g_uc_dead: Vec[i64] = 0
+
+// Diagnostics, Quickfix, Folds, Channels/Jobs, Buffer Attach, Decoration Providers
+static mut g_diag_store: i64 = 0      // V.mk_table: buf -> ns -> list of diag dicts
+static mut g_diag_cfg: i64 = 0        // V.mk_table of diagnostic config
+static mut g_qflist: i64 = 0          // V.mk_list of qf items
+static mut g_qf_idx: i64 = 0
+static mut g_qf_title: str = ""
+static mut g_folds_buf: Vec[i64] = 0
+static mut g_folds_s: Vec[i64] = 0
+static mut g_folds_e: Vec[i64] = 0
+static mut g_folds_closed: Vec[i64] = 0
+
+// Channels / Jobs / RPC / UI clients (id 1..N)
+static mut g_ch_valid: Vec[i64] = 0
+static mut g_ch_stream: StrVec = 0    // "stdio", "socket", "job", "proc"
+static mut g_ch_mode: StrVec = 0      // "rpc", "bytes", "terminal"
+static mut g_ch_fd_in: Vec[i64] = 0
+static mut g_ch_fd_out: Vec[i64] = 0
+static mut g_ch_fd_err: Vec[i64] = 0
+static mut g_ch_pid: Vec[i64] = 0
+static mut g_ch_detach: Vec[i64] = 0  // v0.13.0 nvim_chan_set
+static mut g_ch_trust: Vec[i64] = 0   // v0.13.0 nvim_chan_set
+static mut g_ch_addr: StrVec = 0      // v0.13.0 nvim_chan_set
+static mut g_ch_client: Vec[i64] = 0  // client_info dict vid
+static mut g_ch_ui: Vec[i64] = 0      // 1 if UI attached
+static mut g_ch_ui_w: Vec[i64] = 0
+static mut g_ch_ui_h: Vec[i64] = 0
+static mut g_ch_ui_opts: Vec[i64] = 0
+static mut g_ch_on_out: Vec[i64] = 0  // Lua callback vid
+static mut g_ch_on_err: Vec[i64] = 0
+static mut g_ch_on_exit: Vec[i64] = 0
+
+// Buffer attach callbacks
+static mut g_ba_buf: Vec[i64] = 0
+static mut g_ba_chan: Vec[i64] = 0
+static mut g_ba_on_lines: Vec[i64] = 0
+static mut g_ba_on_tick: Vec[i64] = 0
+static mut g_ba_on_detach: Vec[i64] = 0
+static mut g_ba_dead: Vec[i64] = 0
+
+// Decoration providers
+static mut g_dp_ns: Vec[i64] = 0
+static mut g_dp_opts: Vec[i64] = 0
+
+// Popupmenu (completion) state
+static mut g_pum_visible: i64 = 0
+static mut g_pum_items: i64 = 0 // V.mk_list
+static mut g_pum_sel: i64 = -1
+static mut g_pum_start_col: i64 = 0
+
+// ===========================================================================
+// Initialization
+// ===========================================================================
+pub fn init() {
+    if g_st_init == 1 { return }
+    g_st_init = 1
+    V.init()
+    OPT.init()
+
+    g_cur_cwd = pos.getcwd()
+    g_vars_g = V.mk_empty_dict()
+    g_vars_v = V.mk_empty_dict()
+    g_messages = StrVec.with_capacity(64)
+    g_echo_capture = StringBuilder.with_capacity(64)
+    g_stdout_lines = StrVec.with_capacity(32)
+
+    g_hist_cmd = StrVec.with_capacity(64)
+    g_hist_search = StrVec.with_capacity(64)
+    g_hist_expr = StrVec.with_capacity(32)
+    g_hist_input = StrVec.with_capacity(32)
+    g_sched_cbs = Vec.with_capacity(32)
+    g_on_key_cbs = Vec.with_capacity(16)
+    g_on_key_ns = Vec.with_capacity(16)
+
+    // Initialize v: variables (Neovim v0.13.0)
+    V.tbl_set_s(g_vars_v, "version", V.mk_int(800))
+    V.tbl_set_s(g_vars_v, "versionlong", V.mk_int(8000000))
+    V.tbl_set_s(g_vars_v, "progname", V.mk_str("nvim"))
+    V.tbl_set_s(g_vars_v, "progpath", V.mk_str(if sys.argc() > 0 { sys.arg(0) } else { "nvim" }))
+    V.tbl_set_s(g_vars_v, "servername", V.mk_str(""))
+    V.tbl_set_s(g_vars_v, "shell_error", V.mk_int(0))
+    V.tbl_set_s(g_vars_v, "errmsg", V.mk_str(""))
+    V.tbl_set_s(g_vars_v, "statusmsg", V.mk_str(""))
+    V.tbl_set_s(g_vars_v, "exception", V.mk_str(""))
+    V.tbl_set_s(g_vars_v, "throwpoint", V.mk_str(""))
+    V.tbl_set_s(g_vars_v, "count", V.mk_int(0))
+    V.tbl_set_s(g_vars_v, "count1", V.mk_int(1))
+    V.tbl_set_s(g_vars_v, "register", V.mk_str(""))
+    V.tbl_set_s(g_vars_v, "hlsearch", V.mk_int(0))
+    V.tbl_set_s(g_vars_v, "true", V.mk_bool(1))
+    V.tbl_set_s(g_vars_v, "false", V.mk_bool(0))
+    V.tbl_set_s(g_vars_v, "null", V.mk_vim_nil())
+    V.tbl_set_s(g_vars_v, "none", V.mk_vim_nil())
+    V.tbl_set_s(g_vars_v, "t_number", V.mk_int(0))
+    V.tbl_set_s(g_vars_v, "t_string", V.mk_int(1))
+    V.tbl_set_s(g_vars_v, "t_func", V.mk_int(2))
+    V.tbl_set_s(g_vars_v, "t_list", V.mk_int(3))
+    V.tbl_set_s(g_vars_v, "t_dict", V.mk_int(4))
+    V.tbl_set_s(g_vars_v, "t_float", V.mk_int(5))
+    V.tbl_set_s(g_vars_v, "t_bool", V.mk_int(6))
+    V.tbl_set_s(g_vars_v, "t_none", V.mk_int(7))
+    V.tbl_set_s(g_vars_v, "t_blob", V.mk_int(10))
+    V.tbl_set_s(g_vars_v, "event", V.mk_empty_dict())
+    V.tbl_set_s(g_vars_v, "errors", V.mk_list())
+    V.tbl_set_s(g_vars_v, "argv", V.mk_list())
+    V.tbl_set_s(g_vars_v, "exiting", V.mk_vim_nil())
+    V.tbl_set_s(g_vars_v, "vim_did_enter", V.mk_int(0))
+    V.tbl_set_s(g_vars_v, "lnum", V.mk_int(1))
+    V.tbl_set_s(g_vars_v, "relnum", V.mk_int(0))
+    V.tbl_set_s(g_vars_v, "virtnum", V.mk_int(0))
+    V.tbl_set_s(g_vars_v, "char", V.mk_str(""))
+
+    g_buf_valid = Vec.with_capacity(32)
+    g_buf_loaded = Vec.with_capacity(32)
+    g_buf_listed = Vec.with_capacity(32)
+    g_buf_mod = Vec.with_capacity(32)
+    g_buf_tick = Vec.with_capacity(32)
+    g_buf_name = StrVec.with_capacity(32)
+    g_buf_dir = StrVec.with_capacity(32)
+    g_buf_lines_vid = Vec.with_capacity(32)
+    g_buf_lcnt = Vec.with_capacity(32)
+    g_buf_vars = Vec.with_capacity(32)
+    g_buf_opts = Vec.with_capacity(32)
+    g_buf_marks = Vec.with_capacity(32)
+    g_buf_undo_cur = Vec.with_capacity(32)
+    g_buf_undo_last = Vec.with_capacity(32)
+    g_buf_undo_seq = Vec.with_capacity(32)
+    g_buf_save_seq = Vec.with_capacity(32)
+
+    g_un_buf = Vec.with_capacity(256)
+    g_un_parent = Vec.with_capacity(256)
+    g_un_alt_next = Vec.with_capacity(256)
+    g_un_seq = Vec.with_capacity(256)
+    g_un_time = Vec.with_capacity(256)
+    g_un_start = Vec.with_capacity(256)
+    g_un_old = Vec.with_capacity(256)
+    g_un_new = Vec.with_capacity(256)
+    g_un_row = Vec.with_capacity(256)
+    g_un_col = Vec.with_capacity(256)
+    g_un_group = Vec.with_capacity(256)
+    g_undo_group_id = 0
+    g_undo_grouping = 0
+
+    g_win_valid = Vec.with_capacity(32)
+    g_win_tab = Vec.with_capacity(32)
+    g_win_buf = Vec.with_capacity(32)
+    g_win_crow = Vec.with_capacity(32)
+    g_win_ccol = Vec.with_capacity(32)
+    g_win_want = Vec.with_capacity(32)
+    g_win_top = Vec.with_capacity(32)
+    g_win_left = Vec.with_capacity(32)
+    g_win_x = Vec.with_capacity(32)
+    g_win_y = Vec.with_capacity(32)
+    g_win_w = Vec.with_capacity(32)
+    g_win_h = Vec.with_capacity(32)
+    g_win_vars = Vec.with_capacity(32)
+    g_win_opts = Vec.with_capacity(32)
+    g_win_hl_ns = Vec.with_capacity(32)
+    g_win_dir = StrVec.with_capacity(32)
+    g_win_is_float = Vec.with_capacity(32)
+    g_win_cfg = Vec.with_capacity(32)
+    g_win_split_dir = Vec.with_capacity(32)
+
+    g_mc_win = Vec.with_capacity(32)
+    g_mc_row = Vec.with_capacity(32)
+    g_mc_col = Vec.with_capacity(32)
+    g_mc_saved_row = Vec.with_capacity(32)
+    g_mc_saved_col = Vec.with_capacity(32)
+
+    g_tab_valid = Vec.with_capacity(16)
+    g_tab_curwin = Vec.with_capacity(16)
+    g_tab_vars = Vec.with_capacity(16)
+    g_tab_opts = Vec.with_capacity(16)
+    g_tab_dir = StrVec.with_capacity(16)
+
+    g_reg_text = StrVec.with_capacity(128)
+    g_reg_type = Vec.with_capacity(128)
+    g_gmark_buf = Vec.with_capacity(128)
+    g_gmark_row = Vec.with_capacity(128)
+    g_gmark_col = Vec.with_capacity(128)
+    var i: i64 = 0
+    while i < 128 {
+        g_reg_text.push(""); g_reg_type.push(0)
+        g_gmark_buf.push(0); g_gmark_row.push(0); g_gmark_col.push(0)
+        i += 1
+    }
+
+    g_jmp_buf = Vec.with_capacity(64)
+    g_jmp_row = Vec.with_capacity(64)
+    g_jmp_col = Vec.with_capacity(64)
+
+    g_ns_names = StrVec.with_capacity(64)
+    g_ns_by_name = StrMap.with_capacity(64)
+
+    g_em_id = Vec.with_capacity(128)
+    g_em_buf = Vec.with_capacity(128)
+    g_em_ns = Vec.with_capacity(128)
+    g_em_row = Vec.with_capacity(128)
+    g_em_col = Vec.with_capacity(128)
+    g_em_erow = Vec.with_capacity(128)
+    g_em_ecol = Vec.with_capacity(128)
+    g_em_opts = Vec.with_capacity(128)
+    g_em_dead = Vec.with_capacity(128)
+
+    g_hl_map = StrMap.with_capacity(256)
+    g_hl_id_by_name = StrMap.with_capacity(256)
+    g_hl_names = StrVec.with_capacity(256)
+    g_color_map = StrMap.with_capacity(256)
+    init_default_colors_and_hls()
+
+    g_km_buf = Vec.with_capacity(128)
+    g_km_mode = StrVec.with_capacity(128)
+    g_km_lhs = StrVec.with_capacity(128)
+    g_km_rhs = StrVec.with_capacity(128)
+    g_km_cb = Vec.with_capacity(128)
+    g_km_noremap = Vec.with_capacity(128)
+    g_km_silent = Vec.with_capacity(128)
+    g_km_expr = Vec.with_capacity(128)
+    g_km_nowait = Vec.with_capacity(128)
+    g_km_desc = StrVec.with_capacity(128)
+    g_km_dead = Vec.with_capacity(128)
+
+    g_aug_names = StrVec.with_capacity(32)
+    g_aug_by_name = StrMap.with_capacity(32)
+    g_au_id = Vec.with_capacity(64)
+    g_au_group = Vec.with_capacity(64)
+    g_au_event = StrVec.with_capacity(64)
+    g_au_pat = StrVec.with_capacity(64)
+    g_au_buf = Vec.with_capacity(64)
+    g_au_cmd = StrVec.with_capacity(64)
+    g_au_cb = Vec.with_capacity(64)
+    g_au_once = Vec.with_capacity(64)
+    g_au_nested = Vec.with_capacity(64)
+    g_au_desc = StrVec.with_capacity(64)
+    g_au_dead = Vec.with_capacity(64)
+
+    g_uc_buf = Vec.with_capacity(64)
+    g_uc_name = StrVec.with_capacity(64)
+    g_uc_cmd = StrVec.with_capacity(64)
+    g_uc_cb = Vec.with_capacity(64)
+    g_uc_opts = Vec.with_capacity(64)
+    g_uc_dead = Vec.with_capacity(64)
+
+    g_diag_store = V.mk_empty_dict()
+    g_diag_cfg = V.mk_empty_dict()
+    V.tbl_set_s(g_diag_cfg, "underline", V.mk_bool(1))
+    V.tbl_set_s(g_diag_cfg, "virtual_text", V.mk_bool(0))
+    V.tbl_set_s(g_diag_cfg, "virtual_lines", V.mk_bool(0))
+    V.tbl_set_s(g_diag_cfg, "signs", V.mk_bool(1))
+    V.tbl_set_s(g_diag_cfg, "update_in_insert", V.mk_bool(0))
+    V.tbl_set_s(g_diag_cfg, "severity_sort", V.mk_bool(0))
+
+    g_qflist = V.mk_list()
+    g_folds_buf = Vec.with_capacity(32)
+    g_folds_s = Vec.with_capacity(32)
+    g_folds_e = Vec.with_capacity(32)
+    g_folds_closed = Vec.with_capacity(32)
+
+    g_ch_valid = Vec.with_capacity(16)
+    g_ch_stream = StrVec.with_capacity(16)
+    g_ch_mode = StrVec.with_capacity(16)
+    g_ch_fd_in = Vec.with_capacity(16)
+    g_ch_fd_out = Vec.with_capacity(16)
+    g_ch_fd_err = Vec.with_capacity(16)
+    g_ch_pid = Vec.with_capacity(16)
+    g_ch_detach = Vec.with_capacity(16)
+    g_ch_trust = Vec.with_capacity(16)
+    g_ch_addr = StrVec.with_capacity(16)
+    g_ch_client = Vec.with_capacity(16)
+    g_ch_ui = Vec.with_capacity(16)
+    g_ch_ui_w = Vec.with_capacity(16)
+    g_ch_ui_h = Vec.with_capacity(16)
+    g_ch_ui_opts = Vec.with_capacity(16)
+    g_ch_on_out = Vec.with_capacity(16)
+    g_ch_on_err = Vec.with_capacity(16)
+    g_ch_on_exit = Vec.with_capacity(16)
+
+    g_ba_buf = Vec.with_capacity(16)
+    g_ba_chan = Vec.with_capacity(16)
+    g_ba_on_lines = Vec.with_capacity(16)
+    g_ba_on_tick = Vec.with_capacity(16)
+    g_ba_on_detach = Vec.with_capacity(16)
+    g_ba_dead = Vec.with_capacity(16)
+
+    g_dp_ns = Vec.with_capacity(16)
+    g_dp_opts = Vec.with_capacity(16)
+    g_pum_items = V.mk_list()
+
+    // Create initial Buffer #1, Tabpage #1, Window #1000
+    let b1 = buf_create(1, 0)
+    let t1 = tab_create_raw()
+    let w1 = win_create_raw(t1, b1, 0)
+    g_tab_curwin[t1 - 1] = w1
+    g_cur_tab = t1
+    g_cur_win = w1
+    g_prev_win = w1
+    win_layout_recompute()
+
+    // Neovim v0.11-v0.13 default keymaps
+    init_default_keymaps()
+}
+
+fn init_default_keymaps() {
+    let o = V.mk_empty_dict()
+    V.tbl_set_s(o, "noremap", V.mk_bool(1))
+    V.tbl_set_s(o, "desc", V.mk_str("Yank to end of line"))
+    keymap_set(0, "n", "Y", "y$", o)
+}
+
+fn reg_color(nm: str, rgb: i64) { g_color_map.insert(nm, rgb) }
+
+fn init_default_colors_and_hls() {
+    // Standard X11 / Neovim named colors
+    reg_color("Black", 0x000000); reg_color("White", 0xffffff); reg_color("Red", 0xff0000)
+    reg_color("Green", 0x00ff00); reg_color("Blue", 0x0000ff); reg_color("Yellow", 0xffff00)
+    reg_color("Cyan", 0x00ffff); reg_color("Magenta", 0xff00ff); reg_color("Gray", 0x808080)
+    reg_color("Grey", 0x808080); reg_color("DarkGray", 0xa9a9a9); reg_color("DarkGrey", 0xa9a9a9)
+    reg_color("LightGray", 0xd3d3d3); reg_color("LightGrey", 0xd3d3d3)
+    reg_color("DarkRed", 0x8b0000); reg_color("DarkGreen", 0x006400); reg_color("DarkBlue", 0x00008b)
+    reg_color("DarkCyan", 0x008b8b); reg_color("DarkMagenta", 0x8b008b); reg_color("DarkYellow", 0xbbbb00)
+    reg_color("LightRed", 0xff8080); reg_color("LightGreen", 0x90ee90); reg_color("LightBlue", 0xadd8e6)
+    reg_color("LightCyan", 0xe0ffff); reg_color("LightMagenta", 0xff80ff); reg_color("LightYellow", 0xffffe0)
+    reg_color("Orange", 0xffa500); reg_color("Purple", 0xa020f0); reg_color("Brown", 0xa52a2a)
+    reg_color("Pink", 0xffc0cb); reg_color("Gold", 0xffd700); reg_color("Silver", 0xc0c0c0)
+    reg_color("Navy", 0x000080); reg_color("Teal", 0x008080); reg_color("Olive", 0x808000)
+    reg_color("Maroon", 0x800000); reg_color("Violet", 0xee82ee); reg_color("Indigo", 0x4b0082)
+    reg_color("NvimDarkGrey1", 0x07080d); reg_color("NvimDarkGrey2", 0x14161b)
+    reg_color("NvimDarkGrey3", 0x2c2e33); reg_color("NvimDarkGrey4", 0x4f5258)
+    reg_color("NvimLightGrey1", 0xeef1f8); reg_color("NvimLightGrey2", 0xe0e2ea)
+    reg_color("NvimLightGrey3", 0xc4c6cd); reg_color("NvimLightGrey4", 0x9b9ea4)
+    reg_color("NvimLightRed", 0xffc0b9); reg_color("NvimLightGreen", 0xb3f6c0)
+    reg_color("NvimLightYellow", 0xfce094); reg_color("NvimLightBlue", 0xa6dbff)
+    reg_color("NvimLightCyan", 0x8cf8f7); reg_color("NvimLightMagenta", 0xffcaff)
+
+    // Neovim 0.10–0.13 Default Colorscheme (NvimDark)
+    set_hl_rgb(0, "Normal", 0xe0e2ea, 0x14161b, 0)
+    set_hl_rgb(0, "NormalFloat", 0xe0e2ea, 0x07080d, 0)
+    set_hl_rgb(0, "FloatBorder", 0x9b9ea4, 0x07080d, 0)
+    set_hl_rgb(0, "Comment", 0x9b9ea4, -1, 2)
+    set_hl_rgb(0, "Constant", 0xe0e2ea, -1, 0)
+    set_hl_rgb(0, "String", 0xb3f6c0, -1, 0)
+    set_hl_rgb(0, "Number", 0xe0e2ea, -1, 0)
+    set_hl_rgb(0, "Identifier", 0xa6dbff, -1, 0)
+    set_hl_rgb(0, "Function", 0x8cf8f7, -1, 0)
+    set_hl_rgb(0, "Statement", 0xe0e2ea, -1, 1)
+    set_hl_rgb(0, "Keyword", 0xe0e2ea, -1, 1)
+    set_hl_rgb(0, "Type", 0xe0e2ea, -1, 0)
+    set_hl_rgb(0, "Special", 0x8cf8f7, -1, 0)
+    set_hl_rgb(0, "LineNr", 0x4f5258, -1, 0)
+    set_hl_rgb(0, "CursorLineNr", 0xe0e2ea, -1, 1)
+    set_hl_rgb(0, "CursorLine", -1, 0x2c2e33, 0)
+    set_hl_rgb(0, "Visual", -1, 0x4f5258, 0)
+    set_hl_rgb(0, "Search", 0x07080d, 0xfce094, 0)
+    set_hl_rgb(0, "IncSearch", 0x07080d, 0xffc0b9, 0)
+    set_hl_rgb(0, "StatusLine", 0xe0e2ea, 0x2c2e33, 1)
+    set_hl_rgb(0, "StatusLineNC", 0x9b9ea4, 0x07080d, 0)
+    set_hl_rgb(0, "StatusLineRemote", 0xfce094, 0x2c2e33, 1) // v0.13.0
+    set_hl_rgb(0, "Dimmed", 0x9b9ea4, -1, 0)                // v0.13.0
+    set_hl_rgb(0, "WinSeparator", 0x4f5258, -1, 0)
+    set_hl_rgb(0, "TabLine", 0x9b9ea4, 0x07080d, 0)
+    set_hl_rgb(0, "TabLineSel", 0xe0e2ea, 0x2c2e33, 1)
+    set_hl_rgb(0, "TabLineFill", 0x9b9ea4, 0x07080d, 0)
+    set_hl_rgb(0, "Pmenu", 0xe0e2ea, 0x2c2e33, 0)
+    set_hl_rgb(0, "PmenuSel", 0x07080d, 0xa6dbff, 1)
+    set_hl_rgb(0, "ErrorMsg", 0xffc0b9, -1, 1)
+    set_hl_rgb(0, "WarningMsg", 0xfce094, -1, 0)
+    set_hl_rgb(0, "ModeMsg", 0xb3f6c0, -1, 1)
+    set_hl_rgb(0, "DiagnosticError", 0xffc0b9, -1, 0)
+    set_hl_rgb(0, "DiagnosticWarn", 0xfce094, -1, 0)
+    set_hl_rgb(0, "DiagnosticInfo", 0x8cf8f7, -1, 0)
+    set_hl_rgb(0, "DiagnosticHint", 0xa6dbff, -1, 0)
+    set_hl_rgb(0, "DiagnosticOk", 0xb3f6c0, -1, 0)
+    set_hl_rgb(0, "DiffAdd", -1, 0x005523, 0)
+    set_hl_rgb(0, "DiffDelete", 0xffc0b9, -1, 0)
+    set_hl_rgb(0, "DiffChange", -1, 0x4f5258, 0)
+    set_hl_rgb(0, "DiffText", -1, 0x007373, 0)
+    set_hl_rgb(0, "NonText", 0x4f5258, -1, 0)
+    set_hl_rgb(0, "EndOfBuffer", 0x4f5258, -1, 0)
+    set_hl_rgb(0, "Folded", 0x9b9ea4, 0x07080d, 0)
+}
+
+fn set_hl_rgb(ns: i64, name: str, fg: i64, bg: i64, attrs: i64) {
+    let d = V.mk_empty_dict()
+    if fg >= 0 { V.tbl_set_s(d, "fg", V.mk_int(fg)) }
+    if bg >= 0 { V.tbl_set_s(d, "bg", V.mk_int(bg)) }
+    if (attrs & 1) != 0 { V.tbl_set_s(d, "bold", V.mk_bool(1)) }
+    if (attrs & 2) != 0 { V.tbl_set_s(d, "italic", V.mk_bool(1)) }
+    hl_set(ns, name, d)
+}
+
+// ===========================================================================
+// Accessors for Global Editor Control
+// ===========================================================================
+pub fn is_running() -> i64 { g_running }
+pub fn set_running(r: i64) { g_running = r }
+pub fn exit_code() -> i64 { g_exit_code }
+pub fn set_exit_code(c: i64) { g_exit_code = c }
+pub fn is_headless() -> i64 { g_headless }
+pub fn set_headless(h: i64) { g_headless = h }
+pub fn is_embed() -> i64 { g_embed }
+pub fn set_embed(e: i64) { g_embed = e }
+pub fn is_ex_script() -> i64 { g_ex_script_mode }
+pub fn set_ex_script(e: i64) { g_ex_script_mode = e }
+pub fn screen_rows() -> i64 { g_screen_rows }
+pub fn screen_cols() -> i64 { g_screen_cols }
+pub fn set_screen_size(rows: i64, cols: i64) {
+    if rows >= 3 { g_screen_rows = rows }
+    if cols >= 10 { g_screen_cols = cols }
+    OPT.set_global("lines", V.mk_int(g_screen_rows))
+    OPT.set_global("columns", V.mk_int(g_screen_cols))
+    win_layout_recompute()
+}
+pub fn get_cwd() -> str { g_cur_cwd }
+pub fn set_cwd(p: str) -> i64 {
+    let rc = pos.chdir(p)
+    if rc == 0 { g_cur_cwd = pos.getcwd(); return 0 }
+    return -1
+}
+pub fn get_servername() -> str { g_servername }
+pub fn set_servername(s: str) {
+    g_servername = s
+    V.tbl_set_s(g_vars_v, "servername", V.mk_str(s))
+}
+pub fn get_mode() -> str { g_mode }
+pub fn set_mode(m: str) { g_mode = m }
+pub fn vis_anchor_row() -> i64 { g_vis_anchor_row }
+pub fn vis_anchor_col() -> i64 { g_vis_anchor_col }
+pub fn set_vis_anchor(r: i64, c: i64) { g_vis_anchor_row = r; g_vis_anchor_col = c }
+pub fn save_last_vis(m: str, sr: i64, sc: i64, er: i64, ec: i64) {
+    g_last_vis_mode = m
+    g_last_vis_srow = sr; g_last_vis_scol = sc
+    g_last_vis_erow = er; g_last_vis_ecol = ec
+    buf_set_mark(cur_buf(), "<", sr, sc)
+    buf_set_mark(cur_buf(), ">", er, ec)
+}
+pub fn last_vis_mode() -> str { g_last_vis_mode }
+pub fn last_vis_srow() -> i64 { g_last_vis_srow }
+pub fn last_vis_scol() -> i64 { g_last_vis_scol }
+pub fn last_vis_erow() -> i64 { g_last_vis_erow }
+pub fn last_vis_ecol() -> i64 { g_last_vis_ecol }
+
+pub fn vars_g() -> i64 { g_vars_g }
+pub fn vars_v() -> i64 { g_vars_v }
+pub fn last_err() -> str { g_err_msg }
+pub fn clear_err() { g_err_msg = "" }
+pub fn set_err(s: str) {
+    g_err_msg = s
+    V.tbl_set_s(g_vars_v, "errmsg", V.mk_str(s))
+    g_messages.push(s)
+}
+pub fn status_msg() -> str { g_status_msg }
+pub fn set_status_msg(s: str) {
+    g_status_msg = s
+    V.tbl_set_s(g_vars_v, "statusmsg", V.mk_str(s))
+}
+pub fn emit_msg(s: str, is_err: i64) {
+    if is_err == 1 { set_err(s) } else { set_status_msg(s); g_messages.push(s) }
+    if g_echo_capturing == 1 {
+        if g_echo_capture.len() > 0 { g_echo_capture.push_byte(10) }
+        g_echo_capture.push_str(s)
+    } else if g_headless == 1 && g_embed == 0 {
+        if is_err == 1 { eprintln(s) } else { println(s) }
+    }
+}
+pub fn emit_raw_out(s: str) {
+    if g_echo_capturing == 1 {
+        g_echo_capture.push_str(s)
+    } else if g_headless == 1 && g_embed == 0 {
+        print(s)
+    }
+}
+pub fn start_echo_capture() { g_echo_capture.clear(); g_echo_capturing = 1 }
+pub fn finish_echo_capture() -> str {
+    g_echo_capturing = 0
+    let s = g_echo_capture.finish()
+    g_echo_capture = StringBuilder.with_capacity(64)
+    s
+}
+pub fn messages_count() -> i64 { g_messages.len() }
+pub fn message_at(i: i64) -> str { g_messages.get(i) }
+
+pub fn cmd_prefix() -> i64 { g_cmd_prefix }
+pub fn set_cmd_prefix(p: i64) { g_cmd_prefix = p }
+pub fn cmd_buf() -> str { g_cmd_buf }
+pub fn set_cmd_buf(s: str) { g_cmd_buf = s }
+pub fn cmd_pos() -> i64 { g_cmd_pos }
+pub fn set_cmd_pos(p: i64) { g_cmd_pos = p }
+
+pub fn hist_add(kind: str, item: str) {
+    if str.len(item) == 0 { return }
+    if str.eq(kind, ":") == 1 || str.eq(kind, "cmd") == 1 { g_hist_cmd.push(item) }
+    else if str.eq(kind, "/") == 1 || str.eq(kind, "?") == 1 || str.eq(kind, "search") == 1 { g_hist_search.push(item) }
+    else if str.eq(kind, "=") == 1 || str.eq(kind, "expr") == 1 { g_hist_expr.push(item) }
+    else { g_hist_input.push(item) }
+}
+pub fn hist_get(kind: str, idx: i64) -> str {
+    var hv = g_hist_cmd
+    if str.eq(kind, "/") == 1 || str.eq(kind, "?") == 1 || str.eq(kind, "search") == 1 { hv = g_hist_search }
+    else if str.eq(kind, "=") == 1 || str.eq(kind, "expr") == 1 { hv = g_hist_expr }
+    else if str.eq(kind, "@") == 1 || str.eq(kind, "input") == 1 { hv = g_hist_input }
+    let n = hv.len()
+    if n == 0 { return "" }
+    var i = idx
+    if i < 0 { i = n + i } else if i > 0 { i = i - 1 } else { i = n - 1 }
+    if i < 0 || i >= n { return "" }
+    hv.get(i)
+}
+pub fn hist_len(kind: str) -> i64 {
+    if str.eq(kind, "/") == 1 || str.eq(kind, "?") == 1 || str.eq(kind, "search") == 1 { return g_hist_search.len() }
+    if str.eq(kind, "=") == 1 || str.eq(kind, "expr") == 1 { return g_hist_expr.len() }
+    if str.eq(kind, "@") == 1 || str.eq(kind, "input") == 1 { return g_hist_input.len() }
+    g_hist_cmd.len()
+}
+
+pub fn last_search() -> str { g_last_search }
+pub fn set_last_search(pat: str, dir: i64) {
+    g_last_search = pat
+    g_last_search_dir = dir
+    g_hlsearch_active = if str.len(pat) > 0 { 1 } else { 0 }
+    V.tbl_set_s(g_vars_v, "hlsearch", V.mk_int(g_hlsearch_active))
+    reg_set("/", pat, 0)
+    hist_add("/", pat)
+}
+pub fn last_search_dir() -> i64 { g_last_search_dir }
+pub fn hlsearch_active() -> i64 { g_hlsearch_active }
+pub fn set_hlsearch_active(a: i64) {
+    g_hlsearch_active = a
+    V.tbl_set_s(g_vars_v, "hlsearch", V.mk_int(a))
+}
+pub fn last_subst_pat() -> str { g_last_subst_pat }
+pub fn last_subst_rep() -> str { g_last_subst_rep }
+pub fn set_last_subst(p: str, r: str) { g_last_subst_pat = p; g_last_subst_rep = r }
+
+pub fn rec_reg() -> i64 { g_rec_reg }
+pub fn set_rec_reg(r: i64) { g_rec_reg = r }
+pub fn rec_buf() -> str { g_rec_buf }
+pub fn set_rec_buf(s: str) { g_rec_buf = s }
+pub fn last_exec_reg() -> i64 { g_last_exec_reg }
+pub fn set_last_exec_reg(r: i64) { g_last_exec_reg = r }
+pub fn dot_keys() -> str { g_dot_keys }
+pub fn set_dot_keys(s: str) { g_dot_keys = s }
+pub fn last_ins_keys() -> str { g_last_ins_keys }
+pub fn set_last_ins_keys(s: str) { g_last_ins_keys = s; reg_set(".", s, 0) }
+pub fn sched_push(fn_vid: i64) { g_sched_cbs.push(fn_vid) }
+pub fn sched_count() -> i64 { g_sched_cbs.len() }
+pub fn sched_pop_all() -> Vec[i64] {
+    var out = Vec.with_capacity(g_sched_cbs.len() + 1)
+    var i: i64 = 0
+    while i < g_sched_cbs.len() { out.push(g_sched_cbs[i]); i += 1 }
+    g_sched_cbs.clear()
+    out
+}
+pub fn on_key_set(cb_vid: i64, ns_id: i64) -> i64 {
+    var nid = ns_id
+    if nid <= 0 { nid = ns_create("") }
+    var i: i64 = 0
+    while i < g_on_key_ns.len() {
+        if g_on_key_ns[i] == nid {
+            g_on_key_cbs[i] = cb_vid
+            return nid
+        }
+        i += 1
+    }
+    if V.kind(cb_vid) == VK_FUNC {
+        g_on_key_ns.push(nid)
+        g_on_key_cbs.push(cb_vid)
+    }
+    nid
+}
+pub fn on_key_count() -> i64 { g_on_key_cbs.len() }
+pub fn on_key_cb_at(i: i64) -> i64 { g_on_key_cbs[i] }
+
+// ===========================================================================
+// stdpath() (Neovim v0.13.0: stdpath("log") == state .. "/logs")
+// ===========================================================================
+pub fn stdpath(what: str) -> str {
+    let home = pos.getenv("HOME")
+    let cfg_h = if pos.has_env("XDG_CONFIG_HOME") == 1 && str.len(pos.getenv("XDG_CONFIG_HOME")) > 0 {
+        pos.getenv("XDG_CONFIG_HOME")
+    } else { str.concat(home, "/.config") }
+    let data_h = if pos.has_env("XDG_DATA_HOME") == 1 && str.len(pos.getenv("XDG_DATA_HOME")) > 0 {
+        pos.getenv("XDG_DATA_HOME")
+    } else { str.concat(home, "/.local/share") }
+    let state_h = if pos.has_env("XDG_STATE_HOME") == 1 && str.len(pos.getenv("XDG_STATE_HOME")) > 0 {
+        pos.getenv("XDG_STATE_HOME")
+    } else { str.concat(home, "/.local/state") }
+    let cache_h = if pos.has_env("XDG_CACHE_HOME") == 1 && str.len(pos.getenv("XDG_CACHE_HOME")) > 0 {
+        pos.getenv("XDG_CACHE_HOME")
+    } else { str.concat(home, "/.cache") }
+    let app = if pos.has_env("NVIM_APPNAME") == 1 && str.len(pos.getenv("NVIM_APPNAME")) > 0 {
+        pos.getenv("NVIM_APPNAME")
+    } else { "nvim" }
+
+    if str.eq(what, "config") == 1 { return str.concat(cfg_h, str.concat("/", app)) }
+    if str.eq(what, "data") == 1 { return str.concat(data_h, str.concat("/", app)) }
+    if str.eq(what, "state") == 1 { return str.concat(state_h, str.concat("/", app)) }
+    if str.eq(what, "cache") == 1 { return str.concat(cache_h, str.concat("/", app)) }
+    if str.eq(what, "log") == 1 { return str.concat(state_h, str.concat("/", str.concat(app, "/logs"))) }
+    if str.eq(what, "run") == 1 {
+        let rt = pos.getenv("XDG_RUNTIME_DIR")
+        if str.len(rt) > 0 { return str.concat(rt, str.concat("/", app)) }
+        return str.concat("/tmp/", app)
+    }
+    ""
+}
+
+// ===========================================================================
+// Buffers & Branching Undo Tree
+// ===========================================================================
+pub fn cur_win() -> i64 { g_cur_win }
+pub fn cur_tab() -> i64 { g_cur_tab }
+pub fn cur_buf() -> i64 {
+    let wi = g_cur_win - 1000
+    if wi >= 0 && wi < g_win_valid.len() && g_win_valid[wi] == 1 { return g_win_buf[wi] }
+    1
+}
+pub fn resolve_buf(b: i64) -> i64 { if b == 0 { cur_buf() } else { b } }
+pub fn resolve_win(w: i64) -> i64 { if w == 0 { cur_win() } else { w } }
+pub fn resolve_tab(t: i64) -> i64 { if t == 0 { cur_tab() } else { t } }
+
+pub fn buf_create(listed: i64, scratch: i64) -> i64 {
+    let slot = g_buf_valid.len()
+    let handle = slot + 1
+    g_buf_valid.push(1)
+    g_buf_loaded.push(1)
+    g_buf_listed.push(if listed != 0 { 1 } else { 0 })
+    g_buf_mod.push(0)
+    g_buf_tick.push(2)
+    g_buf_name.push("")
+    g_buf_dir.push("")
+    let lv = V.mk_list()
+    V.tbl_set_i(lv, 1, V.mk_str(""))
+    g_buf_lines_vid.push(lv)
+    g_buf_lcnt.push(1)
+    g_buf_vars.push(V.mk_empty_dict())
+    let bo = V.mk_empty_dict()
+    if scratch != 0 {
+        V.tbl_set_s(bo, "buftype", V.mk_str("nofile"))
+        V.tbl_set_s(bo, "bufhidden", V.mk_str("hide"))
+        V.tbl_set_s(bo, "swapfile", V.mk_bool(0))
+    }
+    V.tbl_set_s(bo, "buflisted", V.mk_bool(if listed != 0 { 1 } else { 0 }))
+    g_buf_opts.push(bo)
+    g_buf_marks.push(V.mk_empty_dict())
+    g_buf_undo_cur.push(-1)
+    g_buf_undo_last.push(-1)
+    g_buf_undo_seq.push(0)
+    g_buf_save_seq.push(0)
+    handle
+}
+
+pub fn buf_is_valid(b_raw: i64) -> i64 {
+    let b = resolve_buf(b_raw)
+    if b < 1 || b > g_buf_valid.len() { return 0 }
+    g_buf_valid[b - 1]
+}
+pub fn buf_is_loaded(b_raw: i64) -> i64 {
+    let b = resolve_buf(b_raw)
+    if buf_is_valid(b) == 0 { return 0 }
+    g_buf_loaded[b - 1]
+}
+pub fn buf_count_slots() -> i64 { g_buf_valid.len() }
+
+pub fn buf_delete(b_raw: i64, force: i64, unload_only: i64) -> i64 {
+    let b = resolve_buf(b_raw)
+    if buf_is_valid(b) == 0 { return 0 }
+    let bi = b - 1
+    if force == 0 && g_buf_mod[bi] == 1 {
+        set_err("E89: No write since last change for buffer")
+        return 0
+    }
+    if unload_only == 1 {
+        g_buf_loaded[bi] = 0
+        return 1
+    }
+    g_buf_valid[bi] = 0
+    g_buf_loaded[bi] = 0
+    g_buf_listed[bi] = 0
+    // If any window still displays this buffer, switch it to another valid buffer (or create one)
+    var alt: i64 = 0
+    var i: i64 = 0
+    while i < g_buf_valid.len() {
+        if g_buf_valid[i] == 1 { alt = i + 1; break }
+        i += 1
+    }
+    if alt == 0 { alt = buf_create(1, 0) }
+    var wi: i64 = 0
+    while wi < g_win_valid.len() {
+        if g_win_valid[wi] == 1 && g_win_buf[wi] == b {
+            g_win_buf[wi] = alt
+            g_win_crow[wi] = 1
+            g_win_ccol[wi] = 0
+        }
+        wi += 1
+    }
+    1
+}
+
+pub fn buf_line_count(b_raw: i64) -> i64 {
+    let b = resolve_buf(b_raw)
+    if buf_is_valid(b) == 0 { return 0 }
+    g_buf_lcnt[b - 1]
+}
+
+pub fn buf_get_line(b_raw: i64, row0: i64) -> str {
+    let b = resolve_buf(b_raw)
+    if buf_is_valid(b) == 0 { return "" }
+    let bi = b - 1
+    if row0 < 0 || row0 >= g_buf_lcnt[bi] { return "" }
+    V.raw_str(V.tbl_get_i(g_buf_lines_vid[bi], row0 + 1))
+}
+
+pub fn buf_get_lines(b_raw: i64, start_in: i64, end_in: i64) -> i64 {
+    let b = resolve_buf(b_raw)
+    let out = V.mk_list()
+    if buf_is_valid(b) == 0 { return out }
+    let bi = b - 1
+    let n = g_buf_lcnt[bi]
+    var s = if start_in < 0 { n + 1 + start_in } else { start_in }
+    var e = if end_in < 0 { n + 1 + end_in } else { end_in }
+    if s < 0 { s = 0 }
+    if s > n { s = n }
+    if e < s { e = s }
+    if e > n { e = n }
+    let lv = g_buf_lines_vid[bi]
+    var oi: i64 = 1
+    var i = s
+    while i < e {
+        V.tbl_set_i(out, oi, V.tbl_get_i(lv, i + 1))
+        oi += 1
+        i += 1
+    }
+    out
+}
+
+pub fn undo_group_begin() {
+    g_undo_group_id += 1
+    g_undo_grouping = 1
+}
+
+pub fn undo_group_end() {
+    g_undo_grouping = 0
+}
+
+fn push_undo_entry(bi: i64, start: i64, old_lv: i64, new_lv: i64, crow: i64, ccol: i64) {
+    let uid = g_un_buf.len()
+    let seq = g_buf_undo_seq[bi] + 1
+    g_buf_undo_seq[bi] = seq
+    let par = g_buf_undo_cur[bi]
+    if g_undo_grouping == 0 { g_undo_group_id += 1 }
+    g_un_buf.push(bi + 1)
+    g_un_parent.push(par)
+    g_un_alt_next.push(-1)
+    g_un_seq.push(seq)
+    g_un_time.push(pos.epoch_ms() / 1000)
+    g_un_start.push(start)
+    g_un_old.push(old_lv)
+    g_un_new.push(new_lv)
+    g_un_row.push(crow)
+    g_un_col.push(ccol)
+    g_un_group.push(g_undo_group_id)
+    if par >= 0 { g_un_alt_next[par] = uid }
+    g_buf_undo_cur[bi] = uid
+    g_buf_undo_last[bi] = uid
+}
+
+fn buf_apply_lines_raw(bi: i64, s: i64, e: i64, rep_lv: i64) {
+    let old_lv = g_buf_lines_vid[bi]
+    let n = g_buf_lcnt[bi]
+    let rep_n = V.tbl_len(rep_lv)
+    let new_lv = V.mk_list()
+    var oi: i64 = 1
+    var i: i64 = 0
+    while i < s {
+        V.tbl_set_i(new_lv, oi, V.tbl_get_i(old_lv, i + 1))
+        oi += 1; i += 1
+    }
+    i = 1
+    while i <= rep_n {
+        V.tbl_set_i(new_lv, oi, V.mk_str(V.as_str(V.tbl_get_i(rep_lv, i))))
+        oi += 1; i += 1
+    }
+    i = e
+    while i < n {
+        V.tbl_set_i(new_lv, oi, V.tbl_get_i(old_lv, i + 1))
+        oi += 1; i += 1
+    }
+    if oi == 1 {
+        V.tbl_set_i(new_lv, 1, V.mk_str(""))
+        oi = 2
+    }
+    g_buf_lines_vid[bi] = new_lv
+    g_buf_lcnt[bi] = oi - 1
+    g_buf_tick[bi] = g_buf_tick[bi] + 1
+    // Adjust extmarks on line splice
+    let delta = rep_n - (e - s)
+    if delta != 0 { extmark_adjust_rows(bi + 1, s, e, delta) }
+    // Clamp cursors of all windows viewing this buffer
+    let new_cnt = g_buf_lcnt[bi]
+    var wi: i64 = 0
+    while wi < g_win_valid.len() {
+        if g_win_valid[wi] == 1 && g_win_buf[wi] == bi + 1 {
+            if g_win_crow[wi] > new_cnt { g_win_crow[wi] = new_cnt }
+            if g_win_crow[wi] < 1 { g_win_crow[wi] = 1 }
+            let ln = buf_get_line(bi + 1, g_win_crow[wi] - 1)
+            let ll = str.len(ln)
+            if g_win_ccol[wi] > ll { g_win_ccol[wi] = if ll > 0 { ll - 1 } else { 0 } }
+        }
+        wi += 1
+    }
+}
+
+pub fn split_str_lines(s: str) -> i64 {
+    let out = V.mk_list()
+    let n = str.len(s)
+    var st: i64 = 0
+    var i: i64 = 0
+    var oi: i64 = 1
+    while i <= n {
+        if i == n || str.byte_at(s, i) == 10 {
+            var e = i
+            if e > st && str.byte_at(s, e - 1) == 13 { e -= 1 }
+            V.tbl_set_i(out, oi, V.mk_str(str.slice(s, st, e)))
+            oi += 1
+            st = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+// Accepts EITHER list-of-strings OR single string (Neovim v0.13.0!)
+pub fn buf_set_lines(b_raw: i64, start_in: i64, end_in: i64, rep_in: i64, record_undo: i64) -> i64 {
+    let b = resolve_buf(b_raw)
+    if buf_is_valid(b) == 0 { return 0 }
+    let bi = b - 1
+    let n = g_buf_lcnt[bi]
+    var s = if start_in < 0 { n + 1 + start_in } else { start_in }
+    var e = if end_in < 0 { n + 1 + end_in } else { end_in }
+    if s < 0 { s = 0 }
+    if s > n { s = n }
+    if e < s { e = s }
+    if e > n { e = n }
+    let rep_lv = if V.kind(rep_in) == VK_STR { split_str_lines(V.raw_str(rep_in)) } else { rep_in }
+    if record_undo == 1 {
+        let old_slice = buf_get_lines(b, s, e)
+        let wi = g_cur_win - 1000
+        let cr = if wi >= 0 && wi < g_win_crow.len() { g_win_crow[wi] } else { 1 }
+        let cc = if wi >= 0 && wi < g_win_ccol.len() { g_win_ccol[wi] } else { 0 }
+        push_undo_entry(bi, s, old_slice, V.deepcopy(rep_lv), cr, cc)
+    }
+    buf_apply_lines_raw(bi, s, e, rep_lv)
+    g_buf_mod[bi] = 1
+    V.tbl_set_s(g_buf_opts[bi], "modified", V.mk_bool(1))
+    1
+}
+
+pub fn buf_get_text(b_raw: i64, srow: i64, scol: i64, erow: i64, ecol: i64) -> i64 {
+    let b = resolve_buf(b_raw)
+    let out = V.mk_list()
+    if buf_is_valid(b) == 0 { return out }
+    let n = buf_line_count(b)
+    var sr = if srow < 0 { n + srow } else { srow }
+    var er = if erow < 0 { n + erow } else { erow }
+    if sr < 0 { sr = 0 }
+    if er >= n { er = n - 1 }
+    if sr > er { return out }
+    var oi: i64 = 1
+    var r = sr
+    while r <= er {
+        let ln = buf_get_line(b, r)
+        let ll = str.len(ln)
+        let c0 = if r == sr { if scol < 0 { 0 } else if scol > ll { ll } else { scol } } else { 0 }
+        let c1 = if r == er { if ecol < 0 || ecol > ll { ll } else { ecol } } else { ll }
+        let sub = if c1 >= c0 { str.slice(ln, c0, c1) } else { "" }
+        V.tbl_set_i(out, oi, V.mk_str(sub))
+        oi += 1
+        r += 1
+    }
+    out
+}
+
+pub fn buf_set_text(b_raw: i64, srow: i64, scol: i64, erow: i64, ecol: i64, rep_in: i64) -> i64 {
+    let b = resolve_buf(b_raw)
+    if buf_is_valid(b) == 0 { return 0 }
+    let n = buf_line_count(b)
+    var sr = if srow < 0 { n + srow } else { srow }
+    var er = if erow < 0 { n + erow } else { erow }
+    if sr < 0 { sr = 0 }
+    if sr >= n { sr = n - 1 }
+    if er < sr { er = sr }
+    if er >= n { er = n - 1 }
+    let first_ln = buf_get_line(b, sr)
+    let last_ln = buf_get_line(b, er)
+    let sc = if scol < 0 { 0 } else if scol > str.len(first_ln) { str.len(first_ln) } else { scol }
+    let ec = if ecol < 0 || ecol > str.len(last_ln) { str.len(last_ln) } else { ecol }
+    let pref = str.slice(first_ln, 0, sc)
+    let suff = str.slice(last_ln, ec, str.len(last_ln))
+    let rep_lv = if V.kind(rep_in) == VK_STR { split_str_lines(V.raw_str(rep_in)) } else { rep_in }
+    let rn = V.tbl_len(rep_lv)
+    let merged = V.mk_list()
+    if rn == 0 {
+        V.tbl_set_i(merged, 1, V.mk_str(str.concat(pref, suff)))
+    } else if rn == 1 {
+        let mid = V.as_str(V.tbl_get_i(rep_lv, 1))
+        V.tbl_set_i(merged, 1, V.mk_str(str.concat(pref, str.concat(mid, suff))))
+    } else {
+        V.tbl_set_i(merged, 1, V.mk_str(str.concat(pref, V.as_str(V.tbl_get_i(rep_lv, 1)))))
+        var k: i64 = 2
+        while k < rn {
+            V.tbl_set_i(merged, k, V.mk_str(V.as_str(V.tbl_get_i(rep_lv, k))))
+            k += 1
+        }
+        V.tbl_set_i(merged, rn, V.mk_str(str.concat(V.as_str(V.tbl_get_i(rep_lv, rn)), suff)))
+    }
+    buf_set_lines(b, sr, er + 1, merged, 1)
+}
+
+pub fn buf_get_offset(b_raw: i64, index: i64) -> i64 {
+    let b = resolve_buf(b_raw)
+    if buf_is_valid(b) == 0 { return -1 }
+    let n = buf_line_count(b)
+    if index < 0 || index > n { return -1 }
+    var off: i64 = 0
+    var i: i64 = 0
+    while i < index {
+        off += str.len(buf_get_line(b, i)) + 1
+        i += 1
+    }
+    off
+}
+
+pub fn buf_undo(b_raw: i64) -> i64 {
+    let b = resolve_buf(b_raw)
+    if buf_is_valid(b) == 0 { return 0 }
+    let bi = b - 1
+    var uid = g_buf_undo_cur[bi]
+    if uid < 0 { set_status_msg("Already at oldest change"); return 0 }
+    let grp = g_un_group[uid]
+    var last_r = g_un_row[uid]
+    var last_c = g_un_col[uid]
+    while uid >= 0 && g_un_group[uid] == grp {
+        let st = g_un_start[uid]
+        let old_lv = g_un_old[uid]
+        let new_lv = g_un_new[uid]
+        let new_n = V.tbl_len(new_lv)
+        buf_apply_lines_raw(bi, st, st + new_n, old_lv)
+        last_r = g_un_row[uid]
+        last_c = g_un_col[uid]
+        g_buf_undo_cur[bi] = g_un_parent[uid]
+        uid = g_buf_undo_cur[bi]
+    }
+    let cur_seq = if g_buf_undo_cur[bi] >= 0 { g_un_seq[g_buf_undo_cur[bi]] } else { 0 }
+    let is_mod = if cur_seq == g_buf_save_seq[bi] { 0 } else { 1 }
+    g_buf_mod[bi] = is_mod
+    V.tbl_set_s(g_buf_opts[bi], "modified", V.mk_bool(is_mod))
+    win_set_cursor(cur_win(), last_r, last_c)
+    1
+}
+
+pub fn buf_redo(b_raw: i64) -> i64 {
+    let b = resolve_buf(b_raw)
+    if buf_is_valid(b) == 0 { return 0 }
+    let bi = b - 1
+    let cur = g_buf_undo_cur[bi]
+    var nxt: i64 = -1
+    if cur >= 0 {
+        nxt = g_un_alt_next[cur]
+    } else {
+        // Find root entry for this buffer with highest seq whose parent == -1
+        var i: i64 = g_un_buf.len() - 1
+        while i >= 0 {
+            if g_un_buf[i] == b && g_un_parent[i] == -1 { nxt = i; break }
+            i -= 1
+        }
+    }
+    if nxt < 0 { set_status_msg("Already at newest change"); return 0 }
+    let grp = g_un_group[nxt]
+    var last_r = g_un_row[nxt]
+    var last_c = g_un_col[nxt]
+    while nxt >= 0 && g_un_group[nxt] == grp {
+        let st = g_un_start[nxt]
+        let old_lv = g_un_old[nxt]
+        let new_lv = g_un_new[nxt]
+        buf_apply_lines_raw(bi, st, st + V.tbl_len(old_lv), new_lv)
+        g_buf_undo_cur[bi] = nxt
+        last_r = g_un_row[nxt]
+        last_c = g_un_col[nxt]
+        nxt = g_un_alt_next[nxt]
+    }
+    let cur_seq = g_un_seq[g_buf_undo_cur[bi]]
+    let is_mod = if cur_seq == g_buf_save_seq[bi] { 0 } else { 1 }
+    g_buf_mod[bi] = is_mod
+    V.tbl_set_s(g_buf_opts[bi], "modified", V.mk_bool(is_mod))
+    win_set_cursor(cur_win(), last_r, last_c)
+    1
+}
+
+pub fn buf_undotree_dict(b_raw: i64) -> i64 {
+    let b = resolve_buf(b_raw)
+    let d = V.mk_empty_dict()
+    if buf_is_valid(b) == 0 { return d }
+    let bi = b - 1
+    let cur = g_buf_undo_cur[bi]
+    V.tbl_set_s(d, "seq_last", V.mk_int(g_buf_undo_seq[bi]))
+    V.tbl_set_s(d, "seq_cur", V.mk_int(if cur >= 0 { g_un_seq[cur] } else { 0 }))
+    V.tbl_set_s(d, "save_last", V.mk_int(g_buf_save_seq[bi]))
+    V.tbl_set_s(d, "save_cur", V.mk_int(g_buf_save_seq[bi]))
+    V.tbl_set_s(d, "synced", V.mk_int(1))
+    let ents = V.mk_list()
+    var ei: i64 = 1
+    var i: i64 = 0
+    while i < g_un_buf.len() {
+        if g_un_buf[i] == b {
+            let e = V.mk_empty_dict()
+            V.tbl_set_s(e, "seq", V.mk_int(g_un_seq[i]))
+            V.tbl_set_s(e, "time", V.mk_int(g_un_time[i]))
+            V.tbl_set_i(ents, ei, e)
+            ei += 1
+        }
+        i += 1
+    }
+    V.tbl_set_s(d, "entries", ents)
+    d
+}
+
+pub fn buf_changedtick(b_raw: i64) -> i64 {
+    let b = resolve_buf(b_raw)
+    if buf_is_valid(b) == 0 { return 0 }
+    g_buf_tick[b - 1]
+}
+pub fn buf_is_modified(b_raw: i64) -> i64 {
+    let b = resolve_buf(b_raw)
+    if buf_is_valid(b) == 0 { return 0 }
+    g_buf_mod[b - 1]
+}
+pub fn buf_set_modified(b_raw: i64, m: i64) {
+    let b = resolve_buf(b_raw)
+    if buf_is_valid(b) == 0 { return }
+    g_buf_mod[b - 1] = if m != 0 { 1 } else { 0 }
+    V.tbl_set_s(g_buf_opts[b - 1], "modified", V.mk_bool(g_buf_mod[b - 1]))
+}
+pub fn buf_get_name(b_raw: i64) -> str {
+    let b = resolve_buf(b_raw)
+    if buf_is_valid(b) == 0 { return "" }
+    g_buf_name.get(b - 1)
+}
+pub fn buf_set_name(b_raw: i64, nm: str) {
+    let b = resolve_buf(b_raw)
+    if buf_is_valid(b) == 0 { return }
+    g_buf_name.set(b - 1, nm)
+    // Auto-detect basic filetype from extension
+    let ft = detect_filetype(nm)
+    if str.len(ft) > 0 { V.tbl_set_s(g_buf_opts[b - 1], "filetype", V.mk_str(ft)) }
+}
+pub fn buf_get_dir(b_raw: i64) -> str {
+    let b = resolve_buf(b_raw)
+    if buf_is_valid(b) == 0 { return "" }
+    g_buf_dir.get(b - 1)
+}
+pub fn buf_set_dir(b_raw: i64, d: str) {
+    let b = resolve_buf(b_raw)
+    if buf_is_valid(b) == 0 { return }
+    g_buf_dir.set(b - 1, d)
+}
+pub fn buf_vars(b_raw: i64) -> i64 {
+    let b = resolve_buf(b_raw)
+    if buf_is_valid(b) == 0 { return V.mk_empty_dict() }
+    g_buf_vars[b - 1]
+}
+pub fn buf_opts(b_raw: i64) -> i64 {
+    let b = resolve_buf(b_raw)
+    if buf_is_valid(b) == 0 { return V.mk_empty_dict() }
+    g_buf_opts[b - 1]
+}
+
+pub fn detect_filetype(path: str) -> str {
+    let n = str.len(path)
+    var dot = n - 1
+    while dot >= 0 && str.byte_at(path, dot) != 46 && str.byte_at(path, dot) != 47 { dot -= 1 }
+    if dot < 0 || str.byte_at(path, dot) != 46 { return "" }
+    let ext = U.str_lower(str.slice(path, dot + 1, n))
+    if str.eq(ext, "lua") == 1 { return "lua" }
+    if str.eq(ext, "vim") == 1 { return "vim" }
+    if str.eq(ext, "ichor") == 1 { return "ichor" }
+    if str.eq(ext, "c") == 1 || str.eq(ext, "h") == 1 { return "c" }
+    if str.eq(ext, "cpp") == 1 || str.eq(ext, "cc") == 1 || str.eq(ext, "hpp") == 1 { return "cpp" }
+    if str.eq(ext, "rs") == 1 { return "rust" }
+    if str.eq(ext, "go") == 1 { return "go" }
+    if str.eq(ext, "py") == 1 { return "python" }
+    if str.eq(ext, "js") == 1 || str.eq(ext, "mjs") == 1 { return "javascript" }
+    if str.eq(ext, "ts") == 1 || str.eq(ext, "tsx") == 1 { return "typescript" }
+    if str.eq(ext, "json") == 1 { return "json" }
+    if str.eq(ext, "md") == 1 || str.eq(ext, "markdown") == 1 { return "markdown" }
+    if str.eq(ext, "sh") == 1 || str.eq(ext, "bash") == 1 || str.eq(ext, "zsh") == 1 { return "sh" }
+    if str.eq(ext, "html") == 1 || str.eq(ext, "htm") == 1 { return "html" }
+    if str.eq(ext, "css") == 1 { return "css" }
+    if str.eq(ext, "yaml") == 1 || str.eq(ext, "yml") == 1 { return "yaml" }
+    if str.eq(ext, "toml") == 1 { return "toml" }
+    if str.eq(ext, "txt") == 1 { return "text" }
+    ""
+}
+
+pub fn buf_load_file(b_raw: i64, path: str) -> i64 {
+    let b = resolve_buf(b_raw)
+    if buf_is_valid(b) == 0 { return 0 }
+    let bi = b - 1
+    let full = if str.len(path) > 0 && str.byte_at(path, 0) != 47 {
+        str.concat(g_cur_cwd, str.concat("/", path))
+    } else { path }
+    buf_set_name(b, full)
+    let k = pos.stat_kind(full)
+    if k == 0 {
+        // New file
+        let lv = V.mk_list()
+        V.tbl_set_i(lv, 1, V.mk_str(""))
+        g_buf_lines_vid[bi] = lv
+        g_buf_lcnt[bi] = 1
+        g_buf_mod[bi] = 0
+        g_buf_save_seq[bi] = g_buf_undo_seq[bi]
+        V.tbl_set_s(g_buf_opts[bi], "modified", V.mk_bool(0))
+        set_status_msg(str.concat("\"", str.concat(path, "\" [New]")))
+        return 1
+    }
+    if k == 2 {
+        // Directory listing!
+        let ents = pos.listdir(full)
+        let lv = V.mk_list()
+        var oi: i64 = 1
+        var i: i64 = 0
+        while i < ents.len() {
+            V.tbl_set_i(lv, oi, V.mk_str(ents.get(i)))
+            oi += 1; i += 1
+        }
+        if oi == 1 { V.tbl_set_i(lv, 1, V.mk_str("")); oi = 2 }
+        g_buf_lines_vid[bi] = lv
+        g_buf_lcnt[bi] = oi - 1
+        g_buf_mod[bi] = 0
+        return 1
+    }
+    let content = fs.read_text(full)
+    let n = str.len(content)
+    let lv = V.mk_list()
+    var st: i64 = 0
+    var i: i64 = 0
+    var oi: i64 = 1
+    while i < n {
+        if str.byte_at(content, i) == 10 {
+            var e = i
+            if e > st && str.byte_at(content, e - 1) == 13 { e -= 1 }
+            V.tbl_set_i(lv, oi, V.mk_str(str.slice(content, st, e)))
+            oi += 1
+            st = i + 1
+        }
+        i += 1
+    }
+    if st < n || oi == 1 {
+        V.tbl_set_i(lv, oi, V.mk_str(str.slice(content, st, n)))
+        oi += 1
+    }
+    g_buf_lines_vid[bi] = lv
+    g_buf_lcnt[bi] = oi - 1
+    g_buf_mod[bi] = 0
+    g_buf_tick[bi] = g_buf_tick[bi] + 1
+    g_buf_save_seq[bi] = g_buf_undo_seq[bi]
+    V.tbl_set_s(g_buf_opts[bi], "modified", V.mk_bool(0))
+    set_status_msg(str.concat("\"", str.concat(path, str.concat("\" ", str.concat(str.from_i64(g_buf_lcnt[bi]), str.concat("L, ", str.concat(str.from_i64(n), "B")))))))
+    1
+}
+
+pub fn buf_write_file(b_raw: i64, path_in: str) -> i64 {
+    let b = resolve_buf(b_raw)
+    if buf_is_valid(b) == 0 { return 0 }
+    let bi = b - 1
+    let p = if str.len(path_in) > 0 { path_in } else { g_buf_name.get(bi) }
+    if str.len(p) == 0 {
+        set_err("E32: No file name")
+        return 0
+    }
+    let full = if str.byte_at(p, 0) != 47 { str.concat(g_cur_cwd, str.concat("/", p)) } else { p }
+    let n = g_buf_lcnt[bi]
+    var sb = StringBuilder.with_capacity(n * 32 + 16)
+    var i: i64 = 0
+    while i < n {
+        sb.push_str(buf_get_line(b, i))
+        sb.push_byte(10)
+        i += 1
+    }
+    let text = sb.finish()
+    let ok = fs.write_text(full, text)
+    if ok == 0 {
+        set_err(str.concat("E212: Can't open file for writing: ", p))
+        return 0
+    }
+    if str.len(g_buf_name.get(bi)) == 0 { buf_set_name(b, full) }
+    g_buf_mod[bi] = 0
+    g_buf_save_seq[bi] = g_buf_undo_seq[bi]
+    V.tbl_set_s(g_buf_opts[bi], "modified", V.mk_bool(0))
+    set_status_msg(str.concat("\"", str.concat(p, str.concat("\" ", str.concat(str.from_i64(n), str.concat("L, ", str.concat(str.from_i64(str.len(text)), "B written")))))))
+    1
+}
+
+pub fn buf_find_by_name(nm: str) -> i64 {
+    var i: i64 = 0
+    while i < g_buf_valid.len() {
+        if g_buf_valid[i] == 1 {
+            let bn = g_buf_name.get(i)
+            if str.eq(bn, nm) == 1 { return i + 1 }
+        }
+        i += 1
+    }
+    return -1
+}
+
+pub fn buf_attach_add(b: i64, chan: i64, on_lines: i64, on_tick: i64, on_detach: i64) {
+    g_ba_buf.push(b); g_ba_chan.push(chan)
+    g_ba_on_lines.push(on_lines); g_ba_on_tick.push(on_tick); g_ba_on_detach.push(on_detach)
+    g_ba_dead.push(0)
+}
+pub fn buf_detach_chan(b: i64, chan: i64) {
+    var i: i64 = 0
+    while i < g_ba_buf.len() {
+        if g_ba_dead[i] == 0 && g_ba_buf[i] == b && (chan == 0 || g_ba_chan[i] == chan) {
+            g_ba_dead[i] = 1
+        }
+        i += 1
+    }
+}
+
+// ===========================================================================
+// Windows, Floating Windows & Tabpages
+// ===========================================================================
+fn tab_create_raw() -> i64 {
+    let slot = g_tab_valid.len()
+    g_tab_valid.push(1)
+    g_tab_curwin.push(1000)
+    g_tab_vars.push(V.mk_empty_dict())
+    g_tab_opts.push(V.mk_empty_dict())
+    g_tab_dir.push("")
+    slot + 1
+}
+
+fn win_create_raw(tab: i64, buf: i64, is_float: i64) -> i64 {
+    let slot = g_win_valid.len()
+    let handle = 1000 + slot
+    g_win_valid.push(1)
+    g_win_tab.push(tab)
+    g_win_buf.push(buf)
+    g_win_crow.push(1)
+    g_win_ccol.push(0)
+    g_win_want.push(0)
+    g_win_top.push(1)
+    g_win_left.push(0)
+    g_win_x.push(0)
+    g_win_y.push(0)
+    g_win_w.push(g_screen_cols)
+    g_win_h.push(if g_screen_rows > 2 { g_screen_rows - 2 } else { 1 })
+    g_win_vars.push(V.mk_empty_dict())
+    g_win_opts.push(V.mk_empty_dict())
+    g_win_hl_ns.push(0)
+    g_win_dir.push("")
+    g_win_is_float.push(is_float)
+    g_win_cfg.push(V.mk_empty_dict())
+    g_win_split_dir.push(0)
+    handle
+}
+
+pub fn win_is_valid(w_raw: i64) -> i64 {
+    let w = resolve_win(w_raw)
+    let wi = w - 1000
+    if wi < 0 || wi >= g_win_valid.len() { return 0 }
+    g_win_valid[wi]
+}
+pub fn win_count_slots() -> i64 { g_win_valid.len() }
+pub fn tab_is_valid(t_raw: i64) -> i64 {
+    let t = resolve_tab(t_raw)
+    if t < 1 || t > g_tab_valid.len() { return 0 }
+    g_tab_valid[t - 1]
+}
+pub fn tab_count_slots() -> i64 { g_tab_valid.len() }
+
+pub fn win_get_buf(w_raw: i64) -> i64 {
+    let w = resolve_win(w_raw)
+    if win_is_valid(w) == 0 { return 1 }
+    g_win_buf[w - 1000]
+}
+pub fn win_set_buf(w_raw: i64, b_raw: i64) -> i64 {
+    let w = resolve_win(w_raw)
+    let b = resolve_buf(b_raw)
+    if win_is_valid(w) == 0 || buf_is_valid(b) == 0 { return 0 }
+    let old_b = g_win_buf[w - 1000]
+    if old_b != b { g_alt_buf = old_b }
+    g_win_buf[w - 1000] = b
+    g_win_crow[w - 1000] = 1
+    g_win_ccol[w - 1000] = 0
+    g_win_top[w - 1000] = 1
+    1
+}
+pub fn alt_buf() -> i64 { g_alt_buf }
+pub fn win_get_tab(w_raw: i64) -> i64 {
+    let w = resolve_win(w_raw)
+    if win_is_valid(w) == 0 { return 1 }
+    g_win_tab[w - 1000]
+}
+pub fn win_get_crow(w_raw: i64) -> i64 {
+    let w = resolve_win(w_raw)
+    if win_is_valid(w) == 0 { return 1 }
+    g_win_crow[w - 1000]
+}
+pub fn win_get_ccol(w_raw: i64) -> i64 {
+    let w = resolve_win(w_raw)
+    if win_is_valid(w) == 0 { return 0 }
+    g_win_ccol[w - 1000]
+}
+pub fn win_set_cursor(w_raw: i64, row: i64, col: i64) -> i64 {
+    let w = resolve_win(w_raw)
+    if win_is_valid(w) == 0 { return 0 }
+    let wi = w - 1000
+    let b = g_win_buf[wi]
+    let n = buf_line_count(b)
+    var r = row
+    if r < 1 { r = 1 }
+    if r > n { r = n }
+    let ln = buf_get_line(b, r - 1)
+    let ll = str.len(ln)
+    var c = col
+    if c < 0 { c = 0 }
+    let max_c = if str.eq(g_mode, "i") == 1 || str.eq(g_mode, "R") == 1 { ll } else if ll > 0 { ll - 1 } else { 0 }
+    if c > max_c { c = max_c }
+    g_win_crow[wi] = r
+    g_win_ccol[wi] = c
+    g_win_want[wi] = c
+    // Scroll topline to keep cursor visible
+    let h = if g_win_h[wi] > 0 { g_win_h[wi] } else { 1 }
+    if r < g_win_top[wi] { g_win_top[wi] = r }
+    if r >= g_win_top[wi] + h { g_win_top[wi] = r - h + 1 }
+    if g_win_top[wi] < 1 { g_win_top[wi] = 1 }
+    1
+}
+pub fn win_set_cursor_insert(w_raw: i64, row: i64, col: i64) {
+    let w = resolve_win(w_raw)
+    if win_is_valid(w) == 0 { return }
+    let wi = w - 1000
+    let b = g_win_buf[wi]
+    let n = buf_line_count(b)
+    var r = row
+    if r < 1 { r = 1 }
+    if r > n { r = n }
+    let ll = str.len(buf_get_line(b, r - 1))
+    var c = col
+    if c < 0 { c = 0 }
+    if c > ll { c = ll }
+    g_win_crow[wi] = r
+    g_win_ccol[wi] = c
+    g_win_want[wi] = c
+    let h = if g_win_h[wi] > 0 { g_win_h[wi] } else { 1 }
+    if r < g_win_top[wi] { g_win_top[wi] = r }
+    if r >= g_win_top[wi] + h { g_win_top[wi] = r - h + 1 }
+}
+pub fn win_get_want(w_raw: i64) -> i64 { let w = resolve_win(w_raw); if win_is_valid(w) == 0 { return 0 }; g_win_want[w - 1000] }
+pub fn win_set_want(w_raw: i64, c: i64) { let w = resolve_win(w_raw); if win_is_valid(w) == 1 { g_win_want[w - 1000] = c } }
+pub fn win_get_top(w_raw: i64) -> i64 { let w = resolve_win(w_raw); if win_is_valid(w) == 0 { return 1 }; g_win_top[w - 1000] }
+pub fn win_set_top(w_raw: i64, t: i64) { let w = resolve_win(w_raw); if win_is_valid(w) == 1 { g_win_top[w - 1000] = if t < 1 { 1 } else { t } } }
+pub fn win_get_left(w_raw: i64) -> i64 { let w = resolve_win(w_raw); if win_is_valid(w) == 0 { return 0 }; g_win_left[w - 1000] }
+pub fn win_get_x(w_raw: i64) -> i64 { let w = resolve_win(w_raw); if win_is_valid(w) == 0 { return 0 }; g_win_x[w - 1000] }
+pub fn win_get_y(w_raw: i64) -> i64 { let w = resolve_win(w_raw); if win_is_valid(w) == 0 { return 0 }; g_win_y[w - 1000] }
+pub fn win_get_w(w_raw: i64) -> i64 { let w = resolve_win(w_raw); if win_is_valid(w) == 0 { return 80 }; g_win_w[w - 1000] }
+pub fn win_get_h(w_raw: i64) -> i64 { let w = resolve_win(w_raw); if win_is_valid(w) == 0 { return 22 }; g_win_h[w - 1000] }
+pub fn win_set_w(w_raw: i64, nv: i64) { let w = resolve_win(w_raw); if win_is_valid(w) == 1 && nv >= 1 { g_win_w[w - 1000] = nv } }
+pub fn win_set_h(w_raw: i64, nv: i64) { let w = resolve_win(w_raw); if win_is_valid(w) == 1 && nv >= 1 { g_win_h[w - 1000] = nv } }
+pub fn win_is_float(w_raw: i64) -> i64 { let w = resolve_win(w_raw); if win_is_valid(w) == 0 { return 0 }; g_win_is_float[w - 1000] }
+pub fn win_get_cfg(w_raw: i64) -> i64 { let w = resolve_win(w_raw); if win_is_valid(w) == 0 { return V.mk_empty_dict() }; g_win_cfg[w - 1000] }
+pub fn win_vars(w_raw: i64) -> i64 { let w = resolve_win(w_raw); if win_is_valid(w) == 0 { return V.mk_empty_dict() }; g_win_vars[w - 1000] }
+pub fn win_opts(w_raw: i64) -> i64 { let w = resolve_win(w_raw); if win_is_valid(w) == 0 { return V.mk_empty_dict() }; g_win_opts[w - 1000] }
+pub fn win_get_hl_ns(w_raw: i64) -> i64 { let w = resolve_win(w_raw); if win_is_valid(w) == 0 { return 0 }; g_win_hl_ns[w - 1000] }
+pub fn win_set_hl_ns(w_raw: i64, ns: i64) { let w = resolve_win(w_raw); if win_is_valid(w) == 1 { g_win_hl_ns[w - 1000] = ns } }
+pub fn win_get_dir(w_raw: i64) -> str { let w = resolve_win(w_raw); if win_is_valid(w) == 0 { return "" }; g_win_dir.get(w - 1000) }
+pub fn win_set_dir(w_raw: i64, d: str) { let w = resolve_win(w_raw); if win_is_valid(w) == 1 { g_win_dir.set(w - 1000, d) } }
+
+pub fn set_cur_win(w_raw: i64) -> i64 {
+    let w = resolve_win(w_raw)
+    if win_is_valid(w) == 0 { return 0 }
+    if w != g_cur_win { g_prev_win = g_cur_win }
+    g_cur_win = w
+    g_cur_tab = g_win_tab[w - 1000]
+    g_tab_curwin[g_cur_tab - 1] = w
+    1
+}
+pub fn prev_win() -> i64 { g_prev_win }
+
+pub fn tab_vars(t_raw: i64) -> i64 { let t = resolve_tab(t_raw); if tab_is_valid(t) == 0 { return V.mk_empty_dict() }; g_tab_vars[t - 1] }
+pub fn tab_opts(t_raw: i64) -> i64 { let t = resolve_tab(t_raw); if tab_is_valid(t) == 0 { return V.mk_empty_dict() }; g_tab_opts[t - 1] }
+pub fn tab_get_dir(t_raw: i64) -> str { let t = resolve_tab(t_raw); if tab_is_valid(t) == 0 { return "" }; g_tab_dir.get(t - 1) }
+pub fn tab_set_dir(t_raw: i64, d: str) { let t = resolve_tab(t_raw); if tab_is_valid(t) == 1 { g_tab_dir.set(t - 1, d) } }
+pub fn tab_get_win(t_raw: i64) -> i64 { let t = resolve_tab(t_raw); if tab_is_valid(t) == 0 { return cur_win() }; g_tab_curwin[t - 1] }
+pub fn tab_set_win(t_raw: i64, w: i64) -> i64 {
+    let t = resolve_tab(t_raw)
+    if tab_is_valid(t) == 0 || win_is_valid(w) == 0 || g_win_tab[w - 1000] != t { return 0 }
+    g_tab_curwin[t - 1] = w
+    if t == g_cur_tab { g_cur_win = w }
+    1
+}
+
+pub fn set_cur_tab(t: i64) -> i64 {
+    if tab_is_valid(t) == 0 { return 0 }
+    g_cur_tab = t
+    let w = g_tab_curwin[t - 1]
+    if win_is_valid(w) == 1 { g_cur_win = w }
+    win_layout_recompute()
+    1
+}
+
+pub fn tab_open(b_raw: i64, enter: i64) -> i64 {
+    let b = if b_raw > 0 && buf_is_valid(b_raw) == 1 { b_raw } else { buf_create(1, 0) }
+    let t = tab_create_raw()
+    let w = win_create_raw(t, b, 0)
+    g_tab_curwin[t - 1] = w
+    if enter != 0 {
+        g_cur_tab = t
+        g_cur_win = w
+        win_layout_recompute()
+    }
+    t
+}
+
+pub fn tab_close(t_raw: i64) -> i64 {
+    let t = resolve_tab(t_raw)
+    if tab_is_valid(t) == 0 { return 0 }
+    var valid_cnt: i64 = 0
+    var i: i64 = 0
+    while i < g_tab_valid.len() {
+        if g_tab_valid[i] == 1 { valid_cnt += 1 }
+        i += 1
+    }
+    if valid_cnt <= 1 { return 0 }
+    g_tab_valid[t - 1] = 0
+    var wi: i64 = 0
+    while wi < g_win_valid.len() {
+        if g_win_valid[wi] == 1 && g_win_tab[wi] == t { g_win_valid[wi] = 0 }
+        wi += 1
+    }
+    if g_cur_tab == t {
+        i = 0
+        while i < g_tab_valid.len() {
+            if g_tab_valid[i] == 1 { set_cur_tab(i + 1); break }
+            i += 1
+        }
+    }
+    1
+}
+
+pub fn win_split(vert: i64, b_raw: i64, enter: i64) -> i64 {
+    let b = if b_raw > 0 && buf_is_valid(b_raw) == 1 { b_raw } else { cur_buf() }
+    let w = win_create_raw(g_cur_tab, b, 0)
+    g_win_split_dir[w - 1000] = vert
+    if enter != 0 { let _ = set_cur_win(w) }
+    win_layout_recompute()
+    w
+}
+
+pub fn win_open(b_raw: i64, enter: i64, cfg_vid: i64) -> i64 {
+    let b = resolve_buf(b_raw)
+    if buf_is_valid(b) == 0 { return 0 }
+    let rel = V.tbl_get_s(cfg_vid, "relative")
+    let sp = V.tbl_get_s(cfg_vid, "split")
+    let is_fl = if V.kind(rel) == VK_STR && str.len(V.raw_str(rel)) > 0 { 1 } else { 0 }
+    let w = win_create_raw(g_cur_tab, b, is_fl)
+    let wi = w - 1000
+    let c = V.deepcopy(cfg_vid)
+    if is_fl == 1 {
+        let fw = V.as_int(V.tbl_get_s(c, "width"))
+        let fh = V.as_int(V.tbl_get_s(c, "height"))
+        let fr = V.as_int(V.tbl_get_s(c, "row"))
+        let fc = V.as_int(V.tbl_get_s(c, "col"))
+        g_win_w[wi] = if fw > 0 { fw } else { 40 }
+        g_win_h[wi] = if fh > 0 { fh } else { 10 }
+        g_win_y[wi] = if fr >= 0 { fr } else { 0 }
+        g_win_x[wi] = if fc >= 0 { fc } else { 0 }
+        if V.tbl_has_s(c, "zindex") == 0 { V.tbl_set_s(c, "zindex", V.mk_int(50)) }
+        if V.tbl_has_s(c, "focusable") == 0 { V.tbl_set_s(c, "focusable", V.mk_bool(1)) }
+        if V.tbl_has_s(c, "anchor") == 0 { V.tbl_set_s(c, "anchor", V.mk_str("NW")) }
+        g_win_cfg[wi] = c
+    } else {
+        if V.kind(sp) == VK_STR && (str.eq(V.raw_str(sp), "left") == 1 || str.eq(V.raw_str(sp), "right") == 1) {
+            g_win_split_dir[wi] = 1
+        }
+        g_win_cfg[wi] = c
+    }
+    if enter != 0 { let _ = set_cur_win(w) }
+    win_layout_recompute()
+    w
+}
+
+pub fn win_set_config(w_raw: i64, cfg_vid: i64) -> i64 {
+    let w = resolve_win(w_raw)
+    if win_is_valid(w) == 0 { return 0 }
+    let wi = w - 1000
+    let dst = g_win_cfg[wi]
+    var e = V.tbl_first_ent(cfg_vid)
+    while e >= 0 {
+        V.tbl_rawset(dst, V.ent_key(e), V.ent_val(e))
+        e = V.tbl_next_ent(e)
+    }
+    if V.tbl_has_s(cfg_vid, "relative") == 1 {
+        let rs = V.as_str(V.tbl_get_s(cfg_vid, "relative"))
+        g_win_is_float[wi] = if str.len(rs) > 0 { 1 } else { 0 }
+    }
+    if V.tbl_has_s(cfg_vid, "width") == 1 { g_win_w[wi] = V.as_int(V.tbl_get_s(cfg_vid, "width")) }
+    if V.tbl_has_s(cfg_vid, "height") == 1 { g_win_h[wi] = V.as_int(V.tbl_get_s(cfg_vid, "height")) }
+    if V.tbl_has_s(cfg_vid, "row") == 1 { g_win_y[wi] = V.as_int(V.tbl_get_s(cfg_vid, "row")) }
+    if V.tbl_has_s(cfg_vid, "col") == 1 { g_win_x[wi] = V.as_int(V.tbl_get_s(cfg_vid, "col")) }
+    1
+}
+
+// Neovim v0.13.0 nvim_win_resize(win, width, height, opts?) & dict compat
+pub fn win_resize_wh(w_raw: i64, nw: i64, nh: i64) -> i64 {
+    let w = resolve_win(w_raw)
+    if win_is_valid(w) == 0 { return 0 }
+    let wi = w - 1000
+    if nw > 0 { g_win_w[wi] = nw }
+    if nh > 0 { g_win_h[wi] = nh }
+    1
+}
+
+pub fn win_resize(w_raw: i64, opts_vid: i64) -> i64 {
+    let w = resolve_win(w_raw)
+    if win_is_valid(w) == 0 { return 0 }
+    let wi = w - 1000
+    if V.tbl_has_s(opts_vid, "width") == 1 {
+        let nw = V.as_int(V.tbl_get_s(opts_vid, "width"))
+        if nw > 0 { g_win_w[wi] = nw }
+    }
+    if V.tbl_has_s(opts_vid, "height") == 1 {
+        let nh = V.as_int(V.tbl_get_s(opts_vid, "height"))
+        if nh > 0 { g_win_h[wi] = nh }
+    }
+    1
+}
+
+pub fn win_close(w_raw: i64, force: i64) -> i64 {
+    let w = resolve_win(w_raw)
+    if win_is_valid(w) == 0 { return 0 }
+    let wi = w - 1000
+    let tab = g_win_tab[wi]
+    // Count normal windows in this tab
+    var normal_cnt: i64 = 0
+    var other: i64 = -1
+    var i: i64 = 0
+    while i < g_win_valid.len() {
+        if g_win_valid[i] == 1 && g_win_tab[i] == tab && g_win_is_float[i] == 0 {
+            normal_cnt += 1
+            if i != wi { other = 1000 + i }
+        }
+        i += 1
+    }
+    if g_win_is_float[wi] == 0 && normal_cnt <= 1 {
+        // Closing last window in tab: close tab if multiple tabs, else fail (caller may quit)
+        if tab_close(tab) == 1 { return 1 }
+        return 0
+    }
+    g_win_valid[wi] = 0
+    if g_cur_win == w && other >= 1000 { let _ = set_cur_win(other) }
+    win_layout_recompute()
+    1
+}
+
+pub fn win_layout_recompute() {
+    // Compute screen rectangles for all non-float windows in g_cur_tab
+    let cmdh = V.as_int(get_option_val("cmdheight", 3, g_cur_tab))
+    let ch = if cmdh > 0 { cmdh } else { 1 }
+    let top_off = if tab_valid_count() > 1 { 1 } else { 0 }
+    let avail_h = if g_screen_rows > ch + top_off + 1 { g_screen_rows - ch - top_off } else { 1 }
+    var wins = Vec.with_capacity(8)
+    var has_vert: i64 = 0
+    var i: i64 = 0
+    while i < g_win_valid.len() {
+        if g_win_valid[i] == 1 && g_win_tab[i] == g_cur_tab && g_win_is_float[i] == 0 {
+            wins.push(i)
+            if g_win_split_dir[i] == 1 { has_vert = 1 }
+        }
+        i += 1
+    }
+    let nw = wins.len()
+    if nw == 0 { return }
+    if has_vert == 1 {
+        let each_w = if g_screen_cols > nw { (g_screen_cols - (nw - 1)) / nw } else { 1 }
+        var cx: i64 = 0
+        i = 0
+        while i < nw {
+            let wi = wins[i]
+            g_win_x[wi] = cx
+            g_win_y[wi] = top_off
+            g_win_w[wi] = if i == nw - 1 { g_screen_cols - cx } else { each_w }
+            g_win_h[wi] = if avail_h > 1 { avail_h - 1 } else { 1 } // leave 1 row for statusline
+            cx += each_w + 1
+            i += 1
+        }
+    } else {
+        let each_h = if avail_h > nw { avail_h / nw } else { 1 }
+        var cy = top_off
+        i = 0
+        while i < nw {
+            let wi = wins[i]
+            let seg = if i == nw - 1 { top_off + avail_h - cy } else { each_h }
+            g_win_x[wi] = 0
+            g_win_y[wi] = cy
+            g_win_w[wi] = g_screen_cols
+            g_win_h[wi] = if seg > 1 { seg - 1 } else { 1 } // leave 1 row for statusline
+            cy += seg
+            i += 1
+        }
+    }
+}
+
+pub fn tab_valid_count() -> i64 {
+    var c: i64 = 0
+    var i: i64 = 0
+    while i < g_tab_valid.len() {
+        if g_tab_valid[i] == 1 { c += 1 }
+        i += 1
+    }
+    c
+}
+
+// ===========================================================================
+// Multiple Cursors (Neovim v0.13.0)
+// ===========================================================================
+pub fn mc_toggle(win: i64, row: i64, col: i64) {
+    var i: i64 = 0
+    while i < g_mc_win.len() {
+        if g_mc_win[i] == win && g_mc_row[i] == row && g_mc_col[i] == col {
+            // Remove this cursor
+            g_mc_win[i] = -1
+            return
+        }
+        i += 1
+    }
+    g_mc_win.push(win)
+    g_mc_row.push(row)
+    g_mc_col.push(col)
+}
+pub fn mc_clear(win: i64) {
+    g_mc_saved_row.clear()
+    g_mc_saved_col.clear()
+    var i: i64 = 0
+    while i < g_mc_win.len() {
+        if g_mc_win[i] == win {
+            g_mc_saved_row.push(g_mc_row[i])
+            g_mc_saved_col.push(g_mc_col[i])
+            g_mc_win[i] = -1
+        }
+        i += 1
+    }
+}
+pub fn mc_restore(win: i64) {
+    var i: i64 = 0
+    while i < g_mc_saved_row.len() {
+        mc_toggle(win, g_mc_saved_row[i], g_mc_saved_col[i])
+        i += 1
+    }
+}
+pub fn mc_count(win: i64) -> i64 {
+    var c: i64 = 0
+    var i: i64 = 0
+    while i < g_mc_win.len() {
+        if g_mc_win[i] == win { c += 1 }
+        i += 1
+    }
+    c
+}
+pub fn mc_len() -> i64 { g_mc_win.len() }
+pub fn mc_win_at(i: i64) -> i64 { g_mc_win[i] }
+pub fn mc_row_at(i: i64) -> i64 { g_mc_row[i] }
+pub fn mc_col_at(i: i64) -> i64 { g_mc_col[i] }
+pub fn mc_set_pos(i: i64, r: i64, c: i64) { g_mc_row[i] = r; g_mc_col[i] = c }
+pub fn mc_follow() -> i64 { g_mc_follow }
+pub fn mc_set_follow(v: i64) { g_mc_follow = v; let _ = set_option_val("follow", V.mk_bool(v), 1, cur_buf(), "set") }
+
+// ===========================================================================
+// Scoped Option Resolution (global, buf, win, tab [v0.13.0!])
+// ===========================================================================
+pub fn get_option_val(name: str, scope_kind: i64, handle: i64) -> i64 {
+    let idx = OPT.find_idx(name)
+    if idx < 0 { return VID_NIL }
+    let full = OPT.name_at(idx)
+    let sc = if scope_kind >= 0 { scope_kind } else { OPT.opt_scope(full) }
+    if sc == 1 {
+        let b = resolve_buf(handle)
+        if buf_is_valid(b) == 1 {
+            let v = V.tbl_get_s(g_buf_opts[b - 1], full)
+            if V.kind(v) != VK_NIL { return v }
+        }
+    } else if sc == 2 {
+        let w = resolve_win(handle)
+        if win_is_valid(w) == 1 {
+            let v = V.tbl_get_s(g_win_opts[w - 1000], full)
+            if V.kind(v) != VK_NIL { return v }
+        }
+    } else if sc == 3 {
+        let t = resolve_tab(handle)
+        if tab_is_valid(t) == 1 {
+            let v = V.tbl_get_s(g_tab_opts[t - 1], full)
+            if V.kind(v) != VK_NIL { return v }
+        }
+    }
+    OPT.get_global(full)
+}
+
+// Neovim v0.13.0: returns the NEW option value, supports operation, ~/$ENV expansion, and tab scope!
+pub fn set_option_val(name: str, val_vid: i64, scope_kind: i64, handle: i64, op: str) -> i64 {
+    let idx = OPT.find_idx(name)
+    if idx < 0 {
+        set_err(str.concat("E518: Unknown option: ", name))
+        return VID_NIL
+    }
+    let full = OPT.name_at(idx)
+    let sc = if scope_kind >= 0 { scope_kind } else { OPT.opt_scope(full) }
+    let cur_v = get_option_val(full, sc, handle)
+    var nv = OPT.apply_op(idx, cur_v, val_vid, op)
+    // v0.13.0: rulerformat cannot be set empty; restore default
+    if str.eq(full, "rulerformat") == 1 && str.len(V.as_str(nv)) == 0 {
+        nv = OPT.get_default("rulerformat")
+    }
+    if sc == 0 {
+        OPT.set_global(full, nv)
+    } else if sc == 1 {
+        let b = resolve_buf(handle)
+        if buf_is_valid(b) == 1 {
+            V.tbl_set_s(g_buf_opts[b - 1], full, nv)
+            if str.eq(full, "modified") == 1 { g_buf_mod[b - 1] = V.as_bool_i64(nv) }
+            if str.eq(full, "buflisted") == 1 { g_buf_listed[b - 1] = V.as_bool_i64(nv) }
+        }
+        if OPT.opt_global_local(full) == 1 && scope_kind < 0 { OPT.set_global(full, nv) }
+    } else if sc == 2 {
+        let w = resolve_win(handle)
+        if win_is_valid(w) == 1 { V.tbl_set_s(g_win_opts[w - 1000], full, nv) }
+        if OPT.opt_global_local(full) == 1 && scope_kind < 0 { OPT.set_global(full, nv) }
+    } else if sc == 3 {
+        let t = resolve_tab(handle)
+        if tab_is_valid(t) == 1 { V.tbl_set_s(g_tab_opts[t - 1], full, nv) }
+        if scope_kind < 0 { OPT.set_global(full, nv) }
+    }
+    nv
+}
+
+// ===========================================================================
+// Registers & Marks & Jumps
+// ===========================================================================
+fn reg_slot(nm: str) -> i64 {
+    if str.len(nm) == 0 { return 34 } // '"' unnamed
+    let c = str.byte_at(nm, 0)
+    if c >= 65 && c <= 90 { return c + 32 } // A-Z -> a-z
+    if c >= 0 && c < 128 { return c }
+    34
+}
+
+pub fn reg_set(nm: str, text: str, rtype: i64) {
+    let is_append = if str.len(nm) > 0 && str.byte_at(nm, 0) >= 65 && str.byte_at(nm, 0) <= 90 { 1 } else { 0 }
+    let sl = reg_slot(nm)
+    if sl == 95 { return } // black hole "_"
+    var final_text = text
+    if rtype == 1 && str.len(final_text) > 0 && str.byte_at(final_text, str.len(final_text) - 1) != 10 {
+        final_text = str.concat(final_text, "\n")
+    }
+    if is_append == 1 { final_text = str.concat(g_reg_text.get(sl), final_text) }
+    g_reg_text.set(sl, final_text)
+    g_reg_type[sl] = rtype
+    if sl != 34 && sl != 47 && sl != 58 && sl != 46 && sl != 37 && sl != 35 {
+        g_reg_text.set(34, final_text)
+        g_reg_type[34] = rtype
+    }
+}
+
+pub fn reg_record_yank(nm: str, text: str, rtype: i64) {
+    if str.len(nm) > 0 && str.byte_at(nm, 0) == 95 { return }
+    reg_set(nm, text, rtype)
+    g_reg_text.set(48, text) // "0 yank register
+    g_reg_type[48] = rtype
+}
+
+pub fn reg_record_delete(nm: str, text: str, rtype: i64) {
+    if str.len(nm) > 0 && str.byte_at(nm, 0) == 95 { return }
+    reg_set(nm, text, rtype)
+    if rtype == 1 || str.contains(text, "\n") == 1 {
+        // Shift numbered delete ring 1..9
+        var i: i64 = 57 // '9'
+        while i > 49 { // '1'
+            g_reg_text.set(i, g_reg_text.get(i - 1))
+            g_reg_type[i] = g_reg_type[i - 1]
+            i -= 1
+        }
+        g_reg_text.set(49, text)
+        g_reg_type[49] = rtype
+    } else {
+        g_reg_text.set(45, text) // "-" small delete
+        g_reg_type[45] = rtype
+    }
+}
+
+pub fn reg_get_text(nm: str) -> str {
+    let sl = reg_slot(nm)
+    if sl == 37 { return buf_get_name(cur_buf()) }
+    if sl == 35 { return if g_alt_buf > 0 { buf_get_name(g_alt_buf) } else { "" } }
+    if sl == 58 { return hist_get(":", -1) }
+    if sl == 47 { return g_last_search }
+    g_reg_text.get(sl)
+}
+
+pub fn reg_get_type(nm: str) -> i64 {
+    g_reg_type[reg_slot(nm)]
+}
+
+pub fn buf_set_mark(b_raw: i64, name: str, row: i64, col: i64) -> i64 {
+    if str.len(name) == 0 { return 0 }
+    let c = str.byte_at(name, 0)
+    let b = resolve_buf(b_raw)
+    if c >= 65 && c <= 90 {
+        g_gmark_buf[c] = b; g_gmark_row[c] = row; g_gmark_col[c] = col
+        return 1
+    }
+    if buf_is_valid(b) == 0 { return 0 }
+    let pair = V.mk_list()
+    V.tbl_set_i(pair, 1, V.mk_int(row))
+    V.tbl_set_i(pair, 2, V.mk_int(col))
+    V.tbl_set_s(g_buf_marks[b - 1], name, pair)
+    1
+}
+
+pub fn buf_get_mark(b_raw: i64, name: str) -> i64 {
+    let out = V.mk_list()
+    V.tbl_set_i(out, 1, V.mk_int(0))
+    V.tbl_set_i(out, 2, V.mk_int(0))
+    if str.len(name) == 0 { return out }
+    let c = str.byte_at(name, 0)
+    if c >= 65 && c <= 90 {
+        V.tbl_set_i(out, 1, V.mk_int(g_gmark_row[c]))
+        V.tbl_set_i(out, 2, V.mk_int(g_gmark_col[c]))
+        return out
+    }
+    let b = resolve_buf(b_raw)
+    if buf_is_valid(b) == 0 { return out }
+    let p = V.tbl_get_s(g_buf_marks[b - 1], name)
+    if V.kind(p) == VK_TABLE { return p }
+    out
+}
+
+pub fn buf_del_mark(b_raw: i64, name: str) -> i64 {
+    if str.len(name) == 0 { return 0 }
+    let c = str.byte_at(name, 0)
+    if c >= 65 && c <= 90 {
+        g_gmark_buf[c] = 0; g_gmark_row[c] = 0; g_gmark_col[c] = 0
+        return 1
+    }
+    let b = resolve_buf(b_raw)
+    if buf_is_valid(b) == 0 { return 0 }
+    V.tbl_set_s(g_buf_marks[b - 1], name, VID_NIL)
+    1
+}
+
+pub fn global_get_mark(name: str) -> i64 {
+    let out = V.mk_list()
+    if str.len(name) > 0 {
+        let c = str.byte_at(name, 0)
+        if c >= 65 && c <= 90 && g_gmark_buf[c] > 0 {
+            V.tbl_set_i(out, 1, V.mk_int(g_gmark_row[c]))
+            V.tbl_set_i(out, 2, V.mk_int(g_gmark_col[c]))
+            V.tbl_set_i(out, 3, V.mk_int(g_gmark_buf[c]))
+            V.tbl_set_i(out, 4, V.mk_str(buf_get_name(g_gmark_buf[c])))
+            return out
+        }
+    }
+    V.tbl_set_i(out, 1, V.mk_int(0)); V.tbl_set_i(out, 2, V.mk_int(0))
+    V.tbl_set_i(out, 3, V.mk_int(0)); V.tbl_set_i(out, 4, V.mk_str(""))
+    out
+}
+
+pub fn jump_push(b: i64, row: i64, col: i64) {
+    g_jmp_buf.push(b); g_jmp_row.push(row); g_jmp_col.push(col)
+    g_jmp_idx = g_jmp_buf.len()
+}
+pub fn jump_back() -> i64 {
+    if g_jmp_idx <= 0 || g_jmp_buf.len() == 0 { return 0 }
+    g_jmp_idx -= 1
+    let b = g_jmp_buf[g_jmp_idx]
+    if buf_is_valid(b) == 1 {
+        let _ = win_set_buf(cur_win(), b)
+        let _ = win_set_cursor(cur_win(), g_jmp_row[g_jmp_idx], g_jmp_col[g_jmp_idx])
+        return 1
+    }
+    0
+}
+pub fn jump_fwd() -> i64 {
+    if g_jmp_idx + 1 >= g_jmp_buf.len() { return 0 }
+    g_jmp_idx += 1
+    let b = g_jmp_buf[g_jmp_idx]
+    if buf_is_valid(b) == 1 {
+        let _ = win_set_buf(cur_win(), b)
+        let _ = win_set_cursor(cur_win(), g_jmp_row[g_jmp_idx], g_jmp_col[g_jmp_idx])
+        return 1
+    }
+    0
+}
+
+// ===========================================================================
+// Namespaces, Extmarks & Highlights
+// ===========================================================================
+pub fn ns_create(name: str) -> i64 {
+    if str.len(name) > 0 && g_ns_by_name.contains(name) == 1 {
+        return g_ns_by_name.get_or(name, 1)
+    }
+    let id = g_ns_names.len() + 1
+    g_ns_names.push(name)
+    if str.len(name) > 0 { g_ns_by_name.insert(name, id) }
+    id
+}
+pub fn ns_get_all() -> i64 {
+    let d = V.mk_empty_dict()
+    var i: i64 = 0
+    while i < g_ns_names.len() {
+        let nm = g_ns_names.get(i)
+        if str.len(nm) > 0 { V.tbl_set_s(d, nm, V.mk_int(i + 1)) }
+        i += 1
+    }
+    d
+}
+
+pub fn extmark_set(b_raw: i64, ns: i64, row: i64, col: i64, opts_vid: i64) -> i64 {
+    let b = resolve_buf(b_raw)
+    if buf_is_valid(b) == 0 { return 0 }
+    var id = if V.tbl_has_s(opts_vid, "id") == 1 { V.as_int(V.tbl_get_s(opts_vid, "id")) } else { 0 }
+    var erow = if V.tbl_has_s(opts_vid, "end_row") == 1 { V.as_int(V.tbl_get_s(opts_vid, "end_row")) }
+               else if V.tbl_has_s(opts_vid, "end_line") == 1 { V.as_int(V.tbl_get_s(opts_vid, "end_line")) }
+               else { row }
+    var ecol = if V.tbl_has_s(opts_vid, "end_col") == 1 { V.as_int(V.tbl_get_s(opts_vid, "end_col")) } else { col }
+    let cp_opts = if V.kind(opts_vid) == VK_TABLE { V.deepcopy(opts_vid) } else { V.mk_empty_dict() }
+    if id > 0 {
+        var i: i64 = 0
+        while i < g_em_id.len() {
+            if g_em_dead[i] == 0 && g_em_buf[i] == b && g_em_ns[i] == ns && g_em_id[i] == id {
+                g_em_row[i] = row; g_em_col[i] = col; g_em_erow[i] = erow; g_em_ecol[i] = ecol
+                g_em_opts[i] = cp_opts
+                return id
+            }
+            i += 1
+        }
+    } else {
+        id = g_em_next_id
+        g_em_next_id += 1
+    }
+    g_em_id.push(id); g_em_buf.push(b); g_em_ns.push(ns)
+    g_em_row.push(row); g_em_col.push(col); g_em_erow.push(erow); g_em_ecol.push(ecol)
+    g_em_opts.push(cp_opts); g_em_dead.push(0)
+    id
+}
+
+pub fn extmark_get_by_id(b_raw: i64, ns: i64, id: i64, details: i64) -> i64 {
+    let b = resolve_buf(b_raw)
+    let out = V.mk_list()
+    var i: i64 = 0
+    while i < g_em_id.len() {
+        if g_em_dead[i] == 0 && g_em_buf[i] == b && g_em_ns[i] == ns && g_em_id[i] == id {
+            V.tbl_set_i(out, 1, V.mk_int(g_em_row[i]))
+            V.tbl_set_i(out, 2, V.mk_int(g_em_col[i]))
+            if details == 1 {
+                let d = V.deepcopy(g_em_opts[i])
+                V.tbl_set_s(d, "ns_id", V.mk_int(ns))
+                V.tbl_set_i(out, 3, d)
+            }
+            return out
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn extmark_get_range(b_raw: i64, ns: i64, srow: i64, scol: i64, erow: i64, ecol: i64, details: i64) -> i64 {
+    let b = resolve_buf(b_raw)
+    let out = V.mk_list()
+    var oi: i64 = 1
+    var i: i64 = 0
+    while i < g_em_id.len() {
+        if g_em_dead[i] == 0 && g_em_buf[i] == b && (ns < 0 || g_em_ns[i] == ns) {
+            let r = g_em_row[i]
+            let c = g_em_col[i]
+            let ok_s = if r > srow || (r == srow && c >= scol) { 1 } else { 0 }
+            let ok_e = if erow < 0 || r < erow || (r == erow && (ecol < 0 || c <= ecol)) { 1 } else { 0 }
+            if ok_s == 1 && ok_e == 1 {
+                let item = V.mk_list()
+                V.tbl_set_i(item, 1, V.mk_int(g_em_id[i]))
+                V.tbl_set_i(item, 2, V.mk_int(r))
+                V.tbl_set_i(item, 3, V.mk_int(c))
+                if details == 1 {
+                    let d = V.deepcopy(g_em_opts[i])
+                    V.tbl_set_s(d, "ns_id", V.mk_int(g_em_ns[i]))
+                    V.tbl_set_i(item, 4, d)
+                }
+                V.tbl_set_i(out, oi, item)
+                oi += 1
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn extmark_del(b_raw: i64, ns: i64, id: i64) -> i64 {
+    let b = resolve_buf(b_raw)
+    var i: i64 = 0
+    while i < g_em_id.len() {
+        if g_em_dead[i] == 0 && g_em_buf[i] == b && g_em_ns[i] == ns && g_em_id[i] == id {
+            g_em_dead[i] = 1
+            return 1
+        }
+        i += 1
+    }
+    0
+}
+
+pub fn extmark_clear_ns(b_raw: i64, ns: i64, srow: i64, erow: i64) {
+    let b = resolve_buf(b_raw)
+    var i: i64 = 0
+    while i < g_em_id.len() {
+        if g_em_dead[i] == 0 && g_em_buf[i] == b && (ns < 0 || g_em_ns[i] == ns) {
+            let r = g_em_row[i]
+            if r >= srow && (erow < 0 || r < erow) { g_em_dead[i] = 1 }
+        }
+        i += 1
+    }
+}
+
+fn extmark_adjust_rows(b: i64, s: i64, e: i64, delta: i64) {
+    var i: i64 = 0
+    while i < g_em_id.len() {
+        if g_em_dead[i] == 0 && g_em_buf[i] == b {
+            if g_em_row[i] >= e {
+                g_em_row[i] = g_em_row[i] + delta
+                if g_em_row[i] < 0 { g_em_row[i] = 0 }
+            }
+            if g_em_erow[i] >= e {
+                g_em_erow[i] = g_em_erow[i] + delta
+                if g_em_erow[i] < 0 { g_em_erow[i] = 0 }
+            }
+        }
+        i += 1
+    }
+}
+
+pub fn hl_set(ns: i64, name: str, val_vid: i64) {
+    if g_hl_id_by_name.contains(name) == 0 {
+        let id = g_hl_names.len() + 1
+        g_hl_names.push(name)
+        g_hl_id_by_name.insert(name, id)
+    }
+    let key = str.concat(str.from_i64(ns), str.concat(":", name))
+    if V.tbl_has_s(val_vid, "default") == 1 && V.as_bool_i64(V.tbl_get_s(val_vid, "default")) == 1 && g_hl_map.contains(key) == 1 {
+        return
+    }
+    let cp = V.deepcopy(val_vid)
+    // Normalize hex color strings "#rrggbb" or color names to integer RGB
+    normalize_hl_color_field(cp, "fg")
+    normalize_hl_color_field(cp, "bg")
+    normalize_hl_color_field(cp, "sp")
+    g_hl_map.insert(key, cp)
+}
+
+fn parse_hex_color(s: str) -> i64 {
+    if str.len(s) == 7 && str.byte_at(s, 0) == 35 {
+        var v: i64 = 0
+        var i: i64 = 1
+        while i < 7 {
+            let c = str.byte_at(s, i)
+            let d = if c >= 48 && c <= 57 { c - 48 }
+                    else if c >= 65 && c <= 70 { c - 55 }
+                    else if c >= 97 && c <= 102 { c - 87 }
+                    else { return -1 }
+            v = (v << 4) | d
+            i += 1
+        }
+        return v
+    }
+    if g_color_map.contains(s) == 1 { return g_color_map.get_or(s, -1) }
+    return -1
+}
+
+fn normalize_hl_color_field(d: i64, fld: str) {
+    let v = V.tbl_get_s(d, fld)
+    if V.kind(v) == VK_STR {
+        let rgb = parse_hex_color(V.raw_str(v))
+        if rgb >= 0 { V.tbl_set_s(d, fld, V.mk_int(rgb)) }
+    }
+}
+
+pub fn hl_get(ns: i64, opts_vid: i64) -> i64 {
+    let has_name = V.tbl_has_s(opts_vid, "name")
+    let has_id = V.tbl_has_s(opts_vid, "id")
+    let want_link = if V.tbl_has_s(opts_vid, "link") == 1 { V.as_bool_i64(V.tbl_get_s(opts_vid, "link")) } else { 1 }
+    if has_name == 1 || has_id == 1 {
+        var nm = if has_name == 1 { V.as_str(V.tbl_get_s(opts_vid, "name")) } else { "" }
+        if has_id == 1 {
+            let id = V.as_int(V.tbl_get_s(opts_vid, "id"))
+            if id >= 1 && id <= g_hl_names.len() { nm = g_hl_names.get(id - 1) }
+        }
+        var cur = nm
+        var hops: i64 = 0
+        while hops < 16 {
+            let key = str.concat(str.from_i64(ns), str.concat(":", cur))
+            var dv = g_hl_map.get_or(key, 0)
+            if dv == 0 && ns != 0 { dv = g_hl_map.get_or(str.concat("0:", cur), 0) }
+            if dv == 0 { return V.mk_empty_dict() }
+            if want_link == 0 && V.tbl_has_s(dv, "link") == 1 {
+                cur = V.as_str(V.tbl_get_s(dv, "link"))
+                hops += 1
+                continue
+            }
+            return V.deepcopy(dv)
+        }
+        return V.mk_empty_dict()
+    }
+    let all = V.mk_empty_dict()
+    var i: i64 = 0
+    while i < g_hl_names.len() {
+        let nm = g_hl_names.get(i)
+        let key = str.concat(str.from_i64(ns), str.concat(":", nm))
+        let dv = g_hl_map.get_or(key, 0)
+        if dv > 0 { V.tbl_set_s(all, nm, V.deepcopy(dv)) }
+        i += 1
+    }
+    all
+}
+
+pub fn hl_id_by_name(name: str) -> i64 {
+    if g_hl_id_by_name.contains(name) == 0 {
+        let id = g_hl_names.len() + 1
+        g_hl_names.push(name)
+        g_hl_id_by_name.insert(name, id)
+        return id
+    }
+    g_hl_id_by_name.get_or(name, 0)
+}
+
+pub fn active_hl_ns() -> i64 { g_active_hl_ns }
+pub fn set_active_hl_ns(ns: i64) { g_active_hl_ns = ns }
+pub fn color_by_name(name: str) -> i64 { parse_hex_color(name) }
+pub fn color_map_dict() -> i64 {
+    let d = V.mk_empty_dict()
+    V.tbl_set_s(d, "Black", V.mk_int(0x000000)); V.tbl_set_s(d, "White", V.mk_int(0xffffff))
+    V.tbl_set_s(d, "Red", V.mk_int(0xff0000)); V.tbl_set_s(d, "Green", V.mk_int(0x00ff00))
+    V.tbl_set_s(d, "Blue", V.mk_int(0x0000ff)); V.tbl_set_s(d, "Yellow", V.mk_int(0xffff00))
+    V.tbl_set_s(d, "Cyan", V.mk_int(0x00ffff)); V.tbl_set_s(d, "Magenta", V.mk_int(0xff00ff))
+    V.tbl_set_s(d, "Gray", V.mk_int(0x808080)); V.tbl_set_s(d, "Orange", V.mk_int(0xffa500))
+    d
+}
+
+// ===========================================================================
+// Keymaps, Autocmds & User Commands
+// ===========================================================================
+pub fn keymap_set(b_raw: i64, mode: str, lhs_in: str, rhs: str, opts_vid: i64) {
+    let b = if b_raw == 0 { 0 } else { resolve_buf(b_raw) }
+    let ld_v = V.tbl_get_s(g_vars_g, "mapleader")
+    let ll_v = V.tbl_get_s(g_vars_g, "maplocalleader")
+    let ld = if V.kind(ld_v) == VK_STR { V.raw_str(ld_v) } else { "" }
+    let ll = if V.kind(ll_v) == VK_STR { V.raw_str(ll_v) } else { "" }
+    let lhs = U.replace_termcodes(lhs_in, 1, 1, ld, ll)
+    let ml = if str.len(mode) == 0 { "nvo" } else if str.eq(mode, "!") == 1 { "ic" } else if str.eq(mode, "v") == 1 { "xs" } else { mode }
+    let cb = if V.kind(opts_vid) == VK_TABLE { V.tbl_get_s(opts_vid, "callback") } else { VID_NIL }
+    let noremap = if V.kind(opts_vid) == VK_TABLE && V.tbl_has_s(opts_vid, "noremap") == 1 { V.as_bool_i64(V.tbl_get_s(opts_vid, "noremap")) } else { 0 }
+    let silent = if V.kind(opts_vid) == VK_TABLE && V.tbl_has_s(opts_vid, "silent") == 1 { V.as_bool_i64(V.tbl_get_s(opts_vid, "silent")) } else { 0 }
+    let expr = if V.kind(opts_vid) == VK_TABLE && V.tbl_has_s(opts_vid, "expr") == 1 { V.as_bool_i64(V.tbl_get_s(opts_vid, "expr")) } else { 0 }
+    let nowait = if V.kind(opts_vid) == VK_TABLE && V.tbl_has_s(opts_vid, "nowait") == 1 { V.as_bool_i64(V.tbl_get_s(opts_vid, "nowait")) } else { 0 }
+    let desc = if V.kind(opts_vid) == VK_TABLE && V.tbl_has_s(opts_vid, "desc") == 1 { V.as_str(V.tbl_get_s(opts_vid, "desc")) } else { "" }
+
+    var mi: i64 = 0
+    while mi < str.len(ml) {
+        let mc = str.slice(ml, mi, mi + 1)
+        // Replace existing mapping for same (buf, mode, lhs)
+        var found: i64 = -1
+        var i: i64 = 0
+        while i < g_km_buf.len() {
+            if g_km_dead[i] == 0 && g_km_buf[i] == b && str.eq(g_km_mode.get(i), mc) == 1 && str.eq(g_km_lhs.get(i), lhs) == 1 {
+                found = i; break
+            }
+            i += 1
+        }
+        if found >= 0 {
+            g_km_rhs.set(found, rhs); g_km_cb[found] = cb
+            g_km_noremap[found] = noremap; g_km_silent[found] = silent
+            g_km_expr[found] = expr; g_km_nowait[found] = nowait
+            g_km_desc.set(found, desc)
+        } else {
+            g_km_buf.push(b); g_km_mode.push(mc); g_km_lhs.push(lhs); g_km_rhs.push(rhs)
+            g_km_cb.push(cb); g_km_noremap.push(noremap); g_km_silent.push(silent)
+            g_km_expr.push(expr); g_km_nowait.push(nowait); g_km_desc.push(desc); g_km_dead.push(0)
+        }
+        mi += 1
+    }
+}
+
+pub fn keymap_del(b_raw: i64, mode: str, lhs: str) -> i64 {
+    let b = if b_raw == 0 { 0 } else { resolve_buf(b_raw) }
+    let ml = if str.len(mode) == 0 { "nvo" } else if str.eq(mode, "!") == 1 { "ic" } else if str.eq(mode, "v") == 1 { "xs" } else { mode }
+    var removed: i64 = 0
+    var mi: i64 = 0
+    while mi < str.len(ml) {
+        let mc = str.slice(ml, mi, mi + 1)
+        var i: i64 = 0
+        while i < g_km_buf.len() {
+            if g_km_dead[i] == 0 && g_km_buf[i] == b && str.eq(g_km_mode.get(i), mc) == 1 && str.eq(g_km_lhs.get(i), lhs) == 1 {
+                g_km_dead[i] = 1; removed = 1
+            }
+            i += 1
+        }
+        mi += 1
+    }
+    removed
+}
+
+pub fn keymap_list(b_raw: i64, mode: str) -> i64 {
+    let b = if b_raw == 0 { 0 } else { resolve_buf(b_raw) }
+    let out = V.mk_list()
+    var oi: i64 = 1
+    var i: i64 = 0
+    while i < g_km_buf.len() {
+        if g_km_dead[i] == 0 && g_km_buf[i] == b && (str.len(mode) == 0 || str.eq(g_km_mode.get(i), mode) == 1) {
+            let d = V.mk_empty_dict()
+            V.tbl_set_s(d, "lhs", V.mk_str(g_km_lhs.get(i)))
+            V.tbl_set_s(d, "lhsraw", V.mk_str(g_km_lhs.get(i)))
+            if str.len(g_km_rhs.get(i)) > 0 || V.kind(g_km_cb[i]) != VK_FUNC {
+                V.tbl_set_s(d, "rhs", V.mk_str(g_km_rhs.get(i)))
+            }
+            if V.kind(g_km_cb[i]) == VK_FUNC { V.tbl_set_s(d, "callback", g_km_cb[i]) }
+            V.tbl_set_s(d, "mode", V.mk_str(g_km_mode.get(i)))
+            V.tbl_set_s(d, "buffer", V.mk_int(g_km_buf[i]))
+            V.tbl_set_s(d, "noremap", V.mk_int(g_km_noremap[i]))
+            V.tbl_set_s(d, "silent", V.mk_int(g_km_silent[i]))
+            V.tbl_set_s(d, "expr", V.mk_int(g_km_expr[i]))
+            V.tbl_set_s(d, "nowait", V.mk_int(g_km_nowait[i]))
+            V.tbl_set_s(d, "script", V.mk_int(0))
+            V.tbl_set_s(d, "sid", V.mk_int(0))
+            if str.len(g_km_desc.get(i)) > 0 { V.tbl_set_s(d, "desc", V.mk_str(g_km_desc.get(i))) }
+            V.tbl_set_i(out, oi, d)
+            oi += 1
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn keymap_find_exact(b: i64, mode: str, lhs_raw: str) -> i64 {
+    let leader = V.as_str(V.tbl_get_s(g_vars_g, "mapleader"))
+    let ll = V.as_str(V.tbl_get_s(g_vars_g, "maplocalleader"))
+    // Buffer-local first
+    var i: i64 = 0
+    while i < g_km_buf.len() {
+        if g_km_dead[i] == 0 && g_km_buf[i] == b && str.eq(g_km_mode.get(i), mode) == 1 {
+            let exp_lhs = U.replace_termcodes(g_km_lhs.get(i), 1, 1, leader, ll)
+            if str.eq(exp_lhs, lhs_raw) == 1 { return i }
+        }
+        i += 1
+    }
+    // Global next
+    i = 0
+    while i < g_km_buf.len() {
+        if g_km_dead[i] == 0 && g_km_buf[i] == 0 && str.eq(g_km_mode.get(i), mode) == 1 {
+            let exp_lhs = U.replace_termcodes(g_km_lhs.get(i), 1, 1, leader, ll)
+            if str.eq(exp_lhs, lhs_raw) == 1 { return i }
+        }
+        i += 1
+    }
+    return -1
+}
+pub fn km_rhs(i: i64) -> str { g_km_rhs.get(i) }
+pub fn km_cb(i: i64) -> i64 { g_km_cb[i] }
+pub fn km_noremap(i: i64) -> i64 { g_km_noremap[i] }
+pub fn km_expr(i: i64) -> i64 { g_km_expr[i] }
+
+pub fn augroup_create(name: str, clear: i64) -> i64 {
+    var gid: i64 = 0
+    if g_aug_by_name.contains(name) == 1 {
+        gid = g_aug_by_name.get_or(name, 1)
+    } else {
+        gid = g_aug_names.len() + 1
+        g_aug_names.push(name)
+        g_aug_by_name.insert(name, gid)
+    }
+    if clear == 1 {
+        var i: i64 = 0
+        while i < g_au_id.len() {
+            if g_au_dead[i] == 0 && g_au_group[i] == gid { g_au_dead[i] = 1 }
+            i += 1
+        }
+    }
+    gid
+}
+pub fn augroup_del_id(gid: i64) {
+    var i: i64 = 0
+    while i < g_au_id.len() {
+        if g_au_group[i] == gid { g_au_dead[i] = 1 }
+        i += 1
+    }
+}
+pub fn augroup_del_name(name: str) {
+    if g_aug_by_name.contains(name) == 1 { augroup_del_id(g_aug_by_name.get_or(name, 0)) }
+}
+pub fn augroup_set_cur(gid: i64) { g_aug_cur = gid }
+pub fn augroup_cur() -> i64 { g_aug_cur }
+
+pub fn autocmd_create(events_vid: i64, opts_vid: i64) -> i64 {
+    var grp: i64 = 0
+    if V.tbl_has_s(opts_vid, "group") == 1 {
+        let gv = V.tbl_get_s(opts_vid, "group")
+        if V.kind(gv) == VK_INT { grp = V.as_int(gv) }
+        else if V.kind(gv) == VK_STR { grp = augroup_create(V.raw_str(gv), 0) }
+    }
+    let buf = if V.tbl_has_s(opts_vid, "buffer") == 1 { resolve_buf(V.as_int(V.tbl_get_s(opts_vid, "buffer"))) } else { 0 }
+    let cmd = if V.tbl_has_s(opts_vid, "command") == 1 { V.as_str(V.tbl_get_s(opts_vid, "command")) } else { "" }
+    let cb = if V.tbl_has_s(opts_vid, "callback") == 1 { V.tbl_get_s(opts_vid, "callback") } else { VID_NIL }
+    let once = if V.tbl_has_s(opts_vid, "once") == 1 { V.as_bool_i64(V.tbl_get_s(opts_vid, "once")) } else { 0 }
+    let nested = if V.tbl_has_s(opts_vid, "nested") == 1 { V.as_bool_i64(V.tbl_get_s(opts_vid, "nested")) } else { 0 }
+    let desc = if V.tbl_has_s(opts_vid, "desc") == 1 { V.as_str(V.tbl_get_s(opts_vid, "desc")) } else { "" }
+
+    // Neovim v0.13.0 breaking fix: empty non-nil pattern is NOT treated as nil ("*")!
+    var pats = StrVec.with_capacity(4)
+    if V.tbl_has_s(opts_vid, "pattern") == 1 {
+        let pv = V.tbl_get_s(opts_vid, "pattern")
+        if V.kind(pv) == VK_STR { pats.push(V.raw_str(pv)) }
+        else if V.kind(pv) == VK_TABLE {
+            var pi: i64 = 1
+            while pi <= V.tbl_len(pv) { pats.push(V.as_str(V.tbl_get_i(pv, pi))); pi += 1 }
+        }
+    } else if buf == 0 {
+        pats.push("*")
+    } else {
+        pats.push("")
+    }
+
+    var evs = StrVec.with_capacity(4)
+    if V.kind(events_vid) == VK_STR { evs.push(V.raw_str(events_vid)) }
+    else if V.kind(events_vid) == VK_TABLE {
+        var ei: i64 = 1
+        while ei <= V.tbl_len(events_vid) { evs.push(V.as_str(V.tbl_get_i(events_vid, ei))); ei += 1 }
+    }
+
+    let id = g_au_next_id
+    g_au_next_id += 1
+    var ei: i64 = 0
+    while ei < evs.len() {
+        var pi: i64 = 0
+        while pi < pats.len() {
+            g_au_id.push(id); g_au_group.push(grp); g_au_event.push(evs.get(ei))
+            g_au_pat.push(pats.get(pi)); g_au_buf.push(buf); g_au_cmd.push(cmd)
+            g_au_cb.push(cb); g_au_once.push(once); g_au_nested.push(nested)
+            g_au_desc.push(desc); g_au_dead.push(0)
+            pi += 1
+        }
+        ei += 1
+    }
+    id
+}
+
+pub fn autocmd_del(id: i64) {
+    var i: i64 = 0
+    while i < g_au_id.len() {
+        if g_au_id[i] == id { g_au_dead[i] = 1 }
+        i += 1
+    }
+}
+
+pub fn autocmd_matches_filter(i: i64, opts_vid: i64) -> i64 {
+    if g_au_dead[i] == 1 { return 0 }
+    if V.tbl_has_s(opts_vid, "group") == 1 {
+        let gv = V.tbl_get_s(opts_vid, "group")
+        let want_g = if V.kind(gv) == VK_INT { V.as_int(gv) } else { g_aug_by_name.get_or(V.as_str(gv), -1) }
+        if g_au_group[i] != want_g { return 0 }
+    }
+    if V.tbl_has_s(opts_vid, "buffer") == 1 {
+        let wb = resolve_buf(V.as_int(V.tbl_get_s(opts_vid, "buffer")))
+        if g_au_buf[i] != wb { return 0 }
+    }
+    if V.tbl_has_s(opts_vid, "event") == 1 {
+        let evv = V.tbl_get_s(opts_vid, "event")
+        if V.kind(evv) == VK_STR {
+            if str.eq(g_au_event.get(i), V.raw_str(evv)) == 0 { return 0 }
+        } else if V.kind(evv) == VK_TABLE {
+            // v0.13.0 breaking fix: empty array event matches NOTHING (not nil!)
+            let en = V.tbl_len(evv)
+            if en == 0 { return 0 }
+            var hit: i64 = 0
+            var k: i64 = 1
+            while k <= en {
+                if str.eq(g_au_event.get(i), V.as_str(V.tbl_get_i(evv, k))) == 1 { hit = 1; break }
+                k += 1
+            }
+            if hit == 0 { return 0 }
+        }
+    }
+    if V.tbl_has_s(opts_vid, "pattern") == 1 {
+        let pv = V.tbl_get_s(opts_vid, "pattern")
+        if V.kind(pv) == VK_STR {
+            let ps = V.raw_str(pv)
+            if str.len(ps) == 0 { return 0 } // v0.13.0: empty non-nil pattern matches nothing
+            if str.eq(g_au_pat.get(i), ps) == 0 && RX.glob_match(g_au_pat.get(i), ps) == 0 { return 0 }
+        } else if V.kind(pv) == VK_TABLE {
+            let pn = V.tbl_len(pv)
+            if pn == 0 { return 0 }
+            var hit: i64 = 0
+            var k: i64 = 1
+            while k <= pn {
+                let ps = V.as_str(V.tbl_get_i(pv, k))
+                if str.len(ps) > 0 && (str.eq(g_au_pat.get(i), ps) == 1 || RX.glob_match(g_au_pat.get(i), ps) == 1) { hit = 1; break }
+                k += 1
+            }
+            if hit == 0 { return 0 }
+        }
+    }
+    1
+}
+
+pub fn autocmd_get(opts_vid: i64) -> i64 {
+    let out = V.mk_list()
+    var oi: i64 = 1
+    var i: i64 = 0
+    while i < g_au_id.len() {
+        if autocmd_matches_filter(i, opts_vid) == 1 {
+            let d = V.mk_empty_dict()
+            V.tbl_set_s(d, "id", V.mk_int(g_au_id[i]))
+            V.tbl_set_s(d, "event", V.mk_str(g_au_event.get(i)))
+            if g_au_group[i] > 0 {
+                V.tbl_set_s(d, "group", V.mk_int(g_au_group[i]))
+                V.tbl_set_s(d, "group_name", V.mk_str(g_aug_names.get(g_au_group[i] - 1)))
+            }
+            if g_au_buf[i] > 0 { V.tbl_set_s(d, "buffer", V.mk_int(g_au_buf[i])) }
+            V.tbl_set_s(d, "pattern", V.mk_str(g_au_pat.get(i)))
+            V.tbl_set_s(d, "command", V.mk_str(g_au_cmd.get(i)))
+            if V.kind(g_au_cb[i]) == VK_FUNC { V.tbl_set_s(d, "callback", g_au_cb[i]) }
+            V.tbl_set_s(d, "once", V.mk_bool(g_au_once[i]))
+            if str.len(g_au_desc.get(i)) > 0 { V.tbl_set_s(d, "desc", V.mk_str(g_au_desc.get(i))) }
+            V.tbl_set_i(out, oi, d)
+            oi += 1
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn autocmd_clear(opts_vid: i64) {
+    var i: i64 = 0
+    while i < g_au_id.len() {
+        if autocmd_matches_filter(i, opts_vid) == 1 { g_au_dead[i] = 1 }
+        i += 1
+    }
+}
+
+pub fn au_len() -> i64 { g_au_id.len() }
+pub fn au_dead(i: i64) -> i64 { g_au_dead[i] }
+pub fn au_id(i: i64) -> i64 { g_au_id[i] }
+pub fn au_group(i: i64) -> i64 { g_au_group[i] }
+pub fn au_event(i: i64) -> str { g_au_event.get(i) }
+pub fn au_pat(i: i64) -> str { g_au_pat.get(i) }
+pub fn au_buf(i: i64) -> i64 { g_au_buf[i] }
+pub fn au_cmd(i: i64) -> str { g_au_cmd.get(i) }
+pub fn au_cb(i: i64) -> i64 { g_au_cb[i] }
+pub fn au_once(i: i64) -> i64 { g_au_once[i] }
+pub fn au_kill(i: i64) { g_au_dead[i] = 1 }
+
+pub fn ucmd_create(b_raw: i64, name: str, cmd_vid: i64, opts_vid: i64) {
+    let b = if b_raw == 0 { 0 } else { resolve_buf(b_raw) }
+    let cs = if V.kind(cmd_vid) == VK_STR { V.raw_str(cmd_vid) } else { "" }
+    let cb = if V.kind(cmd_vid) == VK_FUNC { cmd_vid } else { VID_NIL }
+    let opts = if V.kind(opts_vid) == VK_TABLE { V.deepcopy(opts_vid) } else { V.mk_empty_dict() }
+    var i: i64 = 0
+    while i < g_uc_buf.len() {
+        if g_uc_dead[i] == 0 && g_uc_buf[i] == b && str.eq(g_uc_name.get(i), name) == 1 {
+            g_uc_cmd.set(i, cs); g_uc_cb[i] = cb; g_uc_opts[i] = opts
+            return
+        }
+        i += 1
+    }
+    g_uc_buf.push(b); g_uc_name.push(name); g_uc_cmd.push(cs)
+    g_uc_cb.push(cb); g_uc_opts.push(opts); g_uc_dead.push(0)
+}
+
+pub fn ucmd_del(b_raw: i64, name: str) -> i64 {
+    let b = if b_raw == 0 { 0 } else { resolve_buf(b_raw) }
+    var i: i64 = 0
+    while i < g_uc_buf.len() {
+        if g_uc_dead[i] == 0 && g_uc_buf[i] == b && str.eq(g_uc_name.get(i), name) == 1 {
+            g_uc_dead[i] = 1; return 1
+        }
+        i += 1
+    }
+    0
+}
+
+pub fn ucmd_find(b: i64, name: str) -> i64 {
+    var i: i64 = 0
+    while i < g_uc_buf.len() {
+        if g_uc_dead[i] == 0 && g_uc_buf[i] == b && str.eq(g_uc_name.get(i), name) == 1 { return i }
+        i += 1
+    }
+    i = 0
+    while i < g_uc_buf.len() {
+        if g_uc_dead[i] == 0 && g_uc_buf[i] == 0 && str.eq(g_uc_name.get(i), name) == 1 { return i }
+        i += 1
+    }
+    return -1
+}
+pub fn ucmd_cmd(i: i64) -> str { g_uc_cmd.get(i) }
+pub fn ucmd_cb(i: i64) -> i64 { g_uc_cb[i] }
+pub fn ucmd_opts(i: i64) -> i64 { g_uc_opts[i] }
+
+pub fn ucmd_get_dict(b_raw: i64) -> i64 {
+    let b = if b_raw == 0 { 0 } else { resolve_buf(b_raw) }
+    let d = V.mk_empty_dict()
+    var i: i64 = 0
+    while i < g_uc_buf.len() {
+        if g_uc_dead[i] == 0 && g_uc_buf[i] == b {
+            let info = V.deepcopy(g_uc_opts[i])
+            V.tbl_set_s(info, "name", V.mk_str(g_uc_name.get(i)))
+            V.tbl_set_s(info, "definition", V.mk_str(g_uc_cmd.get(i)))
+            if V.kind(g_uc_cb[i]) == VK_FUNC { V.tbl_set_s(info, "callback", g_uc_cb[i]) }
+            if V.tbl_has_s(info, "nargs") == 0 { V.tbl_set_s(info, "nargs", V.mk_str("0")) }
+            V.tbl_set_s(d, g_uc_name.get(i), info)
+        }
+        i += 1
+    }
+    d
+}
+
+// ===========================================================================
+// Diagnostics, Quickfix, Folds, Channels/Jobs, Decoration Providers
+// ===========================================================================
+pub fn diag_store() -> i64 { g_diag_store }
+pub fn diag_cfg() -> i64 { g_diag_cfg }
+pub fn qf_list() -> i64 { g_qflist }
+pub fn qf_set_list(lv: i64, title: str) { g_qflist = lv; if str.len(title) > 0 { g_qf_title = title }; g_qf_idx = 0 }
+pub fn qf_idx() -> i64 { g_qf_idx }
+pub fn qf_set_idx(i: i64) { g_qf_idx = i }
+pub fn qf_title() -> str { g_qf_title }
+
+pub fn fold_add(b: i64, s: i64, e: i64) {
+    g_folds_buf.push(b); g_folds_s.push(s); g_folds_e.push(e); g_folds_closed.push(1)
+}
+pub fn fold_set_at(b: i64, row: i64, closed: i64) {
+    var i: i64 = 0
+    while i < g_folds_buf.len() {
+        if g_folds_buf[i] == b && row >= g_folds_s[i] && row <= g_folds_e[i] {
+            g_folds_closed[i] = closed
+        }
+        i += 1
+    }
+}
+pub fn fold_set_all(b: i64, closed: i64) {
+    var i: i64 = 0
+    while i < g_folds_buf.len() {
+        if g_folds_buf[i] == b { g_folds_closed[i] = closed }
+        i += 1
+    }
+}
+pub fn fold_is_hidden(b: i64, row: i64) -> i64 {
+    var i: i64 = 0
+    while i < g_folds_buf.len() {
+        if g_folds_buf[i] == b && g_folds_closed[i] == 1 && row > g_folds_s[i] && row <= g_folds_e[i] {
+            return 1
+        }
+        i += 1
+    }
+    0
+}
+
+pub fn dp_set(ns: i64, opts_vid: i64) {
+    var i: i64 = 0
+    while i < g_dp_ns.len() {
+        if g_dp_ns[i] == ns { g_dp_opts[i] = opts_vid; return }
+        i += 1
+    }
+    g_dp_ns.push(ns); g_dp_opts.push(opts_vid)
+}
+
+pub fn chan_create(stream: str, mode: str, fd_in: i64, fd_out: i64, fd_err: i64, pid: i64) -> i64 {
+    let slot = g_ch_valid.len()
+    g_ch_valid.push(1); g_ch_stream.push(stream); g_ch_mode.push(mode)
+    g_ch_fd_in.push(fd_in); g_ch_fd_out.push(fd_out); g_ch_fd_err.push(fd_err)
+    g_ch_pid.push(pid); g_ch_detach.push(1); g_ch_trust.push(1); g_ch_addr.push("")
+    g_ch_client.push(V.mk_empty_dict())
+    g_ch_ui.push(0); g_ch_ui_w.push(80); g_ch_ui_h.push(24); g_ch_ui_opts.push(V.mk_empty_dict())
+    g_ch_on_out.push(VID_NIL); g_ch_on_err.push(VID_NIL); g_ch_on_exit.push(VID_NIL)
+    slot + 1
+}
+pub fn chan_is_valid(cid: i64) -> i64 {
+    if cid < 1 || cid > g_ch_valid.len() { return 0 }
+    g_ch_valid[cid - 1]
+}
+pub fn chan_count() -> i64 { g_ch_valid.len() }
+pub fn chan_fd_in(cid: i64) -> i64 { g_ch_fd_in[cid - 1] }
+pub fn chan_fd_out(cid: i64) -> i64 { g_ch_fd_out[cid - 1] }
+pub fn chan_fd_err(cid: i64) -> i64 { g_ch_fd_err[cid - 1] }
+pub fn chan_pid(cid: i64) -> i64 { g_ch_pid[cid - 1] }
+pub fn chan_mode(cid: i64) -> str { g_ch_mode.get(cid - 1) }
+pub fn chan_set_props(cid: i64, opts_vid: i64) {
+    if chan_is_valid(cid) == 0 { return }
+    let ci = cid - 1
+    if V.tbl_has_s(opts_vid, "detach") == 1 { g_ch_detach[ci] = V.as_bool_i64(V.tbl_get_s(opts_vid, "detach")) }
+    if V.tbl_has_s(opts_vid, "trust") == 1 { g_ch_trust[ci] = V.as_bool_i64(V.tbl_get_s(opts_vid, "trust")) }
+    if V.tbl_has_s(opts_vid, "addr") == 1 { g_ch_addr.set(ci, V.as_str(V.tbl_get_s(opts_vid, "addr"))) }
+}
+pub fn chan_is_trusted(cid: i64) -> i64 {
+    if chan_is_valid(cid) == 0 { return 0 }
+    g_ch_trust[cid - 1]
+}
+pub fn chan_set_client(cid: i64, info: i64) { if chan_is_valid(cid) == 1 { g_ch_client[cid - 1] = info } }
+pub fn chan_set_ui(cid: i64, active: i64, w: i64, h: i64, opts: i64) {
+    if chan_is_valid(cid) == 0 { return }
+    let ci = cid - 1
+    g_ch_ui[ci] = active; g_ch_ui_w[ci] = w; g_ch_ui_h[ci] = h; g_ch_ui_opts[ci] = opts
+}
+pub fn chan_set_callbacks(cid: i64, on_out: i64, on_err: i64, on_exit: i64) {
+    if chan_is_valid(cid) == 0 { return }
+    let ci = cid - 1
+    g_ch_on_out[ci] = on_out; g_ch_on_err[ci] = on_err; g_ch_on_exit[ci] = on_exit
+}
+pub fn chan_close(cid: i64) -> i64 {
+    if chan_is_valid(cid) == 0 { return 0 }
+    let ci = cid - 1
+    if g_ch_fd_in[ci] > 2 { let _ = pos.close_fd(g_ch_fd_in[ci]) }
+    if g_ch_fd_out[ci] > 2 && g_ch_fd_out[ci] != g_ch_fd_in[ci] { let _ = pos.close_fd(g_ch_fd_out[ci]) }
+    if g_ch_fd_err[ci] > 2 { let _ = pos.close_fd(g_ch_fd_err[ci]) }
+    g_ch_valid[ci] = 0
+    1
+}
+pub fn chan_info_dict(cid: i64) -> i64 {
+    let d = V.mk_empty_dict()
+    if chan_is_valid(cid) == 0 { return d }
+    let ci = cid - 1
+    V.tbl_set_s(d, "id", V.mk_int(cid))
+    V.tbl_set_s(d, "stream", V.mk_str(g_ch_stream.get(ci)))
+    V.tbl_set_s(d, "mode", V.mk_str(g_ch_mode.get(ci)))
+    V.tbl_set_s(d, "detach", V.mk_bool(g_ch_detach[ci]))
+    V.tbl_set_s(d, "trust", V.mk_bool(g_ch_trust[ci]))
+    if str.len(g_ch_addr.get(ci)) > 0 { V.tbl_set_s(d, "addr", V.mk_str(g_ch_addr.get(ci))) }
+    if V.tbl_count(g_ch_client[ci]) > 0 { V.tbl_set_s(d, "client", g_ch_client[ci]) }
+    d
+}
+pub fn ui_list() -> i64 {
+    let out = V.mk_list()
+    var oi: i64 = 1
+    var i: i64 = 0
+    while i < g_ch_valid.len() {
+        if g_ch_valid[i] == 1 && g_ch_ui[i] == 1 {
+            let d = V.mk_empty_dict()
+            V.tbl_set_s(d, "chan", V.mk_int(i + 1))
+            V.tbl_set_s(d, "width", V.mk_int(g_ch_ui_w[i]))
+            V.tbl_set_s(d, "height", V.mk_int(g_ch_ui_h[i]))
+            V.tbl_set_s(d, "rgb", V.mk_bool(1))
+            V.tbl_set_i(out, oi, d)
+            oi += 1
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn pum_visible() -> i64 { g_pum_visible }
+pub fn pum_show(items: i64, sel: i64, scol: i64) { g_pum_visible = 1; g_pum_items = items; g_pum_sel = sel; g_pum_start_col = scol }
+pub fn pum_hide() { g_pum_visible = 0; g_pum_sel = -1 }
+pub fn pum_items() -> i64 { g_pum_items }
+pub fn pum_sel() -> i64 { g_pum_sel }
+pub fn pum_set_sel(s: i64) { g_pum_sel = s }
+pub fn pum_start_col() -> i64 { g_pum_start_col }
+
+// ===========================================================================
+// Pure-Ichor LCS / Diff Engine (vim.diff & :diffthis)
+// ===========================================================================
+pub fn diff_lines(a_str: str, b_str: str, want_indices: i64) -> i64 {
+    let al = split_str_lines(a_str)
+    let bl = split_str_lines(b_str)
+    var na = V.tbl_len(al)
+    var nb = V.tbl_len(bl)
+    // Strip trailing empty element caused by trailing \n
+    if na > 0 && str.len(a_str) > 0 && str.byte_at(a_str, str.len(a_str) - 1) == 10 { na -= 1 }
+    if nb > 0 && str.len(b_str) > 0 && str.byte_at(b_str, str.len(b_str) - 1) == 10 { nb -= 1 }
+    if str.len(a_str) == 0 { na = 0 }
+    if str.len(b_str) == 0 { nb = 0 }
+
+    // DP LCS table (flattened (na+1)*(nb+1))
+    let w = nb + 1
+    var dp = Vec.with_capacity((na + 1) * w)
+    var k: i64 = 0
+    while k < (na + 1) * w { dp.push(0); k += 1 }
+    var i = na - 1
+    while i >= 0 {
+        let sa = V.raw_str(V.tbl_get_i(al, i + 1))
+        var j = nb - 1
+        while j >= 0 {
+            if str.eq(sa, V.raw_str(V.tbl_get_i(bl, j + 1))) == 1 {
+                dp[i * w + j] = 1 + dp[(i + 1) * w + (j + 1)]
+            } else {
+                let d1 = dp[(i + 1) * w + j]
+                let d2 = dp[i * w + (j + 1)]
+                dp[i * w + j] = if d1 >= d2 { d1 } else { d2 }
+            }
+            j -= 1
+        }
+        i -= 1
+    }
+
+    // Extract edit hunks: [start_a, count_a, start_b, count_b] (1-based like Neovim vim.diff!)
+    let hunks = V.mk_list()
+    var hi: i64 = 1
+    var sb = StringBuilder.with_capacity(256)
+    var ia: i64 = 0
+    var ib: i64 = 0
+    while ia < na || ib < nb {
+        if ia < na && ib < nb && str.eq(V.raw_str(V.tbl_get_i(al, ia + 1)), V.raw_str(V.tbl_get_i(bl, ib + 1))) == 1 {
+            ia += 1; ib += 1
+            continue
+        }
+        let ha0 = ia
+        let hb0 = ib
+        while ia < na || ib < nb {
+            if ia < na && ib < nb && str.eq(V.raw_str(V.tbl_get_i(al, ia + 1)), V.raw_str(V.tbl_get_i(bl, ib + 1))) == 1 {
+                break
+            }
+            if ia < na && (ib >= nb || dp[(ia + 1) * w + ib] >= dp[ia * w + (ib + 1)]) {
+                ia += 1
+            } else {
+                ib += 1
+            }
+        }
+        let ca = ia - ha0
+        let cb = ib - hb0
+        let sa1 = if ca == 0 { ha0 } else { ha0 + 1 }
+        let sb1 = if cb == 0 { hb0 } else { hb0 + 1 }
+        let hk = V.mk_list()
+        V.tbl_set_i(hk, 1, V.mk_int(sa1))
+        V.tbl_set_i(hk, 2, V.mk_int(ca))
+        V.tbl_set_i(hk, 3, V.mk_int(sb1))
+        V.tbl_set_i(hk, 4, V.mk_int(cb))
+        V.tbl_set_i(hunks, hi, hk)
+        hi += 1
+
+        // Unified diff format
+        sb.push_str("@@ -")
+        sb.push_i64(sa1); if ca != 1 { sb.push_byte(44); sb.push_i64(ca) }
+        sb.push_str(" +")
+        sb.push_i64(sb1); if cb != 1 { sb.push_byte(44); sb.push_i64(cb) }
+        sb.push_str(" @@\n")
+        var p = ha0
+        while p < ia { sb.push_byte(45); sb.push_str(V.raw_str(V.tbl_get_i(al, p + 1))); sb.push_byte(10); p += 1 }
+        p = hb0
+        while p < ib { sb.push_byte(43); sb.push_str(V.raw_str(V.tbl_get_i(bl, p + 1))); sb.push_byte(10); p += 1 }
+    }
+    if want_indices == 1 { return hunks }
+    V.mk_str(sb.finish())
+}
