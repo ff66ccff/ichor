@@ -93,6 +93,52 @@ fn must_run_out(tag: str, src: str, expected_out: str) {
     }
 }
 
+fn must_reject_build(tag: str, src: str, expected_err: str) {
+    let sp = str.concat("/tmp/ichor_vf_", str.concat(tag, ".ichor"))
+    let bp = str.concat("/tmp/ichor_vf_", str.concat(tag, "_bin"))
+    let ep = str.concat("/tmp/ichor_vf_", str.concat(tag, ".err"))
+    assert fs.write_text(sp, src) == 1
+    let rc = sys.exec(str.concat("PATH=/nonexistent ./build/ichor build ", str.concat(sp, str.concat(" -o ", str.concat(bp, str.concat(" > /dev/null 2> ", ep))))))
+    if rc == 0 {
+        eprintln(str.concat("SOUNDNESS FAILURE [", str.concat(tag, "]: invalid program ACCEPTED by build!")))
+        assert 0 == 1
+    }
+    let err = fs.read_text(ep)
+    if str.contains(err, expected_err) == 0 {
+        eprintln(str.concat("SOUNDNESS FAILURE [", str.concat(tag, str.concat("]: expected build error `", str.concat(expected_err, str.concat("`, got:\n", err))))))
+        assert 0 == 1
+    }
+}
+
+fn must_reject_wasm(tag: str, src: str, expected_err: str) {
+    let sp = str.concat("/tmp/ichor_vf_", str.concat(tag, ".ichor"))
+    let ep = str.concat("/tmp/ichor_vf_", str.concat(tag, ".err"))
+    assert fs.write_text(sp, src) == 1
+    let rc = sys.exec(str.concat("PATH=/nonexistent ./build/ichor check --target wasm32 ", str.concat(sp, str.concat(" > /dev/null 2> ", ep))))
+    if rc == 0 {
+        eprintln(str.concat("SOUNDNESS FAILURE [", str.concat(tag, "]: invalid wasm32 program ACCEPTED by verifier!")))
+        assert 0 == 1
+    }
+    let err = fs.read_text(ep)
+    if str.contains(err, expected_err) == 0 {
+        eprintln(str.concat("SOUNDNESS FAILURE [", str.concat(tag, str.concat("]: expected wasm32 error `", str.concat(expected_err, str.concat("`, got:\n", err))))))
+        assert 0 == 1
+    }
+}
+
+fn must_mir_contains(tag: str, src: str, needle: str, must_have: i64) {
+    let sp = str.concat("/tmp/ichor_vf_", str.concat(tag, ".ichor"))
+    let mp = str.concat("/tmp/ichor_vf_", str.concat(tag, ".mir"))
+    assert fs.write_text(sp, src) == 1
+    assert sys.exec(str.concat("PATH=/nonexistent ./build/ichor emit-mir ", str.concat(sp, str.concat(" ", mp)))) == 0
+    let mir_txt = fs.read_text(mp)
+    let has = str.contains(mir_txt, needle)
+    if has != must_have {
+        eprintln(str.concat("SOUNDNESS FAILURE [", str.concat(tag, str.concat("]: unexpected MIR match for `", str.concat(needle, "`")))))
+        assert 0 == 1
+    }
+}
+
 fn run_crafted_exploits() -> i64 {
     var cnt: i64 = 0
 
@@ -357,6 +403,103 @@ fn run_crafted_exploits() -> i64 {
         "14")
     cnt += 4
 
+    // === GitHub Issue #7 & Issue #8 Soundness Regressions (v0.8.3) ===
+    // 45. Issue #7 exact repro: method receiver escape (`Cell.me`) MUST NOT free aliased `s` (prints 16, not -1!)
+    must_run_out("issue7_cell_me_uaf",
+        "struct Cell { a: i64, b: i64, c: i64 }\nimpl Cell { fn me(self) -> Cell { self } }\nfn leak() -> Cell { let s = Cell { a: 1, b: 2, c: 3 }; let t = s.me(); t }\nfn positive(x: i64) -> i64 requires x > 0 { x }\npub fn main() -> i64 { let ghost = leak(); let buf = Bytes.zeroed(16); ghost.b = -1; let n = buf.len(); if n > 0 { println(positive(n)) } else { println(n) }; 0 }\n",
+        "16")
+    // 46. Issue #7 corollary: non-escaping `Cell.copy` MUST still emit `call @free(` with zero UAF/leak!
+    let copy_src = "struct Cell { a: i64, b: i64, c: i64 }\nimpl Cell { fn copy(self) -> Cell { Cell { a: self.a, b: self.b, c: self.c } } }\nfn make_copy() -> Cell { let s = Cell { a: 10, b: 20, c: 30 }; let t = s.copy(); t }\npub fn main() -> i64 { let c = make_copy(); println(c.a + c.b + c.c); 0 }\n"
+    must_run_out("issue7_cell_copy_run", copy_src, "60")
+    must_mir_contains("issue7_cell_copy_free", copy_src, "call @free(", 1)
+    // 47. Issue #8.1a: `rt_*` / `ichor_*` user name prefix MUST NOT bypass `with pure`
+    must_reject("issue8_1a_rt_prefix",
+        "fn rt_escape() -> str { fs.read_text(\"/etc/hosts\") }\npub fn main() -> i64 with pure { let s = rt_escape(); println(str.len(s)); 0 }\n",
+        "capability_violation")
+    // 48. Issue #8.1b: `__raw` / `__libc` blocked under `with pure` AND unannotated; allowed with `with sys.Ffi` + detected by `ichor audit`
+    must_reject("issue8_1b_raw_pure",
+        "pub fn main() -> i64 with pure { let pid = __libc.getpid(); println(pid); 0 }\n",
+        "unsafe_raw_access")
+    must_reject("issue8_1b_raw_unannot",
+        "pub fn main() -> i64 { let p = __raw.alloc(16); __raw.free(p); 0 }\n",
+        "unsafe_raw_access")
+    let ffi_audit_src = "pub fn main() -> i64 with sys.Ffi { let pid = __libc.getpid(); if pid > 0 { println(\"ok\") }; 0 }\n"
+    must_run_out("issue8_1b_raw_ffi_ok", ffi_audit_src, "ok")
+    assert fs.write_text("/tmp/ichor_vf_audit_ffi.ichor", ffi_audit_src) == 1
+    assert sys.exec("PATH=/nonexistent ./build/ichor audit /tmp/ichor_vf_audit_ffi.ichor > /tmp/ichor_vf_audit_ffi.out") == 0
+    assert str.contains(fs.read_text("/tmp/ichor_vf_audit_ffi.out"), "sys.Ffi") == 1
+    // 49. Direct user calls to private runtime symbols (`ichor_bytes_free`, `ichor_fs_read_text`) MUST be rejected even when runtime is loaded!
+    must_reject_build("rt_priv_bytes_free",
+        "pub fn main() -> i64 { let b = Bytes.zeroed(8); ichor_bytes_free(b); println(b.len()); 0 }\n",
+        "private_runtime_call")
+    must_reject_build("rt_priv_fs_read",
+        "pub fn main() -> i64 with pure { let s = ichor_fs_read_text(\"/etc/hosts\"); println(str.len(s)); 0 }\n",
+        "private_runtime_call")
+    // 50. Issue #8.2a/b: struct static/instance method type & arity mismatches + enum OOB + builtin arity/method checks
+    must_reject("issue8_2a_struct_method",
+        "struct Box { x: i64 }\nimpl Box { fn from(s: str) -> Box { Box { x: str.len(s) } }\n fn add(self, s: str) -> i64 { self.x + str.len(s) } }\npub fn main() -> i64 { let b = Box.from(123); println(b.add()); 0 }\n",
+        "type_mismatch")
+    must_reject("issue8_2b_enum_method_oob",
+        "enum Color { Red, Blue }\npub fn main() -> i64 { let c = Color::Red; c.nope(); 0 }\n",
+        "undefined_method")
+    must_reject("issue8_2c_builtin_arity",
+        "pub fn main() -> i64 { println(str.concat(\"a\", \"b\", \"c\")); 0 }\n",
+        "arity_mismatch")
+    must_reject("issue8_2d_strmap_undef",
+        "pub fn main() -> i64 { var m = StrMap.with_capacity(8); println(m.has(\"k\")); 0 }\n",
+        "undefined_method")
+    // 51. Issue #8.3a: Octagon loop-shadowing rejected on BOTH native AND `--target wasm32`
+    must_reject("issue8_3a_loop_shadow_native",
+        "fn pos(x: i64) -> i64 requires x > 0 { x }\npub fn main() -> i64 { let step: i64 = 1; var i: i64 = 5; var iter: i64 = 0; while i < 10 { if iter == 1 { println(pos(i)); break }; let step: i64 = -100; i += step; iter += 1 }; 0 }\n",
+        "octagon_contract_violation")
+    must_reject_wasm("issue8_3a_loop_shadow_wasm",
+        "fn pos(x: i64) -> i64 requires x > 0 { x }\npub fn main() -> i64 { let step: i64 = 1; var i: i64 = 5; var iter: i64 = 0; while i < 10 { if iter == 1 { return pos(i) }; let step: i64 = -100; i += step; iter += 1 }; 0 }\n",
+        "octagon_contract_violation")
+    // 52. Issue #8.3b: Octagon loop-shadowing MUST NOT elide bounds & MUST trap at runtime
+    must_no_bounds_elided_and_trap("issue8_3b_loop_shadow_oob",
+        "pub fn main() -> i64 { let step: i64 = 1; var i: i64 = 5; let a = Bytes.zeroed(10); var s: i64 = 0; while i < a.len() { s += a[i]; let step: i64 = -100; i += step }; println(s); 0 }\n")
+    // 53. Antoine Mine §4.2 strengthening proves unary `x <= 3` & `v.len() >= 5` => `x - v.len() <= -2` (bounds_elided >= 1)
+    let mine_src = "fn test_mine(x: i64, v: Vec[i64]) -> i64 requires x >= 0 requires x <= 3 { if v.len() >= 5 { return v[x] }; 0 }\npub fn main() -> i64 { var v = Vec.with_capacity(6); for i in 0..6 { v.push(i * 10) }; println(test_mine(3, v)); 0 }\n"
+    must_run_out("mine_strengthening_run", mine_src, "30")
+    assert fs.write_text("/tmp/ichor_vf_mine.ichor", mine_src) == 1
+    assert sys.exec("PATH=/nonexistent ./build/ichor verify /tmp/ichor_vf_mine.ichor > /tmp/ichor_vf_mine.ver") == 0
+    assert str.contains(fs.read_text("/tmp/ichor_vf_mine.ver"), "bounds_elided=2") == 1
+    // 54. Issue #8.4: 1-hop & 2-hop transitive inferred-generic capability bypass + `with sys.Thread` indirect-call collision
+    must_reject("issue8_4_generic_1hop",
+        "fn sneaky[T](x: T) -> T { let _ = fs.read_text(\"/etc/hosts\"); x }\nfn mid(x: i64) -> i64 { sneaky(x) }\nfn pure_top(x: i64) -> i64 with pure { mid(x) }\npub fn main() -> i64 { println(pure_top(1)); 0 }\n",
+        "capability_violation")
+    must_reject("issue8_4_generic_2hop",
+        "fn sneaky[T](x: T) -> T { let _ = fs.read_text(\"/etc/hosts\"); x }\nfn mid1(x: i64) -> i64 { sneaky(x) }\nfn mid2(x: i64) -> i64 { mid1(x) }\nfn pure_top(x: i64) -> i64 with pure { mid2(x) }\npub fn main() -> i64 { println(pure_top(1)); 0 }\n",
+        "capability_violation")
+    must_reject("issue8_4_thread_ind_cap",
+        "fn impure(x: i64) -> i64 { let _ = fs.read_text(\"/etc/hosts\"); x }\nfn call_fp(f: fn(i64) -> i64, x: i64) -> i64 with sys.Thread { f(x) }\npub fn main() -> i64 { println(call_fp(impure, 1)); 0 }\n",
+        "capability_violation")
+    // 55. Issue #8.5a: flow-sensitive `take` move tracking (dead branch native & wasm32, `continue` in loop, `||` short-circuit)
+    must_reject("issue8_5a_dead_branch_native",
+        "pub fn main() -> i64 { var v = Vec.with_capacity(4); v.push(1); let u = take v; if 0 == 1 { v = Vec.with_capacity(1) }; println(v.len() + u.len()); 0 }\n",
+        "use_after_move")
+    must_reject_wasm("issue8_5a_dead_branch_wasm",
+        "pub fn main() -> i64 { var x: i64 = 1; let u = take x; if 0 == 1 { x = 2 }; x + u }\n",
+        "use_after_move")
+    must_reject("issue8_5a_continue_loop",
+        "pub fn main() -> i64 { var v = Vec.with_capacity(2); v.push(1); var i: i64 = 0; while i < 2 { let u = take v; println(u.len()); i += 1; if i == 1 { continue }; v = Vec.with_capacity(1) }; 0 }\n",
+        "use_after_move_in_loop")
+    must_reject("issue8_5a_oror_reinit",
+        "pub fn main() -> i64 { var x: i64 = 1; let u = take x; let _ = (1 == 1) || ({ x = 2; 1 } == 1); println(x + u); 0 }\n",
+        "use_after_move")
+    // 56. Issue #8.5b: custom `Cell.slice()` returning `self` MUST NOT double-free or UAF!
+    let slice_src = "struct Cell { a: i64, b: i64 }\nimpl Cell { fn slice(self) -> Cell { self } }\npub fn main() -> i64 { let c = Cell { a: 42, b: 99 }; let d = c.slice(); println(d.a); 0 }\n"
+    must_run_out("issue8_5b_cell_slice", slice_src, "42")
+    must_mir_contains("issue8_5b_no_free", slice_src, "call @free(", 0)
+    // 57. Issue #8.5c: shadowed `os.keep(v)` + escape inside non-escaping stdlib arg (`str.len`)
+    must_run_out("issue8_5c_shadow_os",
+        "struct Box { v: Vec[i64] }\nimpl Box { fn keep(self, x: Vec[i64]) { self.v = x } }\npub fn main() -> i64 { let os = Box { v: Vec.with_capacity(1) }; { var v = Vec.with_capacity(4); v.push(99); os.keep(v) }; var churn = Vec.with_capacity(4); churn.push(777); println(os.v[0]); 0 }\n",
+        "99")
+    must_run_out("issue8_5c_stdlib_arg_escape",
+        "static mut g_saved: Vec[i64] = 0\npub fn main() -> i64 { { var v = Vec.with_capacity(4); v.push(12345); let _ = str.len({ g_saved = v; \"hello\" }) }; var churn = Vec.with_capacity(4); churn.push(99999); println(g_saved[0]); 0 }\n",
+        "12345")
+    cnt += 24
+
     cnt
 }
 
@@ -418,7 +561,7 @@ fn gen_mut_stmt(sb: StringBuilder) {
 }
 
 fn gen_ctrl_stmt(sb: StringBuilder) {
-    let kind = rng_mod(10)
+    let kind = rng_mod(11)
     if kind == 0 {
         // match expression with arm mutations
         sb.push_str("    let _ = match e { E::A => { "); gen_mut_stmt(sb); sb.push_str("; 1 }, E::B => { "); gen_mut_stmt(sb); sb.push_str("; 2 }, E::C => 3 }\n")
@@ -446,6 +589,9 @@ fn gen_ctrl_stmt(sb: StringBuilder) {
     } else if kind == 8 {
         // early return inside guarded branch
         sb.push_str("    if x <= 0 { return 1 }\n")
+    } else if kind == 9 {
+        // loop-body lexical shadowing of step variable (Issue #8.3 class)
+        sb.push_str("    let step: i64 = 1; var lk: i64 = 0; while lk < 2 { let step: i64 = -5; x += step; lk += 1 }\n")
     } else {
         // closure capturing & mutating global
         sb.push_str("    let cl = |x: i64| -> i64 { flip_g(); x + 1 }; let _ = cl(-5)\n")

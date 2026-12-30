@@ -4,6 +4,49 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.10.1] - 2026-12-31
+
+### Summary — Soundness Overhaul (GitHub Issues #7 & #8): Interprocedural Escape Analysis, Flow-Sensitive `take` Moves, AST Runtime Provenance, Complete Method/Builtin Type Checking, Octagon Loop Scoping + Miné Strengthening/Widening, and Post-Monomorphization Global Capability Enforcement
+
+Resolved every soundness vulnerability reported in GitHub Issues #7 and #8 (plus additional red-team edge cases) with **70 crafted exploits + 256 randomized soundness oracle cases (`0` unsound accepts)**, **35/35 soundness audit**, **10/10 `tests/run_all.ichor`** (including `std.nui`, `browser`, and `ivim` 12/12 layers), and **4-platform bit-identical self-hosting (`Stage-1 == Stage-2`)**:
+
+1. **Interprocedural Parameter Escape Analysis & Sound Fresh-Return Tracking — Fixes Issue #7 & Issue #8.5b/c ([`compiler/ichorc.ichor`](compiler/ichorc.ichor))**:
+   - Implemented closed-world monotone least-fixpoint parameter escape analysis (`compute_param_escapes` / `g_fn_param_escapes`) and unified shadow-aware `esc_scan` / `esc_infer_vt` across every function and struct method.
+   - User struct methods such as `Cell::me(self) -> Cell { self }` now mark `self` as escaping (preventing premature `free` and eliminating the UAF + `Bytes.len()` memory corruption in Issue #7), while provably non-escaping copying methods (`Cell::copy(self) -> Cell { Cell { ... } }`) still deterministically free their local receiver with zero leak.
+   - Removed the hardcoded `.slice()` freshness heuristic (only `Bytes.slice()` or struct methods proved `returns_fresh` are fresh-owned), eliminating double-free/UAF on custom `Cell.slice()`.
+   - Replaced unshadowed stdlib receiver-name allowlists with lexical-shadowing checks (`esc_is_shadowed_ns`) and full subexpression scanning of non-escaping stdlib arguments (fixing `let os = Box{...}; os.keep(v)` UAF and `str.len({ g = v; "hi" })`), and marked `Arena.alloc` receivers as escaping.
+   - Explicitly documented the conservative leak-vs-UAF boundary of shallow escape-aware RAII without borrow checking or GC/RC (consistent with Issue #7's Lean 4 theorem).
+2. **AST Runtime Provenance & Guarded `__raw`/`__libc` FFI — Fixes Issue #8.1 ([`compiler/ichorc.ichor`](compiler/ichorc.ichor), [`compiler/x64_isel.ichor`](compiler/x64_isel.ichor), [`compiler/arm64_isel.ichor`](compiler/arm64_isel.ichor), [`compiler/mir_opt.ichor`](compiler/mir_opt.ichor), [`ivim/native_dl.ichor`](ivim/native_dl.ichor), [`ui/`](ui/), [`std/nui.ichor`](std/nui.ichor))**:
+   - Replaced `rt_*`/`ichor_*` string-prefix privilege exemptions with per-AST-node runtime provenance (`g_node_is_rt` stamped exclusively while parsing `runtime/runtime.ichor`), blocking `fn rt_escape()` capability bypasses and direct user calls to internal runtime symbols (`error[private_runtime_call]`).
+   - Gated `__raw.*` and `__libc.*` behind explicit `with sys.Ffi` (`error[unsafe_raw_access]` when missing, including in unannotated functions and closures), resolved the indirect-call capability bit collision with `sys.Thread` (`128 -> 512`), migrated compiler ISel/MIR-opt unsigned/shift ops to pure safe `i64`, annotated low-level OS FFI modules (`ivim/native_dl.ichor`, `ui/backend_*.ichor`, `std/nui.ichor`) with explicit `with sys.Ffi`, and wired `__raw`/`__libc`/`extern` into `ichor audit`.
+3. **Complete Method & Builtin Arity/Type Checking — Fixes Issue #8.2 ([`compiler/ichorc.ichor`](compiler/ichorc.ichor), [`browser/`](browser/))**:
+   - Enforced method existence (`undefined_method`), exact arity (`arity_mismatch`), and `vt_compatible` argument types (`type_mismatch`) across static & instance struct methods (fixing the missing `< VT_ENUM_BASE` upper bound that caused OOB into `g_st_names` on `enum.nope()`), all 25 builtin namespaces, module calls, and all builtin container instance methods (plus `StringBuilder.len()` and Wasm32 `self` verification).
+   - Fixed previously silent method/arity typos uncovered immediately by the stricter checker in [`browser/font.ichor`](browser/font.ichor), [`browser/js_ast.ichor`](browser/js_ast.ichor), [`browser/js_vm.ichor`](browser/js_vm.ichor), and [`browser/wpt.ichor`](browser/wpt.ichor).
+4. **Octagon Loop Scoping, Antoine Miné §4.2 Strengthening & Widening Fixpoint — Fixes Issue #8.3 ([`compiler/ichorc.ichor`](compiler/ichorc.ichor))**:
+   - Added lexical scoping (`ver_bind`/`ver_pop_to`) and inner-local tracking across blocks, `for`, and `match` in `oct_scan_loop_mut`, closing the loop-shadowing bypass (`let step = -100; i += step`) on both native (`requires`/`ensures` + `bounds_elided=0` + runtime bounds trap) and `--target wasm32`.
+   - Added Antoine Miné (2006) §4.2 strengthening (`M[i,j] = min(M[i,j], (M[i,i^1] + M[j^1,j]) / 2)`) to `oct_close()` and a 2-phase Cousot-Cousot/Miné widening fixpoint to `while`/`loop` verification.
+5. **Post-Monomorphization Global Transitive Capability Check — Fixes Issue #8.4 ([`compiler/ichorc.ichor`](compiler/ichorc.ichor))**:
+   - After monomorphization (Pass 2b/2c), re-runs `compute_transitive_caps` and checks `(g_fn_req_caps[f] & ~g_fn_caps[f]) == 0` across **every** `with`-annotated function, closing 1-hop and multi-hop transitive inferred-generic capability bypasses.
+6. **Flow-Sensitive `take` Move Tracking (Native + Wasm32) — Fixes Issue #8.5a ([`compiler/ichorc.ichor`](compiler/ichorc.ichor))**:
+   - Upgraded native `g_loc_moved` to a 3-state lattice (`LIVE` / `MAYBE_MOVED` / `DEF_MOVED`) with drop-flag (`g_loc_dflag`) support and flow-sensitive fork/join across `if`, `match`, short-circuit `&&`/`||`, `while`, `loop`, `for`, `break`, and `continue` (including `while` condition moves and compound assignments), plus matching flow-sensitive move tracking in Wasm32 typechecking.
+
+### Verified Cross-Arch Bit-Identical Binaries (`v0.10.1`)
+
+```text
+3e37ea62e2b144f1eaa4dc761f6ead127a43b5a999c95feb19008f6ce7f6bf78  ichor-0.10.1-darwin-arm64          (1,371,081 B)
+f20335d1e91a82d6b69869652e8d66537480cbf06013587fe0cf6e396016d0e3  ichor-0.10.1-linux-x64             (1,498,296 B)
+00688ba1a91e0179c79db63640ec2ea8980b0a119aaf410ea5641ffa3ae1da0a  ichor-0.10.1-linux-arm64           (1,379,512 B)
+2fd5ca605aa244098f8d9c86a76068046e2c4e7b19edb1657d79e0d58f539e41  ichor-0.10.1-windows-x64.exe       (1,475,072 B)
+1cd7ae4f419b6fb1c2dada4219fde074af7dc872e94f0b74fd2a5c30b108341c  ivim-0.10.1-darwin-arm64           (1,537,047 B)
+99794b4ea4dca55402204a87a176f4d29e02de67f26a839bdd221fbd75f30a0f  ivim-0.10.1-linux-x64              (1,546,944 B)
+2df4096049aa1c9bf2f26477e3b4f57c47d56f1baebcc8eef7be8e663797c498  ivim-0.10.1-linux-arm64            (1,579,704 B)
+4d28bbc5fdad3e27bc00e95e975d143cb666782ac3fb676e5587d338bf839ad0  ichor-browser-0.10.1-darwin-arm64  (1,750,983 B)
+b140d9042f4632cd22807a4e644d039acad0cc6f8ede11c01baaff685b55a0ae  ichor-browser-0.10.1-linux-x64     (2,003,656 B)
+82cc1379975289032c6b038ce9ee70106e7ce786852f65ade8622d630f295192  ichor-browser-0.10.1-linux-arm64   (1,774,256 B)
+```
+
+---
+
 ## [0.10.0] - 2026-12-31
 
 ### Summary — `std.nui`: 100% Pure-Ichor Cross-Platform Pure System-Native UI Framework (macOS AppKit, Linux GTK3, Windows Win32) + Wasm32 Native Browser DOM
