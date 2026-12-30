@@ -313,6 +313,23 @@ static mut HO_AUX: Vec = 0
 static mut HO_CLS_AST: Vec = 0
 static mut HO_CLS_ENV: Vec = 0
 static mut HO_HOME_OBJ: Vec = 0
+static mut HO_PCNT: Vec = 0 // own property count per object (triggers O(1) hash index when > 8!)
+
+// Fast O(1) Global Open-Addressed Property Hash Index (generation-reset in O(1)!)
+static mut HP_HT_GEN: i64 = 1
+static mut HP_HT_CAP: i64 = 0
+static mut HP_HT_CNT: i64 = 0
+static mut HP_HT_SLOT_GEN: Vec = 0
+static mut HP_HT_OID: Vec = 0
+static mut HP_HT_PID: Vec = 0 // >=0 = pid, -2 = tombstone
+
+// Shared Array.prototype.values native function (avoids per-call make_native_fn!)
+static mut OID_ARR_VALUES_FN: i64 = -1
+
+// Per-function AST metadata cache (0=unscanned, bit0=uses_args_or_eval, bit1=has_decls)
+static mut FN_META_GEN: i64 = 1
+static mut FN_META_NODE_GEN: Vec = 0
+static mut FN_META_FLAGS: Vec = 0
 
 // Object Properties
 static mut HP_KEY: StrVec = 0
@@ -717,6 +734,7 @@ fn alloc_obj(kind: i64, proto: i64) -> i64 {
     HO_PRIM_N.push(0.0); HO_PRIM_S.push(""); HO_PRIM_S2.push("")
     HO_PRIM_I.push(0); HO_ENV.push(-1); HO_AUX.push(0)
     HO_CLS_AST.push(-1); HO_CLS_ENV.push(-1); HO_HOME_OBJ.push(-1)
+    HO_PCNT.push(0)
     oid
 }
 
@@ -726,8 +744,113 @@ fn alloc_sym(desc: str) -> i64 {
     sid
 }
 
+fn hp_hash(oid: i64, key: str) -> i64 {
+    var h = (oid * 2654435761) ^ 0x811c9dc5
+    let n = str.len(key)
+    var i: i64 = 0
+    while i < n {
+        h = (h ^ str.byte_at(key, i)) * 16777619
+        i += 1
+    }
+    (h ^ (h >> 16)) & 0x7fffffffffffffff
+}
+
+fn hp_ht_grow() {
+    let old_cap = HP_HT_CAP
+    let new_cap = if old_cap == 0 { 4096 } else { old_cap * 2 }
+    var ng = Vec.with_capacity(new_cap)
+    var no = Vec.with_capacity(new_cap)
+    var np = Vec.with_capacity(new_cap)
+    var i: i64 = 0
+    while i < new_cap { ng.push(0); no.push(-1); np.push(-1); i += 1 }
+    let mask = new_cap - 1
+    let gen = HP_HT_GEN
+    var ncnt: i64 = 0
+    if old_cap > 0 {
+        i = 0
+        while i < old_cap {
+            if HP_HT_SLOT_GEN[i] == gen {
+                let pid = HP_HT_PID[i]
+                if pid >= 0 {
+                    let oid = HP_HT_OID[i]
+                    var s = hp_hash(oid, HP_KEY.get(pid)) & mask
+                    while ng[s] == gen { s = (s + 1) & mask }
+                    ng[s] = gen; no[s] = oid; np[s] = pid
+                    ncnt += 1
+                }
+            }
+            i += 1
+        }
+    }
+    HP_HT_SLOT_GEN = ng; HP_HT_OID = no; HP_HT_PID = np
+    HP_HT_CAP = new_cap; HP_HT_CNT = ncnt
+}
+
+fn hp_ht_put(oid: i64, key: str, pid: i64) {
+    if HP_HT_CNT * 2 >= HP_HT_CAP { hp_ht_grow() }
+    let mask = HP_HT_CAP - 1
+    let gen = HP_HT_GEN
+    var s = hp_hash(oid, key) & mask
+    var first_tomb: i64 = -1
+    loop {
+        if HP_HT_SLOT_GEN[s] != gen {
+            let dst = if first_tomb >= 0 { first_tomb } else { s }
+            HP_HT_SLOT_GEN[dst] = gen; HP_HT_OID[dst] = oid; HP_HT_PID[dst] = pid
+            HP_HT_CNT += 1
+            return
+        }
+        let ep = HP_HT_PID[s]
+        if ep == -2 {
+            if first_tomb < 0 { first_tomb = s }
+        } else if HP_HT_OID[s] == oid && str.eq(HP_KEY.get(ep), key) == 1 {
+            HP_HT_PID[s] = pid
+            return
+        }
+        s = (s + 1) & mask
+    }
+}
+
+fn hp_ht_del(oid: i64, key: str) {
+    if HP_HT_CAP == 0 { return }
+    let mask = HP_HT_CAP - 1
+    let gen = HP_HT_GEN
+    var s = hp_hash(oid, key) & mask
+    loop {
+        if HP_HT_SLOT_GEN[s] != gen { return }
+        let ep = HP_HT_PID[s]
+        if ep >= 0 && HP_HT_OID[s] == oid && str.eq(HP_KEY.get(ep), key) == 1 {
+            HP_HT_PID[s] = -2
+            return
+        }
+        s = (s + 1) & mask
+    }
+}
+
+fn hp_ht_get(oid: i64, key: str) -> i64 {
+    if HP_HT_CAP == 0 { return -1 }
+    let mask = HP_HT_CAP - 1
+    let gen = HP_HT_GEN
+    var s = hp_hash(oid, key) & mask
+    loop {
+        if HP_HT_SLOT_GEN[s] != gen { return -1 }
+        let ep = HP_HT_PID[s]
+        if ep >= 0 && HP_HT_OID[s] == oid && str.eq(HP_KEY.get(ep), key) == 1 { return ep }
+        s = (s + 1) & mask
+    }
+    return -1
+}
+
+fn hp_promote_obj(oid: i64) {
+    var p = HO_PHEAD[oid]
+    while p >= 0 {
+        hp_ht_put(oid, HP_KEY.get(p), p)
+        p = HP_NEXT[p]
+    }
+}
+
 fn find_own_prop(oid: i64, key: str) -> i64 {
     if oid < 0 || oid >= HO_KIND.len() { return -1 }
+    if HO_PCNT[oid] > 8 { return hp_ht_get(oid, key) }
     var p = HO_PHEAD[oid]
     while p >= 0 {
         if str.eq(HP_KEY.get(p), key) == 1 { return p }
@@ -743,6 +866,10 @@ fn add_prop_slot(oid: i64, key: str, v: VmVal, attr: i64, g: i64, s: i64) -> i64
     let tail = HO_PTAIL[oid]
     if tail < 0 { HO_PHEAD[oid] = pid; HO_PTAIL[oid] = pid }
     else { HP_NEXT[tail] = pid; HO_PTAIL[oid] = pid }
+    let ncnt = HO_PCNT[oid] + 1
+    HO_PCNT[oid] = ncnt
+    if ncnt == 9 { hp_promote_obj(oid) }
+    else if ncnt > 9 { hp_ht_put(oid, key, pid) }
     pid
 }
 
@@ -802,6 +929,7 @@ fn delete_own_prop(oid: i64, key: str) -> i64 {
             let nxt = HP_NEXT[p]
             if prev < 0 { HO_PHEAD[oid] = nxt } else { HP_NEXT[prev] = nxt }
             if HO_PTAIL[oid] == p { HO_PTAIL[oid] = prev }
+            if HO_PCNT[oid] > 8 { hp_ht_del(oid, key) }
             return 1
         }
         prev = p; p = HP_NEXT[p]
@@ -810,14 +938,17 @@ fn delete_own_prop(oid: i64, key: str) -> i64 {
 }
 
 fn arr_truncate(oid: i64, new_len: i64) {
+    let has_ht = if HO_PCNT[oid] > 8 { 1 } else { 0 }
     var prev: i64 = -1
     var p = HO_PHEAD[oid]
     while p >= 0 {
         let nxt = HP_NEXT[p]
-        let idx = parse_arr_idx(HP_KEY.get(p))
+        let pk = HP_KEY.get(p)
+        let idx = parse_arr_idx(pk)
         if idx >= new_len {
             if prev < 0 { HO_PHEAD[oid] = nxt } else { HP_NEXT[prev] = nxt }
             if HO_PTAIL[oid] == p { HO_PTAIL[oid] = prev }
+            if has_ht == 1 { hp_ht_del(oid, pk) }
         } else {
             prev = p
         }
@@ -2080,6 +2211,202 @@ fn init_class_instance_fields(ctor_oid: i64, inst_oid: i64) {
     set_this(saved_t); VM_STRICT = saved_s
 }
 
+// Scan AST subtree once per function to check if it references `arguments`/`eval`/`with` (bit0) or has decls (bit1)
+fn scan_fn_meta_node(id: i64, flags: Vec) {
+    if id < 0 { return }
+    let k = js_ast.nk(id)
+    if k == NK_IDENT {
+        let nm = js_ast.nstr(id)
+        if str.eq(nm, "arguments") == 1 || str.eq(nm, "eval") == 1 { flags[0] = flags[0] | 1 }
+        return
+    }
+    if k == NK_WITH { flags[0] = flags[0] | 1; scan_fn_meta_node(js_ast.na(id), flags); scan_fn_meta_node(js_ast.nb(id), flags); return }
+    if k == NK_FUNC {
+        if (js_ast.nd(id) & 8) != 0 { flags[0] = flags[0] | 2 }
+        return // nested function has its own `arguments`!
+    }
+    if k == NK_VAR_DECL {
+        flags[0] = flags[0] | 2
+        let st = js_ast.na(id); let ln = js_ast.nb(id)
+        var i: i64 = 0; while i < ln { scan_fn_meta_node(js_ast.nlist(st + i), flags); i += 1 }
+        return
+    }
+    if k == NK_CLASS {
+        flags[0] = flags[0] | 2
+        scan_fn_meta_node(js_ast.na(id), flags)
+        let st = js_ast.nb(id); let ln = js_ast.nc(id)
+        var i: i64 = 0; while i < ln { scan_fn_meta_node(js_ast.nlist(st + i), flags); i += 1 }
+        return
+    }
+    if k == NK_BLOCK || k == NK_PROGRAM || k == NK_ARRAY || k == NK_OBJECT || k == NK_SEQ || k == NK_TPL || k == NK_PAT_ARR || k == NK_PAT_OBJ {
+        let st = js_ast.na(id); let ln = js_ast.nb(id)
+        var i: i64 = 0; while i < ln { scan_fn_meta_node(js_ast.nlist(st + i), flags); i += 1 }
+        return
+    }
+    if k == NK_CALL || k == NK_NEW {
+        scan_fn_meta_node(js_ast.na(id), flags)
+        let st = js_ast.nb(id); let ln = js_ast.nc(id)
+        var i: i64 = 0; while i < ln { scan_fn_meta_node(js_ast.nlist(st + i), flags); i += 1 }
+        return
+    }
+    if k == NK_SWITCH {
+        scan_fn_meta_node(js_ast.na(id), flags)
+        let st = js_ast.nb(id); let ln = js_ast.nc(id)
+        var i: i64 = 0; while i < ln { scan_fn_meta_node(js_ast.nlist(st + i), flags); i += 1 }
+        return
+    }
+    if k == NK_CASE {
+        scan_fn_meta_node(js_ast.na(id), flags)
+        let st = js_ast.nb(id); let ln = js_ast.nc(id)
+        var i: i64 = 0; while i < ln { scan_fn_meta_node(js_ast.nlist(st + i), flags); i += 1 }
+        return
+    }
+    if k == NK_EXPR_STMT || k == NK_RETURN || k == NK_THROW || k == NK_UNARY || k == NK_UPDATE || k == NK_SPREAD || k == NK_AWAIT || k == NK_YIELD || k == NK_LABEL {
+        scan_fn_meta_node(js_ast.na(id), flags); return
+    }
+    if k == NK_BINARY || k == NK_LOGICAL || k == NK_ASSIGN || k == NK_WHILE || k == NK_DO_WHILE || k == NK_VAR_INIT {
+        scan_fn_meta_node(js_ast.na(id), flags); scan_fn_meta_node(js_ast.nb(id), flags); return
+    }
+    if k == NK_MEMBER {
+        scan_fn_meta_node(js_ast.na(id), flags)
+        if js_ast.nc(id) == 1 { scan_fn_meta_node(js_ast.nb(id), flags) }
+        return
+    }
+    if k == NK_PROP {
+        if js_ast.nd(id) == 1 { scan_fn_meta_node(js_ast.nb(id), flags) }
+        scan_fn_meta_node(js_ast.nc(id), flags); return
+    }
+    if k == NK_IF || k == NK_COND || k == NK_TRY {
+        scan_fn_meta_node(js_ast.na(id), flags); scan_fn_meta_node(js_ast.nb(id), flags); scan_fn_meta_node(js_ast.nc(id), flags); return
+    }
+    if k == NK_FOR {
+        scan_fn_meta_node(js_ast.na(id), flags); scan_fn_meta_node(js_ast.nb(id), flags); scan_fn_meta_node(js_ast.nc(id), flags); scan_fn_meta_node(js_ast.nd(id), flags); return
+    }
+    if k == NK_FOR_IN {
+        scan_fn_meta_node(js_ast.na(id), flags); scan_fn_meta_node(js_ast.nb(id), flags); scan_fn_meta_node(js_ast.nc(id), flags); return
+    }
+}
+
+fn get_fn_meta(ast_id: i64) -> i64 {
+    if ast_id < 0 { return 3 }
+    while FN_META_NODE_GEN.len() <= ast_id { FN_META_NODE_GEN.push(0); FN_META_FLAGS.push(0) }
+    if FN_META_NODE_GEN[ast_id] == FN_META_GEN { return FN_META_FLAGS[ast_id] }
+    var fl = Vec.with_capacity(1); fl.push(0)
+    let pst = js_ast.nb(ast_id); let plen = js_ast.nc(ast_id)
+    var simple_params: i64 = if plen <= 2 { 1 } else { 0 }
+    var pi: i64 = 0
+    while pi < plen {
+        let pn = js_ast.nlist(pst + pi)
+        let pat = js_ast.na(pn); let def_e = js_ast.nb(pn); let is_rest = js_ast.nc(pn)
+        if pat < 0 || js_ast.nk(pat) != NK_IDENT || def_e >= 0 || is_rest != 0 { simple_params = 0 }
+        if def_e >= 0 { scan_fn_meta_node(def_e, fl) }
+        pi += 1
+    }
+    scan_fn_meta_node(js_ast.na(ast_id), fl)
+    var res = fl[0]
+    if simple_params == 1 { res = res | 4 }
+    FN_META_NODE_GEN[ast_id] = FN_META_GEN
+    FN_META_FLAGS[ast_id] = res
+    res
+}
+
+// Fast zero-Vec-allocation direct call for pure 0/1/2-param JS functions & arrow callbacks!
+// Returns 1 if handled (writing result into out_v via return), or checks can_fast_call_js first!
+fn can_fast_call_js(oid: i64) -> i64 {
+    if oid < 0 || HO_KIND[oid] != OK_FUNC { return 0 }
+    let fflags = HO_AUX[oid]
+    if (fflags & (16 | 32)) != 0 { return 0 } // generator or async
+    let is_arrow = fflags & 1
+    if is_arrow == 0 && HO_CLS_AST[oid] >= 0 { return 0 } // class ctor
+    let ast_id = HO_PRIM_I[oid]
+    if str.len(js_ast.nstr(ast_id)) > 0 && (fflags & 8) == 0 { return 0 } // named fn expr self-binding
+    let meta = get_fn_meta(ast_id)
+    if (meta & 7) != 4 { return 0 } // must have simple params (bit2) and NO args/eval/with (bit0) and NO decls (bit1)
+    1
+}
+
+fn call_js_fast(oid: i64, this_arg: VmVal, a0: VmVal, a1: VmVal, argc: i64) -> VmVal {
+    VM_DEPTH += 1
+    if VM_DEPTH > 120 { VM_DEPTH -= 1; return throw_err(3, "Maximum call stack size exceeded") }
+    let ast_id = HO_PRIM_I[oid]
+    let fflags = HO_AUX[oid]
+    let is_arrow = fflags & 1
+    let fn_strict = if (fflags & 2) != 0 { 1 } else { 0 }
+
+    let saved_this = cur_this()
+    let saved_strict = VM_STRICT
+    let saved_nt = VM_NEW_TARGET
+    let saved_fn = VM_CUR_FN
+    let saved_sup = VM_SUPER_CALLED
+    VM_STRICT = fn_strict
+    if is_arrow == 1 {
+        set_this(obj_get(oid, ARR_THIS_KEY, v_obj(oid)))
+        VM_NEW_TARGET = HO_CLS_AST[oid]
+        VM_CUR_FN = HO_HOME_OBJ[oid]
+    } else {
+        VM_CUR_FN = oid
+        VM_NEW_TARGET = -1
+        if fn_strict == 1 { set_this(this_arg) }
+        else if this_arg.tag == VT_UNDEF || this_arg.tag == VT_NULL { set_this(v_obj(OID_GLOBAL)) }
+        else { set_this(v_obj(to_object(this_arg))) }
+    }
+
+    let saved_ho_len = HO_KIND.len()
+    let saved_hb_len = HB_NAME.len()
+    let fenv = new_env(HO_ENV[oid], 1, -1)
+    let pst = js_ast.nb(ast_id); let plen = js_ast.nc(ast_id)
+    if plen >= 1 {
+        let p0_nm = js_ast.nstr(js_ast.na(js_ast.nlist(pst)))
+        let v0 = if argc >= 1 { a0 } else { v_undef() }
+        let bid0 = HB_NAME.len()
+        HB_NAME.push(p0_nm); HB_TAG.push(v0.tag); HB_NUM.push(v0.num); HB_STR.push(v0.s); HB_ID.push(v0.id)
+        HB_FLAGS.push(4); HB_NEXT.push(-1)
+        HE_BHEAD[fenv] = bid0
+        if plen >= 2 {
+            let p1_nm = js_ast.nstr(js_ast.na(js_ast.nlist(pst + 1)))
+            let v1 = if argc >= 2 { a1 } else { v_undef() }
+            if str.eq(p1_nm, p0_nm) == 1 {
+                HB_TAG[bid0] = v1.tag; HB_NUM[bid0] = v1.num; HB_STR.set(bid0, v1.s); HB_ID[bid0] = v1.id
+            } else {
+                let bid1 = HB_NAME.len()
+                HB_NAME.push(p1_nm); HB_TAG.push(v1.tag); HB_NUM.push(v1.num); HB_STR.push(v1.s); HB_ID.push(v1.id)
+                HB_FLAGS.push(4); HB_NEXT.push(bid0)
+                HE_BHEAD[fenv] = bid1
+            }
+        }
+    }
+
+    var ret_v = v_undef()
+    let body = js_ast.na(ast_id)
+    if (fflags & 4) != 0 {
+        ret_v = eval_expr(body, fenv)
+    } else {
+        let st = js_ast.na(body); let ln = js_ast.nb(body)
+        var si: i64 = 0
+        while si < ln && VM_FLOW == FL_NONE {
+            let _ = eval_stmt(js_ast.nlist(st + si), fenv)
+            si += 1
+        }
+        if VM_FLOW == FL_RET { ret_v = flow_val(); clear_flow() }
+    }
+
+    // Reclaim transient call frame if no closure or heap object escaped!
+    if HO_KIND.len() == saved_ho_len && HE_PARENT.len() == fenv + 1 {
+        let _ = HE_PARENT.pop(); let _ = HE_KIND.pop(); let _ = HE_OBJ.pop(); let _ = HE_BHEAD.pop()
+        while HB_NAME.len() > saved_hb_len {
+            let _ = HB_NAME.pop(); let _ = HB_TAG.pop(); let _ = HB_NUM.pop(); let _ = HB_STR.pop(); let _ = HB_ID.pop(); let _ = HB_FLAGS.pop(); let _ = HB_NEXT.pop()
+        }
+    }
+
+    set_this(saved_this)
+    VM_STRICT = saved_strict
+    VM_NEW_TARGET = saved_nt
+    VM_CUR_FN = saved_fn
+    VM_SUPER_CALLED = saved_sup
+    VM_DEPTH -= 1
+    ret_v
+}
+
 fn call_callable(callee: VmVal, this_arg: VmVal, at: Vec, an: Vec[f64], asv: StrVec, ai: Vec, is_new: i64) -> VmVal {
     if callee.tag != VT_OBJ { return throw_err(1, "Value is not a function") }
     let oid = callee.id
@@ -2198,9 +2525,10 @@ fn call_callable(callee: VmVal, this_arg: VmVal, at: Vec, an: Vec[f64], asv: Str
         env_declare(fenv, fname, callee, 1)
     }
 
-    // Create `arguments` object for non-arrow functions
+    // Create `arguments` object ONLY if function references `arguments`, `eval`, or `with`!
+    let fn_meta = get_fn_meta(ast_id)
     let argc = at.len()
-    if is_arrow == 0 {
+    if is_arrow == 0 && (fn_meta & 1) != 0 {
         let aobj = alloc_obj(OK_ARGS, OID_OBJ_PROTO)
         var j: i64 = 0
         while j < argc {
@@ -2210,7 +2538,7 @@ fn call_callable(callee: VmVal, this_arg: VmVal, at: Vec, an: Vec[f64], asv: Str
         }
         obj_def_data(aobj, "length", v_num(argc as f64), PA_WC)
         if fn_strict == 0 { obj_def_data(aobj, "callee", callee, PA_WC) }
-        obj_def_data(aobj, sym_key(SYM_ITER), v_obj(make_native_fn(NF_ARR_P_BASE + 33, "values", 0, 0)), PA_WC)
+        obj_def_data(aobj, sym_key(SYM_ITER), v_obj(OID_ARR_VALUES_FN), PA_WC)
         env_declare(fenv, "arguments", v_obj(aobj), 4)
     }
 
@@ -2285,8 +2613,10 @@ fn call_callable(callee: VmVal, this_arg: VmVal, at: Vec, an: Vec[f64], asv: Str
         if (fflags & 4) != 0 {
             ret_v = eval_expr(body, fenv)
         } else {
-            hoist_vars(body, fenv, 1)
-            hoist_block_lex(body, fenv)
+            if (fn_meta & 3) != 0 {
+                hoist_vars(body, fenv, 1)
+                hoist_block_lex(body, fenv)
+            }
             let st = js_ast.na(body); let ln = js_ast.nb(body)
             var si: i64 = 0
             while si < ln && VM_FLOW == FL_NONE {
@@ -2319,6 +2649,17 @@ fn call_callable(callee: VmVal, this_arg: VmVal, at: Vec, an: Vec[f64], asv: Str
     ret_v
 }
 
+fn block_has_lex(blk: i64) -> i64 {
+    let st = js_ast.na(blk); let ln = js_ast.nb(blk)
+    var i: i64 = 0
+    while i < ln {
+        let s = js_ast.nlist(st + i); let sk = js_ast.nk(s)
+        if (sk == NK_VAR_DECL && js_ast.nc(s) > 0) || (sk == NK_CLASS && js_ast.nd(s) == 1) || (sk == NK_FUNC && (js_ast.nd(s) & 8) != 0) { return 1 }
+        i += 1
+    }
+    0
+}
+
 // ===========================================================================
 // AST Statement & Expression Evaluator
 // ===========================================================================
@@ -2337,8 +2678,12 @@ fn eval_stmt(id: i64, eid: i64) -> VmVal {
             if f >= 0 { i = GF_I1[f]; benv = GF_I2[f] }
         }
         if benv < 0 {
-            benv = new_env(eid, 0, -1)
-            hoist_block_lex(id, benv)
+            if block_has_lex(id) == 1 {
+                benv = new_env(eid, 0, -1)
+                hoist_block_lex(id, benv)
+            } else {
+                benv = eid
+            }
         }
         let st = js_ast.na(id); let ln = js_ast.nb(id)
         var last = v_undef()
@@ -2458,11 +2803,12 @@ fn eval_stmt(id: i64, eid: i64) -> VmVal {
             if f >= 0 { phase = GF_I1[f]; lenv = GF_I2[f] }
         }
         if lenv < 0 {
-            lenv = new_env(eid, 0, -1)
             let init = js_ast.na(id)
+            let need_lenv = if init >= 0 && js_ast.nk(init) == NK_VAR_DECL && js_ast.nc(init) > 0 { 1 } else { 0 }
+            lenv = if need_lenv == 1 { new_env(eid, 0, -1) } else { eid }
             if init >= 0 {
                 if js_ast.nk(init) == NK_VAR_DECL {
-                    if js_ast.nc(init) > 0 {
+                    if need_lenv == 1 {
                         let fl = 2 | (if js_ast.nc(init) == 2 { 1 } else { 0 })
                         let dst = js_ast.na(init); let dln = js_ast.nb(init)
                         var j: i64 = 0
@@ -2863,7 +3209,63 @@ fn eval_class(id: i64, eid: i64) -> VmVal {
     v_obj(ctor_fn)
 }
 
+fn fast_i32(x: f64) -> i64 {
+    if x >= -2147483648.0 && x <= 2147483647.0 {
+        let i = x as i64
+        if (i as f64) == x { return i }
+    }
+    js_stdlib.js_to_int32(x)
+}
+
 fn eval_binary_op(op: str, lv: VmVal, rv: VmVal) -> VmVal {
+    // Ultra-fast Number x Number dispatch (zero to_primitive/to_number calls, 1-byte switch!)
+    if lv.tag == VT_NUM && rv.tag == VT_NUM {
+        let a = lv.num; let b = rv.num
+        let b0 = str.byte_at(op, 0)
+        let olen = str.len(op)
+        if olen == 1 {
+            if b0 == 43 { return v_num(a + b) }       // +
+            if b0 == 45 { return v_num(a - b) }       // -
+            if b0 == 42 { return v_num(a * b) }       // *
+            if b0 == 47 { return v_num(a / b) }       // /
+            if b0 == 60 { return v_bool(if a < b { 1 } else { 0 }) } // <
+            if b0 == 62 { return v_bool(if a > b { 1 } else { 0 }) } // >
+            if b0 == 94 { // ^
+                let r = (fast_i32(a) ^ fast_i32(b)) & 0xffffffff
+                return v_num((if r >= 2147483648 { r - 4294967296 } else { r }) as f64)
+            }
+            if b0 == 38 { // &
+                let r = (fast_i32(a) & fast_i32(b)) & 0xffffffff
+                return v_num((if r >= 2147483648 { r - 4294967296 } else { r }) as f64)
+            }
+            if b0 == 124 { // |
+                let r = (fast_i32(a) | fast_i32(b)) & 0xffffffff
+                return v_num((if r >= 2147483648 { r - 4294967296 } else { r }) as f64)
+            }
+            if b0 == 37 { // % (fast integer path!)
+                if b > 0.0 && a >= 0.0 && a <= 9007199254740991.0 && b <= 9007199254740991.0 {
+                    let ia = a as i64; let ib = b as i64
+                    if (ia as f64) == a && (ib as f64) == b { return v_num((ia % ib) as f64) }
+                }
+            }
+        } else if olen == 2 {
+            let b1 = str.byte_at(op, 1)
+            if b0 == 60 && b1 == 61 { return v_bool(if a <= b { 1 } else { 0 }) } // <=
+            if b0 == 62 && b1 == 61 { return v_bool(if a >= b { 1 } else { 0 }) } // >=
+            if b0 == 61 && b1 == 61 { return v_bool(if a == b { 1 } else { 0 }) } // ==
+            if b0 == 33 && b1 == 61 { return v_bool(if a == b { 0 } else { 1 }) } // !=
+            if b0 == 62 && b1 == 62 { // >>
+                return v_num((fast_i32(a) >> (fast_i32(b) & 31)) as f64)
+            }
+            if b0 == 60 && b1 == 60 { // <<
+                let r = (fast_i32(a) << (fast_i32(b) & 31)) & 0xffffffff
+                return v_num((if r >= 2147483648 { r - 4294967296 } else { r }) as f64)
+            }
+        } else if olen == 3 {
+            if b0 == 61 { return v_bool(if a == b { 1 } else { 0 }) } // ===
+            if b0 == 33 { return v_bool(if a == b { 0 } else { 1 }) } // !==
+        }
+    }
     if str.eq(op, "+") == 1 {
         let lp = to_primitive(lv, 2); if VM_FLOW == FL_THROW { return v_undef() }
         let rp = to_primitive(rv, 2); if VM_FLOW == FL_THROW { return v_undef() }
@@ -2960,6 +3362,33 @@ fn eval_expr(id: i64, eid: i64) -> VmVal {
     VM_STEPS += 1
     if VM_STEPS > VM_MAX_STEPS { return throw_err(3, "Execution step limit exceeded") }
     let k = js_ast.nk(id)
+
+    // Fast dispatch for the 4 hottest expression kinds (NK_IDENT, NK_NUM, NK_STR, NK_BINARY)!
+    if k == NK_IDENT {
+        let nm = js_ast.nstr(id)
+        if str.len(nm) == 10 && str.byte_at(nm, 3) == 46 && str.eq(nm, "new.target") == 1 {
+            return if VM_NEW_TARGET >= 0 { v_obj(VM_NEW_TARGET) } else { v_undef() }
+        }
+        return env_get(eid, nm)
+    }
+    if k == NK_NUM   { return v_num(js_ast.nnum(id)) }
+    if k == NK_STR   { return v_str(js_ast.nstr(id)) }
+    if k == NK_BOOL  { return v_bool(js_ast.na(id)) }
+    if k == NK_NULL  { return v_null() }
+    if k == NK_THIS  { return cur_this() }
+    if k == NK_BINARY && VM_GEN_RESUMING == 0 {
+        let op = js_ast.nstr(id)
+        let lhs_n = js_ast.na(id)
+        if !(str.len(op) == 2 && str.byte_at(op, 0) == 105 && lhs_n >= 0 && js_ast.nk(lhs_n) == NK_IDENT && js_ast.nd(lhs_n) == 8) {
+            let lv = eval_expr(lhs_n, eid)
+            if VM_FLOW == FL_YIELD { gen_push_frame(NK_BINARY, 0, 0, 0, v_undef()); return v_undef() }
+            if VM_FLOW != FL_NONE { return v_undef() }
+            let rv = eval_expr(js_ast.nb(id), eid)
+            if VM_FLOW == FL_YIELD { gen_push_frame(NK_BINARY, 1, 0, 0, lv); return v_undef() }
+            if VM_FLOW != FL_NONE { return v_undef() }
+            return eval_binary_op(op, lv, rv)
+        }
+    }
 
     if k == NK_YIELD {
         // Generator yield / yield*
@@ -3333,9 +3762,36 @@ fn eval_expr(id: i64, eid: i64) -> VmVal {
         }
     }
     if k == NK_UPDATE {
-        let arg = js_ast.na(id); let is_pre = js_ast.nb(id); let delta = if str.eq(js_ast.nstr(id), "++") == 1 { 1.0 } else { -1.0 }
+        let arg = js_ast.na(id); let is_pre = js_ast.nb(id); let delta = if str.byte_at(js_ast.nstr(id), 0) == 43 { 1.0 } else { -1.0 }
         if js_ast.nk(arg) == NK_IDENT {
             let nm = js_ast.nstr(arg)
+            // Fast single-lookup update for local binding or own global writable data property!
+            var cur = eid
+            while cur >= 0 {
+                if HE_KIND[cur] == 2 { break }
+                let b = env_find_local(cur, nm)
+                if b >= 0 {
+                    if (HB_FLAGS[b] & 2) != 0 { return throw_err(2, str.concat("Cannot access before initialization: ", nm)) }
+                    if (HB_FLAGS[b] & 1) != 0 { return throw_err(1, "Assignment to constant variable") }
+                    if HB_TAG[b] == VT_NUM {
+                        let old_n = HB_NUM[b]
+                        let new_n = old_n + delta
+                        HB_NUM[b] = new_n
+                        return v_num(if is_pre == 1 { new_n } else { old_n })
+                    }
+                    break
+                }
+                if cur == 0 {
+                    let gp = find_own_prop(OID_GLOBAL, nm)
+                    if gp >= 0 && (HP_ATTR[gp] & PA_ACC) == 0 && (HP_ATTR[gp] & PA_W) != 0 && HP_TAG[gp] == VT_NUM {
+                        let old_n = HP_NUM[gp]
+                        let new_n = old_n + delta
+                        HP_NUM[gp] = new_n
+                        return v_num(if is_pre == 1 { new_n } else { old_n })
+                    }
+                }
+                cur = HE_PARENT[cur]
+            }
             let old_v = env_get(eid, nm); if VM_FLOW != FL_NONE { return v_undef() }
             let old_n = to_number(old_v); if VM_FLOW != FL_NONE { return v_undef() }
             let new_n = old_n + delta
@@ -3414,6 +3870,44 @@ fn eval_expr(id: i64, eid: i64) -> VmVal {
             if js_ast.nk(lhs) == NK_IDENT { set_fn_name_if_anon(rhs, rv, js_ast.nstr(lhs)) }
             bind_pattern(lhs, rv, eid, 0)
             return rv
+        }
+        // Fast path for `ident += num` (zero string slice allocation & single binding lookup!)
+        if js_ast.nk(lhs) == NK_IDENT && str.len(op) == 2 && str.byte_at(op, 0) == 43 {
+            let nm = js_ast.nstr(lhs)
+            var cur = eid
+            while cur >= 0 {
+                if HE_KIND[cur] == 2 { break }
+                let b = env_find_local(cur, nm)
+                if b >= 0 {
+                    if (HB_FLAGS[b] & 3) == 0 && HB_TAG[b] == VT_NUM {
+                        let rv = eval_expr(rhs, eid); if VM_FLOW != FL_NONE { return v_undef() }
+                        if rv.tag == VT_NUM {
+                            let nn = HB_NUM[b] + rv.num
+                            HB_NUM[b] = nn
+                            return v_num(nn)
+                        }
+                        let nv = eval_binary_op("+", v_num(HB_NUM[b]), rv); if VM_FLOW != FL_NONE { return v_undef() }
+                        HB_TAG[b] = nv.tag; HB_NUM[b] = nv.num; HB_STR.set(b, nv.s); HB_ID[b] = nv.id
+                        return nv
+                    }
+                    break
+                }
+                if cur == 0 {
+                    let gp = find_own_prop(OID_GLOBAL, nm)
+                    if gp >= 0 && (HP_ATTR[gp] & PA_ACC) == 0 && (HP_ATTR[gp] & PA_W) != 0 && HP_TAG[gp] == VT_NUM {
+                        let rv = eval_expr(rhs, eid); if VM_FLOW != FL_NONE { return v_undef() }
+                        if rv.tag == VT_NUM {
+                            let nn = HP_NUM[gp] + rv.num
+                            HP_NUM[gp] = nn
+                            return v_num(nn)
+                        }
+                        let nv = eval_binary_op("+", v_num(HP_NUM[gp]), rv); if VM_FLOW != FL_NONE { return v_undef() }
+                        HP_TAG[gp] = nv.tag; HP_NUM[gp] = nv.num; HP_STR.set(gp, nv.s); HP_ID[gp] = nv.id
+                        return nv
+                    }
+                }
+                cur = HE_PARENT[cur]
+            }
         }
         // Compound assignment
         let base_op = str.slice(op, 0, str.len(op) - 1)
@@ -3550,6 +4044,32 @@ fn eval_expr(id: i64, eid: i64) -> VmVal {
                 if VM_FLOW == FL_YIELD { gen_push_frame(NK_CALL, 0, 0, -1, v_undef()); return v_undef() }
                 if VM_FLOW != FL_NONE { return v_undef() }
                 if is_new == 0 && js_ast.nd(id) == 1 && (callee.tag == VT_UNDEF || callee.tag == VT_NULL) { return v_undef() }
+            }
+        }
+        // Fast zero-Vec-alloc path for 0/1/2-arg calls to pure JS functions (e.g. recursive fib, helpers)!
+        if saved_arr_oid < 0 && is_new == 0 && is_super_call == 0 && is_direct_eval == 0 && ln <= 2 && callee.tag == VT_OBJ && can_fast_call_js(callee.id) == 1 {
+            var has_sp: i64 = 0
+            if ln >= 1 && js_ast.nk(js_ast.nlist(st)) == NK_SPREAD { has_sp = 1 }
+            if ln >= 2 && js_ast.nk(js_ast.nlist(st + 1)) == NK_SPREAD { has_sp = 1 }
+            if has_sp == 0 {
+                var fa0 = v_undef(); var fa1 = v_undef()
+                if ln >= 1 {
+                    fa0 = eval_expr(js_ast.nlist(st), eid)
+                    if VM_FLOW == FL_YIELD {
+                        let sarr = new_array(0); obj_def_data(sarr, "__this", this_arg, PA_ALL)
+                        gen_push_frame(NK_CALL, 1, 0, sarr, callee); return v_undef()
+                    }
+                    if VM_FLOW != FL_NONE { return v_undef() }
+                }
+                if ln >= 2 {
+                    fa1 = eval_expr(js_ast.nlist(st + 1), eid)
+                    if VM_FLOW == FL_YIELD {
+                        let sarr = new_array(1); obj_def_data(sarr, "0", fa0, PA_ALL); obj_def_data(sarr, "__this", this_arg, PA_ALL)
+                        gen_push_frame(NK_CALL, 1, 1, sarr, callee); return v_undef()
+                    }
+                    if VM_FLOW != FL_NONE { return v_undef() }
+                }
+                return call_js_fast(callee.id, this_arg, fa0, fa1, ln)
             }
         }
         var at = Vec.with_capacity(ln + 2); var an: Vec[f64] = Vec.with_capacity(ln + 2)
@@ -5167,8 +5687,14 @@ fn dispatch_array_proto(mid: i64, this_arg: VmVal, at: Vec, an: Vec[f64], asv: S
         if is_callable(a0) == 0 { return throw_err(1, "Callback is not a function") }
         if mid == 21 || mid == 22 {
             let is_right = if mid == 22 { 1 } else { 0 }
+            let fast_cb = if a0.tag == VT_OBJ && can_fast_call_js(a0.id) == 1 { 1 } else { 0 }
             var acc = v_undef(); var has_acc: i64 = 0
             if at.len() >= 2 { acc = a1; has_acc = 1 }
+            var ct = Vec.with_capacity(4); var cn: Vec[f64] = Vec.with_capacity(4); var cs = StrVec.with_capacity(4); var ci = Vec.with_capacity(4)
+            ct.push(0); ct.push(0); ct.push(VT_NUM); ct.push(VT_OBJ)
+            cn.push(0.0); cn.push(0.0); cn.push(0.0); cn.push(0.0)
+            cs.push(""); cs.push(""); cs.push(""); cs.push("")
+            ci.push(0); ci.push(0); ci.push(0); ci.push(oid)
             var k = if is_right == 1 { len - 1 } else { 0 }
             while (if is_right == 1 { k >= 0 } else { k < len }) {
                 if vm_tick() == 1 { return v_undef() }
@@ -5176,12 +5702,13 @@ fn dispatch_array_proto(mid: i64, this_arg: VmVal, at: Vec, an: Vec[f64], asv: S
                 if obj_has_prop(oid, ks) == 1 {
                     let ev = obj_get(oid, ks, v_obj(oid)); if VM_FLOW == FL_THROW { return v_undef() }
                     if has_acc == 0 { acc = ev; has_acc = 1 }
-                    else {
-                        var ct = Vec.with_capacity(4); var cn: Vec[f64] = Vec.with_capacity(4); var cs = StrVec.with_capacity(4); var ci = Vec.with_capacity(4)
-                        ct.push(acc.tag); cn.push(acc.num); cs.push(acc.s); ci.push(acc.id)
-                        ct.push(ev.tag); cn.push(ev.num); cs.push(ev.s); ci.push(ev.id)
-                        ct.push(VT_NUM); cn.push(k as f64); cs.push(""); ci.push(0)
-                        ct.push(VT_OBJ); cn.push(0.0); cs.push(""); ci.push(oid)
+                    else if fast_cb == 1 {
+                        acc = call_js_fast(a0.id, v_undef(), acc, ev, 2)
+                        if VM_FLOW == FL_THROW { return v_undef() }
+                    } else {
+                        ct[0] = acc.tag; cn[0] = acc.num; cs.set(0, acc.s); ci[0] = acc.id
+                        ct[1] = ev.tag; cn[1] = ev.num; cs.set(1, ev.s); ci[1] = ev.id
+                        cn[2] = k as f64
                         acc = call_callable(a0, v_undef(), ct, cn, cs, ci, 0)
                         if VM_FLOW == FL_THROW { return v_undef() }
                     }
@@ -5194,6 +5721,12 @@ fn dispatch_array_proto(mid: i64, this_arg: VmVal, at: Vec, an: Vec[f64], asv: S
         if mid == 15 && len > 4294967295 { return throw_err(3, "Invalid array length") }
         let out = if mid == 15 { array_species_create(oid, len) } else if mid == 16 { array_species_create(oid, 0) } else { -1 }
         if VM_FLOW == FL_THROW { return v_undef() }
+        let fast_cb = if a0.tag == VT_OBJ && can_fast_call_js(a0.id) == 1 { 1 } else { 0 }
+        var ct = Vec.with_capacity(3); var cn: Vec[f64] = Vec.with_capacity(3); var cs = StrVec.with_capacity(3); var ci = Vec.with_capacity(3)
+        ct.push(0); ct.push(VT_NUM); ct.push(VT_OBJ)
+        cn.push(0.0); cn.push(0.0); cn.push(0.0)
+        cs.push(""); cs.push(""); cs.push("")
+        ci.push(0); ci.push(0); ci.push(oid)
         var out_n: i64 = 0; var k: i64 = 0
         while k < len {
             if vm_tick_arr() == 1 { return v_undef() }
@@ -5201,13 +5734,15 @@ fn dispatch_array_proto(mid: i64, this_arg: VmVal, at: Vec, an: Vec[f64], asv: S
             let present = if mid == 19 || mid == 20 { 1 } else { obj_has_prop(oid, ks) }
             if present == 1 {
                 let ev = obj_get(oid, ks, v_obj(oid)); if VM_FLOW == FL_THROW { return v_undef() }
-                var ct = Vec.with_capacity(3); var cn: Vec[f64] = Vec.with_capacity(3); var cs = StrVec.with_capacity(3); var ci = Vec.with_capacity(3)
-                ct.push(ev.tag); cn.push(ev.num); cs.push(ev.s); ci.push(ev.id)
-                ct.push(VT_NUM); cn.push(k as f64); cs.push(""); ci.push(0)
-                ct.push(VT_OBJ); cn.push(0.0); cs.push(""); ci.push(oid)
-                let rv = call_callable(a0, a1, ct, cn, cs, ci, 0)
+                let rv = if fast_cb == 1 {
+                    call_js_fast(a0.id, a1, ev, v_num(k as f64), 2)
+                } else {
+                    ct[0] = ev.tag; cn[0] = ev.num; cs.set(0, ev.s); ci[0] = ev.id
+                    cn[1] = k as f64
+                    call_callable(a0, a1, ct, cn, cs, ci, 0)
+                }
                 if VM_FLOW == FL_THROW { return v_undef() }
-                if mid == 15 { obj_def_data(out, str.from_i64(k), rv, PA_ALL) }
+                if mid == 15 { obj_def_data(out, ks, rv, PA_ALL) }
                 else if mid == 16 && to_boolean(rv) == 1 { obj_def_data(out, str.from_i64(out_n), ev, PA_ALL); out_n += 1 }
                 else if mid == 17 && to_boolean(rv) == 0 { return v_bool(0) }
                 else if mid == 18 && to_boolean(rv) == 1 { return v_bool(1) }
@@ -7110,7 +7645,9 @@ pub fn reset_realm() {
         HO_PHEAD = Vec.with_capacity(2048); HO_PTAIL = Vec.with_capacity(2048)
         HO_PRIM_N = Vec.with_capacity(2048); HO_PRIM_S = StrVec.with_capacity(2048); HO_PRIM_S2 = StrVec.with_capacity(2048)
         HO_PRIM_I = Vec.with_capacity(2048); HO_ENV = Vec.with_capacity(2048); HO_AUX = Vec.with_capacity(2048)
-        HO_CLS_AST = Vec.with_capacity(2048); HO_CLS_ENV = Vec.with_capacity(2048); HO_HOME_OBJ = Vec.with_capacity(2048)
+        HO_CLS_AST = Vec.with_capacity(2048); HO_CLS_ENV = Vec.with_capacity(2048); HO_HOME_OBJ = Vec.with_capacity(2048); HO_PCNT = Vec.with_capacity(2048)
+        HP_HT_CAP = 0; HP_HT_CNT = 0; HP_HT_GEN = 1
+        FN_META_GEN = 1; FN_META_NODE_GEN = Vec.with_capacity(256); FN_META_FLAGS = Vec.with_capacity(256)
         HP_KEY = StrVec.with_capacity(8192); HP_TAG = Vec.with_capacity(8192); HP_NUM = Vec.with_capacity(8192)
         HP_STR = StrVec.with_capacity(8192); HP_ID = Vec.with_capacity(8192); HP_ATTR = Vec.with_capacity(8192)
         HP_GET = Vec.with_capacity(8192); HP_SET = Vec.with_capacity(8192); HP_NEXT = Vec.with_capacity(8192)
@@ -7142,7 +7679,9 @@ pub fn reset_realm() {
     } else {
         HO_KIND.clear(); HO_PROTO.clear(); HO_EXT.clear(); HO_PHEAD.clear(); HO_PTAIL.clear()
         HO_PRIM_N.clear(); HO_PRIM_S.clear(); HO_PRIM_S2.clear(); HO_PRIM_I.clear(); HO_ENV.clear(); HO_AUX.clear()
-        HO_CLS_AST.clear(); HO_CLS_ENV.clear(); HO_HOME_OBJ.clear()
+        HO_CLS_AST.clear(); HO_CLS_ENV.clear(); HO_HOME_OBJ.clear(); HO_PCNT.clear()
+        HP_HT_GEN += 1; HP_HT_CNT = 0
+        FN_META_GEN += 1
         HP_KEY.clear(); HP_TAG.clear(); HP_NUM.clear(); HP_STR.clear(); HP_ID.clear(); HP_ATTR.clear(); HP_GET.clear(); HP_SET.clear(); HP_NEXT.clear()
         HE_PARENT.clear(); HE_KIND.clear(); HE_OBJ.clear(); HE_BHEAD.clear()
         HB_NAME.clear(); HB_TAG.clear(); HB_NUM.clear(); HB_STR.clear(); HB_ID.clear(); HB_FLAGS.clear(); HB_NEXT.clear()
@@ -7391,6 +7930,7 @@ pub fn reset_realm() {
     reg_m(OID_ARR_PROTO, "toReversed", NF_ARR_P_BASE + 30, 0); reg_m(OID_ARR_PROTO, "toSorted", NF_ARR_P_BASE + 31, 1)
     reg_m(OID_ARR_PROTO, "with", NF_ARR_P_BASE + 32, 2)
     let arr_vals_fn = make_native_fn(NF_ARR_P_BASE + 33, "values", 0, 0)
+    OID_ARR_VALUES_FN = arr_vals_fn
     obj_def_data(OID_ARR_PROTO, "values", v_obj(arr_vals_fn), PA_WC)
     obj_def_data(OID_ARR_PROTO, sym_key(SYM_ITER), v_obj(arr_vals_fn), PA_WC)
     reg_m(OID_ARR_PROTO, "keys", NF_ARR_P_BASE + 34, 0)

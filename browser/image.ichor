@@ -28,37 +28,134 @@ fn push_png_chunk(out: Bytes, ctype: str, data: Bytes) {
     push_u32_be(out, crc)
 }
 
-pub fn encode_png(w: i64, h: i64, rgba: Bytes) -> Bytes {
-    var out = Bytes.with_capacity(w * h * 4 + h + 128)
-    // PNG 8-byte signature
-    out.push(137); out.push(80); out.push(78); out.push(71)
-    out.push(13); out.push(10); out.push(26); out.push(10)
-    // IHDR
-    var ihdr = Bytes.with_capacity(13)
-    push_u32_be(ihdr, w)
-    push_u32_be(ihdr, h)
-    ihdr.push(8) // 8-bit depth
-    ihdr.push(6) // RGBA
-    ihdr.push(0); ihdr.push(0); ihdr.push(0)
-    push_png_chunk(out, "IHDR", ihdr)
-    // Raw scanlines with filter byte 0 per row
-    let row_bytes = w * 4
-    var raw = Bytes.zeroed((row_bytes + 1) * h)
-    var y: i64 = 0
-    while y < h {
-        let doff = y * (row_bytes + 1)
-        let soff = y * row_bytes
-        raw[doff] = 0
-        var x: i64 = 0
-        while x < row_bytes {
-            raw[doff + 1 + x] = rgba[soff + x]
-            x += 1
+fn write_u32_be(b: Bytes, off: i64, v: i64) {
+    b[off] = (v >> 24) & 255
+    b[off + 1] = (v >> 16) & 255
+    b[off + 2] = (v >> 8) & 255
+    b[off + 3] = v & 255
+}
+
+fn copy_adler_chunk(dst: Bytes, doff: i64, src: Bytes, soff: i64, len: i64, adler_st: Vec) {
+    var s1 = adler_st[0]
+    var s2 = adler_st[1]
+    var i: i64 = 0
+    while i < len {
+        var cend = i + 5500
+        if cend > len { cend = len }
+        let cend4 = cend - 3
+        while i < cend4 {
+            let word = src.get_u32_le(soff + i)
+            dst.set_u32_le(doff + i, word)
+            s1 += word & 255; s2 += s1
+            s1 += (word >> 8) & 255; s2 += s1
+            s1 += (word >> 16) & 255; s2 += s1
+            s1 += (word >> 24) & 255; s2 += s1
+            i += 4
         }
-        y += 1
+        while i < cend {
+            let bv = src[soff + i]
+            dst[doff + i] = bv
+            s1 += bv; s2 += s1
+            i += 1
+        }
+        s1 = s1 % 65521
+        s2 = s2 % 65521
     }
-    let zdata = inflate.zlib_compress_stored(raw)
-    push_png_chunk(out, "IDAT", zdata)
-    push_png_chunk(out, "IEND", Bytes.with_capacity(16))
+    adler_st[0] = s1
+    adler_st[1] = s2
+}
+
+pub fn encode_png(w: i64, h: i64, rgba: Bytes) -> Bytes {
+    // Zero-intermediate-copy single-allocation PNG encoder:
+    // Streams RGBA rows directly into RFC 1951 stored blocks while computing deferred-modulo Adler-32 + Slice-by-4 CRC-32!
+    let row_bytes = w * 4
+    let raw_len = (row_bytes + 1) * h
+    let nblks = if raw_len == 0 { 1 } else { (raw_len + 65534) / 65535 }
+    let zlen = 2 + raw_len + nblks * 5 + 4
+    let total = 8 + 25 + 12 + zlen + 12
+    var out = Bytes.zeroed(total)
+    // 1. PNG 8-byte signature
+    out[0] = 137; out[1] = 80; out[2] = 78; out[3] = 71
+    out[4] = 13; out[5] = 10; out[6] = 26; out[7] = 10
+    // 2. IHDR chunk (offset 8..33)
+    write_u32_be(out, 8, 13)
+    out[12] = 73; out[13] = 72; out[14] = 68; out[15] = 82 // "IHDR"
+    write_u32_be(out, 16, w)
+    write_u32_be(out, 20, h)
+    out[24] = 8; out[25] = 6; out[26] = 0; out[27] = 0; out[28] = 0
+    write_u32_be(out, 29, inflate.crc32_range(out, 12, 17))
+    // 3. IDAT chunk header (offset 33..41)
+    write_u32_be(out, 33, zlen)
+    let idat_tstart: i64 = 37
+    out[37] = 73; out[38] = 68; out[39] = 65; out[40] = 84 // "IDAT"
+    // Zlib header
+    var dp: i64 = 41
+    out[dp] = 0x78; out[dp + 1] = 0x01
+    dp += 2
+
+    var adler_st = Vec.with_capacity(2)
+    adler_st.push(1); adler_st.push(0)
+    var raw_rem = raw_len
+    var blk_rem: i64 = 0
+
+    if raw_len == 0 {
+        out[dp] = 1; out[dp + 1] = 0; out[dp + 2] = 0; out[dp + 3] = 255; out[dp + 4] = 255
+        dp += 5
+    } else {
+        var y: i64 = 0
+        while y < h {
+            if blk_rem == 0 {
+                blk_rem = if raw_rem > 65535 { 65535 } else { raw_rem }
+                let fin = if blk_rem == raw_rem { 1 } else { 0 }
+                out[dp] = fin
+                out[dp + 1] = blk_rem & 255
+                out[dp + 2] = (blk_rem >> 8) & 255
+                let nb = blk_rem ^ 0xffff
+                out[dp + 3] = nb & 255
+                out[dp + 4] = (nb >> 8) & 255
+                dp += 5
+            }
+            // Filter byte 0
+            out[dp] = 0
+            dp += 1
+            blk_rem -= 1
+            raw_rem -= 1
+            adler_st[1] = (adler_st[1] + adler_st[0]) % 65521
+
+            let soff = y * row_bytes
+            var x: i64 = 0
+            while x < row_bytes {
+                if blk_rem == 0 {
+                    blk_rem = if raw_rem > 65535 { 65535 } else { raw_rem }
+                    let fin = if blk_rem == raw_rem { 1 } else { 0 }
+                    out[dp] = fin
+                    out[dp + 1] = blk_rem & 255
+                    out[dp + 2] = (blk_rem >> 8) & 255
+                    let nb = blk_rem ^ 0xffff
+                    out[dp + 3] = nb & 255
+                    out[dp + 4] = (nb >> 8) & 255
+                    dp += 5
+                }
+                var chunk = row_bytes - x
+                if chunk > blk_rem { chunk = blk_rem }
+                copy_adler_chunk(out, dp, rgba, soff + x, chunk, adler_st)
+                dp += chunk
+                x += chunk
+                blk_rem -= chunk
+                raw_rem -= chunk
+            }
+            y += 1
+        }
+    }
+    let adler = (((adler_st[1] % 65521) << 16) | (adler_st[0] % 65521)) & 0xffffffff
+    write_u32_be(out, dp, adler)
+    dp += 4
+    write_u32_be(out, dp, inflate.crc32_range(out, idat_tstart, 4 + zlen))
+    dp += 4
+    // 4. IEND chunk
+    write_u32_be(out, dp, 0)
+    out[dp + 4] = 73; out[dp + 5] = 69; out[dp + 6] = 78; out[dp + 7] = 68 // "IEND"
+    write_u32_be(out, dp + 8, 0xae426082)
     out
 }
 

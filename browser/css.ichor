@@ -132,9 +132,20 @@ static mut CSS_RULE_DECL_LEN: Vec = 0
 static mut CSS_RULE_SPEC: Vec = 0
 static mut CSS_RULE_ORDER: Vec = 0
 static mut CSS_RULE_ORIGIN: Vec = 0 // 0=UA, 1=Author
+static mut CSS_RULE_SIMPLE: Vec = 0 // 1 if single compound selector (no combinators)
 static mut CSS_DECL_PROP: StrVec = 0
 static mut CSS_DECL_VAL: StrVec = 0
 static mut CSS_DECL_IMP: Vec = 0
+static mut CSS_TMP_RIDS: Vec = 0
+static mut CSS_TMP_KEYS: Vec = 0
+
+// Per-node computed style cache (O(1) generation invalidation; clone on hit for zero aliasing)
+static mut CSS_ST_CACHE_GEN: i64 = 1
+static mut CSS_ST_NODE_GEN: Vec = 0
+static mut CSS_ST_NODE_PFS: Vec[f64] = 0
+static mut CSS_ST_NODE_PCOL: Vec = 0
+static mut CSS_ST_NODE_PW: Vec[f64] = 0
+static mut CSS_ST_NODE_VAL: Vec[Style] = 0
 
 // Fast selector buckets: map key -> head index into linked list CSS_BKT_RULE / CSS_BKT_NEXT
 static mut CSS_BKT_ID: StrMap = 0
@@ -298,9 +309,17 @@ pub fn reset(vw: f64, vh: f64) {
         CSS_RULE_SPEC = Vec.with_capacity(2048)
         CSS_RULE_ORDER = Vec.with_capacity(2048)
         CSS_RULE_ORIGIN = Vec.with_capacity(2048)
+        CSS_RULE_SIMPLE = Vec.with_capacity(2048)
         CSS_DECL_PROP = StrVec.with_capacity(8192)
         CSS_DECL_VAL = StrVec.with_capacity(8192)
         CSS_DECL_IMP = Vec.with_capacity(8192)
+        CSS_TMP_RIDS = Vec.with_capacity(64)
+        CSS_TMP_KEYS = Vec.with_capacity(64)
+        CSS_ST_NODE_GEN = Vec.with_capacity(4096)
+        CSS_ST_NODE_PFS = Vec.with_capacity(4096)
+        CSS_ST_NODE_PCOL = Vec.with_capacity(4096)
+        CSS_ST_NODE_PW = Vec.with_capacity(4096)
+        CSS_ST_NODE_VAL = Vec.with_capacity(4096)
         CSS_BKT_ID = StrMap.with_capacity(512)
         CSS_BKT_CLS = StrMap.with_capacity(1024)
         CSS_BKT_TAG = StrMap.with_capacity(256)
@@ -318,8 +337,9 @@ pub fn reset(vw: f64, vh: f64) {
         CSS_READY = 1
     } else {
         CSS_RULE_SEL.clear(); CSS_RULE_DECL_START.clear(); CSS_RULE_DECL_LEN.clear()
-        CSS_RULE_SPEC.clear(); CSS_RULE_ORDER.clear(); CSS_RULE_ORIGIN.clear()
+        CSS_RULE_SPEC.clear(); CSS_RULE_ORDER.clear(); CSS_RULE_ORIGIN.clear(); CSS_RULE_SIMPLE.clear()
         CSS_DECL_PROP.clear(); CSS_DECL_VAL.clear(); CSS_DECL_IMP.clear()
+        CSS_ST_CACHE_GEN += 1
         CSS_BKT_ID.clear(); CSS_BKT_CLS.clear(); CSS_BKT_TAG.clear(); CSS_BKT_UNIV.clear()
         CSS_BKT_RULE.clear(); CSS_BKT_NEXT.clear()
         CSS_VARS_MAP.clear(); CSS_VARS_VAL.clear()
@@ -330,6 +350,67 @@ pub fn reset(vw: f64, vh: f64) {
 }
 
 pub fn rule_count() -> i64 { CSS_RULE_SEL.len() }
+
+pub fn clear_style_cache() {
+    CSS_ST_CACHE_GEN += 1
+}
+
+fn is_simple_selector(sel: str) -> i64 {
+    let n = str.len(sel)
+    var par: i64 = 0
+    var brk: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let c = str.byte_at(sel, i)
+        if c == 40 { par += 1 }
+        else if c == 41 && par > 0 { par -= 1 }
+        else if c == 91 { brk += 1 }
+        else if c == 93 && brk > 0 { brk -= 1 }
+        else if par == 0 && brk == 0 && (c <= 32 || c == 62 || c == 43 || c == 126) {
+            return 0
+        }
+        i += 1
+    }
+    if n > 0 { 1 } else { 0 }
+}
+
+pub fn clone_style(s: Style) -> Style {
+    Style {
+        display: s.display, position: s.position, box_sizing: s.box_sizing,
+        width: s.width, width_u: s.width_u, height: s.height, height_u: s.height_u,
+        min_width: s.min_width, min_width_u: s.min_width_u, max_width: s.max_width, max_width_u: s.max_width_u,
+        min_height: s.min_height, min_height_u: s.min_height_u, max_height: s.max_height, max_height_u: s.max_height_u,
+        mt: s.mt, mr: s.mr, mb: s.mb, ml: s.ml, mt_auto: s.mt_auto, mb_auto: s.mb_auto, ml_auto: s.ml_auto, mr_auto: s.mr_auto,
+        pt: s.pt, pr: s.pr, pb: s.pb, pl: s.pl,
+        bt: s.bt, br: s.br, bb: s.bb, bl: s.bl,
+        bs_t: s.bs_t, bs_r: s.bs_r, bs_b: s.bs_b, bs_l: s.bs_l,
+        btc: s.btc, brc: s.brc, bbc: s.bbc, blc: s.blc,
+        radius: s.radius,
+        top: s.top, top_u: s.top_u, right: s.right, right_u: s.right_u,
+        bottom: s.bottom, bottom_u: s.bottom_u, left: s.left, left_u: s.left_u,
+        z_index: s.z_index, float_mode: s.float_mode, clear_mode: s.clear_mode,
+        overflow_x: s.overflow_x, overflow_y: s.overflow_y,
+        visibility: s.visibility, opacity: s.opacity,
+        color: s.color, bg_color: s.bg_color,
+        bg_grad: s.bg_grad, bg_grad_ang: s.bg_grad_ang, bg_grad_c1: s.bg_grad_c1, bg_grad_c2: s.bg_grad_c2,
+        bg_img: s.bg_img, bg_attach: s.bg_attach, bg_repeat: s.bg_repeat, bg_pos_x: s.bg_pos_x, bg_pos_y: s.bg_pos_y,
+        content: s.content, has_content: s.has_content, parent_float: s.parent_float,
+        shadow_x: s.shadow_x, shadow_y: s.shadow_y, shadow_blur: s.shadow_blur, shadow_color: s.shadow_color,
+        font_size: s.font_size, font_weight: s.font_weight, font_italic: s.font_italic, font_family: s.font_family,
+        line_height: s.line_height, letter_spacing: s.letter_spacing,
+        text_align: s.text_align, text_decor: s.text_decor, text_transform: s.text_transform,
+        white_space: s.white_space, list_style: s.list_style,
+        flex_dir: s.flex_dir, flex_wrap: s.flex_wrap, justify: s.justify, align_items: s.align_items,
+        align_self: s.align_self, align_content: s.align_content, justify_items: s.justify_items, justify_self: s.justify_self,
+        flex_grow: s.flex_grow, flex_shrink: s.flex_shrink, flex_basis: s.flex_basis, flex_basis_u: s.flex_basis_u,
+        row_gap: s.row_gap, col_gap: s.col_gap, order: s.order,
+        grid_cols: s.grid_cols, grid_rows: s.grid_rows, grid_auto_cols: s.grid_auto_cols,
+        grid_auto_rows: s.grid_auto_rows, grid_auto_flow: s.grid_auto_flow,
+        grid_col_start: s.grid_col_start, grid_col_end: s.grid_col_end, grid_col_span: s.grid_col_span,
+        grid_row_start: s.grid_row_start, grid_row_end: s.grid_row_end, grid_row_span: s.grid_row_span,
+        border_collapse: s.border_collapse, border_spacing: s.border_spacing
+    }
+}
 
 fn hex_nibble(c: i64) -> i64 {
     if c >= 48 && c <= 57 { return c - 48 }
@@ -911,6 +992,7 @@ pub fn add_rule(sel_list: str, decls: str, origin: i64) {
                     CSS_RULE_SPEC.push(calc_specificity(sel))
                     CSS_RULE_ORDER.push(rid)
                     CSS_RULE_ORIGIN.push(origin)
+                    CSS_RULE_SIMPLE.push(is_simple_selector(sel))
                     index_rule(rid, sel)
                     // Capture :root custom properties eagerly!
                     if str.eq(sel, ":root") == 1 || str.eq(sel, "html") == 1 || str.eq(sel, "body") == 1 {
@@ -1248,6 +1330,10 @@ pub fn query_selector(root: i64, sel_list: str) -> i64 {
 }
 
 pub fn match_selector(node: i64, sel: str) -> i64 {
+    // Fast path: single compound selector (no combinators) -> ZERO allocations!
+    if is_simple_selector(sel) == 1 {
+        return match_simple_compound(node, sel)
+    }
     // Split selector into compound parts + combinators (' ', '>', '+', '~') and match right-to-left
     var parts = StrVec.with_capacity(8)
     var combs = Vec.with_capacity(8)
@@ -2273,7 +2359,12 @@ fn collect_bucket(head: i64, node: i64, out_rids: Vec, out_keys: Vec) {
     var cur = head
     while cur >= 0 {
         let rid = CSS_BKT_RULE[cur]
-        if match_selector(node, CSS_RULE_SEL.get(rid)) == 1 {
+        let matched = if CSS_RULE_SIMPLE[rid] == 1 {
+            match_simple_compound(node, CSS_RULE_SEL.get(rid))
+        } else {
+            match_selector(node, CSS_RULE_SEL.get(rid))
+        }
+        if matched == 1 {
             out_rids.push(rid)
             // Sort key: origin(1) << 44 | specificity(24) << 20 | order(20)
             let k = (CSS_RULE_ORIGIN[rid] << 44) | (CSS_RULE_SPEC[rid] << 20) | (CSS_RULE_ORDER[rid] & 0xfffff)
@@ -2284,13 +2375,21 @@ fn collect_bucket(head: i64, node: i64, out_rids: Vec, out_keys: Vec) {
 }
 
 pub fn compute_style_for_node(node: i64, parent_st: Style) -> Style {
+    if dom.kind(node) != NODE_ELEM { return inherit_from(parent_st) }
+    let cb_w = if parent_st.width_u == UNIT_PX && parent_st.width > 0.0 { parent_st.width } else { CSS_VW }
+    if node >= 0 && node < CSS_ST_NODE_GEN.len() && CSS_ST_NODE_GEN[node] == CSS_ST_CACHE_GEN {
+        if CSS_ST_NODE_PFS[node] == parent_st.font_size && CSS_ST_NODE_PCOL[node] == parent_st.color && CSS_ST_NODE_PW[node] == cb_w {
+            return clone_style(CSS_ST_NODE_VAL[node])
+        }
+    }
     var st = inherit_from(parent_st)
-    if dom.kind(node) != NODE_ELEM { return st }
-    CSS_CB_W = if parent_st.width_u == UNIT_PX && parent_st.width > 0.0 { parent_st.width } else { CSS_VW }
+    CSS_CB_W = cb_w
 
-    // 1. Gather candidate rules via O(1) buckets (#id, .class, tag, universal)
-    var rids = Vec.with_capacity(32)
-    var keys = Vec.with_capacity(32)
+    // 1. Gather candidate rules via O(1) buckets (#id, .class, tag, universal) reusing scratch vecs!
+    CSS_TMP_RIDS.clear()
+    CSS_TMP_KEYS.clear()
+    let rids = CSS_TMP_RIDS
+    let keys = CSS_TMP_KEYS
     let id = dom.id_attr(node)
     if str.len(id) > 0 && CSS_BKT_ID.contains(id) == 1 {
         collect_bucket(CSS_BKT_ID.get_or(id, -1), node, rids, keys)
@@ -2318,7 +2417,12 @@ pub fn compute_style_for_node(node: i64, parent_st: Style) -> Style {
     var ui: i64 = 0
     while ui < CSS_BKT_UNIV.len() {
         let rid = CSS_BKT_UNIV[ui]
-        if match_selector(node, CSS_RULE_SEL.get(rid)) == 1 {
+        let matched = if CSS_RULE_SIMPLE[rid] == 1 {
+            match_simple_compound(node, CSS_RULE_SEL.get(rid))
+        } else {
+            match_selector(node, CSS_RULE_SEL.get(rid))
+        }
+        if matched == 1 {
             rids.push(rid)
             let k = (CSS_RULE_ORIGIN[rid] << 44) | (CSS_RULE_SPEC[rid] << 20) | (CSS_RULE_ORDER[rid] & 0xfffff)
             keys.push(k)
@@ -2491,6 +2595,29 @@ pub fn compute_style_for_node(node: i64, parent_st: Style) -> Style {
     if st.bs_r == 0 { st.br = 0.0 }
     if st.bs_b == 0 { st.bb = 0.0 }
     if st.bs_l == 0 { st.bl = 0.0 }
+    // Reclaim temporary inline-style declarations so CSS_DECL_* never leaks!
+    if in_len > 0 {
+        while CSS_DECL_PROP.len() > in_start {
+            let _ = CSS_DECL_PROP.pop()
+            let _ = CSS_DECL_VAL.pop()
+            let _ = CSS_DECL_IMP.pop()
+        }
+    }
+    if node >= 0 {
+        let def_s = default_style()
+        while CSS_ST_NODE_GEN.len() <= node {
+            CSS_ST_NODE_GEN.push(0)
+            CSS_ST_NODE_PFS.push(0.0)
+            CSS_ST_NODE_PCOL.push(0)
+            CSS_ST_NODE_PW.push(0.0)
+            CSS_ST_NODE_VAL.push(def_s)
+        }
+        CSS_ST_NODE_GEN[node] = CSS_ST_CACHE_GEN
+        CSS_ST_NODE_PFS[node] = parent_st.font_size
+        CSS_ST_NODE_PCOL[node] = parent_st.color
+        CSS_ST_NODE_PW[node] = cb_w
+        CSS_ST_NODE_VAL[node] = clone_style(st)
+    }
     st
 }
 

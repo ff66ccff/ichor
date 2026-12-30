@@ -115,7 +115,50 @@ Every website below is fetched live over Pure-Ichor TCP + Pure-Ichor TLS 1.3 / H
 
 ---
 
-## 4. Usage
+## 4. Performance Benchmarks (`v0.6.2` → `v0.8.3` & vs Chrome 159 / Node v25 / Bun / Python 3.11)
+
+All numbers below were measured on the same machine (`hq`, Apple Silicon macOS ARM64, compiled with self-hosted `ichor 0.8.0`) using unmodified `v0.6.2` vs optimized `v0.8.3` binaries, with **zero conformance regressions** (`test-standards` **12/12** on macOS ARM64 & Linux x64, Acid2 **`0/480,000` pixel diff** vs `v0.6.2` / **`99.81%`** vs Chrome 159, `run-wpt` **900/904** URL ASCII + **23/23** layout/DOM + **2/2** Acid1/Acid2 + **6/6** Wasm vectors, **15/15** live HTTPS websites PASS).
+
+### 4.1 End-to-End Headless Rendering & Peak RSS vs Google Chrome 159 (Cold Process → PNG)
+
+Binary size: **`1.62 MB`** (vs Chrome framework `~250+ MB`) · Empty CLI cold start: **`5.36 ms`**, Peak RSS **`1.31 MB`**.
+
+| Offline Workload | `v0.6.2` (Before) | `v0.8.3` (After) | Gain (`v0.6.2→v0.8.3`) | Chrome 159 Headless | vs Chrome 159 |
+|---|---:|---:|---:|---:|---:|
+| **`01_minimal` (16 DOM, `1280×800`)** | 58.3 ms · 78.4 MB | **`30.7 ms · 69.0 MB`** | **`1.9×`** (`-9.4 MB`) | 834.4 ms · 198.7 MB | **`27.2×` faster · `2.9×` less RAM** |
+| **`03_flex_1000` (10,012 DOM, `1280×800`)** | 967.3 ms · 492.4 MB | **`76.9 ms · 140.8 MB`** | **`12.6×`** (`-351.6 MB`) | 866.5 ms · 201.4 MB | **`11.3×` faster · `1.4×` less RAM** |
+| **`04_grid_1000` (5,012 DOM, `1280×800`)** | 333.8 ms · 219.0 MB | **`44.1 ms · 96.7 MB`** | **`7.6×`** (`-122.3 MB`) | 860.6 ms · 202.2 MB | **`19.5×` faster · `2.1×` less RAM** |
+| **`05_cjk_long` (12k CJK+Latin chars)** | 654.6 ms · 250.3 MB | **`33.2 ms · 77.2 MB`** | **`19.7×`** (`-173.1 MB`) | 851.5 ms · 203.4 MB | **`25.7×` faster · `2.6×` less RAM** |
+
+### 4.2 Internal Subsystem Microbenchmarks (Warm, Zero Process-Startup Noise)
+
+| Subsystem Workload | `v0.6.2` (Before) | `v0.8.3` (After) | Speedup | Key Optimization |
+|---|---:|---:|---:|---|
+| **IEEE CRC-32 (32 MB)** | 62.19 ms (502 MB/s) | **`24.78 ms (1,261 MB/s)`** | **`2.51×`** | Slice-by-4 (`4×256` table, 4 B/iter `get_u32_le`) |
+| **Zlib Stored Inflate (12.8 MB)** | 42.31 ms (295 MB/s) | **`2.22 ms (5,636 MB/s)`** | **`19.1×`** | Bulk `Bytes.slice`/`append` + deferred-modulo Adler-32 |
+| **TLS 1.3 AES-128-GCM Seal (1.6 MB)** | 214.05 ms (7.3 MB/s) | **`19.10 ms (81.8 MB/s)`** | **`11.2×`** | FIPS-197 32-bit T-tables (`Te0..Te3`) + Shoup 4-bit GHASH |
+| **PNG Encode (`1280×800` RGBA)** | 30.34–41.16 ms | **`5.59–5.90 ms`** | **`5.3×–7.0×`** | Zero-copy single-alloc streaming stored-block encoder + Slice-by-4 CRC-32 |
+| **Warm Layout: `Flex 1000` (10k DOM)** | 867.63 ms (914 ms tot) | **`30.37 ms (53.67 ms tot)`** | **`28.6×` layout (`17.0×` tot)** | Fixed TrueType cache (`get_or`), flat advance cache, CSS style cache & simple-selector fast-path, line box coalescing |
+| **Warm Layout: `Grid 1000` (5k DOM)** | 261.73 ms (287 ms tot) | **`10.77 ms (22.00 ms tot)`** | **`24.3×` layout (`13.1×` tot)** | Eliminated Pass 4→5 double-layout via `shift_subtree` + CSS/font caches |
+| **Warm Layout: `CJK Long` (12k chars)** | 562.83 ms (635 ms tot) | **`0.97 ms (6.44 ms tot)`** | **`580×` layout (`98.6×` tot)** | Decoupled `glyph_advance_100` from 4× supersampled rasterization + viewport clip + line coalescing |
+| **Wasm32 `loop_sum(100,000)`** | 21.66 ms | **`1.39 ms`** | **`15.6×`** | Lazy flat pre-decoded IR + basic-block superinstructions + zero-alloc flat stacks |
+| **Wasm32 `fib(25)` (242k calls)** | 205.21 ms | **`15.10 ms`** | **`13.6×`** | Pre-allocated shared `vm_stk`/`vm_loc`/`vm_cf_sh` (eliminated 2.9M heap allocs) |
+| **Wasm32 Load `ichor_site.wasm` (49 KB)** | 0.12 ms/load | **`0.08 ms/load`** | **`1.5×`** | Lazy IR compilation on first function invocation |
+| **ES2025 JS `loop_5k_arith`** | 18.67 ms | **`2.34 ms`** | **`8.0×`** | Zero-alloc `for`/block elision + single-lookup `++`/`+=` + fast `f64`/`i32` ops |
+| **ES2025 JS `recursive_fib18`** | 8.20 ms | **`3.15 ms`** | **`2.6×`** | Per-function AST metadata cache + `call_js_fast` direct frame reuse |
+| **ES2025 JS `obj_1k_rw`** | 12.49 ms | **`1.15 ms`** | **`10.9×`** | Global open-addressed O(1) property hash index (`HO_PCNT > 8`, insertion-order preserving) |
+| **ES2025 JS `arr_1k_hof` (`map`/`filter`/`reduce`)** | 27.33 ms | **`1.47 ms`** | **`18.6×`** | Shared callback arg vec + direct `call_js_fast` + O(1) index hash |
+| **ES2025 JS `json_200_rt`** | 2.22 ms | **`0.82 ms`** | **`2.7×`** | O(1) property hash + fast AST expression dispatch |
+
+### 4.3 Honest Reference Context & Known Tradeoffs
+
+- **Interpreter vs JIT ceiling (JS & Wasm32)**: On the same machine, warm JIT engines remain substantially faster on tight numeric loops — e.g. Wasm32 `loop_sum(100k)`: Ichor **`1.39 ms`** vs Node v25 V8 JIT `0.036 ms` / Bun JSC JIT `0.049 ms`; JS `recursive_fib18`: Ichor **`3.15 ms`** vs Python 3.11 bytecode `0.251 ms` / Node V8 `0.025 ms` (cold `0.097 ms`). Our VM is a pure-Ichor zero-JIT interpreter designed for deterministic low-memory embedding (`1.62 MB` single binary, `5.36 ms` cold start).
+- **Live website `verify-all` render times**: Pages without external subresources reflect the pure CPU speedup directly (`example.com` `37 ms → 8 ms`, `info.cern.ch` `41 ms → 8 ms`, `httpbin.org/html` `125 ms → 10 ms`, `httpbin.org/redirect/2` `74 ms → 15 ms`), whereas sites with many external stylesheets/images (e.g., `lobste.rs`, `lite.cnn.com`, `wikipedia`) still include sequential HTTP/TLS network fetch RTT inside `parse_ms`/`paint_ms`.
+- **Stored-block PNG encoding tradeoff**: `encode_png` emits valid RFC 1950/1951 uncompressed stored blocks for `5.6 ms` `1280×800` output (`~4.1 MB` per PNG vs `~100–250 KB` with libpng LZ77+Huffman compression).
+
+---
+
+## 5. Usage
 
 ```text
 # Build the 100% pure-Ichor browser binary

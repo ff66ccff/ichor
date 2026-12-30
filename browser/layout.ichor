@@ -642,9 +642,13 @@ fn layout_inline_text(fl: InlineFlow, node: i64, st: Style, raw_txt: str, href: 
         }
         return
     }
-    // Word + CJK glyph wrapping!
+    // Word + CJK glyph wrapping with same-line run coalescing (1 BOX_TEXT per line instead of 1 per word/CJK char!)
     var pos: i64 = 0
     let sp_w = font.measure_text(st.font_family, st.font_size, st.letter_spacing, " ")
+    var run_sb = StringBuilder.with_capacity(64)
+    var run_has: i64 = 0
+    var run_x: f64 = fl.cur_x
+    var run_w: f64 = 0.0
     while pos < n {
         // Skip leading spaces at start of a line
         if fl.cur_x <= fl.base_x + 0.1 {
@@ -681,13 +685,43 @@ fn layout_inline_text(fl: InlineFlow, node: i64, st: Style, raw_txt: str, href: 
         let ww = font.measure_text(st.font_family, st.font_size, st.letter_spacing, word)
         let add_sp = if lead_sp == 1 && fl.cur_x > fl.base_x + 0.1 { sp_w } else { 0.0 }
         if st.white_space != 1 && fl.cur_x > fl.base_x + 0.1 && (fl.cur_x - fl.base_x) + add_sp + ww > fl.max_w + 0.5 {
+            if run_has == 1 {
+                if fl.line_h < lh { fl.line_h = lh }
+                let _ = push_box(BOX_TEXT, node, fl.parent_box, run_x, fl.cur_y, run_w, lh, run_sb.finish(), st, href, "")
+                run_sb = StringBuilder.with_capacity(64)
+                run_has = 0
+                run_w = 0.0
+            }
             iflow_finish_line(fl)
+            run_x = fl.cur_x
+            run_sb.push_str(word)
+            run_has = 1
+            run_w = ww
+            fl.cur_x += ww
         } else {
-            fl.cur_x += add_sp
+            if run_has == 0 {
+                fl.cur_x += add_sp
+                run_x = fl.cur_x
+                run_sb.push_str(word)
+                run_has = 1
+                run_w = ww
+                fl.cur_x += ww
+            } else {
+                if add_sp > 0.0 {
+                    run_sb.push_byte(32)
+                    run_w += add_sp
+                    fl.cur_x += add_sp
+                }
+                run_sb.push_str(word)
+                run_w += ww
+                fl.cur_x += ww
+            }
         }
         if fl.line_h < lh { fl.line_h = lh }
-        let _ = push_box(BOX_TEXT, node, fl.parent_box, fl.cur_x, fl.cur_y, ww, lh, word, st, href, "")
-        fl.cur_x += ww
+    }
+    if run_has == 1 {
+        if fl.line_h < lh { fl.line_h = lh }
+        let _ = push_box(BOX_TEXT, node, fl.parent_box, run_x, fl.cur_y, run_w, lh, run_sb.finish(), st, href, "")
     }
 }
 
@@ -1678,25 +1712,48 @@ fn layout_grid(node: i64, st: Style, box_id: i64, cx: f64, cy: f64, cw: f64, ch_
         }
         r += 1
     }
-    // Probe item heights for auto rows
+    // Lay out auto-row items ONCE in Pass 4 (reused directly in Pass 5 via shift_subtree, ZERO pop_box churn!)
+    var p4_done = Vec.with_capacity(ni)
+    var p4_sb = Vec.with_capacity(ni)
+    var p4_eb = Vec.with_capacity(ni)
+    var p4_ih: Vec[f64] = Vec.with_capacity(ni)
+    i = 0
+    while i < ni {
+        p4_done.push(0); p4_sb.push(0); p4_eb.push(0); p4_ih.push(0.0)
+        i += 1
+    }
     i = 0
     while i < ni {
         if it_rs[i] == 1 && it_r[i] < nrows && row_kind[it_r[i]] == 2 {
             let it = items[i]
             var ist = css.compute_style_for_node(it, st)
             ist.float_mode = 0; ist.clear_mode = 0
+            let gc = it_c[i]
             var cell_w: f64 = 0.0; var s: i64 = 0
-            while s < it_cs[i] && it_c[i] + s < ncols {
+            while s < it_cs[i] && gc + s < ncols {
                 if s > 0 { cell_w += st.col_gap + ex_cg }
-                cell_w += col_ws[it_c[i] + s]; s += 1
+                cell_w += col_ws[gc + s]; s += 1
             }
             let eff_js = if ist.justify_self >= 0 { ist.justify_self } else { st.justify_items }
             let iw = if ist.width_u != UNIT_AUTO { compute_box_width(ist, cell_w, 1) }
                      else if eff_js == 0 && ist.ml_auto == 0 && ist.mr_auto == 0 { math.max(0.0, cell_w - ist.ml - ist.mr) }
                      else { measure_intrinsic_width(it, ist, cell_w) }
+            var ix = col_xs[gc] + ist.ml
+            let fx_rem = math.max(0.0, cell_w - iw - ist.ml - ist.mr)
+            if ist.ml_auto == 1 && ist.mr_auto == 1 { ix = col_xs[gc] + fx_rem * 0.5 }
+            else if ist.ml_auto == 1 { ix = col_xs[gc] + fx_rem }
+            else if ist.mr_auto == 1 { ix = col_xs[gc] }
+            else if eff_js == 2 { ix = col_xs[gc] + ist.ml + fx_rem * 0.5 }
+            else if eff_js == 3 { ix = col_xs[gc] + cell_w - iw - ist.mr }
+
             let psb = LAY_KIND.len()
-            let ph = layout_element_styled(it, ist, box_id, cx, cy, iw, eff_ch, href, depth + 1, 1)
-            while LAY_KIND.len() > psb { pop_box() }
+            let ph = layout_element_styled(it, ist, box_id, ix, 0.0, iw, eff_ch, href, depth + 1, 1)
+            let peb = LAY_KIND.len()
+            if ist.height_u == UNIT_PCT {
+                while LAY_KIND.len() > psb { pop_box() }
+            } else {
+                p4_done[i] = 1; p4_sb[i] = psb; p4_eb[i] = peb; p4_ih[i] = ph
+            }
             if ph + ist.mt + ist.mb > row_hs[it_r[i]] { row_hs[it_r[i]] = ph + ist.mt + ist.mb }
         }
         i += 1
@@ -1732,32 +1789,38 @@ fn layout_grid(node: i64, st: Style, box_id: i64, cx: f64, cy: f64, cw: f64, ch_
         var ist = css.compute_style_for_node(it, st)
         ist.float_mode = 0; ist.clear_mode = 0
         let gc = it_c[i]; let gr = it_r[i]
-        var cell_w: f64 = 0.0; var s: i64 = 0
-        while s < it_cs[i] && gc + s < ncols {
-            if s > 0 { cell_w += st.col_gap + ex_cg }
-            cell_w += col_ws[gc + s]; s += 1
-        }
-        var cell_h: f64 = 0.0; s = 0
+        var cell_h: f64 = 0.0; var s: i64 = 0
         while s < it_rs[i] && gr + s < nrows {
             if s > 0 { cell_h += st.row_gap + ex_rg }
             cell_h += row_hs[gr + s]; s += 1
         }
-        let eff_js = if ist.justify_self >= 0 { ist.justify_self } else { st.justify_items }
         let eff_as = if ist.align_self >= 0 { ist.align_self } else { st.align_items }
-        let iw = if ist.width_u != UNIT_AUTO { compute_box_width(ist, cell_w, 1) }
-                 else if eff_js == 0 && ist.ml_auto == 0 && ist.mr_auto == 0 { math.max(0.0, cell_w - ist.ml - ist.mr) }
-                 else { measure_intrinsic_width(it, ist, cell_w) }
-        var ix = col_xs[gc] + ist.ml
-        let fx_rem = math.max(0.0, cell_w - iw - ist.ml - ist.mr)
-        if ist.ml_auto == 1 && ist.mr_auto == 1 { ix = col_xs[gc] + fx_rem * 0.5 }
-        else if ist.ml_auto == 1 { ix = col_xs[gc] + fx_rem }
-        else if ist.mr_auto == 1 { ix = col_xs[gc] }
-        else if eff_js == 2 { ix = col_xs[gc] + ist.ml + fx_rem * 0.5 }
-        else if eff_js == 3 { ix = col_xs[gc] + cell_w - iw - ist.mr }
+        var sb: i64 = 0; var eb: i64 = 0; var ih: f64 = 0.0
+        if p4_done[i] == 1 {
+            sb = p4_sb[i]; eb = p4_eb[i]; ih = p4_ih[i]
+            shift_subtree(sb, eb, 0.0, row_ys[gr] + ist.mt)
+        } else {
+            var cell_w: f64 = 0.0; s = 0
+            while s < it_cs[i] && gc + s < ncols {
+                if s > 0 { cell_w += st.col_gap + ex_cg }
+                cell_w += col_ws[gc + s]; s += 1
+            }
+            let eff_js = if ist.justify_self >= 0 { ist.justify_self } else { st.justify_items }
+            let iw = if ist.width_u != UNIT_AUTO { compute_box_width(ist, cell_w, 1) }
+                     else if eff_js == 0 && ist.ml_auto == 0 && ist.mr_auto == 0 { math.max(0.0, cell_w - ist.ml - ist.mr) }
+                     else { measure_intrinsic_width(it, ist, cell_w) }
+            var ix = col_xs[gc] + ist.ml
+            let fx_rem = math.max(0.0, cell_w - iw - ist.ml - ist.mr)
+            if ist.ml_auto == 1 && ist.mr_auto == 1 { ix = col_xs[gc] + fx_rem * 0.5 }
+            else if ist.ml_auto == 1 { ix = col_xs[gc] + fx_rem }
+            else if ist.mr_auto == 1 { ix = col_xs[gc] }
+            else if eff_js == 2 { ix = col_xs[gc] + ist.ml + fx_rem * 0.5 }
+            else if eff_js == 3 { ix = col_xs[gc] + cell_w - iw - ist.mr }
 
-        let sb = LAY_KIND.len()
-        let ih = layout_element_styled(it, ist, box_id, ix, row_ys[gr] + ist.mt, iw, cell_h, href, depth + 1, 1)
-        let eb = LAY_KIND.len()
+            sb = LAY_KIND.len()
+            ih = layout_element_styled(it, ist, box_id, ix, row_ys[gr] + ist.mt, iw, cell_h, href, depth + 1, 1)
+            eb = LAY_KIND.len()
+        }
         let fy_rem = cell_h - ih - ist.mt - ist.mb
         if fy_rem > 0.0 && eb > sb {
             if ist.mt_auto == 1 && ist.mb_auto == 1 { shift_subtree(sb, eb, 0.0, fy_rem * 0.5) }
@@ -2459,6 +2522,7 @@ fn layout_element_styled(node: i64, st: Style, parent_box: i64, x_in: f64, y_in:
 
 pub fn build_layout(doc: i64, vw: f64, vh: f64, base_url: str, fetch_imgs: i64) -> i64 {
     reset(base_url, fetch_imgs)
+    css.clear_style_cache()
     LAY_CB_X = 0.0; LAY_CB_Y = 0.0; LAY_CB_W = vw; LAY_CB_H = vh
     let html_el = dom.find_first_tag(doc, "html")
     let root = if html_el >= 0 { html_el } else { doc }

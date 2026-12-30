@@ -607,11 +607,20 @@ fn p256_shared_secret(scalar: Bytes, peer65: Bytes) -> Bytes {
 }
 
 // ===========================================================================
-// 4. AES-128-GCM (NIST SP 800-38D)
+// 4. AES-128-GCM (NIST SP 800-38D) — 32-bit T-Table AES + 4-bit Shoup GHASH
 // ===========================================================================
 static mut TLS_AES_READY: i64 = 0
 static mut TLS_AES_SBOX: Vec = 0
 static mut TLS_AES_RCON: Vec = 0
+static mut TLS_AES_TE0: Vec = 0
+static mut TLS_AES_TE1: Vec = 0
+static mut TLS_AES_TE2: Vec = 0
+static mut TLS_AES_TE3: Vec = 0
+static mut TLS_GHASH_RED: Vec = 0
+
+fn xtime(a: i64) -> i64 {
+    return ((a << 1) ^ (if (a & 0x80) != 0 { 0x1b } else { 0 })) & 255
+}
 
 fn aes_init() {
     if TLS_AES_READY == 1 { return }
@@ -633,6 +642,40 @@ fn aes_init() {
         let xf = q ^ (((q << 1) | (q >> 7)) & 255) ^ (((q << 2) | (q >> 6)) & 255) ^ (((q << 3) | (q >> 5)) & 255) ^ (((q << 4) | (q >> 4)) & 255) ^ 0x63
         TLS_AES_SBOX[p] = xf & 255
         iter += 1
+    }
+    // Precompute 4 x 256 32-bit T-tables combining SubBytes + ShiftRows + MixColumns!
+    TLS_AES_TE0 = Vec.with_capacity(256)
+    TLS_AES_TE1 = Vec.with_capacity(256)
+    TLS_AES_TE2 = Vec.with_capacity(256)
+    TLS_AES_TE3 = Vec.with_capacity(256)
+    i = 0
+    while i < 256 {
+        let x1 = TLS_AES_SBOX[i]
+        let x2 = xtime(x1)
+        let x3 = x2 ^ x1
+        TLS_AES_TE0.push(((x2 << 24) | (x1 << 16) | (x1 << 8) | x3) & 0xffffffff)
+        TLS_AES_TE1.push(((x3 << 24) | (x2 << 16) | (x1 << 8) | x1) & 0xffffffff)
+        TLS_AES_TE2.push(((x1 << 24) | (x3 << 16) | (x2 << 8) | x1) & 0xffffffff)
+        TLS_AES_TE3.push(((x1 << 24) | (x1 << 16) | (x3 << 8) | x2) & 0xffffffff)
+        i += 1
+    }
+    // Precompute 4-bit Shoup GHASH reduction table (for shifting 128-bit Z right by 4 bits)
+    TLS_GHASH_RED = Vec.with_capacity(16)
+    let poly_hi = 0xe1 << 56
+    i = 0
+    while i < 16 {
+        var rhi: i64 = 0
+        var rlo = i
+        var b: i64 = 0
+        while b < 4 {
+            let lsb = rlo & 1
+            rlo = (rlo >> 1) & 0x7fffffffffffffff
+            rhi = (rhi >> 1) & 0x7fffffffffffffff
+            if lsb == 1 { rhi = rhi ^ poly_hi }
+            b += 1
+        }
+        TLS_GHASH_RED.push(rhi)
+        i += 1
     }
     TLS_AES_RCON = Vec.with_capacity(11)
     TLS_AES_RCON.push(0x00); TLS_AES_RCON.push(0x01); TLS_AES_RCON.push(0x02); TLS_AES_RCON.push(0x04)
@@ -664,96 +707,115 @@ fn aes128_expand(key: Bytes) -> Vec {
     w
 }
 
-fn xtime(a: i64) -> i64 {
-    return ((a << 1) ^ (if (a & 0x80) != 0 { 0x1b } else { 0 })) & 255
+// Fast zero-allocation T-table AES-128 block encryption into 4 32-bit output words!
+fn aes128_enc_words(rk: Vec, w0: i64, w1: i64, w2: i64, w3: i64, out4: Vec) {
+    var s0 = (w0 ^ rk[0]) & 0xffffffff
+    var s1 = (w1 ^ rk[1]) & 0xffffffff
+    var s2 = (w2 ^ rk[2]) & 0xffffffff
+    var s3 = (w3 ^ rk[3]) & 0xffffffff
+    var rnd: i64 = 1
+    while rnd <= 9 {
+        let rb = rnd * 4
+        let t0 = TLS_AES_TE0[(s0 >> 24) & 255] ^ TLS_AES_TE1[(s1 >> 16) & 255] ^ TLS_AES_TE2[(s2 >> 8) & 255] ^ TLS_AES_TE3[s3 & 255] ^ rk[rb]
+        let t1 = TLS_AES_TE0[(s1 >> 24) & 255] ^ TLS_AES_TE1[(s2 >> 16) & 255] ^ TLS_AES_TE2[(s3 >> 8) & 255] ^ TLS_AES_TE3[s0 & 255] ^ rk[rb + 1]
+        let t2 = TLS_AES_TE0[(s2 >> 24) & 255] ^ TLS_AES_TE1[(s3 >> 16) & 255] ^ TLS_AES_TE2[(s0 >> 8) & 255] ^ TLS_AES_TE3[s1 & 255] ^ rk[rb + 2]
+        let t3 = TLS_AES_TE0[(s3 >> 24) & 255] ^ TLS_AES_TE1[(s0 >> 16) & 255] ^ TLS_AES_TE2[(s1 >> 8) & 255] ^ TLS_AES_TE3[s2 & 255] ^ rk[rb + 3]
+        s0 = t0; s1 = t1; s2 = t2; s3 = t3
+        rnd += 1
+    }
+    out4[0] = (((TLS_AES_SBOX[(s0 >> 24) & 255] << 24) | (TLS_AES_SBOX[(s1 >> 16) & 255] << 16) | (TLS_AES_SBOX[(s2 >> 8) & 255] << 8) | TLS_AES_SBOX[s3 & 255]) ^ rk[40]) & 0xffffffff
+    out4[1] = (((TLS_AES_SBOX[(s1 >> 24) & 255] << 24) | (TLS_AES_SBOX[(s2 >> 16) & 255] << 16) | (TLS_AES_SBOX[(s3 >> 8) & 255] << 8) | TLS_AES_SBOX[s0 & 255]) ^ rk[41]) & 0xffffffff
+    out4[2] = (((TLS_AES_SBOX[(s2 >> 24) & 255] << 24) | (TLS_AES_SBOX[(s3 >> 16) & 255] << 16) | (TLS_AES_SBOX[(s0 >> 8) & 255] << 8) | TLS_AES_SBOX[s1 & 255]) ^ rk[42]) & 0xffffffff
+    out4[3] = (((TLS_AES_SBOX[(s3 >> 24) & 255] << 24) | (TLS_AES_SBOX[(s0 >> 16) & 255] << 16) | (TLS_AES_SBOX[(s1 >> 8) & 255] << 8) | TLS_AES_SBOX[s2 & 255]) ^ rk[43]) & 0xffffffff
 }
 
 fn aes128_enc_block(rk: Vec, inp: Bytes, out: Bytes) {
-    var s = Vec.with_capacity(16)
+    var ow = Vec.with_capacity(4)
+    ow.push(0); ow.push(0); ow.push(0); ow.push(0)
+    aes128_enc_words(rk, inp.get_u32_be(0), inp.get_u32_be(4), inp.get_u32_be(8), inp.get_u32_be(12), ow)
     var i: i64 = 0
-    while i < 16 { s.push(inp[i]); i += 1 }
-    // Initial AddRoundKey
-    i = 0
     while i < 4 {
-        let w = rk[i]
-        s[4 * i] = s[4 * i] ^ ((w >> 24) & 255)
-        s[4 * i + 1] = s[4 * i + 1] ^ ((w >> 16) & 255)
-        s[4 * i + 2] = s[4 * i + 2] ^ ((w >> 8) & 255)
-        s[4 * i + 3] = s[4 * i + 3] ^ (w & 255)
+        let w = ow[i]
+        out[i * 4] = (w >> 24) & 255
+        out[i * 4 + 1] = (w >> 16) & 255
+        out[i * 4 + 2] = (w >> 8) & 255
+        out[i * 4 + 3] = w & 255
         i += 1
     }
-    var rnd: i64 = 1
-    while rnd <= 10 {
-        // SubBytes
-        i = 0
-        while i < 16 { s[i] = TLS_AES_SBOX[s[i]]; i += 1 }
-        // ShiftRows
-        let t1 = s[1]; s[1] = s[5]; s[5] = s[9]; s[9] = s[13]; s[13] = t1
-        let t2 = s[2]; s[2] = s[10]; s[10] = t2
-        let t6 = s[6]; s[6] = s[14]; s[14] = t6
-        let t15 = s[15]; s[15] = s[11]; s[11] = s[7]; s[7] = s[3]; s[3] = t15
-        // MixColumns (rounds 1..9)
-        if rnd < 10 {
-            var c: i64 = 0
-            while c < 4 {
-                let b = c * 4
-                let a0 = s[b]; let a1 = s[b + 1]; let a2 = s[b + 2]; let a3 = s[b + 3]
-                let xr = a0 ^ a1 ^ a2 ^ a3
-                s[b] = a0 ^ xr ^ xtime(a0 ^ a1)
-                s[b + 1] = a1 ^ xr ^ xtime(a1 ^ a2)
-                s[b + 2] = a2 ^ xr ^ xtime(a2 ^ a3)
-                s[b + 3] = a3 ^ xr ^ xtime(a3 ^ a0)
-                c += 1
-            }
-        }
-        // AddRoundKey
-        let rbase = rnd * 4
-        i = 0
-        while i < 4 {
-            let w = rk[rbase + i]
-            s[4 * i] = s[4 * i] ^ ((w >> 24) & 255)
-            s[4 * i + 1] = s[4 * i + 1] ^ ((w >> 16) & 255)
-            s[4 * i + 2] = s[4 * i + 2] ^ ((w >> 8) & 255)
-            s[4 * i + 3] = s[4 * i + 3] ^ (w & 255)
-            i += 1
-        }
-        rnd += 1
-    }
-    i = 0
-    while i < 16 { out[i] = s[i]; i += 1 }
 }
 
-fn ghash_mul(x: Vec, h_hi: i64, h_lo: i64) {
-    let x_hi = x[0]
-    let x_lo = x[1]
-    var z_hi: i64 = 0
-    var z_lo: i64 = 0
-    var v_hi = h_hi
-    var v_lo = h_lo
+fn ghash_build_table(h_hi: i64, h_lo: i64, tbl_hi: Vec, tbl_lo: Vec) {
     let poly_hi = 0xe1 << 56
     var i: i64 = 0
-    while i < 128 {
-        let bit = if i < 64 { ushr64(x_hi, 63 - i) & 1 } else { ushr64(x_lo, 127 - i) & 1 }
-        if bit == 1 {
-            z_hi = z_hi ^ v_hi
-            z_lo = z_lo ^ v_lo
-        }
-        let lsb = v_lo & 1
-        v_lo = ushr64(v_lo, 1) | ((v_hi & 1) << 63)
-        v_hi = ushr64(v_hi, 1)
-        if lsb == 1 { v_hi = v_hi ^ poly_hi }
-        i += 1
+    while i < 16 { tbl_hi.push(0); tbl_lo.push(0); i += 1 }
+    // Bit 3 (idx 8) = H, idx 4 = H*x, idx 2 = H*x^2, idx 1 = H*x^3
+    tbl_hi[8] = h_hi; tbl_lo[8] = h_lo
+    var idx: i64 = 4
+    var cur_hi = h_hi; var cur_lo = h_lo
+    while idx >= 1 {
+        let lsb = cur_lo & 1
+        cur_lo = ((cur_lo >> 1) & 0x7fffffffffffffff) | ((cur_hi & 1) << 63)
+        cur_hi = (cur_hi >> 1) & 0x7fffffffffffffff
+        if lsb == 1 { cur_hi = cur_hi ^ poly_hi }
+        tbl_hi[idx] = cur_hi; tbl_lo[idx] = cur_lo
+        idx = idx >> 1
+    }
+    var k: i64 = 1
+    while k < 16 {
+        var hi: i64 = 0; var lo: i64 = 0
+        if (k & 8) != 0 { hi = hi ^ tbl_hi[8]; lo = lo ^ tbl_lo[8] }
+        if (k & 4) != 0 { hi = hi ^ tbl_hi[4]; lo = lo ^ tbl_lo[4] }
+        if (k & 2) != 0 { hi = hi ^ tbl_hi[2]; lo = lo ^ tbl_lo[2] }
+        if (k & 1) != 0 { hi = hi ^ tbl_hi[1]; lo = lo ^ tbl_lo[1] }
+        tbl_hi[k] = hi; tbl_lo[k] = lo
+        k += 1
+    }
+}
+
+fn ghash_mul_tbl(x: Vec, tbl_hi: Vec, tbl_lo: Vec) {
+    let x_hi = x[0]
+    let x_lo = x[1]
+    var nib = x_lo & 15
+    var z_hi = tbl_hi[nib]
+    var z_lo = tbl_lo[nib]
+    var sh: i64 = 4
+    while sh < 64 {
+        let rem = z_lo & 15
+        z_lo = ((z_lo >> 4) & 0x0fffffffffffffff) | ((z_hi & 15) << 60)
+        z_hi = ((z_hi >> 4) & 0x0fffffffffffffff) ^ TLS_GHASH_RED[rem]
+        nib = (x_lo >> sh) & 15
+        z_hi = z_hi ^ tbl_hi[nib]
+        z_lo = z_lo ^ tbl_lo[nib]
+        sh += 4
+    }
+    sh = 0
+    while sh < 64 {
+        let rem = z_lo & 15
+        z_lo = ((z_lo >> 4) & 0x0fffffffffffffff) | ((z_hi & 15) << 60)
+        z_hi = ((z_hi >> 4) & 0x0fffffffffffffff) ^ TLS_GHASH_RED[rem]
+        nib = (x_hi >> sh) & 15
+        z_hi = z_hi ^ tbl_hi[nib]
+        z_lo = z_lo ^ tbl_lo[nib]
+        sh += 4
     }
     x[0] = z_hi
     x[1] = z_lo
 }
 
-fn ghash_feed(acc: Vec, h_hi: i64, h_lo: i64, data: Bytes) {
+fn ghash_feed_tbl(acc: Vec, tbl_hi: Vec, tbl_lo: Vec, data: Bytes) {
     let n = data.len()
     var off: i64 = 0
-    while off < n {
-        var bhi: i64 = 0
-        var blo: i64 = 0
+    let n16 = n - 15
+    while off < n16 {
+        let bhi = (data.get_u32_be(off) << 32) | (data.get_u32_be(off + 4) & 0xffffffff)
+        let blo = (data.get_u32_be(off + 8) << 32) | (data.get_u32_be(off + 12) & 0xffffffff)
+        acc[0] = acc[0] ^ bhi
+        acc[1] = acc[1] ^ blo
+        ghash_mul_tbl(acc, tbl_hi, tbl_lo)
+        off += 16
+    }
+    if off < n {
+        var bhi: i64 = 0; var blo: i64 = 0
         var i: i64 = 0
         while i < 8 {
             let bv = if off + i < n { data[off + i] } else { 0 }
@@ -768,58 +830,66 @@ fn ghash_feed(acc: Vec, h_hi: i64, h_lo: i64, data: Bytes) {
         }
         acc[0] = acc[0] ^ bhi
         acc[1] = acc[1] ^ blo
-        ghash_mul(acc, h_hi, h_lo)
-        off += 16
+        ghash_mul_tbl(acc, tbl_hi, tbl_lo)
     }
 }
 
 pub fn aes128_gcm_seal(key: Bytes, nonce12: Bytes, aad: Bytes, pt: Bytes) -> Bytes {
     let rk = aes128_expand(key)
-    let zblk = Bytes.zeroed(16)
-    var hblk = Bytes.zeroed(16)
-    aes128_enc_block(rk, zblk, hblk)
-    let h_hi = bytes_get_u64_be(hblk, 0)
-    let h_lo = bytes_get_u64_be(hblk, 8)
-    var j0 = Bytes.zeroed(16)
-    var i: i64 = 0
-    while i < 12 { j0[i] = nonce12[i]; i += 1 }
-    j0[15] = 1
-    var s0 = Bytes.zeroed(16)
-    aes128_enc_block(rk, j0, s0)
-    var ctr = Bytes.zeroed(16)
-    i = 0
-    while i < 12 { ctr[i] = nonce12[i]; i += 1 }
-    var cval: i64 = 2
-    var ks = Bytes.zeroed(16)
+    var ow = Vec.with_capacity(4)
+    ow.push(0); ow.push(0); ow.push(0); ow.push(0)
+    aes128_enc_words(rk, 0, 0, 0, 0, ow)
+    let h_hi = (ow[0] << 32) | (ow[1] & 0xffffffff)
+    let h_lo = (ow[2] << 32) | (ow[3] & 0xffffffff)
+    var tbl_hi = Vec.with_capacity(16)
+    var tbl_lo = Vec.with_capacity(16)
+    ghash_build_table(h_hi, h_lo, tbl_hi, tbl_lo)
+
+    let nw0 = nonce12.get_u32_be(0)
+    let nw1 = nonce12.get_u32_be(4)
+    let nw2 = nonce12.get_u32_be(8)
+    aes128_enc_words(rk, nw0, nw1, nw2, 1, ow)
+    let s0_hi = (ow[0] << 32) | (ow[1] & 0xffffffff)
+    let s0_lo = (ow[2] << 32) | (ow[3] & 0xffffffff)
+
     let plen = pt.len()
     var ct = Bytes.zeroed(plen)
+    var cval: i64 = 2
     var off: i64 = 0
-    while off < plen {
-        ctr[12] = (cval >> 24) & 255
-        ctr[13] = (cval >> 16) & 255
-        ctr[14] = (cval >> 8) & 255
-        ctr[15] = cval & 255
-        aes128_enc_block(rk, ctr, ks)
-        var k: i64 = 0
-        while k < 16 && off + k < plen {
-            ct[off + k] = pt[off + k] ^ ks[k]
-            k += 1
-        }
+    let plen16 = plen - 15
+    while off < plen16 {
+        aes128_enc_words(rk, nw0, nw1, nw2, cval, ow)
+        let w0 = pt.get_u32_be(off) ^ ow[0]
+        let w1 = pt.get_u32_be(off + 4) ^ ow[1]
+        let w2 = pt.get_u32_be(off + 8) ^ ow[2]
+        let w3 = pt.get_u32_be(off + 12) ^ ow[3]
+        ct[off] = (w0 >> 24) & 255; ct[off + 1] = (w0 >> 16) & 255; ct[off + 2] = (w0 >> 8) & 255; ct[off + 3] = w0 & 255
+        ct[off + 4] = (w1 >> 24) & 255; ct[off + 5] = (w1 >> 16) & 255; ct[off + 6] = (w1 >> 8) & 255; ct[off + 7] = w1 & 255
+        ct[off + 8] = (w2 >> 24) & 255; ct[off + 9] = (w2 >> 16) & 255; ct[off + 10] = (w2 >> 8) & 255; ct[off + 11] = w2 & 255
+        ct[off + 12] = (w3 >> 24) & 255; ct[off + 13] = (w3 >> 16) & 255; ct[off + 14] = (w3 >> 8) & 255; ct[off + 15] = w3 & 255
         off += 16
         cval += 1
     }
+    if off < plen {
+        aes128_enc_words(rk, nw0, nw1, nw2, cval, ow)
+        var k: i64 = 0
+        while off + k < plen {
+            let kw = ow[k >> 2]
+            let kb = (kw >> ((3 - (k & 3)) * 8)) & 255
+            ct[off + k] = pt[off + k] ^ kb
+            k += 1
+        }
+    }
     var acc = Vec.with_capacity(2); acc.push(0); acc.push(0)
-    ghash_feed(acc, h_hi, h_lo, aad)
-    ghash_feed(acc, h_hi, h_lo, ct)
+    ghash_feed_tbl(acc, tbl_hi, tbl_lo, aad)
+    ghash_feed_tbl(acc, tbl_hi, tbl_lo, ct)
     acc[0] = acc[0] ^ (aad.len() * 8)
     acc[1] = acc[1] ^ (ct.len() * 8)
-    ghash_mul(acc, h_hi, h_lo)
+    ghash_mul_tbl(acc, tbl_hi, tbl_lo)
     var out = Bytes.with_capacity(plen + 16)
     out.append(ct)
-    var tag_hi = acc[0] ^ bytes_get_u64_be(s0, 0)
-    var tag_lo = acc[1] ^ bytes_get_u64_be(s0, 8)
-    bytes_push_u64_be(out, tag_hi)
-    bytes_push_u64_be(out, tag_lo)
+    bytes_push_u64_be(out, acc[0] ^ s0_hi)
+    bytes_push_u64_be(out, acc[1] ^ s0_lo)
     out
 }
 
@@ -828,50 +898,61 @@ pub fn aes128_gcm_open(key: Bytes, nonce12: Bytes, aad: Bytes, ct_tag: Bytes) ->
     let clen = ct_tag.len() - 16
     let ct = ct_tag.slice(0, clen)
     let rk = aes128_expand(key)
-    let zblk = Bytes.zeroed(16)
-    var hblk = Bytes.zeroed(16)
-    aes128_enc_block(rk, zblk, hblk)
-    let h_hi = bytes_get_u64_be(hblk, 0)
-    let h_lo = bytes_get_u64_be(hblk, 8)
-    var j0 = Bytes.zeroed(16)
-    var i: i64 = 0
-    while i < 12 { j0[i] = nonce12[i]; i += 1 }
-    j0[15] = 1
-    var s0 = Bytes.zeroed(16)
-    aes128_enc_block(rk, j0, s0)
+    var ow = Vec.with_capacity(4)
+    ow.push(0); ow.push(0); ow.push(0); ow.push(0)
+    aes128_enc_words(rk, 0, 0, 0, 0, ow)
+    let h_hi = (ow[0] << 32) | (ow[1] & 0xffffffff)
+    let h_lo = (ow[2] << 32) | (ow[3] & 0xffffffff)
+    var tbl_hi = Vec.with_capacity(16)
+    var tbl_lo = Vec.with_capacity(16)
+    ghash_build_table(h_hi, h_lo, tbl_hi, tbl_lo)
+
+    let nw0 = nonce12.get_u32_be(0)
+    let nw1 = nonce12.get_u32_be(4)
+    let nw2 = nonce12.get_u32_be(8)
+    aes128_enc_words(rk, nw0, nw1, nw2, 1, ow)
+    let s0_hi = (ow[0] << 32) | (ow[1] & 0xffffffff)
+    let s0_lo = (ow[2] << 32) | (ow[3] & 0xffffffff)
+
     var acc = Vec.with_capacity(2); acc.push(0); acc.push(0)
-    ghash_feed(acc, h_hi, h_lo, aad)
-    ghash_feed(acc, h_hi, h_lo, ct)
+    ghash_feed_tbl(acc, tbl_hi, tbl_lo, aad)
+    ghash_feed_tbl(acc, tbl_hi, tbl_lo, ct)
     acc[0] = acc[0] ^ (aad.len() * 8)
     acc[1] = acc[1] ^ (clen * 8)
-    ghash_mul(acc, h_hi, h_lo)
-    let exp_hi = acc[0] ^ bytes_get_u64_be(s0, 0)
-    let exp_lo = acc[1] ^ bytes_get_u64_be(s0, 8)
+    ghash_mul_tbl(acc, tbl_hi, tbl_lo)
+    let exp_hi = acc[0] ^ s0_hi
+    let exp_lo = acc[1] ^ s0_lo
     let got_hi = bytes_get_u64_be(ct_tag, clen)
     let got_lo = bytes_get_u64_be(ct_tag, clen + 8)
     if exp_hi != got_hi || exp_lo != got_lo {
         return Bytes.with_capacity(16)
     }
-    var ctr = Bytes.zeroed(16)
-    i = 0
-    while i < 12 { ctr[i] = nonce12[i]; i += 1 }
-    var cval: i64 = 2
-    var ks = Bytes.zeroed(16)
     var pt = Bytes.zeroed(clen)
+    var cval: i64 = 2
     var off: i64 = 0
-    while off < clen {
-        ctr[12] = (cval >> 24) & 255
-        ctr[13] = (cval >> 16) & 255
-        ctr[14] = (cval >> 8) & 255
-        ctr[15] = cval & 255
-        aes128_enc_block(rk, ctr, ks)
-        var k: i64 = 0
-        while k < 16 && off + k < clen {
-            pt[off + k] = ct[off + k] ^ ks[k]
-            k += 1
-        }
+    let clen16 = clen - 15
+    while off < clen16 {
+        aes128_enc_words(rk, nw0, nw1, nw2, cval, ow)
+        let w0 = ct.get_u32_be(off) ^ ow[0]
+        let w1 = ct.get_u32_be(off + 4) ^ ow[1]
+        let w2 = ct.get_u32_be(off + 8) ^ ow[2]
+        let w3 = ct.get_u32_be(off + 12) ^ ow[3]
+        pt[off] = (w0 >> 24) & 255; pt[off + 1] = (w0 >> 16) & 255; pt[off + 2] = (w0 >> 8) & 255; pt[off + 3] = w0 & 255
+        pt[off + 4] = (w1 >> 24) & 255; pt[off + 5] = (w1 >> 16) & 255; pt[off + 6] = (w1 >> 8) & 255; pt[off + 7] = w1 & 255
+        pt[off + 8] = (w2 >> 24) & 255; pt[off + 9] = (w2 >> 16) & 255; pt[off + 10] = (w2 >> 8) & 255; pt[off + 11] = w2 & 255
+        pt[off + 12] = (w3 >> 24) & 255; pt[off + 13] = (w3 >> 16) & 255; pt[off + 14] = (w3 >> 8) & 255; pt[off + 15] = w3 & 255
         off += 16
         cval += 1
+    }
+    if off < clen {
+        aes128_enc_words(rk, nw0, nw1, nw2, cval, ow)
+        var k: i64 = 0
+        while off + k < clen {
+            let kw = ow[k >> 2]
+            let kb = (kw >> ((3 - (k & 3)) * 8)) & 255
+            pt[off + k] = ct[off + k] ^ kb
+            k += 1
+        }
     }
     pt
 }
