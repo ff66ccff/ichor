@@ -1,0 +1,699 @@
+// std/nui.wasm32.ichor — 100% Pure-Ichor WebAssembly Native Browser DOM Backend for `std.nui`
+//
+// Automatically selected by `./build/ichor build --target wasm32` whenever an app writes
+// `use std.nui as ui`! Implements the EXACT same API as native `std/nui.ichor` so a SINGLE
+// pure-Ichor application source compiles unchanged to macOS AppKit, Linux GTK3, Windows Win32,
+// AND Web Wasm32 (Native Browser DOM + CSSOM Flexbox, zero virtual DOM, zero Electron!).
+//
+// Wasm32 Linear Memory Map (36 pages = 2.25 MiB):
+//   [512 .. 2047]            NUI Engine Registers (cmd cursor, next wid, handler fn idx, theme, ...)
+//   [2048 .. 10239]          Reactive i64 State Slots (1024 x 8B)
+//   [10240 .. 18431]         Reactive str State Slots (1024 x 8B packed ptr|len)
+//   [18432 .. 34815]         Reactive Bindings Table (256 x 64B)
+//   [34816 .. 59391]         Widget Metadata Table (512 x 48B: kind, val, checked, sel, text_str, ev_id)
+//   [65536 .. 131071]        Compiler Struct Bump Heap
+//   [131072 .. 524287]       Compiler Static UTF-8 String Data Segment
+//   [524288 .. 1048575]      Binary NUI-DOM Command Stream (512 KiB, 4-byte u32 opcode words)
+//   [1048576 .. 1572863]     Dynamic UTF-8 String Formatting Arena (512 KiB, zero-GC)
+//   [1572864 .. 2097151]     Host-to-Wasm Bidirectional Text Sync Heap (512 KiB)
+
+const WASM_PAGES: i64 = 36
+
+// Public Constants (100% identical to std/nui.ichor)
+pub const NUI_EV_CLICK: i64  = 1
+pub const NUI_EV_CHANGE: i64 = 2
+pub const NUI_EV_SUBMIT: i64 = 3
+pub const NUI_EV_SELECT: i64 = 4
+pub const NUI_EV_TAB: i64    = 5
+pub const NUI_EV_MENU: i64   = 6
+pub const NUI_EV_TIMER: i64  = 7
+pub const NUI_EV_RESIZE: i64 = 8
+pub const NUI_EV_CLOSE: i64  = 9
+
+pub const NUI_ALIGN_STRETCH: i64   = 0
+pub const NUI_ALIGN_START: i64     = 1
+pub const NUI_ALIGN_CENTER: i64    = 2
+pub const NUI_ALIGN_END: i64       = 3
+pub const NUI_JUSTIFY_START: i64   = 0
+pub const NUI_JUSTIFY_CENTER: i64  = 1
+pub const NUI_JUSTIFY_END: i64     = 2
+pub const NUI_JUSTIFY_BETWEEN: i64 = 3
+pub const NUI_THEME_LIGHT: i64     = 0
+pub const NUI_THEME_DARK: i64      = 1
+pub const NUI_PLAT_MACOS: i64      = 1
+pub const NUI_PLAT_LINUX: i64      = 2
+pub const NUI_PLAT_WINDOWS: i64    = 3
+pub const NUI_PLAT_WEB: i64        = 4
+
+// Engine Register Offsets
+const REG_INIT: i64      = 512
+const REG_CMD_POS: i64   = 520
+const REG_NEXT_WID: i64  = 528
+const REG_STR_POS: i64   = 536
+const REG_FMT_MARK: i64  = 544
+const REG_HANDLER: i64   = 552
+const REG_HAS_HND: i64   = 560
+const REG_ST_I_CNT: i64  = 568
+const REG_ST_S_CNT: i64  = 576
+const REG_BIND_CNT: i64  = 584
+const REG_LAST_EVK: i64  = 592
+const REG_DARK: i64      = 600
+const REG_SYNC_POS: i64  = 608
+const REG_CLIP_STR: i64  = 616
+const REG_NEXT_TMR: i64  = 624
+const REG_NEXT_MNU: i64  = 632
+
+const BASE_ST_I64: i64   = 2048
+const BASE_ST_STR: i64   = 10240
+const BASE_BINDS: i64    = 18432
+const BASE_WIDGETS: i64  = 34816
+const BASE_CMD: i64      = 524288
+const BASE_STR: i64      = 1048576
+const BASE_SYNC: i64     = 1572864
+
+// Binary Native-DOM Opcodes (u32 words)
+const WOP_WINDOW: i64       = 1   // (wid, w, h, title_ptr, title_len)
+const WOP_CREATE: i64       = 2   // (wid, parent, kind, ev_id, text_ptr, text_len, ph_ptr, ph_len)
+const WOP_SET_TEXT: i64     = 3   // (wid, ptr, len)
+const WOP_SET_VAL: i64      = 4   // (wid, val)
+const WOP_SET_RANGE: i64    = 5   // (wid, min_v, max_v)
+const WOP_SET_CHECKED: i64  = 6   // (wid, on)
+const WOP_SET_SELECTED: i64 = 7   // (wid, idx)
+const WOP_ADD_ITEM: i64     = 8   // (wid, ptr, len)
+const WOP_CLEAR_ITEMS: i64  = 9   // (wid)
+const WOP_STYLE_I64: i64    = 10  // (wid, prop_id, val0, val1)
+const WOP_SET_THEME: i64    = 11  // (win, dark)
+const WOP_ADD_MENU: i64     = 12  // (mid, win, ptr, len)
+const WOP_ADD_MITEM: i64    = 13  // (mid, ev_id, lbl_ptr, lbl_len, sc_ptr, sc_len)
+const WOP_ALERT: i64        = 14  // (title_ptr, title_len, msg_ptr, msg_len)
+const WOP_SET_TIMER: i64    = 15  // (tid, win, ms, ev_id)
+const WOP_STOP_TIMER: i64   = 16  // (tid)
+const WOP_CLIP_SET: i64     = 17  // (ptr, len)
+
+// Widget Kind Tags (matching ui/layout.ichor!)
+const W_WINDOW: i64      = 1
+const W_VSTACK: i64      = 2
+const W_HSTACK: i64      = 3
+const W_CARD: i64        = 4
+const W_SCROLL: i64      = 5
+const W_TABS: i64        = 6
+const W_TAB_PAGE: i64    = 7
+const W_HSPLIT: i64      = 8
+const W_VSPLIT: i64      = 9
+const W_LABEL: i64       = 10
+const W_HEADING: i64     = 11
+const W_BADGE: i64       = 12
+const W_BUTTON: i64      = 13
+const W_PRIMARY_BTN: i64 = 14
+const W_DANGER_BTN: i64  = 15
+const W_INPUT: i64       = 16
+const W_PASSWORD: i64    = 17
+const W_TEXTAREA: i64    = 18
+const W_CHECKBOX: i64    = 19
+const W_TOGGLE: i64      = 20
+const W_SLIDER: i64      = 21
+const W_PROGRESS: i64    = 22
+const W_SELECT: i64      = 23
+const W_LIST: i64        = 24
+const W_SEPARATOR: i64   = 25
+const W_SPACER: i64      = 26
+
+// Style Property IDs for WOP_STYLE_I64
+const SP_PAD: i64     = 1
+const SP_GAP: i64     = 2
+const SP_FLEX: i64    = 3
+const SP_SIZE: i64    = 4
+const SP_MIN_SZ: i64  = 5
+const SP_ALIGN: i64   = 6
+const SP_JUSTIFY: i64 = 7
+const SP_FG: i64      = 8
+const SP_BG: i64      = 9
+const SP_FSIZE: i64   = 10
+const SP_BOLD: i64    = 11
+const SP_MONO: i64    = 12
+const SP_RADIUS: i64  = 13
+const SP_VISIBLE: i64 = 14
+const SP_ENABLED: i64 = 15
+const SP_SPLIT: i64   = 16
+
+fn ensure_init() {
+    if mem.load(REG_INIT) == 1 { return }
+    mem.store(REG_INIT, 1)
+    mem.store(REG_CMD_POS, BASE_CMD)
+    mem.store(REG_NEXT_WID, 1)
+    mem.store(REG_STR_POS, BASE_STR)
+    mem.store(REG_SYNC_POS, BASE_SYNC)
+    mem.store(REG_DARK, 1)
+    mem.store(REG_NEXT_TMR, 1)
+    mem.store(REG_NEXT_MNU, 1)
+}
+
+fn emit_u32(v: i64) {
+    let p = mem.load(REG_CMD_POS)
+    mem.store32(p, v)
+    mem.store(REG_CMD_POS, p + 4)
+}
+
+fn emit_str(s: str) {
+    emit_u32(str.ptr(s))
+    emit_u32(str.len(s))
+}
+
+fn wmeta(wid: i64) -> i64 { BASE_WIDGETS + (wid & 511) * 48 }
+
+// ===========================================================================
+// Wasm32 Host Bridge Exports (called by generic browser DOM runner)
+// ===========================================================================
+
+pub fn cmd_ptr() -> i64 { BASE_CMD }
+
+pub fn cmd_bytes() -> i64 {
+    ensure_init()
+    mem.load(REG_CMD_POS) - BASE_CMD
+}
+
+pub fn begin_patch() {
+    ensure_init()
+    mem.store(REG_CMD_POS, BASE_CMD)
+    if mem.load(REG_STR_POS) > BASE_STR + 393216 {
+        mem.store(REG_STR_POS, BASE_STR)
+    }
+}
+
+pub fn sync_alloc(nbytes: i64) -> i64 {
+    ensure_init()
+    var p = mem.load(REG_SYNC_POS)
+    if p + nbytes + 8 > BASE_SYNC + 524280 { p = BASE_SYNC }
+    mem.store(REG_SYNC_POS, p + nbytes + 8)
+    p
+}
+
+pub fn sync_text(wid: i64, ptr: i64, nlen: i64) {
+    ensure_init()
+    let s = str.from_parts(ptr, nlen)
+    mem.store(wmeta(wid) + 32, (ptr << 32) | (nlen & 4294967295))
+    let _ = s
+}
+
+pub fn sync_state(wid: i64, val: i64, checked: i64, selected: i64) {
+    ensure_init()
+    let m = wmeta(wid)
+    mem.store(m + 8, val)
+    mem.store(m + 16, checked)
+    mem.store(m + 24, selected)
+}
+
+pub fn dispatch(ev_kind: i64, ev_id: i64, wid: i64, val: i64) {
+    ensure_init()
+    begin_patch()
+    mem.store(REG_LAST_EVK, ev_kind)
+    if mem.load(REG_HAS_HND) == 1 && ev_id != 0 {
+        mem.call_fn3(mem.load(REG_HANDLER), ev_id, wid, val)
+    }
+}
+
+// ===========================================================================
+// Platform & Portable Zero-GC String / Formatting Helpers
+// ===========================================================================
+
+pub fn platform() -> i64 { NUI_PLAT_WEB }
+pub fn platform_name() -> str { "Web Wasm32 DOM" }
+pub fn backend_active() -> i64 { 1 }
+pub fn last_event_kind() -> i64 { mem.load(REG_LAST_EVK) }
+
+pub fn str_len(s: str) -> i64 { str.len(s) }
+
+pub fn str_eq(a: str, b: str) -> i64 {
+    let la = str.len(a)
+    let lb = str.len(b)
+    if la != lb { return 0 }
+    var i: i64 = 0
+    while i < la {
+        if str.byte_at(a, i) != str.byte_at(b, i) { return 0 }
+        i += 1
+    }
+    1
+}
+
+fn arena_byte(ch: i64) {
+    let p = mem.load(REG_STR_POS)
+    mem.store8(p, ch)
+    mem.store(REG_STR_POS, p + 1)
+}
+
+fn arena_str(s: str) {
+    let src = str.ptr(s)
+    let n = str.len(s)
+    let dst = mem.load(REG_STR_POS)
+    var i: i64 = 0
+    while i < n {
+        mem.store8(dst + i, mem.load8(src + i))
+        i += 1
+    }
+    mem.store(REG_STR_POS, dst + n)
+}
+
+fn arena_i64(val: i64) {
+    var v = val
+    if v < 0 {
+        arena_byte(45)
+        v = 0 - v
+    }
+    if v == 0 {
+        arena_byte(48)
+        return
+    }
+    var tmp: i64 = 1800
+    var ln: i64 = 0
+    while v > 0 {
+        mem.store8(tmp + ln, 48 + (v % 10))
+        ln += 1
+        v = v / 10
+    }
+    while ln > 0 {
+        ln -= 1
+        arena_byte(mem.load8(tmp + ln))
+    }
+}
+
+pub fn fmt_begin() {
+    ensure_init()
+    mem.store(REG_FMT_MARK, mem.load(REG_STR_POS))
+}
+
+pub fn fmt_str(s: str) { arena_str(s) }
+pub fn fmt_i64(v: i64) { arena_i64(v) }
+
+pub fn fmt_end() -> str {
+    let start = mem.load(REG_FMT_MARK)
+    let ln = mem.load(REG_STR_POS) - start
+    str.from_parts(start, ln)
+}
+
+pub fn str_concat(a: str, b: str) -> str {
+    ensure_init()
+    let start = mem.load(REG_STR_POS)
+    arena_str(a)
+    arena_str(b)
+    str.from_parts(start, mem.load(REG_STR_POS) - start)
+}
+
+pub fn str_from_i64(v: i64) -> str {
+    ensure_init()
+    let start = mem.load(REG_STR_POS)
+    arena_i64(v)
+    str.from_parts(start, mem.load(REG_STR_POS) - start)
+}
+
+pub fn str_to_i64(s: str) -> i64 {
+    let n = str.len(s)
+    var i: i64 = 0
+    var neg: i64 = 0
+    if i < n && str.byte_at(s, i) == 45 { neg = 1; i += 1 }
+    var acc: i64 = 0
+    while i < n {
+        let ch = str.byte_at(s, i)
+        if ch < 48 || ch > 57 { break }
+        acc = acc * 10 + (ch - 48)
+        i += 1
+    }
+    if neg == 1 { 0 - acc } else { acc }
+}
+
+// ===========================================================================
+// Reactive State Store (Identical Semantics to Native std/nui.ichor!)
+// ===========================================================================
+
+pub fn state_new(init_val: i64) -> i64 {
+    ensure_init()
+    let id = mem.load(REG_ST_I_CNT)
+    mem.store(REG_ST_I_CNT, id + 1)
+    mem.store(BASE_ST_I64 + (id & 1023) * 8, init_val)
+    id
+}
+
+pub fn state_get(slot: i64) -> i64 {
+    ensure_init()
+    mem.load(BASE_ST_I64 + (slot & 1023) * 8)
+}
+
+pub fn state_set(slot: i64, val: i64) {
+    ensure_init()
+    mem.store(BASE_ST_I64 + (slot & 1023) * 8, val)
+    let cnt = mem.load(REG_BIND_CNT)
+    var i: i64 = 0
+    while i < cnt {
+        let b = BASE_BINDS + i * 64
+        if mem.load(b + 16) == 0 && mem.load(b) == slot {
+            let wid = mem.load(b + 8)
+            let pref = str.from_parts(mem.load(b + 24), mem.load(b + 32))
+            let suff = str.from_parts(mem.load(b + 40), mem.load(b + 48))
+            set_text(wid, str_concat(pref, str_concat(str_from_i64(val), suff)))
+        }
+        i += 1
+    }
+}
+
+pub fn str_state_new(init_val: str) -> i64 {
+    ensure_init()
+    let id = mem.load(REG_ST_S_CNT)
+    mem.store(REG_ST_S_CNT, id + 1)
+    mem.store(BASE_ST_STR + (id & 1023) * 8, (str.ptr(init_val) << 32) | (str.len(init_val) & 4294967295))
+    id
+}
+
+pub fn str_state_get(slot: i64) -> str {
+    ensure_init()
+    let packed = mem.load(BASE_ST_STR + (slot & 1023) * 8)
+    str.from_parts((packed >> 32) & 4294967295, packed & 4294967295)
+}
+
+pub fn str_state_set(slot: i64, val: str) {
+    ensure_init()
+    mem.store(BASE_ST_STR + (slot & 1023) * 8, (str.ptr(val) << 32) | (str.len(val) & 4294967295))
+    let cnt = mem.load(REG_BIND_CNT)
+    var i: i64 = 0
+    while i < cnt {
+        let b = BASE_BINDS + i * 64
+        if mem.load(b + 16) == 1 && mem.load(b) == slot {
+            let wid = mem.load(b + 8)
+            let pref = str.from_parts(mem.load(b + 24), mem.load(b + 32))
+            let suff = str.from_parts(mem.load(b + 40), mem.load(b + 48))
+            set_text(wid, str_concat(pref, str_concat(val, suff)))
+        }
+        i += 1
+    }
+}
+
+pub fn bind_i64(wid: i64, slot: i64, prefix: str, suffix: str) {
+    ensure_init()
+    let idx = mem.load(REG_BIND_CNT)
+    if idx < 256 {
+        mem.store(REG_BIND_CNT, idx + 1)
+        let b = BASE_BINDS + idx * 64
+        mem.store(b, slot)
+        mem.store(b + 8, wid)
+        mem.store(b + 16, 0)
+        mem.store(b + 24, str.ptr(prefix))
+        mem.store(b + 32, str.len(prefix))
+        mem.store(b + 40, str.ptr(suffix))
+        mem.store(b + 48, str.len(suffix))
+    }
+    set_text(wid, str_concat(prefix, str_concat(str_from_i64(state_get(slot)), suffix)))
+}
+
+pub fn bind_str(wid: i64, slot: i64, prefix: str, suffix: str) {
+    ensure_init()
+    let idx = mem.load(REG_BIND_CNT)
+    if idx < 256 {
+        mem.store(REG_BIND_CNT, idx + 1)
+        let b = BASE_BINDS + idx * 64
+        mem.store(b, slot)
+        mem.store(b + 8, wid)
+        mem.store(b + 16, 1)
+        mem.store(b + 24, str.ptr(prefix))
+        mem.store(b + 32, str.len(prefix))
+        mem.store(b + 40, str.ptr(suffix))
+        mem.store(b + 48, str.len(suffix))
+    }
+    set_text(wid, str_concat(prefix, str_concat(str_state_get(slot), suffix)))
+}
+
+// ===========================================================================
+// Declarative Widget Builders -> Compact 32-Bit Native-DOM Command Stream
+// ===========================================================================
+
+fn alloc_wid(kind: i64, ev_id: i64, init_txt: str) -> i64 {
+    ensure_init()
+    let id = mem.load(REG_NEXT_WID)
+    mem.store(REG_NEXT_WID, id + 1)
+    let m = wmeta(id)
+    mem.store(m, kind)
+    mem.store(m + 8, 0)
+    mem.store(m + 16, 0)
+    mem.store(m + 24, 0)
+    mem.store(m + 32, (str.ptr(init_txt) << 32) | (str.len(init_txt) & 4294967295))
+    mem.store(m + 40, ev_id)
+    id
+}
+
+fn create_node(parent: i64, kind: i64, text: str, ph: str, ev_id: i64) -> i64 {
+    let id = alloc_wid(kind, ev_id, text)
+    emit_u32(WOP_CREATE)
+    emit_u32(id)
+    emit_u32(parent)
+    emit_u32(kind)
+    emit_u32(ev_id)
+    emit_str(text)
+    emit_str(ph)
+    id
+}
+
+pub fn window(title: str, w: i64, h: i64) -> i64 {
+    let id = alloc_wid(W_WINDOW, 0, title)
+    emit_u32(WOP_WINDOW)
+    emit_u32(id)
+    emit_u32(w)
+    emit_u32(h)
+    emit_str(title)
+    id
+}
+
+pub fn vstack(parent: i64) -> i64 { create_node(parent, W_VSTACK, "", "", 0) }
+pub fn hstack(parent: i64) -> i64 { create_node(parent, W_HSTACK, "", "", 0) }
+pub fn card(parent: i64) -> i64 { create_node(parent, W_CARD, "", "", 0) }
+pub fn scroll(parent: i64) -> i64 { create_node(parent, W_SCROLL, "", "", 0) }
+pub fn tabs(parent: i64, ev_id: i64) -> i64 { create_node(parent, W_TABS, "", "", ev_id) }
+pub fn tab_page(tabs_id: i64, title: str) -> i64 { create_node(tabs_id, W_TAB_PAGE, title, "", 0) }
+
+pub fn hsplit(parent: i64, ratio_pct: i64) -> i64 {
+    let id = create_node(parent, W_HSPLIT, "", "", 0)
+    emit_style(id, SP_SPLIT, ratio_pct, 0)
+    id
+}
+
+pub fn vsplit(parent: i64, ratio_pct: i64) -> i64 {
+    let id = create_node(parent, W_VSPLIT, "", "", 0)
+    emit_style(id, SP_SPLIT, ratio_pct, 0)
+    id
+}
+
+pub fn heading(parent: i64, text: str) -> i64 { create_node(parent, W_HEADING, text, "", 0) }
+pub fn label(parent: i64, text: str) -> i64 { create_node(parent, W_LABEL, text, "", 0) }
+pub fn badge(parent: i64, text: str) -> i64 { create_node(parent, W_BADGE, text, "", 0) }
+pub fn button(parent: i64, text: str, ev_id: i64) -> i64 { create_node(parent, W_BUTTON, text, "", ev_id) }
+pub fn primary_button(parent: i64, text: str, ev_id: i64) -> i64 { create_node(parent, W_PRIMARY_BTN, text, "", ev_id) }
+pub fn danger_button(parent: i64, text: str, ev_id: i64) -> i64 { create_node(parent, W_DANGER_BTN, text, "", ev_id) }
+pub fn input(parent: i64, placeholder: str, ev_id: i64) -> i64 { create_node(parent, W_INPUT, "", placeholder, ev_id) }
+pub fn password(parent: i64, placeholder: str, ev_id: i64) -> i64 { create_node(parent, W_PASSWORD, "", placeholder, ev_id) }
+pub fn textarea(parent: i64, init_text: str, ev_id: i64) -> i64 { create_node(parent, W_TEXTAREA, init_text, "", ev_id) }
+
+pub fn checkbox(parent: i64, lbl: str, checked: i64, ev_id: i64) -> i64 {
+    let id = create_node(parent, W_CHECKBOX, lbl, "", ev_id)
+    set_checked(id, checked)
+    id
+}
+
+pub fn toggle(parent: i64, lbl: str, on: i64, ev_id: i64) -> i64 {
+    let id = create_node(parent, W_TOGGLE, lbl, "", ev_id)
+    set_checked(id, on)
+    id
+}
+
+pub fn slider(parent: i64, min_v: i64, max_v: i64, init_v: i64, ev_id: i64) -> i64 {
+    let id = create_node(parent, W_SLIDER, "", "", ev_id)
+    emit_u32(WOP_SET_RANGE); emit_u32(id); emit_u32(min_v); emit_u32(max_v)
+    set_value(id, init_v)
+    id
+}
+
+pub fn progress(parent: i64, val: i64, max_v: i64) -> i64 {
+    let id = create_node(parent, W_PROGRESS, "", "", 0)
+    emit_u32(WOP_SET_RANGE); emit_u32(id); emit_u32(0); emit_u32(max_v)
+    set_value(id, val)
+    id
+}
+
+pub fn select(parent: i64, ev_id: i64) -> i64 { create_node(parent, W_SELECT, "", "", ev_id) }
+pub fn select_add(sel_id: i64, item: str) {
+    emit_u32(WOP_ADD_ITEM); emit_u32(sel_id); emit_str(item)
+}
+
+pub fn list(parent: i64, ev_id: i64) -> i64 { create_node(parent, W_LIST, "", "", ev_id) }
+pub fn list_add(lst_id: i64, item: str) { select_add(lst_id, item) }
+pub fn list_clear(lst_id: i64) { emit_u32(WOP_CLEAR_ITEMS); emit_u32(lst_id) }
+pub fn separator(parent: i64) -> i64 { create_node(parent, W_SEPARATOR, "", "", 0) }
+pub fn spacer(parent: i64) -> i64 { create_node(parent, W_SPACER, "", "", 0) }
+
+// ===========================================================================
+// Flexbox CSS Layout & Styling Opcodes
+// ===========================================================================
+
+fn emit_style(wid: i64, prop: i64, v0: i64, v1: i64) {
+    emit_u32(WOP_STYLE_I64); emit_u32(wid); emit_u32(prop); emit_u32(v0); emit_u32(v1)
+}
+
+pub fn set_padding(wid: i64, p: i64) { emit_style(wid, SP_PAD, p, p) }
+pub fn set_padding_xy(wid: i64, px: i64, py: i64) { emit_style(wid, SP_PAD, px, py) }
+pub fn set_gap(wid: i64, g: i64) { emit_style(wid, SP_GAP, g, 0) }
+pub fn set_flex(wid: i64, f: i64) { emit_style(wid, SP_FLEX, f, 0) }
+pub fn set_size(wid: i64, w: i64, h: i64) { emit_style(wid, SP_SIZE, w, h) }
+pub fn set_width(wid: i64, w: i64) { emit_style(wid, SP_SIZE, w, -1) }
+pub fn set_height(wid: i64, h: i64) { emit_style(wid, SP_SIZE, -1, h) }
+pub fn set_min_size(wid: i64, mw: i64, mh: i64) { emit_style(wid, SP_MIN_SZ, mw, mh) }
+pub fn set_align(wid: i64, a: i64) { emit_style(wid, SP_ALIGN, a, 0) }
+pub fn set_justify(wid: i64, j: i64) { emit_style(wid, SP_JUSTIFY, j, 0) }
+pub fn set_fg(wid: i64, rgb: i64) { emit_style(wid, SP_FG, rgb, 0) }
+pub fn set_bg(wid: i64, rgb: i64) { emit_style(wid, SP_BG, rgb, 0) }
+pub fn set_font_size(wid: i64, pt: i64) { emit_style(wid, SP_FSIZE, pt, 0) }
+pub fn set_bold(wid: i64, b: i64) { emit_style(wid, SP_BOLD, b, 0) }
+pub fn set_mono(wid: i64, m: i64) { emit_style(wid, SP_MONO, m, 0) }
+pub fn set_radius(wid: i64, r: i64) { emit_style(wid, SP_RADIUS, r, 0) }
+pub fn set_visible(wid: i64, vis: i64) { emit_style(wid, SP_VISIBLE, vis, 0) }
+pub fn set_enabled(wid: i64, en: i64) { emit_style(wid, SP_ENABLED, en, 0) }
+
+// ===========================================================================
+// Live State Mutation & Readback
+// ===========================================================================
+
+pub fn set_text(wid: i64, s: str) {
+    mem.store(wmeta(wid) + 32, (str.ptr(s) << 32) | (str.len(s) & 4294967295))
+    emit_u32(WOP_SET_TEXT); emit_u32(wid); emit_str(s)
+}
+
+pub fn get_text(wid: i64) -> str {
+    let packed = mem.load(wmeta(wid) + 32)
+    str.from_parts((packed >> 32) & 4294967295, packed & 4294967295)
+}
+
+pub fn set_value(wid: i64, v: i64) {
+    mem.store(wmeta(wid) + 8, v)
+    emit_u32(WOP_SET_VAL); emit_u32(wid); emit_u32(v)
+}
+
+pub fn get_value(wid: i64) -> i64 { mem.load(wmeta(wid) + 8) }
+
+pub fn set_checked(wid: i64, on: i64) {
+    let b = if on != 0 { 1 } else { 0 }
+    mem.store(wmeta(wid) + 16, b)
+    emit_u32(WOP_SET_CHECKED); emit_u32(wid); emit_u32(b)
+}
+
+pub fn get_checked(wid: i64) -> i64 { mem.load(wmeta(wid) + 16) }
+
+pub fn set_selected(wid: i64, idx: i64) {
+    mem.store(wmeta(wid) + 24, idx)
+    emit_u32(WOP_SET_SELECTED); emit_u32(wid); emit_u32(idx)
+}
+
+pub fn get_selected(wid: i64) -> i64 { mem.load(wmeta(wid) + 24) }
+pub fn set_title(win: i64, title: str) { set_text(win, title) }
+
+pub fn set_theme(win: i64, dark: i64) {
+    let d = if dark != 0 { 1 } else { 0 }
+    mem.store(REG_DARK, d)
+    emit_u32(WOP_SET_THEME); emit_u32(win); emit_u32(d)
+}
+
+pub fn is_dark_mode(win: i64) -> i64 { let _ = win; mem.load(REG_DARK) }
+
+// ===========================================================================
+// System Integration & Lifecycle
+// ===========================================================================
+
+pub fn menu(win: i64, title: str) -> i64 {
+    ensure_init()
+    let mid = mem.load(REG_NEXT_MNU)
+    mem.store(REG_NEXT_MNU, mid + 1)
+    emit_u32(WOP_ADD_MENU); emit_u32(mid); emit_u32(win); emit_str(title)
+    mid
+}
+
+pub fn menu_item(menu_h: i64, lbl: str, shortcut: str, ev_id: i64) {
+    emit_u32(WOP_ADD_MITEM); emit_u32(menu_h); emit_u32(ev_id); emit_str(lbl); emit_str(shortcut)
+}
+
+pub fn alert(win: i64, title: str, msg: str) {
+    let _ = win
+    emit_u32(WOP_ALERT); emit_str(title); emit_str(msg)
+}
+
+pub fn open_file_dialog(win: i64, title: str) -> str { let _ = win; let _ = title; "" }
+pub fn save_file_dialog(win: i64, title: str) -> str { let _ = win; let _ = title; "" }
+
+pub fn clipboard_set(text: str) {
+    mem.store(REG_CLIP_STR, (str.ptr(text) << 32) | (str.len(text) & 4294967295))
+    emit_u32(WOP_CLIP_SET); emit_str(text)
+}
+
+pub fn clipboard_get() -> str {
+    let packed = mem.load(REG_CLIP_STR)
+    str.from_parts((packed >> 32) & 4294967295, packed & 4294967295)
+}
+
+pub fn set_timer(win: i64, interval_ms: i64, ev_id: i64) -> i64 {
+    let tid = mem.load(REG_NEXT_TMR)
+    mem.store(REG_NEXT_TMR, tid + 1)
+    emit_u32(WOP_SET_TIMER); emit_u32(tid); emit_u32(win); emit_u32(interval_ms); emit_u32(ev_id)
+    tid
+}
+
+pub fn stop_timer(tid: i64) {
+    emit_u32(WOP_STOP_TIMER); emit_u32(tid)
+}
+
+pub fn relayout(win: i64) { let _ = win }
+pub fn rect_x(wid: i64) -> i64 { let _ = wid; 0 }
+pub fn rect_y(wid: i64) -> i64 { let _ = wid; 0 }
+pub fn rect_w(wid: i64) -> i64 { let _ = wid; 0 }
+pub fn rect_h(wid: i64) -> i64 { let _ = wid; 0 }
+pub fn native_handle(wid: i64) -> i64 { wid }
+pub fn widget_count() -> i64 { ensure_init(); mem.load(REG_NEXT_WID) - 1 }
+
+pub fn set_handler(handler: fn(i64, i64, i64)) {
+    ensure_init()
+    mem.store(REG_HANDLER, mem.fn_idx(handler))
+    mem.store(REG_HAS_HND, 1)
+}
+
+pub fn run(win: i64, handler: fn(i64, i64, i64)) -> i64 {
+    let _ = win
+    set_handler(handler)
+    0
+}
+
+pub fn quit(win: i64) { let _ = win }
+
+pub fn simulate_click(wid: i64) {
+    let m = wmeta(wid)
+    let k = mem.load(m)
+    let eid = mem.load(m + 40)
+    if k == W_CHECKBOX || k == W_TOGGLE {
+        let nv = 1 - mem.load(m + 16)
+        set_checked(wid, nv)
+        dispatch(NUI_EV_CHANGE, eid, wid, nv)
+    } else {
+        dispatch(NUI_EV_CLICK, eid, wid, 1)
+    }
+}
+
+pub fn simulate_text(wid: i64, s: str) {
+    set_text(wid, s)
+    let eid = mem.load(wmeta(wid) + 40)
+    dispatch(NUI_EV_CHANGE, eid, wid, str.len(s))
+}
+
+pub fn simulate_value(wid: i64, v: i64) {
+    set_value(wid, v)
+    let eid = mem.load(wmeta(wid) + 40)
+    dispatch(NUI_EV_CHANGE, eid, wid, v)
+}
+
+pub fn simulate_select(wid: i64, idx: i64) {
+    set_selected(wid, idx)
+    let m = wmeta(wid)
+    let k = mem.load(m)
+    let eid = mem.load(m + 40)
+    let evk = if k == W_TABS { NUI_EV_TAB } else { NUI_EV_SELECT }
+    dispatch(evk, eid, wid, idx)
+}

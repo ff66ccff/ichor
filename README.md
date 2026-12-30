@@ -14,6 +14,7 @@
   <a href="docs/VS_GRACE.md">Benchmarks &amp; Audit</a> ·
   <a href="docs/IVIM.md">ivim (Neovim + FFI)</a> ·
   <a href="docs/BROWSER.md">Browser Engine</a> ·
+  <a href="docs/NUI.md">NUI (Native + Wasm32 UI)</a> ·
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
@@ -87,6 +88,7 @@ See [`docs/SPEC.md`](docs/SPEC.md) for the full language specification and [`exa
 | **TLS 1.3, HTTPS, Regex &amp; Core** | [`std/tls.ichor`](std/tls.ichor), [`std/http.ichor`](std/http.ichor), [`std/url.ichor`](std/url.ichor), [`std/compress.ichor`](std/compress.ichor), [`std/regex.ichor`](std/regex.ichor), [`std/crypto.ichor`](std/crypto.ichor), [`std/json.ichor`](std/json.ichor) | Pure-Ichor TLS 1.3/1.2 (`X25519`/`AES-GCM`/`ChaCha20-Poly1305`/X.509 DER/RFC 6125), HTTPS + redirects + gzip, RFC 3986 URLs, LZ77+Huffman Deflate/Zlib/Gzip, ReDoS-proof Thompson NFA regex, 20.5× ARM64 HW SHA-256, strict RFC 8259 JSON. |
 | **Threads, Atomics &amp; FFI** | [`std/thread.ichor`](std/thread.ichor), [`std/sync.ichor`](std/sync.ichor), `extern "<lib>"` | Native POSIX `pthreads` &amp; Win32 `CreateThread` (incl. capturing closures, `with sys.Thread`), hardware atomics (`LDAR`/`STLR`/`LDAXR`/`STLXR` &amp; `LOCK XADD`/`CMPXCHG`), OS `Mutex`/`RwLock`/`CondVar`/MPMC `Channel`, and declarative `extern` FFI (`with sys.Ffi`). |
 | **Tooling &amp; Stack Traces** | [`compiler/lsp.ichor`](compiler/lsp.ichor), [`compiler/fmt.ichor`](compiler/fmt.ichor) | Built-in JSON-RPC 2.0 `ichor lsp` (diagnostics, hover, definition, documentSymbol, completion), idempotent `ichor fmt`, timed multi-file `ichor test`, and zero-DWARF source-mapped runtime stack traces via `panic(msg)` on macOS/Linux/Windows. |
+| **Pure-Native &amp; Wasm32 UI (`std.nui`)** | [`std/nui.ichor`](std/nui.ichor), [`std/nui.wasm32.ichor`](std/nui.wasm32.ichor), [`ui/`](ui/), [`docs/NUI.md`](docs/NUI.md) | 100% pure-Ichor Electron-replacement pure system-native UI framework: one source compiles unchanged to **macOS AppKit/Cocoa** (`145 KiB`), **Linux GTK3** (`93 KiB`), **Windows Win32/ComCtl32** (`87 KiB`), and **Web Wasm32 Native Browser DOM** (`11 KiB` `.wasm`, [live demo](https://ichorlang.org/nui.html)). Pure-Ichor Flexbox/Split/Tab layout solver (`32 µs` for 1,002 widgets), reactive state bindings, real native OS callbacks (`__raw.fn_ptr`), and `ui/web_pack.ichor` packager. |
 | **Wasm32 UI & Website** | [`std/ui.ichor`](std/ui.ichor), [`site/app.ichor`](site/app.ichor) | Declarative binary-DOM Wasm32 UI library powering [ichorlang.org](https://ichorlang.org). |
 | **POSIX OS &amp; Terminal** | [`std/os.ichor`](std/os.ichor) | Capability-gated POSIX terminal raw mode &amp; `TIOCGWINSZ`, `poll`, filesystem (`stat`/`lstat`/`realpath`/`readlink`/`listdir`), pipes, `spawn_argv`, Unix domain sockets (`macos-arm64`, `linux-x64`, `linux-arm64`). |
 | **`ivim` Editor** | [`ivim/`](ivim/), [`docs/IVIM.md`](docs/IVIM.md) | 100% pure-Ichor modal editor (`20,214` LOC) with **Neovim v0.13.0 (API Level 15)** parity + **LuaJIT/FFI compatibility layer (`require("ffi")`)**: pure-Ichor Lua 5.1/LuaJIT VM, `ffi.cdef`/`cdata`/`ffi.C.*`, `vim.*` stdlib, Vimscript, **379/379 options**, **169 API functions**, **69/69 UI events**, modal editing + v0.13.0 Multiple Cursors, 24-bit TrueColor TUI, and two-way Msgpack-RPC (`--embed`, `--listen`, `--server --remote*`). Verified **62/62 differentially against official Neovim v0.13.0** and runs real unmodified **`lazy.nvim`** (including `:Lazy` Home & Profile UI). |
@@ -130,12 +132,12 @@ Every commit runs on `ubuntu-latest`, `ubuntu-24.04-arm`, `macos-latest`, and `w
 - **18/18 Bit-Exact Benchmarks & Dual-ISA Zero-LLVM Dominance (`v0.8.0`)**: Minimal Linux x86-64 static ELF64 shrunk **`263,512 B (v0.5.0) → 8,448 B (v0.6.0) → 240 B (v0.8.0)` (`23.8×` smaller than Grace's `5,712 B`, zero-libc direct-syscall static mode, `tailcall` = `950 B`, `1.0 MiB` RSS)**. Paired 5-round ABBA vs `Grace v0.3.8` wins **all 6/6 tracks across BOTH architectures** with zero changes to `bench/*.ichor`: **`0.82×` Stdlib & `0.88–0.92×` Codegen geomean on Apple Silicon ARM64** (`base64` `0.48×`, `json` `0.64×` w/ `2.63×` lower RSS, `crc32c` `0.70×`, `churn` `0.79×`, `nbody` `0.93–0.98×`, `quicksort_2m` `0.95×`, **6/6 cold builds**), AND **`0.97×` Stdlib & `0.82×` Codegen geomean on Linux x86-64** (`vec_sum` `0.46×`, `heap` `0.55×`, `spectral_norm` `0.57×`, `crc32c` `0.60×`, `sieve_50m` `0.74×`, `sum_proved` `0.75×`, `mandelbrot` `0.90×`, `quicksort_2m` `0.92×`, `collatz` `0.98×`, **6/6 cold builds**, `json` `2.12×` lower RSS). Full Before → After tables, host/load metadata, honest tradeoffs & rollback toggles (`ICHOR_DYNAMIC_ELF=1`, `ICHOR_NO_HW_SHA2=1`, `ICHOR_NO_THP=1`) in [`CHANGELOG.md`](CHANGELOG.md) and [`docs/VS_GRACE.md`](docs/VS_GRACE.md).
 - **4-Platform Cross-Arch Bit-Identical Seeds**: All four `v0.8.0` compiler binaries match bit-for-bit across native macOS ARM64, Linux x86-64, Linux ARM64 (`ubuntu-24.04-arm`), and native Windows 11 self-hosting:
 
-| Target | Binary Size | Bootstrap Seed | Verified `v0.8.0` SHA-256 |
+| Target | Binary Size | Bootstrap Seed | Verified `v0.10.0` SHA-256 |
 |---|---:|---|---|
-| **`macos-arm64`** | 1,272,009 B | [`bootstrap/ichor_stage0.macos-arm64.gz`](bootstrap/ichor_stage0.macos-arm64.gz) | `2b315b480d572d3ed250325311f068ba3f819607fd664d6bfc2b9c9c186237b1` |
-| **`linux-x64`** | 1,387,512 B | [`bootstrap/ichor_stage0.linux-x64.gz`](bootstrap/ichor_stage0.linux-x64.gz) | `7476392b1165849d35a71eee80a6a2fbe8ec1944347a1624afb75bbbc2d715d0` |
-| **`linux-arm64`** | 1,313,784 B | [`bootstrap/ichor_stage0.linux-arm64.gz`](bootstrap/ichor_stage0.linux-arm64.gz) | `f1fbcfa33d54a7c462cf526437e8d1a01ffeb023be94d4eb6909582c9086e276` |
-| **`windows-x64`** | 1,375,744 B | [`bootstrap/ichor_stage0.windows-x64.gz`](bootstrap/ichor_stage0.windows-x64.gz) | `e288d79441b112b42839f7bf9255d94c0d8ba3ad53547127cfaf2bf6f2d34acc` |
+| **`macos-arm64`** | 1,288,521 B | [`bootstrap/ichor_stage0.macos-arm64.gz`](bootstrap/ichor_stage0.macos-arm64.gz) | `f35f5dfc6f75e0831d4d2fb22d62a55b771082576b1a681f3ad4248ec4a3f69e` |
+| **`linux-x64`** | 1,412,120 B | [`bootstrap/ichor_stage0.linux-x64.gz`](bootstrap/ichor_stage0.linux-x64.gz) | `ecbe6989c43bc40b5ece11774a03c36e0e78798c21cf61f70cb390d120996216` |
+| **`linux-arm64`** | 1,313,816 B | [`bootstrap/ichor_stage0.linux-arm64.gz`](bootstrap/ichor_stage0.linux-arm64.gz) | `b570f3e89006424f29eed6e685842422978175d5cad2d2f6f2aca6827bad0c53` |
+| **`windows-x64`** | 1,397,248 B | [`bootstrap/ichor_stage0.windows-x64.gz`](bootstrap/ichor_stage0.windows-x64.gz) | `0e75ddc3e1fdb5b0f0b08987e1140d19528ab2a2c266e8a3f07aa94f4e6c900a` |
 
 ## Current Scope & Limitations
 

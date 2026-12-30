@@ -4,6 +4,38 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.10.0] - 2026-12-31
+
+### Summary — `std.nui`: 100% Pure-Ichor Cross-Platform Pure System-Native UI Framework (macOS AppKit, Linux GTK3, Windows Win32) + Wasm32 Native Browser DOM
+
+Implemented a complete Electron-replacement cross-platform pure system-native UI framework in **100% pure `.ichor` (0% C, 0% Objective-C, 0% C++, 0% JS/HTML/CSS tracked in Git, 0% LLVM, 0% Clang, 0% MSVC)** where a **single `.ichor` application source** compiles unchanged to all 5 targets (`macos-arm64`, `linux-x64`, `linux-arm64`, `windows-x64`, and `wasm32`):
+
+- **Compiler Support for Unified Cross-Platform UI & Native Callbacks ([`compiler/ichorc.ichor`](compiler/ichorc.ichor), [`compiler/mir.ichor`](compiler/mir.ichor), [`compiler/arm64_isel.ichor`](compiler/arm64_isel.ichor))**:
+  - Target-conditional module overlay (`<mod>.wasm32.ichor` automatically resolved under `--target wasm32`, keeping native and Web app code 100% identical).
+  - Native C-ABI callback pointer intrinsic (`__raw.fn_ptr`) + full FFI call arities (`call_c0..c14`, mixed float/int GTK3 & ObjC calls, ARM64 `CGRect` 4×`f64` return in `d0..d3`).
+  - Wasm32 first-class top-level function references (`Table` + `Element` + `call_indirect`, emitted only when used so all existing `.wasm` binaries remain bit-identical).
+  - Rebuilt & verified all 4 cross-platform bit-identical `bootstrap/ichor_stage0.*.gz` seeds (`Stage0 == Stage1 == Stage2`).
+- **Zero-GC Flexbox / Split / Tab / Scroll Layout Engine ([`ui/layout.ichor`](ui/layout.ichor))**:
+  - Flat SoA O(N) 2-pass measure + arrange solver (`32 µs` on Apple Silicon / `59 µs` on Linux x86-64 per full 1,002-widget layout pass).
+- **Four Pure System-Native Platform Backends**:
+  - **macOS AppKit / Cocoa ([`ui/backend_macos.ichor`](ui/backend_macos.ichor))**: Runtime `objc_allocateClassPair` + `class_addMethod` (`IchorNuiFlippedView`, `IchorNuiTarget`) with native ARM64 Ichor IMPs, real `NSWindow`/`NSButton`/`NSTextField`/`NSSecureTextField`/`NSTextView`/`NSSwitch`/`NSSlider`/`NSProgressIndicator`/`NSPopUpButton`/`NSTabView`/`NSScrollView`/`NSBox`/`NSMenu`/`NSAlert`/`NSOpenPanel`/`NSSavePanel`/`NSPasteboard`/`NSTimer`/`NSAppearance`.
+  - **Linux GTK3 ([`ui/backend_linux.ichor`](ui/backend_linux.ichor))**: Runtime `dlopen("libgtk-3.so.0")` + `g_signal_connect_data` native C-ABI callbacks for Wayland and X11.
+  - **Windows Win32 / ComCtl32 ([`ui/backend_windows.ichor`](ui/backend_windows.ichor))**: Runtime `LoadLibraryA`/`GetProcAddress`, pure-Ichor UTF-8 ↔ UTF-16LE codec, native Win64 `WndProc`, real `CreateWindowExW` controls, Segoe UI font, and Windows 11 `DwmSetWindowAttribute` Dark Mode.
+  - **Web Wasm32 Native Browser DOM ([`std/nui.wasm32.ichor`](std/nui.wasm32.ichor), [`ui/web_pack.ichor`](ui/web_pack.ichor))**: Compact 32-bit binary Native-DOM command stream, bidirectional UTF-8 input sync, reactive state store, and zero-framework HTML packager (live at [ichorlang.org/nui.html](https://ichorlang.org/nui.html)).
+- **Flagship Cross-Platform App, Verification & Benchmarks ([`examples/nui_studio.ichor`](examples/nui_studio.ichor), [`tests/nui_test.ichor`](tests/nui_test.ichor), [`bench/nui_vs_electron.ichor`](bench/nui_vs_electron.ichor), [`docs/NUI.md`](docs/NUI.md))**:
+  - Standalone `nui_studio` size: **`145 KiB`** (macOS ARM64 signed Mach-O, `10.45 MiB` peak memory footprint, `38 ms` build), **`93 KiB`** (Linux x86-64 GTK3), **`87 KiB`** (Windows x86-64 Win32 `.exe`), **`11 KiB`** (Wasm32 `.wasm`, `8 ms` build) — verified end-to-end on real macOS AppKit, Linux GTK3 (`xvfb-run`), Windows 11 Win32, Pure-Ichor Wasm32 VM, Node.js V8, and real Chromium Playwright (`0` page errors).
+
+### Verified Cross-Arch Bit-Identical `v0.10.0` Compiler Seeds
+
+```text
+f35f5dfc6f75e0831d4d2fb22d62a55b771082576b1a681f3ad4248ec4a3f69e  macos-arm64  (1,288,521 B)
+ecbe6989c43bc40b5ece11774a03c36e0e78798c21cf61f70cb390d120996216  linux-x64    (1,412,120 B)
+b570f3e89006424f29eed6e685842422978175d5cad2d2f6f2aca6827bad0c53  linux-arm64  (1,313,816 B)
+0e75ddc3e1fdb5b0f0b08987e1140d19528ab2a2c266e8a3f07aa94f4e6c900a  windows-x64  (1,397,248 B)
+```
+
+---
+
 ## [0.9.0] - 2026-12-31
 
 ### Summary — `ivim`: Complete P1 + P2 + P3 Roadmap (Streaming `vim.system`/`uv.tcp`/`uv.fs_event`, Register Bytecode Lua VM `4.6×` Speedup, ShaDa / Persistent `undofile` / OS Clipboard / `:mksession` / `:checktime`)
