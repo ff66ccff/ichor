@@ -4,6 +4,33 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.10.2] - 2026-12-31
+
+### Summary — MIR Optimizer CFG Soundness Fix (GitHub Issue #10): Preheader Generation for Direct LICM + External-Jump / Fallthrough Guards in Loop Inversion & Field Promotion
+
+Fixed the MIR loop-optimization miscompilation on consecutive `while` loops reported in GitHub Issue #10 ([`compiler/mir_opt.ichor`](compiler/mir_opt.ichor)):
+
+- **True Preheader Insertion in Direct LICM (`hoist_loop_invariants_direct`)**: When a loop header `hdr` has incoming external branches (e.g., an earlier `while` loop's exit branching directly to the second loop's header `L3`), LICM now allocates a fresh preheader label `preL` placed immediately before the hoisted loads and rewrites all external branches outside `[hdr .. bend]` targeting `hdr` to target `preL` instead (while keeping internal backedges targeting `hdr`), and checks `vdef_k[vp] < min_entry_k`. This eliminates the dead/skipped-hoist undefined vreg miscompilation while preserving full LICM + loop inversion on consecutive loops.
+- **External-Jump & Fallthrough Guards in Loop Inversion (`invert_and_hoist_one_loop`) & Field Promotion (`promote_loop_field_accum`)**: Added `hdr_has_any_external_jump` (checking `lbl_pos[t] >= hdr && lbl_pos[t] <= bend`, also preventing truncation at early `continue` backedges) and `hdr_has_fallthrough` (rejecting insertion after non-fallthrough terminators), and fixed `promote_loop_field_accum`'s `bL_k + 1` off-by-one boundary.
+- **Regressions ([`tests/verifier_fuzz.ichor`](tests/verifier_fuzz.ichor))**: Added Issue #10's exact consecutive-`while` reproducer plus a consecutive-`while` `f64` loop-inversion + `continue` test (**72 crafted exploits + 256 randomized soundness oracle cases, 0 unsound accepts**).
+
+### Verified Cross-Arch Bit-Identical Binaries (`v0.10.2`)
+
+```text
+c9a6ff8d34a35b1a37fd358089fb7a0053beda7a5008277b76e5606afe61adea  ichor-0.10.2-darwin-arm64          (1,371,081 B)
+1b0ad619e19805663c182b936457735e1ba18a325ba4957c4fb79ce70a980bd6  ichor-0.10.2-linux-x64             (1,502,392 B)
+03119d4ef2cabb566e3214bbec6b1f38972e5913e195fe4d5ac2e5c333818f6e  ichor-0.10.2-linux-arm64           (1,379,512 B)
+5b1bfa96a8ed4dce942c67924d1e343daa6b7eff739c74ef6379c34ae99a6bac  ichor-0.10.2-windows-x64.exe       (1,480,704 B)
+33397c3466706be8c73abbfdb97a007270c590f9e00496362196a19da51a2efd  ivim-0.10.2-darwin-arm64           (1,537,047 B)
+79c5729b7d6c9bcad40f744e51caa569e4956616b1c85bb3f866f3607bccc8ac  ivim-0.10.2-linux-x64              (1,546,944 B)
+e42ead5512f18e78150b9175668f9919f61fb0bd20e4c6d57bcbdcc566c04684  ivim-0.10.2-linux-arm64            (1,579,704 B)
+ce38f854f276e3e2554c8ae79d3063f6791928b2c5ec88f9f925da4368c5a08e  ichor-browser-0.10.2-darwin-arm64  (1,750,983 B)
+fa38b07744ecd9c5ce5dc3ec72712b018f89ae72c359475e3906fbc78b144815  ichor-browser-0.10.2-linux-x64     (2,003,656 B)
+649798d80d8fe0b5144d5db2b2608d5b640059fae85d12a1651b43475813a437  ichor-browser-0.10.2-linux-arm64   (1,774,256 B)
+```
+
+---
+
 ## [0.10.1] - 2026-12-31
 
 ### Summary — Soundness Overhaul (GitHub Issues #7 & #8): Interprocedural Escape Analysis, Flow-Sensitive `take` Moves, AST Runtime Provenance, Complete Method/Builtin Type Checking, Octagon Loop Scoping + Miné Strengthening/Widening, and Post-Monomorphization Global Capability Enforcement

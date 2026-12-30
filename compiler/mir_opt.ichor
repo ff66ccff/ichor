@@ -1660,7 +1660,7 @@ fn loop_has_call_or_barrier(ioff: i64, hdr: i64, bend: i64) -> i64 {
 }
 
 fn hdr_has_external_jump(ioff: i64, ilen: i64, hdr: i64, bend: i64, nlbls: i64, lbl_pos: Vec[i64]) -> i64 {
-    // Reject if any branch outside [hdr .. bend] jumps to a label strictly INSIDE (hdr .. bend] (normal preheader jumps to hdr are allowed!)
+    // Reject if any branch outside [hdr .. bend] jumps to a label strictly INSIDE (hdr .. bend]
     var pj: i64 = 0
     while pj < ilen {
         if pj >= hdr && pj <= bend { pj += 1; continue }
@@ -1674,6 +1674,61 @@ fn hdr_has_external_jump(ioff: i64, ilen: i64, hdr: i64, bend: i64, nlbls: i64, 
         pj += 1
     }
     0
+}
+
+fn hdr_has_any_external_jump(ioff: i64, ilen: i64, hdr: i64, bend: i64, nlbls: i64, lbl_pos: Vec[i64]) -> i64 {
+    // Reject if any branch outside [hdr .. bend] jumps to ANY label in [hdr .. bend] (including hdr itself!)
+    var pj: i64 = 0
+    while pj < ilen {
+        if pj >= hdr && pj <= bend { pj += 1; continue }
+        let pop = mir.inst_op(ioff + pj)
+        var t0: i64 = -1; var t1: i64 = -1
+        if pop == MOP_JMP { t0 = mir.inst_imm(ioff + pj) }
+        else if pop == MOP_BR { t0 = mir.inst_b(ioff + pj); t1 = mir.inst_c(ioff + pj) }
+        else if pop == MOP_BR_CMP || pop == MOP_BR_FCMP { t0 = mir.inst_aoff(ioff + pj); t1 = mir.inst_alen(ioff + pj) }
+        if t0 >= 0 && t0 < nlbls && lbl_pos[t0] >= hdr && lbl_pos[t0] <= bend { return 1 }
+        if t1 >= 0 && t1 < nlbls && lbl_pos[t1] >= hdr && lbl_pos[t1] <= bend { return 1 }
+        pj += 1
+    }
+    0
+}
+
+fn hdr_has_fallthrough(ioff: i64, hdr: i64) -> i64 {
+    if hdr <= 0 { return 0 }
+    var p = hdr - 1
+    while p >= 0 && mir.inst_op(ioff + p) == MOP_NOP { p -= 1 }
+    if p < 0 { return 1 }
+    let pop = mir.inst_op(ioff + p)
+    if pop == MOP_JMP || pop == MOP_BR || pop == MOP_BR_CMP || pop == MOP_BR_FCMP ||
+       pop == MOP_RET || pop == MOP_TAILCALL || pop == MOP_TRAP { return 0 }
+    if pop == MOP_CALL && is_noreturn_trap_sym(mir.sym_name(mir.inst_sym(ioff + p))) == 1 { return 0 }
+    1
+}
+
+fn hdr_ext_entry_info(ioff: i64, ilen: i64, hdr: i64, bend: i64, nlbls: i64, lbl_pos: Vec[i64], out_info: Vec[i64]) {
+    // out_info[0] = count of external jumps targeting hdr
+    // out_info[1] = min position of any external jump targeting hdr (or hdr if none)
+    // out_info[2] = 1 if any jump from pj > bend targets hdr
+    out_info[0] = 0
+    out_info[1] = hdr
+    out_info[2] = 0
+    var pj: i64 = 0
+    while pj < ilen {
+        if pj >= hdr && pj <= bend { pj += 1; continue }
+        let pop = mir.inst_op(ioff + pj)
+        var t0: i64 = -1; var t1: i64 = -1
+        if pop == MOP_JMP { t0 = mir.inst_imm(ioff + pj) }
+        else if pop == MOP_BR { t0 = mir.inst_b(ioff + pj); t1 = mir.inst_c(ioff + pj) }
+        else if pop == MOP_BR_CMP || pop == MOP_BR_FCMP { t0 = mir.inst_aoff(ioff + pj); t1 = mir.inst_alen(ioff + pj) }
+        let hit0 = if t0 >= 0 && t0 < nlbls && lbl_pos[t0] == hdr { 1 } else { 0 }
+        let hit1 = if t1 >= 0 && t1 < nlbls && lbl_pos[t1] == hdr { 1 } else { 0 }
+        if hit0 == 1 || hit1 == 1 {
+            out_info[0] = out_info[0] + 1
+            if pj < out_info[1] { out_info[1] = pj }
+            if pj > bend { out_info[2] = 1 }
+        }
+        pj += 1
+    }
 }
 
 fn hoist_loop_invariants_direct(fid: i64) -> i64 {
@@ -1745,17 +1800,29 @@ fn hoist_loop_invariants_direct(fid: i64) -> i64 {
     }
     if l_hdr.len() == 0 { return 0 }
 
-    // Precheck which loops are call-free with straight-line entry
+    // Precheck which loops are call-free with single-header entry (fallthrough and/or external jumps to header)
     var l_ok = Vec.with_capacity(l_hdr.len() + 1)
+    var l_ext_cnt = Vec.with_capacity(l_hdr.len() + 1)
+    var l_min_entry = Vec.with_capacity(l_hdr.len() + 1)
+    var einfo = Vec.with_capacity(3)
+    einfo.push(0); einfo.push(0); einfo.push(0)
     var lj: i64 = 0
     while lj < l_hdr.len() {
         let h = l_hdr[lj]; let e = l_end[lj]
         if h > 0 && mir.inst_op(ioff + h) == MOP_LABEL &&
            loop_has_call_or_barrier(ioff, h, e) == 0 &&
            hdr_has_external_jump(ioff, ilen, h, e, nlbls, lbl_pos) == 0 {
-            l_ok.push(1)
+            let has_fall = hdr_has_fallthrough(ioff, h)
+            hdr_ext_entry_info(ioff, ilen, h, e, nlbls, lbl_pos, einfo)
+            if einfo[2] == 0 && (has_fall == 1 || einfo[0] > 0) {
+                l_ok.push(1)
+                l_ext_cnt.push(einfo[0])
+                l_min_entry.push(einfo[1])
+            } else {
+                l_ok.push(0); l_ext_cnt.push(0); l_min_entry.push(0)
+            }
         } else {
-            l_ok.push(0)
+            l_ok.push(0); l_ext_cnt.push(0); l_min_entry.push(0)
         }
         lj += 1
     }
@@ -1788,7 +1855,7 @@ fn hoist_loop_invariants_direct(fid: i64) -> i64 {
                     } else if op == MOP_LOAD64 {
                         let vp = mir.inst_a(idx)
                         let off = mir.inst_imm(idx)
-                        if vp >= 0 && vp < nv && vdef_k[vp] >= 0 && vdef_k[vp] < h {
+                        if vp >= 0 && vp < nv && vdef_k[vp] >= 0 && vdef_k[vp] < l_min_entry[lj] {
                             var deref_ok: i64 = 0
                             if vdef_op[vp] == MOP_CALL {
                                 let csym = mir.sym_name(mir.inst_sym(ioff + vdef_k[vp]))
@@ -1871,9 +1938,44 @@ fn hoist_loop_invariants_direct(fid: i64) -> i64 {
     si = 0
     while si < ns { mir.append_raw_slot(mir.fn_slot_ty(fid, si), mir.fn_slot_size(fid, si)); si += 1 }
 
+    // Allocate fresh preheader labels for any hoisted loop header that has external incoming branches,
+    // so external edges jump to `preL` (executing hoisted loads) while loop backedges keep jumping to `hdr`!
+    var new_nlbls = nlbls
+    var ph_hdr = Vec.with_capacity(l_hdr.len() + 1)
+    var ph_end = Vec.with_capacity(l_hdr.len() + 1)
+    var ph_orig_lbl = Vec.with_capacity(l_hdr.len() + 1)
+    var ph_pre_lbl = Vec.with_capacity(l_hdr.len() + 1)
+    lj = 0
+    while lj < l_hdr.len() {
+        if l_ok[lj] == 1 && l_ext_cnt[lj] > 0 {
+            let h = l_hdr[lj]
+            var has_hoist: i64 = 0
+            var hi0: i64 = 0
+            while hi0 < hoist_k.len() {
+                if hoist_hdr[hi0] == h { has_hoist = 1; break }
+                hi0 += 1
+            }
+            if has_hoist == 1 {
+                ph_hdr.push(h)
+                ph_end.push(l_end[lj])
+                ph_orig_lbl.push(mir.inst_imm(ioff + h))
+                ph_pre_lbl.push(new_nlbls)
+                new_nlbls += 1
+            }
+        }
+        lj += 1
+    }
+
     let new_ioff = mir.cur_inst_len()
     k = 0
     while k < ilen {
+        var phi: i64 = 0
+        while phi < ph_hdr.len() {
+            if ph_hdr[phi] == k {
+                let _ = mir.append_raw_inst(MOP_LABEL, MTY_VOID, -1, -1, -1, -1, ph_pre_lbl[phi], -1, 0, 0)
+            }
+            phi += 1
+        }
         var hi: i64 = 0
         while hi < hoist_k.len() {
             if hoist_hdr[hi] == k {
@@ -1886,8 +1988,40 @@ fn hoist_loop_invariants_direct(fid: i64) -> i64 {
         let idx = ioff + k
         let op = mir.inst_op(idx)
         if op == MOP_NOP { k += 1; continue }
+        var nb = mir.inst_b(idx)
+        var nc = mir.inst_c(idx)
+        var nimm = mir.inst_imm(idx)
         var naoff = mir.inst_aoff(idx)
-        let nalen = mir.inst_alen(idx)
+        var nalen = mir.inst_alen(idx)
+        if ph_hdr.len() > 0 {
+            if op == MOP_JMP {
+                phi = 0
+                while phi < ph_hdr.len() {
+                    if nimm == ph_orig_lbl[phi] && (k < ph_hdr[phi] || k > ph_end[phi]) {
+                        nimm = ph_pre_lbl[phi]; break
+                    }
+                    phi += 1
+                }
+            } else if op == MOP_BR {
+                phi = 0
+                while phi < ph_hdr.len() {
+                    if k < ph_hdr[phi] || k > ph_end[phi] {
+                        if nb == ph_orig_lbl[phi] { nb = ph_pre_lbl[phi] }
+                        if nc == ph_orig_lbl[phi] { nc = ph_pre_lbl[phi] }
+                    }
+                    phi += 1
+                }
+            } else if op == MOP_BR_CMP || op == MOP_BR_FCMP {
+                phi = 0
+                while phi < ph_hdr.len() {
+                    if k < ph_hdr[phi] || k > ph_end[phi] {
+                        if naoff == ph_orig_lbl[phi] { naoff = ph_pre_lbl[phi] }
+                        if nalen == ph_orig_lbl[phi] { nalen = ph_pre_lbl[phi] }
+                    }
+                    phi += 1
+                }
+            }
+        }
         if is_arg_op(op) == 1 {
             let old_aoff = naoff
             naoff = mir.cur_arg_len()
@@ -1897,11 +2031,11 @@ fn hoist_loop_invariants_direct(fid: i64) -> i64 {
                 ai += 1
             }
         }
-        let _ = mir.append_raw_inst(op, mir.inst_ty(idx), mir.inst_dst(idx), mir.inst_a(idx), mir.inst_b(idx), mir.inst_c(idx), mir.inst_imm(idx), mir.inst_sym(idx), naoff, nalen)
+        let _ = mir.append_raw_inst(op, mir.inst_ty(idx), mir.inst_dst(idx), mir.inst_a(idx), nb, nc, nimm, mir.inst_sym(idx), naoff, nalen)
         k += 1
     }
     let new_ilen = mir.cur_inst_len() - new_ioff
-    mir.replace_fn_body(fid, new_ioff, new_ilen, new_voff, nv, new_soff, ns, nlbls)
+    mir.replace_fn_body(fid, new_ioff, new_ilen, new_voff, nv, new_soff, ns, new_nlbls)
     hoist_k.len()
 }
 
@@ -1944,7 +2078,8 @@ fn invert_and_hoist_one_loop(fid: i64) -> i64 {
                 let hdr = lbl_pos[cL]
                 let bend = k
                 if loop_has_call_or_barrier(ioff, hdr, bend) == 0 &&
-                   hdr_has_external_jump(ioff, ilen, hdr, bend, nlbls, lbl_pos) == 0 {
+                   hdr_has_fallthrough(ioff, hdr) == 1 &&
+                   hdr_has_any_external_jump(ioff, ilen, hdr, bend, nlbls, lbl_pos) == 0 {
                     // Check header block [hdr+1 .. br_k]
                     var br_k: i64 = -1
                     var h_ok: i64 = 1
@@ -2602,8 +2737,9 @@ fn promote_loop_field_accum(fid: i64) -> i64 {
             if bL >= 0 && bL < nlbls && eL >= 0 && eL < nlbls && lbl_pos[bL] > 0 && lbl_pos[bL] < k && lbl_pos[eL] > k {
                 let bL_k = lbl_pos[bL]
                 let br_k = k
-                if pred_cnt[bL] == 1 && loop_has_call_or_barrier(ioff, bL_k, br_k) == 0 &&
-                   hdr_has_external_jump(ioff, ilen, bL_k + 1, br_k, nlbls, lbl_pos) == 0 {
+                if pred_cnt[bL] == 1 && hdr_has_fallthrough(ioff, bL_k) == 1 &&
+                   loop_has_call_or_barrier(ioff, bL_k, br_k) == 0 &&
+                   hdr_has_external_jump(ioff, ilen, bL_k, br_k, nlbls, lbl_pos) == 0 {
                     // Find cL label immediately before the bottom check (within 4 insts before br_k)
                     var cL_k: i64 = -1
                     var cL_id: i64 = -1

@@ -1,4 +1,4 @@
-# Ichor Language Specification (v0.10.1 — 0% LLVM, 0% MSVC, 100% Pure-Ichor Self-Hosted)
+# Ichor Language Specification (v0.10.2 — 0% LLVM, 0% MSVC, 100% Pure-Ichor Self-Hosted)
 
 **Every single feature documented below is implemented, self-hosted (`Stage-1 == Stage-2` native executables on macOS ARM64, Linux x86-64/ARM64, and Windows 11 x86-64), and machine-verified in [`compiler/ichorc.ichor`](../compiler/ichorc.ichor), [`runtime/runtime.ichor`](../runtime/runtime.ichor), [`tests/run_all.ichor`](../tests/run_all.ichor), [`tests/soundness_audit.ichor`](../tests/soundness_audit.ichor) (35/35), [`tests/compiler_fuzz.ichor`](../tests/compiler_fuzz.ichor), [`tests/diff_fuzz.ichor`](../tests/diff_fuzz.ichor), [`tests/verifier_fuzz.ichor`](../tests/verifier_fuzz.ichor), [`tests/stdlib_tls_core_test.ichor`](../tests/stdlib_tls_core_test.ichor), [`tests/thread_sync_test.ichor`](../tests/thread_sync_test.ichor), [`tests/ffi_extern_test.ichor`](../tests/ffi_extern_test.ichor), [`tests/tooling_lsp_fmt_trace_test.ichor`](../tests/tooling_lsp_fmt_trace_test.ichor), [`tests/windows_native_test.ichor`](../tests/windows_native_test.ichor), and [`tests/live_db_ci_test.ichor`](../tests/live_db_ci_test.ichor). Zero unimplemented claims, zero LLVM/Clang/MSVC, zero foreign code files in the repository.**
 
@@ -49,9 +49,9 @@
   - **`std.redis`**: 100% pure-Ichor Redis / Valkey RESP2 & RESP3 client (`RedisClient`, `RedisVal`, `AUTH`, `PING`, `SET`/`SET EX`/`GET`, `INCR`/`INCRBY`, `DEL`, `HSET`/`HGET`, `LPUSH`/`RPUSH`/`LRANGE`, `SADD`/`SMEMBERS`, `exec`, `with net.Connect`).
 - **Networking, HTTP, UI & OS (`std.net`, `std.http`, `std.ui`, `std.str`, `std.fs`, `std.sys`, `std.time`)**: POSIX TCP client & server (`net.tcp_connect/listen/accept/local_port/send/send_str/recv/recv_exact/close`), HTTP/1.1 client & server (`http.get/post/request/read_request/write_response`, `Transfer-Encoding: chunked`), declarative Wasm32 binary DOM UI (`std/ui.ichor`), `str.*`, `fs.*`, `sys.{argc, arg, exec, exec_timed, fork, wait_pid, exit_now, sleep_ms}`, `time.now_ns()`.
 
-## 4. Honest Current Scope & Non-Goals (v0.10.1)
+## 4. Honest Current Scope & Non-Goals (v0.10.2)
 
-To be completely transparent about what v0.10.1 does **not** yet include:
+To be completely transparent about what v0.10.2 does **not** yet include:
 - **Conservative escape-aware RAII vs. borrow checking / GC / RC**: Drops are shallow and conservative. Whenever escape or aliasing cannot be statically disproved (e.g., methods returning `self`, indirect calls, shared fields, nested owned containers inside structs/`Vec[Struct]`, escaping heap strings, or cyclic graphs), safe Ichor intentionally retains the allocation rather than risking use-after-free or double-free. Simultaneous memory-safety + leak-freedom for arbitrary aliasing requires either lifetime/borrow checking or GC/RC.
 - **Static `with` capabilities, not algebraic effect handlers**: `with` clauses enforce compile-time static capability checking (whole-program, post-monomorphization), not resumable algebraic effect handlers.
 - Native OS threads + hardware atomics + `Mutex`/`RwLock`/`CondVar`/`Channel` are implemented (`with sys.Thread`), while `async`/`await` coroutines, a static `Send`/`Sync` race-freedom proof, and a package manager/registry are not yet built.
