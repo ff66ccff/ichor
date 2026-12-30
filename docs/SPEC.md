@@ -1,6 +1,6 @@
-# Ichor Language Specification (v0.3.0 — 0% LLVM, 100% Pure-Ichor Self-Hosted)
+# Ichor Language Specification (v0.5.0 — 0% LLVM, 0% MSVC, 100% Pure-Ichor Self-Hosted)
 
-**Every single feature documented below is implemented, self-hosted (`Stage-1 == Stage-2` native executables under `PATH=/nonexistent`), and machine-verified in [`compiler/ichorc.ichor`](../compiler/ichorc.ichor), [`runtime/runtime.ichor`](../runtime/runtime.ichor), [`tests/run_all.ichor`](../tests/run_all.ichor), [`tests/soundness_audit.ichor`](../tests/soundness_audit.ichor) (30/30), [`tests/compiler_fuzz.ichor`](../tests/compiler_fuzz.ichor), [`tests/diff_fuzz.ichor`](../tests/diff_fuzz.ichor), [`tests/stdlib_db_http_test.ichor`](../tests/stdlib_db_http_test.ichor), and [`tests/live_db_ci_test.ichor`](../tests/live_db_ci_test.ichor). Zero unimplemented claims, zero LLVM/Clang, zero Go/C/Rust/Python/Shell/JS/HTML/CSS files in the repository.**
+**Every single feature documented below is implemented, self-hosted (`Stage-1 == Stage-2` native executables on macOS ARM64, Linux x86-64/ARM64, and Windows 11 x86-64), and machine-verified in [`compiler/ichorc.ichor`](../compiler/ichorc.ichor), [`runtime/runtime.ichor`](../runtime/runtime.ichor), [`tests/run_all.ichor`](../tests/run_all.ichor), [`tests/soundness_audit.ichor`](../tests/soundness_audit.ichor) (35/35), [`tests/compiler_fuzz.ichor`](../tests/compiler_fuzz.ichor), [`tests/diff_fuzz.ichor`](../tests/diff_fuzz.ichor), [`tests/verifier_fuzz.ichor`](../tests/verifier_fuzz.ichor), [`tests/stdlib_tls_core_test.ichor`](../tests/stdlib_tls_core_test.ichor), [`tests/thread_sync_test.ichor`](../tests/thread_sync_test.ichor), [`tests/ffi_extern_test.ichor`](../tests/ffi_extern_test.ichor), [`tests/tooling_lsp_fmt_trace_test.ichor`](../tests/tooling_lsp_fmt_trace_test.ichor), [`tests/windows_native_test.ichor`](../tests/windows_native_test.ichor), and [`tests/live_db_ci_test.ichor`](../tests/live_db_ci_test.ichor). Zero unimplemented claims, zero LLVM/Clang/MSVC, zero foreign code files in the repository.**
 
 ## 1. Architecture & Six Guarantees
 
@@ -27,7 +27,10 @@
 | Monomorphized Generics (zero-cost) | `fn max_val[T](a: T, b: T) -> T` (explicit `max_val[f64](...)` or auto-inferred `max_val(1.5, 2.5)`), `struct Pair[A, B]`, `impl[A, B] Pair[A, B]`, `enum Option[T]`, `enum Result[T, E]` |
 | Multi-file module system | `use geo.shapes as gs`, `use pkg.ops.{apply_twice}`, `use std.sort` (cycle-safe loader, isolated module namespaces, multi-file diagnostics) |
 | First-class functions & capturing closures | `fn apply(f: fn(i64) -> i64, x: i64) -> i64`, capturing `let k = 7; |x: i64| -> i64 { x + k }`, named function values |
-| Contracts & capability effects | `requires a >= 0, b > 0`, `requires i < n`, `ensures result > 0`, `with pure` / `with fs.Read, fs.Write, sys.Exec, sys.Args, net.Connect, gui.Window` |
+| Contracts & capability effects | `requires a >= 0, b > 0`, `requires i < n`, `ensures result > 0`, `with pure` / `with fs.Read, fs.Write, sys.Exec, sys.Args, net.Connect, gui.Window, sys.Thread, sys.Ffi` |
+| Declarative native FFI | `extern "libm" { fn hypot(a: f64, b: f64) -> f64 }` · `extern "libsqlite3" { fn sqlite3_libversion() -> str }` (`with sys.Ffi`) |
+| Native OS threads & HW atomics | `thread.spawn(fn_or_closure)` (`with sys.Thread`), `sync.AtomicI64`, `Mutex`, `RwLock`, `CondVar`, MPMC `Channel` |
+| Runtime panics & stack traces | `panic("message")` — prints source-mapped hardware-unwound backtrace `fn (file:line)` on macOS/Linux/Windows |
 | Move tracking | `take v` marks `v` moved; subsequent use (and repeated move inside loops) is rejected (`error[use_after_move]` / `error[use_after_move_in_loop]`) and skips duplicate RAII drop |
 | Control flow & tail calls | `if ... else ...`, `while`, `loop { break; continue }`, `for i in 0..n` / `0..=n`, `match`, `return`, `become` |
 | Inline unit tests | `test "name" { assert ... }` (compiled and run via `ichor test`) |
@@ -46,24 +49,26 @@
   - **`std.redis`**: 100% pure-Ichor Redis / Valkey RESP2 & RESP3 client (`RedisClient`, `RedisVal`, `AUTH`, `PING`, `SET`/`SET EX`/`GET`, `INCR`/`INCRBY`, `DEL`, `HSET`/`HGET`, `LPUSH`/`RPUSH`/`LRANGE`, `SADD`/`SMEMBERS`, `exec`, `with net.Connect`).
 - **Networking, HTTP, UI & OS (`std.net`, `std.http`, `std.ui`, `std.str`, `std.fs`, `std.sys`, `std.time`)**: POSIX TCP client & server (`net.tcp_connect/listen/accept/local_port/send/send_str/recv/recv_exact/close`), HTTP/1.1 client & server (`http.get/post/request/read_request/write_response`, `Transfer-Encoding: chunked`), declarative Wasm32 binary DOM UI (`std/ui.ichor`), `str.*`, `fs.*`, `sys.{argc, arg, exec, exec_timed, fork, wait_pid, exit_now, sleep_ms}`, `time.now_ns()`.
 
-## 4. Honest Current Scope & Non-Goals (v0.3.0)
+## 4. Honest Current Scope & Non-Goals (v0.5.0)
 
-To be completely transparent about what v0.3.0 does **not** yet include:
-- Single-threaded execution model (no threads, channels, or `async/await` runtime yet).
-- No package manager, DWARF debug info, or LSP yet.
-- Memory safety uses escape-aware lexical RAII + `take` move tracking rather than a full Rust-style lifetime/alias borrow checker; escaping heap strings (`str.concat`) and escaping cyclic graphs are not ref-counted or GC'd.
-- Supported native targets are `macos-arm64`, `linux-x64`, `linux-arm64`, and `wasm32` (Windows PE/COFF is not yet implemented).
-- Compute-bound scalar loops run ~1.3×–1.8× slower than LLVM `-O3` (and SHA-256/Base64 use portable scalar code until ARMv8 Crypto / NEON `tbl` encoders are added) in exchange for 14–22 ms native builds and zero external toolchain dependencies.
+To be completely transparent about what v0.5.0 does **not** yet include:
+- Native OS threads + hardware atomics + `Mutex`/`RwLock`/`CondVar`/`Channel` are implemented (`with sys.Thread`), while `async`/`await` coroutines and a package manager/registry are not yet built.
+- Memory safety uses escape-aware lexical RAII + `take` move tracking rather than a full Rust-style lifetime/alias or `Send`/`Sync` borrow checker; escaping heap strings (`str.concat`) and escaping cyclic graphs are not ref-counted or GC'd.
+- Zero-DWARF source-mapped stack traces work natively on macOS, Linux, and Windows, while full DWARF/PDB debugger stepping line tables are not yet emitted.
+- Supported targets are `macos-arm64`, `linux-x64`, `linux-arm64`, `windows-x64` (PE32+ `.exe`), and `wasm32`.
+- Hardware ARMv8.2 Crypto SHA-256 is enabled on macOS ARM64 (`20.47×` speedup); Linux ARM64 and x86-64 stay on portable scalar SHA-256 for universal CPU compatibility.
 
 ## 5. Self-Hosted CLI Commands
 
 ```sh
-ichor build <file.ichor> [--release|--dev|--emit-mir|--target macos-arm64|linux-x64|linux-arm64|wasm32] [-o out]
+ichor build <file.ichor> [--emit-mir|--target native|macos-arm64|linux-x64|linux-arm64|windows-x64|wasm32] [-o out]
 ichor run <file.ichor>                    # Compile and execute natively (zero external tools)
-ichor test <file.ichor>                   # Compile and execute all `test "..." { ... }` blocks
+ichor test <file.ichor...>                # Compile and execute `test "..." { ... }` blocks with timing
+ichor fmt [--check|-w] <file...>          # Format Ichor source deterministically (comment/string-preserving)
+ichor lsp                                 # Start built-in LSP 3.17 language server over stdio
 ichor check [--target wasm32] <file>      # Parse, type-check & verify Octagon DBM contracts
 ichor verify <file.ichor>                 # Print Octagon DBM bounds/div0/musttail proof counts
-ichor audit <file.ichor>                  # Report declared `with` effects & AST-detected `fs`/`sys`/`net`/`gui` calls
+ichor audit <file.ichor>                  # Report declared `with` effects & AST-detected ambient calls
 ichor emit-mir <in> <out.mir>             # Emit typed SSA MIR text
 ichor --version                           # Print compiler version
 ```

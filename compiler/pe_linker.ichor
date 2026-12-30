@@ -1,0 +1,418 @@
+// compiler/pe_linker.ichor — Zero-External-Tool Windows x86-64 PE32+ Executable Linker
+//
+// Emits a directly executable native Windows 64-bit Console PE32+ (.exe) binary with:
+//   - DOS Header + PE\0\0 Signature + COFF File Header (AMD64) + PE32+ Optional Header
+//   - 4 Sections: `.text` (RX), `.rdata` (R), `.data` (RW), `.idata` (RW Import Directory & IAT)
+//   - Automatic DLL import grouping across `KERNEL32.dll`, `msvcrt.dll`, `ws2_32.dll`, `bcrypt.dll`
+//   - RIP-relative indirect IAT stubs (`jmp qword ptr [rip + disp32]`) & Win64 `_start` -> `main` -> `ExitProcess`
+//   - ZERO MSVC, ZERO MinGW, ZERO `link.exe`, ZERO Clang, ZERO LLVM!
+
+use compiler.x64_enc as x64
+use compiler.native_obj as obj
+
+fn align_up(v: i64, a: i64) -> i64 {
+    let rem = v % a
+    if rem == 0 { return v }
+    v + (a - rem)
+}
+
+fn push_u16_le(b: Bytes, v: i64) {
+    b.push(v & 255)
+    b.push((v >> 8) & 255)
+}
+
+fn push_u32_le(b: Bytes, v: i64) {
+    b.push(v & 255)
+    b.push((v >> 8) & 255)
+    b.push((v >> 16) & 255)
+    b.push((v >> 24) & 255)
+}
+
+fn push_u64_le(b: Bytes, v: i64) {
+    push_u32_le(b, v & 0xFFFFFFFF)
+    push_u32_le(b, (v >> 32) & 0xFFFFFFFF)
+}
+
+fn push_zeros(b: Bytes, n: i64) {
+    var i: i64 = 0
+    while i < n { b.push(0); i += 1 }
+}
+
+fn push_str8(b: Bytes, s: str) {
+    var i: i64 = 0
+    while i < 8 {
+        if i < str.len(s) { b.push(str.byte_at(s, i)) } else { b.push(0) }
+        i += 1
+    }
+}
+
+fn push_cstr(b: Bytes, s: str) -> i64 {
+    let off = b.len()
+    var i: i64 = 0
+    while i < str.len(s) { b.push(str.byte_at(s, i)); i += 1 }
+    b.push(0)
+    off
+}
+
+fn patch_u32_le(b: Bytes, off: i64, v: i64) {
+    b[off] = v & 255
+    b[off + 1] = (v >> 8) & 255
+    b[off + 2] = (v >> 16) & 255
+    b[off + 3] = (v >> 24) & 255
+}
+
+fn append_bytes(dst: Bytes, src: Bytes) {
+    var i: i64 = 0
+    while i < src.len() { dst.push(src[i]); i += 1 }
+}
+
+// Map external symbol to Windows DLL group: 0=KERNEL32.dll, 1=msvcrt.dll, 2=ws2_32.dll, 3=bcrypt.dll
+fn dll_group_for_sym(sym: str) -> i64 {
+    if str.eq(sym, "ExitProcess") == 1 || str.eq(sym, "GetStdHandle") == 1 ||
+       str.eq(sym, "WriteFile") == 1 || str.eq(sym, "ReadFile") == 1 ||
+       str.eq(sym, "GetCommandLineA") == 1 || str.eq(sym, "QueryPerformanceCounter") == 1 ||
+       str.eq(sym, "QueryPerformanceFrequency") == 1 || str.eq(sym, "Sleep") == 1 ||
+       str.eq(sym, "GetCurrentProcessId") == 1 || str.eq(sym, "GetCurrentThreadId") == 1 ||
+       str.eq(sym, "GetSystemInfo") == 1 || str.eq(sym, "LoadLibraryA") == 1 ||
+       str.eq(sym, "GetProcAddress") == 1 || str.eq(sym, "CreateThread") == 1 ||
+       str.eq(sym, "WaitForSingleObject") == 1 || str.eq(sym, "CloseHandle") == 1 ||
+       str.eq(sym, "InitializeSRWLock") == 1 || str.eq(sym, "AcquireSRWLockExclusive") == 1 ||
+       str.eq(sym, "ReleaseSRWLockExclusive") == 1 || str.eq(sym, "TryAcquireSRWLockExclusive") == 1 ||
+       str.eq(sym, "AcquireSRWLockShared") == 1 || str.eq(sym, "ReleaseSRWLockShared") == 1 ||
+       str.eq(sym, "InitializeConditionVariable") == 1 || str.eq(sym, "SleepConditionVariableSRW") == 1 ||
+       str.eq(sym, "WakeConditionVariable") == 1 || str.eq(sym, "WakeAllConditionVariable") == 1 ||
+       str.eq(sym, "GetEnvironmentVariableA") == 1 || str.eq(sym, "SetEnvironmentVariableA") == 1 ||
+       str.eq(sym, "GetCurrentDirectoryA") == 1 || str.eq(sym, "SetCurrentDirectoryA") == 1 ||
+       str.eq(sym, "CreateDirectoryA") == 1 || str.eq(sym, "RemoveDirectoryA") == 1 ||
+       str.eq(sym, "DeleteFileA") == 1 || str.eq(sym, "MoveFileExA") == 1 ||
+       str.eq(sym, "GetFileAttributesA") == 1 {
+        return 0
+    }
+    if str.eq(sym, "WSAStartup") == 1 || str.eq(sym, "socket") == 1 || str.eq(sym, "connect") == 1 ||
+       str.eq(sym, "bind") == 1 || str.eq(sym, "listen") == 1 || str.eq(sym, "accept") == 1 ||
+       str.eq(sym, "getsockname") == 1 || str.eq(sym, "send") == 1 || str.eq(sym, "recv") == 1 ||
+       str.eq(sym, "closesocket") == 1 || str.eq(sym, "getaddrinfo") == 1 ||
+       str.eq(sym, "freeaddrinfo") == 1 || str.eq(sym, "setsockopt") == 1 {
+        return 2
+    }
+    if str.eq(sym, "BCryptGenRandom") == 1 {
+        return 3
+    }
+    1 // msvcrt.dll
+}
+
+fn pe_export_name(sym: str) -> str {
+    if str.eq(sym, "snprintf") == 1 { return "_snprintf" }
+    sym
+}
+
+fn emit_sect_hdr(b: Bytes, name: str, vsz: i64, rva: i64, rsz: i64, roff: i64, chars: i64) {
+    push_str8(b, name)
+    push_u32_le(b, vsz)
+    push_u32_le(b, rva)
+    push_u32_le(b, rsz)
+    push_u32_le(b, roff)
+    push_u32_le(b, 0) // PointerToRelocations
+    push_u32_le(b, 0) // PointerToLinenumbers
+    push_u16_le(b, 0) // NumberOfRelocations
+    push_u16_le(b, 0) // NumberOfLinenumbers
+    push_u32_le(b, chars)
+}
+
+pub fn link_pe64() -> Bytes {
+    let SECT_ALIGN: i64 = 0x1000
+    let FILE_ALIGN: i64 = 0x200
+    let HDR_SIZE: i64 = 0x400
+    let IMAGE_BASE: i64 = 0x140000000
+
+    // 1. Collect all external symbols (+ ExitProcess for _start)
+    let exit_imp = obj.intern_extern("ExitProcess")
+    var ri: i64 = 0
+    while ri < obj.reloc_count() {
+        let rk = obj.reloc_kind(ri)
+        if rk == REL_X64_CALL32 || rk == REL_X64_JMP32 || rk == REL_X64_LEA_FUNC {
+            let sym = obj.reloc_sym(ri)
+            if obj.has_fn(sym) == 0 {
+                let _ = obj.intern_extern(sym)
+            }
+        }
+        ri += 1
+    }
+    let n_imp = obj.extern_count()
+
+    // Group imported external indices by DLL (0..3)
+    var dll_names = StrVec.with_capacity(4)
+    dll_names.push("KERNEL32.dll")
+    dll_names.push("msvcrt.dll")
+    dll_names.push("ws2_32.dll")
+    dll_names.push("bcrypt.dll")
+
+    var g0 = Vec.with_capacity(32)
+    var g1 = Vec.with_capacity(64)
+    var g2 = Vec.with_capacity(16)
+    var g3 = Vec.with_capacity(4)
+    var ii: i64 = 0
+    while ii < n_imp {
+        let grp = dll_group_for_sym(obj.extern_name(ii))
+        if grp == 0 { g0.push(ii) }
+        else if grp == 1 { g1.push(ii) }
+        else if grp == 2 { g2.push(ii) }
+        else { g3.push(ii) }
+        ii += 1
+    }
+
+    // Active DLL list
+    var active_dlls = Vec.with_capacity(4)
+    if g0.len() > 0 { active_dlls.push(0) }
+    if g1.len() > 0 { active_dlls.push(1) }
+    if g2.len() > 0 { active_dlls.push(2) }
+    if g3.len() > 0 { active_dlls.push(3) }
+    let n_dlls = active_dlls.len()
+
+    let code = obj.code_buf()
+    let rodata = obj.rodata_buf()
+    let data = obj.data_buf()
+    if rodata.len() == 0 { push_u64_le(rodata, 0) }
+    if data.len() == 0 { push_u64_le(data, 0) }
+
+    // 2. Build `.text`: Win64 `_start` (32 bytes aligned) + user/runtime code + 6-byte IAT jump stubs
+    var text = Bytes.with_capacity(64 + code.len() + n_imp * 8)
+    // Win64 entry `_start`:
+    //   sub rsp, 40             ; 16-byte stack align (RSP enters 8 mod 16) + 32-byte shadow space!
+    //   xor ecx, ecx            ; argc = 0 (lazily initialized from GetCommandLineA)
+    //   xor edx, edx            ; argv = NULL
+    //   call main               ; eax = main(0, 0)
+    //   mov rcx, rax            ; uExitCode = eax
+    //   call stub(ExitProcess)  ; clean Win32 exit!
+    //   ud2
+    x64.sub_ri32(text, X64_RSP, 40)
+    x64.xor_rr(text, X64_RCX, X64_RCX)
+    x64.xor_rr(text, X64_RDX, X64_RDX)
+    let call_main_off = x64.call_rel32(text, 0)
+    x64.mov_rr(text, X64_RCX, X64_RAX)
+    let call_exit_off = x64.call_rel32(text, 0)
+    x64.ud2(text)
+    while (text.len() % 16) != 0 { text.push(0x90) }
+    let code_base_in_text = text.len()
+    append_bytes(text, code)
+    while (text.len() % 16) != 0 { text.push(0x90) }
+
+    var stub_offs = Vec.with_capacity(n_imp + 2)
+    var stub_disp_offs = Vec.with_capacity(n_imp + 2)
+    ii = 0
+    while ii < n_imp {
+        stub_offs.push(text.len())
+        let doff = x64.jmp_rip_mem32(text, 0)
+        stub_disp_offs.push(doff)
+        ii += 1
+    }
+
+    // 3. Section RVAs & File Offsets
+    let text_rva: i64 = SECT_ALIGN
+    let text_vsz = text.len()
+    let text_rsz = align_up(text_vsz, FILE_ALIGN)
+    let text_foff = HDR_SIZE
+
+    let rdata_rva = text_rva + align_up(text_vsz, SECT_ALIGN)
+    let rdata_vsz = rodata.len()
+    let rdata_rsz = align_up(rdata_vsz, FILE_ALIGN)
+    let rdata_foff = text_foff + text_rsz
+
+    let data_rva = rdata_rva + align_up(rdata_vsz, SECT_ALIGN)
+    let data_vsz = data.len()
+    let data_rsz = align_up(data_vsz, FILE_ALIGN)
+    let data_foff = rdata_foff + rdata_rsz
+
+    let idata_rva = data_rva + align_up(data_vsz, SECT_ALIGN)
+
+    // 4. Build `.idata` (Import Directory Table + ILTs + IATs + DLL names + Hint/Name entries)
+    var idata = Bytes.with_capacity(2048 + n_imp * 40)
+    let idt_size = (n_dlls + 1) * 20
+    push_zeros(idata, idt_size)
+    while (idata.len() % 8) != 0 { idata.push(0) }
+
+    // Count total thunk slots (each DLL has len + 1 zero-terminator slots, 8 bytes each)
+    var total_slots: i64 = 0
+    var di: i64 = 0
+    while di < n_dlls {
+        let dg = active_dlls[di]
+        let cnt = if dg == 0 { g0.len() } else if dg == 1 { g1.len() } else if dg == 2 { g2.len() } else { g3.len() }
+        total_slots += cnt + 1
+        di += 1
+    }
+
+    let ilt_base_off = idata.len()
+    push_zeros(idata, total_slots * 8)
+    let iat_base_off = idata.len()
+    let iat_total_size = total_slots * 8
+    push_zeros(idata, iat_total_size)
+
+    // Record per-ext-index IAT RVA
+    var imp_iat_rva = Vec.with_capacity(n_imp + 2)
+    ii = 0
+    while ii < n_imp { imp_iat_rva.push(0); ii += 1 }
+
+    // Emit DLL names, Hint/Name entries, and patch IDT + ILT + IAT
+    var slot_cursor: i64 = 0
+    di = 0
+    while di < n_dlls {
+        let dg = active_dlls[di]
+        let dname_off = push_cstr(idata, dll_names.get(dg))
+        if (idata.len() & 1) == 1 { idata.push(0) }
+        let ilt_off = ilt_base_off + slot_cursor * 8
+        let iat_off = iat_base_off + slot_cursor * 8
+
+        // Patch Import Directory Entry `di` (20 bytes at offset di*20):
+        //   OriginalFirstThunk (ILT RVA), TimeDateStamp=0, ForwarderChain=0, Name RVA, FirstThunk (IAT RVA)
+        let idt_pos = di * 20
+        patch_u32_le(idata, idt_pos + 0, idata_rva + ilt_off)
+        patch_u32_le(idata, idt_pos + 12, idata_rva + dname_off)
+        patch_u32_le(idata, idt_pos + 16, idata_rva + iat_off)
+
+        let cnt = if dg == 0 { g0.len() } else if dg == 1 { g1.len() } else if dg == 2 { g2.len() } else { g3.len() }
+        var si: i64 = 0
+        while si < cnt {
+            let ext_i = if dg == 0 { g0[si] } else if dg == 1 { g1[si] } else if dg == 2 { g2[si] } else { g3[si] }
+            if (idata.len() & 1) == 1 { idata.push(0) }
+            let hn_off = idata.len()
+            push_u16_le(idata, 0) // Hint = 0
+            let _ = push_cstr(idata, pe_export_name(obj.extern_name(ext_i)))
+            let hn_rva = idata_rva + hn_off
+            // Write 64-bit Hint/Name RVA into both ILT and IAT (low 32 bits = hn_rva, high 32 = 0)
+            let cur_ilt = ilt_off + si * 8
+            let cur_iat = iat_off + si * 8
+            patch_u32_le(idata, cur_ilt, hn_rva)
+            patch_u32_le(idata, cur_iat, hn_rva)
+            imp_iat_rva[ext_i] = idata_rva + cur_iat
+            si += 1
+        }
+        slot_cursor += cnt + 1 // +1 null terminator slot
+        di += 1
+    }
+
+    let idata_vsz = idata.len()
+    let idata_rsz = align_up(idata_vsz, FILE_ALIGN)
+    let idata_foff = data_foff + data_rsz
+    let image_size = idata_rva + align_up(idata_vsz, SECT_ALIGN)
+
+    // 5. Patch `_start` calls (`main` and `ExitProcess`) & IAT jump stubs
+    let entry_off = obj.fn_offset(obj.entry_fn())
+    assert entry_off >= 0
+    let main_rva = text_rva + code_base_in_text + entry_off
+    patch_u32_le(text, call_main_off, main_rva - (text_rva + call_main_off + 4))
+    let exit_stub_rva = text_rva + stub_offs[exit_imp]
+    patch_u32_le(text, call_exit_off, exit_stub_rva - (text_rva + call_exit_off + 4))
+
+    ii = 0
+    while ii < n_imp {
+        let doff = stub_disp_offs[ii]
+        let next_rva = text_rva + doff + 4
+        patch_u32_le(text, doff, imp_iat_rva[ii] - next_rva)
+        ii += 1
+    }
+
+    // 6. Apply all code relocations
+    ri = 0
+    while ri < obj.reloc_count() {
+        let rk = obj.reloc_kind(ri)
+        let roff = code_base_in_text + obj.reloc_off(ri)
+        let next_rva = text_rva + roff + 4
+        let sym = obj.reloc_sym(ri)
+        let addend = obj.reloc_addend(ri)
+        if rk == REL_X64_CALL32 || rk == REL_X64_JMP32 || rk == REL_X64_LEA_FUNC {
+            var tgt_rva: i64 = 0
+            if obj.has_fn(sym) == 1 {
+                tgt_rva = text_rva + code_base_in_text + obj.fn_offset(sym)
+            } else {
+                let ei = obj.extern_index(sym)
+                tgt_rva = text_rva + stub_offs[ei]
+            }
+            patch_u32_le(text, roff, tgt_rva - next_rva)
+        } else if rk == REL_X64_LEA_RODATA {
+            let eff_add = if str.eq(sym, "__ICHOR_SYMTAB__") == 1 { obj.symtab_rodata_off() } else { addend }
+            patch_u32_le(text, roff, (rdata_rva + eff_add) - next_rva)
+        } else if rk == REL_X64_LEA_DATA {
+            patch_u32_le(text, roff, (data_rva + addend) - next_rva)
+        }
+        ri += 1
+    }
+
+    // 7. Assemble final PE32+ executable file
+    var out = Bytes.with_capacity(idata_foff + idata_rsz + 64)
+
+    // DOS Header (64 bytes)
+    out.push(0x4D); out.push(0x5A) // "MZ"
+    push_zeros(out, 58)
+    push_u32_le(out, 0x80) // e_lfanew = 0x80
+    push_zeros(out, 0x40)  // pad to 0x80
+
+    // PE Signature (4 bytes)
+    out.push(0x50); out.push(0x45); out.push(0); out.push(0) // "PE\0\0"
+
+    // COFF File Header (20 bytes)
+    push_u16_le(out, 0x8664) // Machine = AMD64
+    push_u16_le(out, 4)      // NumberOfSections = 4
+    push_u32_le(out, 0)      // TimeDateStamp
+    push_u32_le(out, 0)      // PointerToSymbolTable
+    push_u32_le(out, 0)      // NumberOfSymbols
+    push_u16_le(out, 0xF0)   // SizeOfOptionalHeader = 240
+    push_u16_le(out, 0x0022) // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+
+    // Optional Header PE32+ (240 bytes)
+    push_u16_le(out, 0x020B) // Magic = PE32+
+    out.push(14); out.push(0)
+    push_u32_le(out, text_rsz)
+    push_u32_le(out, rdata_rsz + data_rsz + idata_rsz)
+    push_u32_le(out, 0)
+    push_u32_le(out, text_rva) // AddressOfEntryPoint = _start
+    push_u32_le(out, text_rva) // BaseOfCode
+    push_u64_le(out, IMAGE_BASE)
+    push_u32_le(out, SECT_ALIGN)
+    push_u32_le(out, FILE_ALIGN)
+    push_u16_le(out, 6); push_u16_le(out, 0) // OS version 6.0
+    push_u16_le(out, 0); push_u16_le(out, 0) // Image version
+    push_u16_le(out, 6); push_u16_le(out, 0) // Subsystem version 6.0
+    push_u32_le(out, 0)                      // Win32VersionValue
+    push_u32_le(out, image_size)             // SizeOfImage
+    push_u32_le(out, HDR_SIZE)               // SizeOfHeaders
+    push_u32_le(out, 0)                      // CheckSum
+    push_u16_le(out, 3)                      // IMAGE_SUBSYSTEM_WINDOWS_CUI (Console)
+    push_u16_le(out, 0x0100)                 // NX_COMPAT (static image base 0x140000000)
+    push_u64_le(out, 0x800000)               // SizeOfStackReserve = 8 MiB
+    push_u64_le(out, 0x10000)                // SizeOfStackCommit = 64 KiB
+    push_u64_le(out, 0x100000)               // SizeOfHeapReserve = 1 MiB
+    push_u64_le(out, 0x1000)                 // SizeOfHeapCommit = 4 KiB
+    push_u32_le(out, 0)                      // LoaderFlags
+    push_u32_le(out, 16)                     // NumberOfRvaAndSizes
+
+    // 16 Data Directories (128 bytes)
+    push_u32_le(out, 0); push_u32_le(out, 0)                              // 0: Export
+    push_u32_le(out, idata_rva); push_u32_le(out, idt_size)               // 1: Import
+    push_zeros(out, 10 * 8)                                               // 2..11
+    push_u32_le(out, idata_rva + iat_base_off); push_u32_le(out, iat_total_size) // 12: IAT
+    push_zeros(out, 3 * 8)                                                // 13..15
+
+    // 4 Section Headers (160 bytes)
+    emit_sect_hdr(out, ".text",  text_vsz,  text_rva,  text_rsz,  text_foff,  0x60000020)
+    emit_sect_hdr(out, ".rdata", rdata_vsz, rdata_rva, rdata_rsz, rdata_foff, 0x40000040)
+    emit_sect_hdr(out, ".data",  data_vsz,  data_rva,  data_rsz,  data_foff,  0xC0000040)
+    emit_sect_hdr(out, ".idata", idata_vsz, idata_rva, idata_rsz, idata_foff, 0xC0000040)
+
+    // Pad headers to HDR_SIZE
+    push_zeros(out, HDR_SIZE - out.len())
+
+    // Section bodies (each padded to FILE_ALIGN)
+    append_bytes(out, text)
+    push_zeros(out, text_rsz - text_vsz)
+
+    append_bytes(out, rodata)
+    push_zeros(out, rdata_rsz - rdata_vsz)
+
+    append_bytes(out, data)
+    push_zeros(out, data_rsz - data_vsz)
+
+    append_bytes(out, idata)
+    push_zeros(out, idata_rsz - idata_vsz)
+
+    out
+}

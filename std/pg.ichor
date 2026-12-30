@@ -9,6 +9,7 @@
 //     (SQLSTATE + message), `ReadyForQuery`, and transaction helpers (`begin`, `commit`, `rollback`).
 
 use std.crypto
+use std.tls as tls
 
 pub struct PgResult {
     ok: i64,
@@ -24,6 +25,8 @@ pub struct PgResult {
 
 pub struct PgClient {
     fd: i64,
+    use_tls: i64,
+    tls_conn: TlsConn,
     tx_status: i64,
     backend_pid: i64,
     server_version: str,
@@ -163,18 +166,28 @@ impl PgClient {
         ""
     }
 
-    fn send_msg(fd: i64, mtype: i64, payload: Bytes) -> i64 with net.Connect {
+    fn raw_send(self, data: Bytes) -> i64 with net.Connect {
+        if self.use_tls == 1 { return tls.send(self.tls_conn, data) }
+        net.tcp_send(self.fd, data)
+    }
+
+    fn raw_recv_exact(self, need: i64) -> Bytes with net.Connect {
+        if self.use_tls == 1 { return tls.recv_exact(self.tls_conn, need) }
+        net.tcp_recv_exact(self.fd, need)
+    }
+
+    fn send_msg(self, mtype: i64, payload: Bytes) -> i64 with net.Connect {
         var pkt = Bytes.with_capacity(payload.len() + 6)
         pkt.push(mtype)
         PgClient.push_be32(pkt, payload.len() + 4)
         var i: i64 = 0
         while i < payload.len() { pkt.push(payload[i]); i += 1 }
-        let sent = net.tcp_send(fd, pkt)
+        let sent = self.raw_send(pkt)
         if sent == pkt.len() { 1 } else { 0 }
     }
 
-    fn read_msg(fd: i64, out_type: Vec) -> Bytes with net.Connect {
-        let hdr = net.tcp_recv_exact(fd, 5)
+    fn read_msg(self, out_type: Vec) -> Bytes with net.Connect {
+        let hdr = self.raw_recv_exact(5)
         if hdr.len() < 5 {
             out_type[0] = -1
             return Bytes.with_capacity(1)
@@ -182,10 +195,10 @@ impl PgClient {
         out_type[0] = hdr[0] & 255
         let plen = PgClient.rd_be32(hdr, 1) - 4
         if plen <= 0 { return Bytes.with_capacity(1) }
-        net.tcp_recv_exact(fd, plen)
+        self.raw_recv_exact(plen)
     }
 
-    fn do_scram_sha256(fd: i64, password: str, mechs_body: Bytes) -> str with net.Connect {
+    fn do_scram_sha256(self, password: str, mechs_body: Bytes) -> str with net.Connect {
         let mechs = PgClient.slice_to_str(mechs_body, 4, mechs_body.len() - 4)
         if str.contains(mechs, "SCRAM-SHA-256") == 0 {
             return "server did not offer SCRAM-SHA-256"
@@ -200,11 +213,11 @@ impl PgClient {
         PgClient.push_cstr(p1, "SCRAM-SHA-256")
         PgClient.push_be32(p1, str.len(cfirst_full))
         PgClient.push_str_raw(p1, cfirst_full)
-        if PgClient.send_msg(fd, 112, p1) == 0 { return "failed to send SASLInitialResponse" }
+        if self.send_msg(112, p1) == 0 { return "failed to send SASLInitialResponse" }
 
         // Expect AuthenticationSASLContinue (type 'R'=82, code=11)
         var mt = Vec.with_capacity(2); mt.push(0)
-        let r1 = PgClient.read_msg(fd, mt)
+        let r1 = self.read_msg(mt)
         if mt[0] == 69 { return PgClient.parse_err_field(r1, 77) }
         if mt[0] != 82 || r1.len() < 4 || PgClient.rd_be32(r1, 0) != 11 {
             return "expected AuthenticationSASLContinue"
@@ -233,10 +246,10 @@ impl PgClient {
         // SASLResponse ('p')
         var p2 = Bytes.with_capacity(str.len(cfinal) + 4)
         PgClient.push_str_raw(p2, cfinal)
-        if PgClient.send_msg(fd, 112, p2) == 0 { return "failed to send SASLResponse" }
+        if self.send_msg(112, p2) == 0 { return "failed to send SASLResponse" }
 
         // Expect AuthenticationSASLFinal (type 'R'=82, code=12)
-        let r2 = PgClient.read_msg(fd, mt)
+        let r2 = self.read_msg(mt)
         if mt[0] == 69 { return PgClient.parse_err_field(r2, 77) }
         if mt[0] != 82 || r2.len() < 4 || PgClient.rd_be32(r2, 0) != 12 {
             return "expected AuthenticationSASLFinal"
@@ -252,13 +265,41 @@ impl PgClient {
         ""
     }
 
-    pub fn connect(host: str, port: i64, user: str, password: str, database: str) -> PgClient with net.Connect {
+    fn fail_conn(msg: str, state: str) -> PgClient {
+        PgClient { fd: -1, use_tls: 0, tls_conn: tls.empty_conn(), tx_status: 0, backend_pid: 0, server_version: "", err_msg: msg, sqlstate: state }
+    }
+
+    pub fn connect_opts(host: str, port: i64, user: str, password: str, database: str, want_tls: i64, verify_tls: i64) -> PgClient with net.Connect {
         let fd = net.tcp_connect(host, port)
-        if fd < 0 {
-            return PgClient { fd: -1, tx_status: 0, backend_pid: 0, server_version: "", err_msg: "tcp_connect failed", sqlstate: "08006" }
+        if fd < 0 { return PgClient.fail_conn("tcp_connect failed", "08006") }
+
+        var client = PgClient {
+            fd: fd, use_tls: 0, tls_conn: tls.empty_conn(),
+            tx_status: 73, backend_pid: 0, server_version: "", err_msg: "", sqlstate: ""
         }
+        if want_tls == 1 {
+            var sslreq = Bytes.with_capacity(8)
+            PgClient.push_be32(sslreq, 8)
+            PgClient.push_be32(sslreq, 80877103)
+            if net.tcp_send(fd, sslreq) != 8 {
+                let _ = net.tcp_close(fd)
+                return PgClient.fail_conn("SSLRequest send failed", "08006")
+            }
+            let ans = net.tcp_recv_exact(fd, 1)
+            if ans.len() < 1 || (ans[0] & 255) != 83 {
+                let _ = net.tcp_close(fd)
+                return PgClient.fail_conn("PostgreSQL server refused TLS (expected 'S')", "08006")
+            }
+            let tc = tls.upgrade(fd, host, "", verify_tls)
+            if tc.is_open() == 0 {
+                return PgClient.fail_conn(str.concat("PostgreSQL TLS handshake failed: ", tc.error()), "08006")
+            }
+            client.use_tls = 1
+            client.tls_conn = tc
+        }
+
         var body = Bytes.with_capacity(128)
-        PgClient.push_be32(body, 196608) // protocol 3.0
+        PgClient.push_be32(body, 196608)
         PgClient.push_cstr(body, "user"); PgClient.push_cstr(body, user)
         if str.len(database) > 0 {
             PgClient.push_cstr(body, "database"); PgClient.push_cstr(body, database)
@@ -271,43 +312,37 @@ impl PgClient {
         PgClient.push_be32(startup, body.len() + 4)
         var i: i64 = 0
         while i < body.len() { startup.push(body[i]); i += 1 }
-        if net.tcp_send(fd, startup) != startup.len() {
-            let _ = net.tcp_close(fd)
-            return PgClient { fd: -1, tx_status: 0, backend_pid: 0, server_version: "", err_msg: "startup send failed", sqlstate: "08006" }
+        if client.raw_send(startup) != startup.len() {
+            let _ = client.close()
+            return PgClient.fail_conn("startup send failed", "08006")
         }
 
         var mt = Vec.with_capacity(2); mt.push(0)
-        var sver = ""
-        var bpid: i64 = 0
-        var tx_st: i64 = 73 // 'I'
         loop {
-            let msg = PgClient.read_msg(fd, mt)
+            let msg = client.read_msg(mt)
             let t = mt[0]
             if t < 0 {
-                let _ = net.tcp_close(fd)
-                return PgClient { fd: -1, tx_status: 0, backend_pid: 0, server_version: "", err_msg: "unexpected EOF during handshake", sqlstate: "08006" }
+                let _ = client.close()
+                return PgClient.fail_conn("unexpected EOF during handshake", "08006")
             }
-            if t == 69 { // 'E' ErrorResponse
+            if t == 69 {
                 let em = PgClient.parse_err_field(msg, 77)
                 let st = PgClient.parse_err_field(msg, 67)
-                let _ = net.tcp_close(fd)
-                return PgClient { fd: -1, tx_status: 0, backend_pid: 0, server_version: "", err_msg: em, sqlstate: st }
+                let _ = client.close()
+                return PgClient.fail_conn(em, st)
             }
-            if t == 82 { // 'R' Authentication*
+            if t == 82 {
                 if msg.len() < 4 {
-                    let _ = net.tcp_close(fd)
-                    return PgClient { fd: -1, tx_status: 0, backend_pid: 0, server_version: "", err_msg: "malformed auth packet", sqlstate: "08P01" }
+                    let _ = client.close()
+                    return PgClient.fail_conn("malformed auth packet", "08P01")
                 }
                 let acode = PgClient.rd_be32(msg, 0)
                 if acode == 0 {
-                    // AuthenticationOk
                 } else if acode == 3 {
-                    // CleartextPassword
                     var pw = Bytes.with_capacity(str.len(password) + 2)
                     PgClient.push_cstr(pw, password)
-                    let _ = PgClient.send_msg(fd, 112, pw)
+                    let _ = client.send_msg(112, pw)
                 } else if acode == 5 {
-                    // MD5Password: "md5" + md5(md5(password + user) + salt4)
                     let inner = crypto.md5_hex(crypto.str_to_bytes(str.concat(password, user)))
                     var buf2 = Bytes.with_capacity(40)
                     PgClient.push_str_raw(buf2, inner)
@@ -316,33 +351,41 @@ impl PgClient {
                     let outer = str.concat("md5", crypto.md5_hex(buf2))
                     var pw = Bytes.with_capacity(40)
                     PgClient.push_cstr(pw, outer)
-                    let _ = PgClient.send_msg(fd, 112, pw)
+                    let _ = client.send_msg(112, pw)
                 } else if acode == 10 {
-                    // SASL (SCRAM-SHA-256)
-                    let serr = PgClient.do_scram_sha256(fd, password, msg)
+                    let serr = client.do_scram_sha256(password, msg)
                     if str.len(serr) > 0 {
-                        let _ = net.tcp_close(fd)
-                        return PgClient { fd: -1, tx_status: 0, backend_pid: 0, server_version: "", err_msg: serr, sqlstate: "28P01" }
+                        let _ = client.close()
+                        return PgClient.fail_conn(serr, "28P01")
                     }
                 } else {
-                    let _ = net.tcp_close(fd)
-                    return PgClient { fd: -1, tx_status: 0, backend_pid: 0, server_version: "", err_msg: str.concat("unsupported pg auth method: ", str.from_i64(acode)), sqlstate: "0A000" }
+                    let _ = client.close()
+                    return PgClient.fail_conn(str.concat("unsupported pg auth method: ", str.from_i64(acode)), "0A000")
                 }
-            } else if t == 83 { // 'S' ParameterStatus
+            } else if t == 83 {
                 let k = PgClient.rd_cstr(msg, 0)
                 let v = PgClient.rd_cstr(msg, str.len(k) + 1)
-                if str.eq(k, "server_version") == 1 { sver = v }
-            } else if t == 75 { // 'K' BackendKeyData
-                if msg.len() >= 4 { bpid = PgClient.rd_be32(msg, 0) }
-            } else if t == 90 { // 'Z' ReadyForQuery
-                if msg.len() >= 1 { tx_st = msg[0] & 255 }
+                if str.eq(k, "server_version") == 1 { client.server_version = v }
+            } else if t == 75 {
+                if msg.len() >= 4 { client.backend_pid = PgClient.rd_be32(msg, 0) }
+            } else if t == 90 {
+                if msg.len() >= 1 { client.tx_status = msg[0] & 255 }
                 break
             }
         }
-        PgClient { fd: fd, tx_status: tx_st, backend_pid: bpid, server_version: sver, err_msg: "", sqlstate: "" }
+        client
+    }
+
+    pub fn connect(host: str, port: i64, user: str, password: str, database: str) -> PgClient with net.Connect {
+        PgClient.connect_opts(host, port, user, password, database, 0, 0)
+    }
+
+    pub fn connect_tls(host: str, port: i64, user: str, password: str, database: str, verify: i64) -> PgClient with net.Connect {
+        PgClient.connect_opts(host, port, user, password, database, 1, verify)
     }
 
     pub fn is_open(self) -> i64 { if self.fd >= 0 { 1 } else { 0 } }
+    pub fn is_tls(self) -> i64 { self.use_tls }
     pub fn error(self) -> str { self.err_msg }
     pub fn state(self) -> str { self.sqlstate }
     pub fn version(self) -> str { self.server_version }
@@ -359,7 +402,7 @@ impl PgClient {
         var em = ""
         var st = ""
         loop {
-            let msg = PgClient.read_msg(self.fd, mt)
+            let msg = self.read_msg(mt)
             let t = mt[0]
             if t < 0 {
                 ok = 0; em = "connection closed while reading query response"; st = "08006"
@@ -422,7 +465,7 @@ impl PgClient {
         if self.fd < 0 { return PgResult.empty_err("not connected", "08003") }
         var p = Bytes.with_capacity(str.len(sql) + 2)
         PgClient.push_cstr(p, sql)
-        if PgClient.send_msg(self.fd, 81, p) == 0 { // 'Q'
+        if self.send_msg(81, p) == 0 {
             return PgResult.empty_err("failed to send query", "08006")
         }
         self.read_query_response()
@@ -464,11 +507,11 @@ impl PgClient {
         // 5. Sync ('S'=83): empty
         let sync_p = Bytes.with_capacity(1)
 
-        if PgClient.send_msg(self.fd, 80, parse_p) == 0 ||
-           PgClient.send_msg(self.fd, 66, bind_p) == 0 ||
-           PgClient.send_msg(self.fd, 68, desc_p) == 0 ||
-           PgClient.send_msg(self.fd, 69, exec_p) == 0 ||
-           PgClient.send_msg(self.fd, 83, sync_p) == 0 {
+        if self.send_msg(80, parse_p) == 0 ||
+           self.send_msg(66, bind_p) == 0 ||
+           self.send_msg(68, desc_p) == 0 ||
+           self.send_msg(69, exec_p) == 0 ||
+           self.send_msg(83, sync_p) == 0 {
             return PgResult.empty_err("failed to send extended query", "08006")
         }
         self.read_query_response()
@@ -486,7 +529,13 @@ impl PgClient {
     pub fn close(self) -> i64 with net.Connect {
         if self.fd < 0 { return 0 }
         let empty = Bytes.with_capacity(1)
-        let _ = PgClient.send_msg(self.fd, 88, empty) // 'X' Terminate
+        let _ = self.send_msg(88, empty)
+        if self.use_tls == 1 {
+            tls.close(self.tls_conn)
+            self.use_tls = 0
+            self.fd = -1
+            return 0
+        }
         let rc = net.tcp_close(self.fd)
         self.fd = -1
         rc
@@ -495,4 +544,8 @@ impl PgClient {
 
 pub fn connect(host: str, port: i64, user: str, password: str, database: str) -> PgClient with net.Connect {
     PgClient.connect(host, port, user, password, database)
+}
+
+pub fn connect_tls(host: str, port: i64, user: str, password: str, database: str, verify: i64) -> PgClient with net.Connect {
+    PgClient.connect_tls(host, port, user, password, database, verify)
 }

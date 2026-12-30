@@ -1,0 +1,169 @@
+// std/sync.ichor — Hardware Atomics, OS Mutex, RwLock, CondVar & Thread-Safe MPMC Channel (`std.sync`)
+//
+// Hardware-backed concurrency primitives (Zero C, Zero LLVM):
+//   - `AtomicI64`: ARM64 `LDAR`/`STLR`/`LDAXR`/`STLXR`/`DMB ISH` & x86-64 `LOCK XADD`/`LOCK CMPXCHG`/`XCHG`/`MFENCE`
+//   - `Mutex`, `RwLock`, `CondVar`: Real OS kernel-blocking synchronization (POSIX pthreads / Win32 SRWLOCK)
+//   - `Channel`: Thread-safe MPMC blocking queue built on `Mutex` + `CondVar` (`send`, `recv`, `try_recv`, `close`).
+
+pub struct AtomicI64 {
+    h: i64
+}
+
+impl AtomicI64 {
+    pub fn new(init: i64) -> AtomicI64 { AtomicI64 { h: sync.atomic_new(init) } }
+    pub fn load(self) -> i64 { sync.atomic_load(self.h) }
+    pub fn store(self, v: i64) { sync.atomic_store(self.h, v) }
+    pub fn fetch_add(self, d: i64) -> i64 { sync.atomic_xadd(self.h, d) }
+    pub fn fetch_sub(self, d: i64) -> i64 { sync.atomic_xadd(self.h, 0 - d) }
+    pub fn swap(self, v: i64) -> i64 { sync.atomic_xchg(self.h, v) }
+    pub fn compare_exchange_val(self, expected: i64, desired: i64) -> i64 {
+        sync.atomic_cas(self.h, expected, desired)
+    }
+    pub fn compare_exchange(self, expected: i64, desired: i64) -> i64 {
+        if sync.atomic_cas(self.h, expected, desired) == expected { 1 } else { 0 }
+    }
+    pub fn free(self) {
+        if self.h != 0 { sync.atomic_free(self.h); self.h = 0 }
+    }
+}
+
+pub fn fence() { sync.fence() }
+
+pub struct Mutex {
+    h: i64
+}
+
+impl Mutex {
+    pub fn new() -> Mutex { Mutex { h: sync.mutex_new() } }
+    pub fn lock(self) { sync.mutex_lock(self.h) }
+    pub fn try_lock(self) -> i64 { sync.mutex_trylock(self.h) }
+    pub fn unlock(self) { sync.mutex_unlock(self.h) }
+    pub fn raw_handle(self) -> i64 { self.h }
+    pub fn free(self) {
+        if self.h != 0 { sync.mutex_free(self.h); self.h = 0 }
+    }
+}
+
+pub struct RwLock {
+    h: i64
+}
+
+impl RwLock {
+    pub fn new() -> RwLock { RwLock { h: sync.rwlock_new() } }
+    pub fn read_lock(self) { sync.rwlock_rdlock(self.h) }
+    pub fn write_lock(self) { sync.rwlock_wrlock(self.h) }
+    pub fn unlock(self) { sync.rwlock_unlock(self.h) }
+    pub fn free(self) {
+        if self.h != 0 { sync.rwlock_free(self.h); self.h = 0 }
+    }
+}
+
+pub struct CondVar {
+    h: i64
+}
+
+impl CondVar {
+    pub fn new() -> CondVar { CondVar { h: sync.cond_new() } }
+    pub fn wait(self, mu: Mutex) { sync.cond_wait(self.h, mu.raw_handle()) }
+    pub fn signal(self) { sync.cond_signal(self.h) }
+    pub fn broadcast(self) { sync.cond_broadcast(self.h) }
+    pub fn free(self) {
+        if self.h != 0 { sync.cond_free(self.h); self.h = 0 }
+    }
+}
+
+pub struct ChanRecv {
+    ok: i64,
+    val: i64
+}
+
+// Thread-safe MPMC unbounded FIFO Channel built on OS Mutex + CondVar
+pub struct Channel {
+    mu: Mutex,
+    cv: CondVar,
+    buf: Vec,
+    head: AtomicI64,
+    closed: AtomicI64
+}
+
+impl Channel {
+    pub fn new() -> Channel {
+        Channel {
+            mu: Mutex.new(),
+            cv: CondVar.new(),
+            buf: Vec.with_capacity(64),
+            head: AtomicI64.new(0),
+            closed: AtomicI64.new(0)
+        }
+    }
+
+    pub fn send(self, val: i64) -> i64 {
+        self.mu.lock()
+        if self.closed.load() != 0 {
+            self.mu.unlock()
+            return 0
+        }
+        self.buf.push(val)
+        self.cv.signal()
+        self.mu.unlock()
+        1
+    }
+
+    pub fn recv(self) -> ChanRecv {
+        self.mu.lock()
+        loop {
+            let h = self.head.load()
+            if h < self.buf.len() {
+                let v = self.buf[h]
+                let nh = h + 1
+                if nh >= self.buf.len() {
+                    self.buf.clear()
+                    self.head.store(0)
+                } else {
+                    self.head.store(nh)
+                }
+                self.mu.unlock()
+                return ChanRecv { ok: 1, val: v }
+            }
+            if self.closed.load() != 0 {
+                self.mu.unlock()
+                return ChanRecv { ok: 0, val: 0 }
+            }
+            self.cv.wait(self.mu)
+        }
+        ChanRecv { ok: 0, val: 0 }
+    }
+
+    pub fn try_recv(self) -> ChanRecv {
+        self.mu.lock()
+        let h = self.head.load()
+        if h < self.buf.len() {
+            let v = self.buf[h]
+            let nh = h + 1
+            if nh >= self.buf.len() {
+                self.buf.clear()
+                self.head.store(0)
+            } else {
+                self.head.store(nh)
+            }
+            self.mu.unlock()
+            return ChanRecv { ok: 1, val: v }
+        }
+        self.mu.unlock()
+        ChanRecv { ok: 0, val: 0 }
+    }
+
+    pub fn close(self) {
+        self.mu.lock()
+        self.closed.store(1)
+        self.cv.broadcast()
+        self.mu.unlock()
+    }
+
+    pub fn free(self) {
+        self.mu.free()
+        self.cv.free()
+        self.head.free()
+        self.closed.free()
+    }
+}

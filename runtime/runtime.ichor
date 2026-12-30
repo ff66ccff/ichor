@@ -45,7 +45,58 @@ fn rt_str_from_cstr(s: Ptr) -> Ptr {
     out
 }
 
+fn rt_win_write_stderr(s: Ptr, len: i64) {
+    if __raw.target_os() != 3 { return }
+    let h = __libc.win_get_std_handle(-12)
+    let wr = __raw.stack_alloc(8)
+    let _ = __libc.win_write_file(h, s, len, wr, __raw.i64_to_ptr(0))
+}
+
+fn rt_win_init_args() {
+    if __raw.target_os() != 3 { return }
+    if g_rt_argc > 0 { return }
+    let cmd = __libc.win_get_cmd_line()
+    if __raw.is_null(cmd) == 1 { return }
+    let cap: i64 = 128
+    let arr = __raw.alloc(cap * 8)
+    var cnt: i64 = 0
+    var pos: i64 = 0
+    let clen = __libc.strlen(cmd)
+    while pos < clen && cnt < cap {
+        while pos < clen {
+            let c = __raw.load8(cmd, pos) & 255
+            if c == 32 || c == 9 { pos += 1 } else { break }
+        }
+        if pos >= clen { break }
+        let buf = __raw.alloc(clen - pos + 4)
+        var bl: i64 = 0
+        var in_q: i64 = 0
+        while pos < clen {
+            let c = __raw.load8(cmd, pos) & 255
+            if c == 34 {
+                in_q = 1 - in_q
+                pos += 1
+                continue
+            }
+            if in_q == 0 && (c == 32 || c == 9) { break }
+            __raw.store8(buf, bl, c)
+            bl += 1
+            pos += 1
+        }
+        __raw.store8(buf, bl, 0)
+        __raw.store_ptr(arr, cnt * 8, rt_str_from_cstr(buf))
+        __raw.free(buf)
+        cnt += 1
+    }
+    g_rt_argc = cnt
+    g_rt_argv_strs = arr
+}
+
 fn ichor_rt_init_args(argc: i64, argv: Ptr) {
+    if __raw.target_os() == 3 {
+        rt_win_init_args()
+        return
+    }
     g_rt_argc = argc
     g_rt_argv = argv
     if argc > 0 && __raw.is_null(argv) == 0 {
@@ -59,9 +110,13 @@ fn ichor_rt_init_args(argc: i64, argv: Ptr) {
     }
 }
 
-fn ichor_sys_argc() -> i64 { g_rt_argc }
+fn ichor_sys_argc() -> i64 {
+    if __raw.target_os() == 3 && g_rt_argc == 0 { rt_win_init_args() }
+    g_rt_argc
+}
 
 fn ichor_sys_arg(idx: i64) -> Ptr {
+    if __raw.target_os() == 3 && g_rt_argc == 0 { rt_win_init_args() }
     if idx < 0 || idx >= g_rt_argc || __raw.is_null(g_rt_argv_strs) == 1 { return "" }
     __raw.load_ptr(g_rt_argv_strs, idx * 8)
 }
@@ -71,22 +126,153 @@ fn ichor_sys_exec(cmd: Ptr) -> i64 {
     __libc.system(cmd)
 }
 
+fn rt_write_stderr_buf(s: Ptr, n: i64) {
+    if n <= 0 || __raw.is_null(s) == 1 { return }
+    if __raw.target_os() == 3 { rt_win_write_stderr(s, n); return }
+    let _ = __libc.write_fd(2, s, n)
+}
+
+fn rt_write_stderr_cstr(s: Ptr) {
+    if __raw.is_null(s) == 1 { return }
+    rt_write_stderr_buf(s, __libc.strlen(s))
+}
+
+fn rt_cstr_eq(a: Ptr, b: Ptr) -> i64 {
+    var i: i64 = 0
+    loop {
+        let ca = __raw.load8(a, i) & 255
+        let cb = __raw.load8(b, i) & 255
+        if ca != cb { return 0 }
+        if ca == 0 { return 1 }
+        i += 1
+    }
+    0
+}
+
+fn rt_cstr_starts_with(a: Ptr, pref: Ptr) -> i64 {
+    var i: i64 = 0
+    loop {
+        let cp = __raw.load8(pref, i) & 255
+        if cp == 0 { return 1 }
+        let ca = __raw.load8(a, i) & 255
+        if ca != cp { return 0 }
+        i += 1
+    }
+    0
+}
+
+fn rt_write_stderr_i64(v: i64) {
+    let buf = __raw.stack_alloc(32)
+    var x = v
+    var pos: i64 = 31
+    if x == 0 {
+        __raw.store8(buf, pos, 48)
+        rt_write_stderr_buf(__raw.add(buf, pos), 1)
+        return
+    }
+    var neg: i64 = 0
+    if x < 0 { neg = 1; x = 0 - x }
+    while x > 0 && pos > 1 {
+        __raw.store8(buf, pos, 48 + (x % 10))
+        x = x / 10
+        pos -= 1
+    }
+    if neg == 1 {
+        __raw.store8(buf, pos, 45)
+        pos -= 1
+    }
+    rt_write_stderr_buf(__raw.add(buf, pos + 1), 31 - pos)
+}
+
+fn ichor_stacktrace_anchor() -> i64 { 0 }
+
+fn ichor_print_stacktrace() {
+    let st = __raw.symtab_ptr()
+    let anc_ptr = __raw.anchor_fn_ptr()
+    if __raw.is_null(st) == 1 || __raw.is_null(anc_ptr) == 1 { return }
+    let anc_off = __raw.load64(st, 0)
+    let n_ent = __raw.load64(st, 8)
+    if anc_off < 0 || n_ent <= 0 || n_ent > 1000000 { return }
+    let anc_va = __raw.ptr_to_i64(anc_ptr) & 0x0000FFFFFFFFFFFF
+    let text_base = anc_va - anc_off
+    rt_write_stderr_cstr("stack backtrace:\n")
+    var fp = __raw.ptr_to_i64(__raw.frame_ptr())
+    var depth: i64 = 0
+    var shown: i64 = 0
+    var done: i64 = 0
+    while fp != 0 && (fp & 7) == 0 && depth < 64 && done == 0 {
+        let fp_p = __raw.i64_to_ptr(fp)
+        let prev_fp = __raw.load64(fp_p, 0)
+        let lr = __raw.load64(fp_p, 8) & 0x0000FFFFFFFFFFFF
+        if lr > text_base {
+            let rel_pc = (lr - 1) - text_base
+            var i: i64 = 0
+            while i < n_ent {
+                let eoff = 16 + i * 32
+                let f_lo = __raw.load64(st, eoff)
+                let f_hi = __raw.load64(st, eoff + 8)
+                if rel_pc >= f_lo && rel_pc < f_hi {
+                    let nm_p = __raw.add(st, __raw.load64(st, eoff + 16))
+                    let loc_p = __raw.add(st, __raw.load64(st, eoff + 24))
+                    let is_internal =
+                        rt_cstr_eq(nm_p, "ichor_print_stacktrace") +
+                        rt_cstr_eq(nm_p, "ichor_panic") +
+                        rt_cstr_eq(nm_p, "ichor_bounds_trap") +
+                        rt_cstr_eq(nm_p, "ichor_div0_trap") +
+                        rt_cstr_eq(nm_p, "ichor_assert")
+                    if is_internal == 0 {
+                        rt_write_stderr_cstr("   #")
+                        rt_write_stderr_i64(shown)
+                        rt_write_stderr_cstr(": ")
+                        if rt_cstr_starts_with(nm_p, "ichor_fn_") == 1 {
+                            rt_write_stderr_cstr(__raw.add(nm_p, 9))
+                        } else {
+                            rt_write_stderr_cstr(nm_p)
+                        }
+                        if (__raw.load8(loc_p, 0) & 255) != 0 {
+                            rt_write_stderr_cstr(" (")
+                            rt_write_stderr_cstr(loc_p)
+                            rt_write_stderr_cstr(")")
+                        }
+                        rt_write_stderr_cstr("\n")
+                        shown += 1
+                        if rt_cstr_eq(nm_p, "main") == 1 { done = 1 }
+                    }
+                    break
+                }
+                i += 1
+            }
+        }
+        if prev_fp == 0 || prev_fp <= fp || (prev_fp - fp) > 4194304 { break }
+        fp = prev_fp
+        depth += 1
+    }
+}
+
+fn ichor_panic(msg: Ptr) {
+    rt_write_stderr_cstr("ichor runtime panic: ")
+    if __raw.is_null(msg) == 0 { rt_write_stderr_cstr(msg) }
+    rt_write_stderr_cstr("\n")
+    ichor_print_stacktrace()
+    ichor_sys_exit_now(101)
+}
+
 fn ichor_bounds_trap(idx: i64, len: i64) {
-    let msg = "ichor runtime panic: index out of bounds\n"
-    let _ = __libc.write_fd(2, msg, __libc.strlen(msg))
+    rt_write_stderr_cstr("ichor runtime panic: index out of bounds\n")
+    ichor_print_stacktrace()
     __libc.abort()
 }
 
 fn ichor_div0_trap() {
-    let msg = "ichor runtime panic: division by zero\n"
-    let _ = __libc.write_fd(2, msg, __libc.strlen(msg))
+    rt_write_stderr_cstr("ichor runtime panic: division by zero\n")
+    ichor_print_stacktrace()
     __libc.abort()
 }
 
 fn ichor_assert(cond: i64) {
     if cond == 0 {
-        let msg = "ichor runtime panic: assertion failed\n"
-        let _ = __libc.write_fd(2, msg, __libc.strlen(msg))
+        rt_write_stderr_cstr("ichor runtime panic: assertion failed\n")
+        ichor_print_stacktrace()
         __libc.abort()
     }
 }
@@ -103,6 +289,11 @@ fn ichor_println_cstr(s: Ptr) {
 }
 
 fn ichor_eprintln_cstr(s: Ptr) {
+    if __raw.target_os() == 3 {
+        if __raw.is_null(s) == 0 { rt_win_write_stderr(s, ichor_str_len(s)) }
+        rt_win_write_stderr("\n", 1)
+        return
+    }
     if __raw.is_null(s) == 0 {
         let _ = __libc.write_fd(2, s, ichor_str_len(s))
     }
@@ -156,6 +347,10 @@ fn ichor_fs_write_bytes(path: Ptr, b: Ptr) -> i64 {
 }
 
 fn ichor_fs_write_exec(path: Ptr, b: Ptr) -> i64 {
+    if __raw.target_os() == 3 {
+        let _ = __libc.win_delete_file(path)
+        return ichor_fs_write_bytes(path, b)
+    }
     let _ = __libc.unlink(path)
     let ok = ichor_fs_write_bytes(path, b)
     if ok == 0 { return 0 }
@@ -200,7 +395,7 @@ fn ichor_fs_read_bytes(path: Ptr) -> Ptr {
 // 2. Vec[i64] & Bytes (Zero-GC 24-Byte Owned Headers)
 // ===========================================================================
 fn ichor_linux_thp_hint(ptr: Ptr, nbytes: i64) {
-    if ichor_host_os() != 2 { return }
+    if __raw.target_os() != 2 { return }
     if nbytes < 2097152 || __raw.is_null(ptr) == 1 { return }
     if g_rt_thp_state == 0 {
         let ev = __libc.getenv("ICHOR_NO_THP")
@@ -1908,6 +2103,10 @@ fn ichor_random_bytes(n: i64) -> Ptr {
     var sz = n
     if sz <= 0 { return ichor_bytes_new(16) }
     let out = ichor_bytes_zeroed(sz)
+    if __raw.target_os() == 3 {
+        let _ = __libc.win_bcrypt_random(__raw.i64_to_ptr(0), __raw.load_hdr_ptr(out, 0), sz, 2)
+        return out
+    }
     let f = __libc.fopen("/dev/urandom", "rb")
     if __raw.is_null(f) == 0 {
         let _ = __libc.fread(__raw.load_hdr_ptr(out, 0), 1, sz, f)
@@ -2685,13 +2884,32 @@ fn ichor_json_free(d: Ptr) {
 // ===========================================================================
 // 11. Native POSIX TCP Networking, Sleep & macOS AppKit GUI Bridge
 // ===========================================================================
+static mut g_rt_wsa_init: i64 = 0
+
+fn rt_win_wsa_ensure() {
+    if __raw.target_os() != 3 { return }
+    if g_rt_wsa_init == 1 { return }
+    let wsa = __raw.stack_alloc(512)
+    __raw.memset(wsa, 0, 512)
+    let _ = __libc.win_wsa_startup(0x0202, wsa)
+    g_rt_wsa_init = 1
+}
+
 fn ichor_sys_sleep_ms(ms: i64) {
+    if __raw.target_os() == 3 {
+        if ms > 0 { __libc.win_sleep(ms) }
+        return
+    }
     if ms > 0 { let _ = __libc.usleep(ms * 1000) }
 }
 
-fn ichor_sys_fork() -> i64 { __libc.fork() }
+fn ichor_sys_fork() -> i64 {
+    if __raw.target_os() == 3 { return -1 }
+    __libc.fork()
+}
 
 fn ichor_sys_wait_pid(pid: i64) -> i64 {
+    if __raw.target_os() == 3 { return -1 }
     if pid <= 0 { return -1 }
     let st = __raw.stack_alloc(8)
     __raw.store32(st, 0, 0)
@@ -2700,7 +2918,10 @@ fn ichor_sys_wait_pid(pid: i64) -> i64 {
     (__raw.load32(st, 0) >> 8) & 255
 }
 
-fn ichor_sys_exit_now(code: i64) { __libc._exit(code) }
+fn ichor_sys_exit_now(code: i64) {
+    if __raw.target_os() == 3 { __libc.exit(code); return }
+    __libc._exit(code)
+}
 
 fn rt_parse_ipv4_octets(host: Ptr, out4: Ptr) {
     __raw.store8(out4, 0, 127); __raw.store8(out4, 1, 0); __raw.store8(out4, 2, 0); __raw.store8(out4, 3, 1)
@@ -2732,13 +2953,19 @@ fn rt_parse_ipv4_octets(host: Ptr, out4: Ptr) {
     }
 }
 
+fn rt_sock_close(fd: i64) -> i64 {
+    if __raw.target_os() == 3 { return __libc.win_closesocket(fd) }
+    __libc.close_fd(fd)
+}
+
 fn ichor_net_tcp_listen(host: Ptr, port: i64) -> i64 {
     if port < 0 || port > 65535 { return -1 }
+    rt_win_wsa_ensure()
     let s = __libc.socket(2, 1, 0) // AF_INET, SOCK_STREAM
     if s < 0 { return -1 }
     let is_macos = if __raw.target_os() == 1 { 1 } else { 0 }
-    let sol_sock = if is_macos == 1 { 0xffff } else { 1 }
-    let so_reuse = if is_macos == 1 { 4 } else { 2 }
+    let sol_sock = if __raw.target_os() == 1 || __raw.target_os() == 3 { 0xffff } else { 1 }
+    let so_reuse = if __raw.target_os() == 1 || __raw.target_os() == 3 { 4 } else { 2 }
     let one = __raw.stack_alloc(8)
     __raw.store32(one, 0, 1)
     let _ = __libc.setsockopt(s, sol_sock, so_reuse, one, 4)
@@ -2755,11 +2982,11 @@ fn ichor_net_tcp_listen(host: Ptr, port: i64) -> i64 {
     __raw.store8(addr, 3, port & 255)
     rt_parse_ipv4_octets(host, __raw.add(addr, 4))
     if __libc.bind(s, addr, 16) != 0 {
-        let _ = __libc.close_fd(s)
+        let _ = rt_sock_close(s)
         return -1
     }
     if __libc.listen(s, 64) != 0 {
-        let _ = __libc.close_fd(s)
+        let _ = rt_sock_close(s)
         return -1
     }
     s
@@ -2813,6 +3040,7 @@ fn ichor_net_tcp_recv_exact(fd: i64, n: i64) -> Ptr {
 
 fn ichor_net_tcp_connect(host: Ptr, port: i64) -> i64 {
     if __raw.is_null(host) == 1 || port <= 0 || port > 65535 { return -1 }
+    rt_win_wsa_ensure()
     let pbuf = __raw.stack_alloc(16)
     let _ = __libc.snprintf_i64(pbuf, 16, port)
     let hints = __raw.stack_alloc(64)
@@ -2824,15 +3052,16 @@ fn ichor_net_tcp_connect(host: Ptr, port: i64) -> i64 {
     if __libc.getaddrinfo(host, pbuf, hints, res_ptr) != 0 { return -1 }
     let head = __raw.load_ptr(res_ptr, 0)
     let is_macos = if __raw.target_os() == 1 { 1 } else { 0 }
-    let addr_off = if is_macos == 1 { 32 } else { 24 }
-    let sol_sock = if is_macos == 1 { 0xffff } else { 1 }
-    let so_snd = if is_macos == 1 { 0x1005 } else { 21 }
-    let so_rcv = if is_macos == 1 { 0x1006 } else { 20 }
+    let is_win = if __raw.target_os() == 3 { 1 } else { 0 }
+    let addr_off = if is_macos == 1 || is_win == 1 { 32 } else { 24 }
+    let sol_sock = if is_macos == 1 || is_win == 1 { 0xffff } else { 1 }
+    let so_snd = if is_macos == 1 || is_win == 1 { 0x1005 } else { 21 }
+    let so_rcv = if is_macos == 1 || is_win == 1 { 0x1006 } else { 20 }
     var cur = head
     var fd: i64 = -1
     let tv = __raw.stack_alloc(16)
-    __raw.store64(tv, 0, 6)
-    __raw.store64(tv, 8, 0)
+    if is_win == 1 { __raw.store32(tv, 0, 6000) } else { __raw.store64(tv, 0, 6); __raw.store64(tv, 8, 0) }
+    let tv_len = if is_win == 1 { 4 } else { 16 }
     while __raw.is_null(cur) == 0 {
         let fam = __raw.load32(cur, 4)
         let stype = __raw.load32(cur, 8)
@@ -2841,13 +3070,13 @@ fn ichor_net_tcp_connect(host: Ptr, port: i64) -> i64 {
         let saddr = __raw.load_ptr(cur, addr_off)
         let s = __libc.socket(fam, stype, proto)
         if s >= 0 {
-            let _ = __libc.setsockopt(s, sol_sock, so_rcv, tv, 16)
-            let _ = __libc.setsockopt(s, sol_sock, so_snd, tv, 16)
+            let _ = __libc.setsockopt(s, sol_sock, so_rcv, tv, tv_len)
+            let _ = __libc.setsockopt(s, sol_sock, so_snd, tv, tv_len)
             if __libc.connect(s, saddr, alen) == 0 {
                 fd = s
                 break
             }
-            let _ = __libc.close_fd(s)
+            let _ = rt_sock_close(s)
         }
         cur = __raw.load_ptr(cur, 40)
     }
@@ -2882,7 +3111,7 @@ fn ichor_net_tcp_recv(fd: i64, max_n: i64) -> Ptr {
 
 fn ichor_net_tcp_close(fd: i64) -> i64 {
     if fd < 0 { return 0 }
-    __libc.close_fd(fd)
+    rt_sock_close(fd)
 }
 
 // Pure-Ichor macOS AppKit / CoreGraphics interactive window via dlopen + objc_msgSend
@@ -3088,11 +3317,19 @@ static mut g_sq_lrid: Ptr = 0
 static mut g_sq_err: Ptr = 0
 static mut g_sq_busy: Ptr = 0
 
+fn rt_sqlite_sym(h: Ptr, sym: Ptr) -> Ptr {
+    if __raw.target_os() == 3 { return __libc.win_get_proc(h, sym) }
+    __libc.dlsym(h, sym)
+}
+
 fn rt_sqlite_ensure() -> i64 {
     if g_rt_sq_init == 1 { return 1 }
     if g_rt_sq_init == -1 { return 0 }
     var h: Ptr = 0
-    if __raw.target_os() == 1 {
+    if __raw.target_os() == 3 {
+        h = __libc.win_load_lib("sqlite3.dll")
+        if __raw.is_null(h) == 1 { h = __libc.win_load_lib("winsqlite3.dll") }
+    } else if __raw.target_os() == 1 {
         h = __libc.dlopen("/usr/lib/libsqlite3.dylib", 1)
     } else {
         h = __libc.dlopen("libsqlite3.so.0", 1)
@@ -3101,32 +3338,32 @@ fn rt_sqlite_ensure() -> i64 {
         if __raw.is_null(h) == 1 { h = __libc.dlopen("/usr/lib/aarch64-linux-gnu/libsqlite3.so.0", 1) }
     }
     if __raw.is_null(h) == 1 { g_rt_sq_init = -1; return 0 }
-    g_sq_libver  = __libc.dlsym(h, "sqlite3_libversion")
-    g_sq_open_v2 = __libc.dlsym(h, "sqlite3_open_v2")
-    g_sq_close   = __libc.dlsym(h, "sqlite3_close_v2")
-    if __raw.is_null(g_sq_close) == 1 { g_sq_close = __libc.dlsym(h, "sqlite3_close") }
-    g_sq_exec    = __libc.dlsym(h, "sqlite3_exec")
-    g_sq_prep    = __libc.dlsym(h, "sqlite3_prepare_v2")
-    g_sq_bi64    = __libc.dlsym(h, "sqlite3_bind_int64")
-    g_sq_bf64    = __libc.dlsym(h, "sqlite3_bind_double")
-    g_sq_btxt    = __libc.dlsym(h, "sqlite3_bind_text")
-    g_sq_bblb    = __libc.dlsym(h, "sqlite3_bind_blob")
-    g_sq_bnul    = __libc.dlsym(h, "sqlite3_bind_null")
-    g_sq_step    = __libc.dlsym(h, "sqlite3_step")
-    g_sq_rst     = __libc.dlsym(h, "sqlite3_reset")
-    g_sq_fin     = __libc.dlsym(h, "sqlite3_finalize")
-    g_sq_ccnt    = __libc.dlsym(h, "sqlite3_column_count")
-    g_sq_ctyp    = __libc.dlsym(h, "sqlite3_column_type")
-    g_sq_cnam    = __libc.dlsym(h, "sqlite3_column_name")
-    g_sq_ci64    = __libc.dlsym(h, "sqlite3_column_int64")
-    g_sq_cf64    = __libc.dlsym(h, "sqlite3_column_double")
-    g_sq_ctxt    = __libc.dlsym(h, "sqlite3_column_text")
-    g_sq_cblb    = __libc.dlsym(h, "sqlite3_column_blob")
-    g_sq_cbyt    = __libc.dlsym(h, "sqlite3_column_bytes")
-    g_sq_chg     = __libc.dlsym(h, "sqlite3_changes")
-    g_sq_lrid    = __libc.dlsym(h, "sqlite3_last_insert_rowid")
-    g_sq_err     = __libc.dlsym(h, "sqlite3_errmsg")
-    g_sq_busy    = __libc.dlsym(h, "sqlite3_busy_timeout")
+    g_sq_libver  = rt_sqlite_sym(h, "sqlite3_libversion")
+    g_sq_open_v2 = rt_sqlite_sym(h, "sqlite3_open_v2")
+    g_sq_close   = rt_sqlite_sym(h, "sqlite3_close_v2")
+    if __raw.is_null(g_sq_close) == 1 { g_sq_close = rt_sqlite_sym(h, "sqlite3_close") }
+    g_sq_exec    = rt_sqlite_sym(h, "sqlite3_exec")
+    g_sq_prep    = rt_sqlite_sym(h, "sqlite3_prepare_v2")
+    g_sq_bi64    = rt_sqlite_sym(h, "sqlite3_bind_int64")
+    g_sq_bf64    = rt_sqlite_sym(h, "sqlite3_bind_double")
+    g_sq_btxt    = rt_sqlite_sym(h, "sqlite3_bind_text")
+    g_sq_bblb    = rt_sqlite_sym(h, "sqlite3_bind_blob")
+    g_sq_bnul    = rt_sqlite_sym(h, "sqlite3_bind_null")
+    g_sq_step    = rt_sqlite_sym(h, "sqlite3_step")
+    g_sq_rst     = rt_sqlite_sym(h, "sqlite3_reset")
+    g_sq_fin     = rt_sqlite_sym(h, "sqlite3_finalize")
+    g_sq_ccnt    = rt_sqlite_sym(h, "sqlite3_column_count")
+    g_sq_ctyp    = rt_sqlite_sym(h, "sqlite3_column_type")
+    g_sq_cnam    = rt_sqlite_sym(h, "sqlite3_column_name")
+    g_sq_ci64    = rt_sqlite_sym(h, "sqlite3_column_int64")
+    g_sq_cf64    = rt_sqlite_sym(h, "sqlite3_column_double")
+    g_sq_ctxt    = rt_sqlite_sym(h, "sqlite3_column_text")
+    g_sq_cblb    = rt_sqlite_sym(h, "sqlite3_column_blob")
+    g_sq_cbyt    = rt_sqlite_sym(h, "sqlite3_column_bytes")
+    g_sq_chg     = rt_sqlite_sym(h, "sqlite3_changes")
+    g_sq_lrid    = rt_sqlite_sym(h, "sqlite3_last_insert_rowid")
+    g_sq_err     = rt_sqlite_sym(h, "sqlite3_errmsg")
+    g_sq_busy    = rt_sqlite_sym(h, "sqlite3_busy_timeout")
     if __raw.is_null(g_sq_open_v2) == 1 || __raw.is_null(g_sq_prep) == 1 || __raw.is_null(g_sq_step) == 1 {
         g_rt_sq_init = -1
         return 0
@@ -3300,6 +3537,7 @@ static mut g_rt_raw_active: i64 = 0
 fn ichor_os_last_read_rc() -> i64 { g_rt_last_read_rc }
 
 fn ichor_os_read_fd(fd: i64, max_n: i64) -> Ptr {
+    if __raw.target_os() == 3 { g_rt_last_read_rc = 0; return ichor_bytes_new(16) }
     if fd < 0 || max_n <= 0 {
         g_rt_last_read_rc = 0
         return ichor_bytes_new(16)
@@ -3316,6 +3554,7 @@ fn ichor_os_read_fd(fd: i64, max_n: i64) -> Ptr {
 }
 
 fn ichor_os_write_fd(fd: i64, data: Ptr) -> i64 {
+    if __raw.target_os() == 3 { return -1 }
     if fd < 0 || __raw.is_null(data) == 1 { return -1 }
     let p = __raw.load_hdr_ptr(data, 0)
     let n = __raw.load_hdr64(data, 8)
@@ -3329,6 +3568,7 @@ fn ichor_os_write_fd(fd: i64, data: Ptr) -> i64 {
 }
 
 fn ichor_os_write_fd_str(fd: i64, s: Ptr) -> i64 {
+    if __raw.target_os() == 3 { return -1 }
     if fd < 0 || __raw.is_null(s) == 1 { return -1 }
     let n = ichor_str_len(s)
     var sent: i64 = 0
@@ -3341,16 +3581,19 @@ fn ichor_os_write_fd_str(fd: i64, s: Ptr) -> i64 {
 }
 
 fn ichor_os_close_fd(fd: i64) -> i64 {
+    if __raw.target_os() == 3 { return 0 }
     if fd < 0 { return 0 }
     __libc.close_fd(fd)
 }
 
 fn ichor_os_isatty(fd: i64) -> i64 {
+    if __raw.target_os() == 3 { return 0 }
     if fd < 0 { return 0 }
     if __libc.isatty(fd) != 0 { 1 } else { 0 }
 }
 
 fn ichor_os_term_enter_raw(fd: i64) -> i64 {
+    if __raw.target_os() == 3 { return 0 }
     if fd < 0 { return 0 }
     if __raw.is_null(g_rt_orig_termios) == 1 {
         g_rt_orig_termios = __raw.calloc(128, 1)
@@ -3372,6 +3615,7 @@ fn ichor_os_term_enter_raw(fd: i64) -> i64 {
 }
 
 fn ichor_os_term_leave_raw(fd: i64) -> i64 {
+    if __raw.target_os() == 3 { return 0 }
     if g_rt_raw_active == 0 || __raw.is_null(g_rt_orig_termios) == 1 { return 0 }
     let rc = __libc.tcsetattr(fd, 2, g_rt_orig_termios)
     g_rt_raw_active = 0
@@ -3379,6 +3623,7 @@ fn ichor_os_term_leave_raw(fd: i64) -> i64 {
 }
 
 fn ichor_os_term_size(fd: i64) -> i64 {
+    if __raw.target_os() == 3 { return (24 << 32) | 80 }
     let ws = __raw.stack_alloc(16)
     __raw.memset(ws, 0, 16)
     let req = if __raw.target_os() == 1 { 0x40087468 } else { 0x5413 }
@@ -3393,6 +3638,7 @@ fn ichor_os_term_size(fd: i64) -> i64 {
 }
 
 fn ichor_os_poll_fd(fd: i64, timeout_ms: i64) -> i64 {
+    if __raw.target_os() == 3 { return -1 }
     if fd < 0 { return -1 }
     let pfd = __raw.stack_alloc(16)
     __raw.store32(pfd, 0, fd)
@@ -3406,6 +3652,7 @@ fn ichor_os_poll_fd(fd: i64, timeout_ms: i64) -> i64 {
 }
 
 fn ichor_os_poll_many(fds: Ptr, timeout_ms: i64) -> i64 {
+    if __raw.target_os() == 3 { return -1 }
     if __raw.is_null(fds) == 1 { return -1 }
     let n = __raw.load_hdr64(fds, 8)
     if n <= 0 { return -1 }
@@ -3441,6 +3688,7 @@ fn ichor_os_poll_many(fds: Ptr, timeout_ms: i64) -> i64 {
 }
 
 fn ichor_os_set_nonblock(fd: i64, on: i64) -> i64 {
+    if __raw.target_os() == 3 { return -1 }
     if fd < 0 { return -1 }
     let fl = __libc.fcntl(fd, 3, 0)
     if fl < 0 { return -1 }
@@ -3451,6 +3699,13 @@ fn ichor_os_set_nonblock(fd: i64, on: i64) -> i64 {
 
 fn ichor_os_getenv(name: Ptr) -> Ptr {
     if __raw.is_null(name) == 1 { return "" }
+    if __raw.target_os() == 3 {
+        let buf = __raw.alloc(4096)
+        let n = __libc.win_get_env(name, buf, 4096)
+        let out = if n > 0 && n < 4096 { rt_str_from_cstr(buf) } else { "" }
+        __raw.free(buf)
+        return out
+    }
     let p = __libc.getenv(name)
     if __raw.is_null(p) == 1 { return "" }
     rt_str_from_cstr(p)
@@ -3458,22 +3713,38 @@ fn ichor_os_getenv(name: Ptr) -> Ptr {
 
 fn ichor_os_has_env(name: Ptr) -> i64 {
     if __raw.is_null(name) == 1 { return 0 }
+    if __raw.target_os() == 3 {
+        let buf = __raw.stack_alloc(16)
+        return if __libc.win_get_env(name, buf, 16) > 0 { 1 } else { 0 }
+    }
     if __raw.is_null(__libc.getenv(name)) == 1 { 0 } else { 1 }
 }
 
 fn ichor_os_setenv(name: Ptr, val: Ptr) -> i64 {
     if __raw.is_null(name) == 1 { return -1 }
     let v = if __raw.is_null(val) == 1 { "" } else { val }
+    if __raw.target_os() == 3 {
+        return if __libc.win_set_env(name, v) != 0 { 0 } else { -1 }
+    }
     __libc.setenv(name, v, 1)
 }
 
 fn ichor_os_unsetenv(name: Ptr) -> i64 {
     if __raw.is_null(name) == 1 { return -1 }
+    if __raw.target_os() == 3 {
+        return if __libc.win_set_env(name, __raw.i64_to_ptr(0)) != 0 { 0 } else { -1 }
+    }
     __libc.unsetenv(name)
 }
 
 fn ichor_os_getcwd() -> Ptr {
     let buf = __raw.alloc(4096)
+    if __raw.target_os() == 3 {
+        let n = __libc.win_get_cwd(4096, buf)
+        let out = if n > 0 && n < 4096 { rt_str_from_cstr(buf) } else { "" }
+        __raw.free(buf)
+        return out
+    }
     let p = __libc.getcwd(buf, 4096)
     let out = if __raw.is_null(p) == 1 { "" } else { rt_str_from_cstr(p) }
     __raw.free(buf)
@@ -3482,11 +3753,23 @@ fn ichor_os_getcwd() -> Ptr {
 
 fn ichor_os_chdir(path: Ptr) -> i64 {
     if __raw.is_null(path) == 1 { return -1 }
+    if __raw.target_os() == 3 {
+        return if __libc.win_set_cwd(path) != 0 { 0 } else { -1 }
+    }
     __libc.chdir(path)
 }
 
 fn rt_stat_field(path: Ptr, follow: i64, field: i64) -> i64 {
     if __raw.is_null(path) == 1 { return 0 }
+    if __raw.target_os() == 3 {
+        let attr = __libc.win_get_file_attrs(path)
+        if attr < 0 || attr == -1 { return 0 }
+        if field == 0 {
+            if (attr & 16) != 0 { return 2 } // FILE_ATTRIBUTE_DIRECTORY
+            return 1
+        }
+        return 0
+    }
     let st = __raw.stack_alloc(192)
     __raw.memset(st, 0, 192)
     let rc = if follow == 1 { __libc.stat(path, st) } else { __libc.lstat(path, st) }
@@ -3531,6 +3814,7 @@ fn ichor_os_stat_mtime(path: Ptr) -> i64 { rt_stat_field(path, 1, 2) }
 fn ichor_os_stat_mode(path: Ptr) -> i64 { rt_stat_field(path, 1, 3) }
 
 fn ichor_os_realpath(path: Ptr) -> Ptr {
+    if __raw.target_os() == 3 { return if __raw.is_null(path) == 1 { "" } else { path } }
     if __raw.is_null(path) == 1 { return "" }
     let buf = __raw.alloc(4096)
     let p = __libc.realpath(path, buf)
@@ -3540,6 +3824,7 @@ fn ichor_os_realpath(path: Ptr) -> Ptr {
 }
 
 fn ichor_os_readlink(path: Ptr) -> Ptr {
+    if __raw.target_os() == 3 { return "" }
     if __raw.is_null(path) == 1 { return "" }
     let buf = __raw.alloc(4096)
     let n = __libc.readlink(path, buf, 4095)
@@ -3554,6 +3839,7 @@ fn ichor_os_readlink(path: Ptr) -> Ptr {
 
 fn ichor_os_listdir(path: Ptr) -> Ptr {
     let out = ichor_strvec_new(16)
+    if __raw.target_os() == 3 { return out }
     if __raw.is_null(path) == 1 { return out }
     let d = __libc.opendir(path)
     if __raw.is_null(d) == 1 { return out }
@@ -3575,32 +3861,41 @@ fn ichor_os_listdir(path: Ptr) -> Ptr {
 
 fn ichor_os_mkdir(path: Ptr, mode: i64) -> i64 {
     if __raw.is_null(path) == 1 { return -1 }
+    if __raw.target_os() == 3 { return if __libc.win_create_dir(path, __raw.i64_to_ptr(0)) != 0 { 0 } else { -1 } }
     __libc.mkdir(path, mode)
 }
 
 fn ichor_os_rmdir(path: Ptr) -> i64 {
     if __raw.is_null(path) == 1 { return -1 }
+    if __raw.target_os() == 3 { return if __libc.win_remove_dir(path) != 0 { 0 } else { -1 } }
     __libc.rmdir(path)
 }
 
 fn ichor_os_rename(old_p: Ptr, new_p: Ptr) -> i64 {
     if __raw.is_null(old_p) == 1 || __raw.is_null(new_p) == 1 { return -1 }
+    if __raw.target_os() == 3 { return if __libc.win_move_file(old_p, new_p, 1) != 0 { 0 } else { -1 } }
     __libc.rename(old_p, new_p)
 }
 
 fn ichor_os_unlink(path: Ptr) -> i64 {
     if __raw.is_null(path) == 1 { return -1 }
+    if __raw.target_os() == 3 { return if __libc.win_delete_file(path) != 0 { 0 } else { -1 } }
     __libc.unlink(path)
 }
 
 fn ichor_os_access(path: Ptr, mode: i64) -> i64 {
     if __raw.is_null(path) == 1 { return 0 }
+    if __raw.target_os() == 3 { return if __libc.win_get_file_attrs(path) != -1 { 1 } else { 0 } }
     if __libc.access(path, mode) == 0 { 1 } else { 0 }
 }
 
-fn ichor_os_getpid() -> i64 { __libc.getpid() }
+fn ichor_os_getpid() -> i64 {
+    if __raw.target_os() == 3 { return __libc.win_get_pid() }
+    __libc.getpid()
+}
 
 fn ichor_os_hostname() -> Ptr {
+    if __raw.target_os() == 3 { return "windows" }
     let buf = __raw.alloc(256)
     __raw.memset(buf, 0, 256)
     let rc = __libc.gethostname(buf, 255)
@@ -3610,6 +3905,7 @@ fn ichor_os_hostname() -> Ptr {
 }
 
 fn ichor_os_epoch_ms() -> i64 {
+    if __raw.target_os() == 3 { return 0 }
     let tv = __raw.stack_alloc(16)
     __raw.store64(tv, 0, 0)
     __raw.store64(tv, 8, 0)
@@ -3638,6 +3934,7 @@ fn rt_fill_sockaddr_un(addr: Ptr, path: Ptr) -> i64 {
 }
 
 fn ichor_os_unix_listen(path: Ptr) -> i64 {
+    if __raw.target_os() == 3 { return -1 }
     if __raw.is_null(path) == 1 || ichor_str_len(path) == 0 { return -1 }
     let _ = __libc.unlink(path)
     let s = __libc.socket(1, 1, 0) // AF_UNIX, SOCK_STREAM
@@ -3656,6 +3953,7 @@ fn ichor_os_unix_listen(path: Ptr) -> i64 {
 }
 
 fn ichor_os_unix_connect(path: Ptr) -> i64 {
+    if __raw.target_os() == 3 { return -1 }
     if __raw.is_null(path) == 1 || ichor_str_len(path) == 0 { return -1 }
     let s = __libc.socket(1, 1, 0)
     if s < 0 { return -1 }
@@ -3669,6 +3967,7 @@ fn ichor_os_unix_connect(path: Ptr) -> i64 {
 }
 
 fn ichor_os_unix_accept(listen_fd: i64) -> i64 {
+    if __raw.target_os() == 3 { return -1 }
     if listen_fd < 0 { return -1 }
     let addr = __raw.stack_alloc(128)
     let alen = __raw.stack_alloc(8)
@@ -3678,6 +3977,9 @@ fn ichor_os_unix_accept(listen_fd: i64) -> i64 {
 
 fn ichor_os_pipe_create() -> Ptr {
     let out = ichor_vec_new(4)
+    if __raw.target_os() == 3 {
+        ichor_vec_push_i64(out, -1); ichor_vec_push_i64(out, -1); return out
+    }
     let pf = __raw.stack_alloc(8)
     __raw.store64(pf, 0, 0)
     if __libc.pipe(pf) != 0 {
@@ -3700,6 +4002,11 @@ fn ichor_vec_push_i64(v: Ptr, val: i64) {
 
 fn ichor_os_spawn_argv(argv: Ptr, cwd: Ptr) -> Ptr {
     let res = ichor_vec_new(4)
+    if __raw.target_os() == 3 {
+        ichor_vec_push_i64(res, -1); ichor_vec_push_i64(res, -1)
+        ichor_vec_push_i64(res, -1); ichor_vec_push_i64(res, -1)
+        return res
+    }
     if __raw.is_null(argv) == 1 || ichor_strvec_len(argv) <= 0 {
         ichor_vec_push_i64(res, -1); ichor_vec_push_i64(res, -1)
         ichor_vec_push_i64(res, -1); ichor_vec_push_i64(res, -1)
@@ -3779,6 +4086,9 @@ fn ichor_os_spawn_async(cmd: Ptr) -> Ptr {
 
 fn ichor_os_exec_capture(cmd: Ptr, stdin_str: Ptr) -> Ptr {
     let out = ichor_strvec_new(4)
+    if __raw.target_os() == 3 {
+        ichor_strvec_push(out, "-1"); ichor_strvec_push(out, ""); ichor_strvec_push(out, ""); return out
+    }
     let sp = ichor_os_spawn_async(cmd)
     let pid = ichor_vec_get_checked(sp, 0)
     let in_w = ichor_vec_get_checked(sp, 1)
@@ -3837,6 +4147,7 @@ fn ichor_os_exec_capture(cmd: Ptr, stdin_str: Ptr) -> Ptr {
 }
 
 fn ichor_os_waitpid_nohang(pid: i64) -> i64 {
+    if __raw.target_os() == 3 { return -1 }
     if pid <= 0 { return -1 }
     let st = __raw.stack_alloc(8)
     __raw.store32(st, 0, 0)
@@ -3847,6 +4158,7 @@ fn ichor_os_waitpid_nohang(pid: i64) -> i64 {
 }
 
 fn ichor_os_kill_pid(pid: i64, sig: i64) -> i64 {
+    if __raw.target_os() == 3 { return -1 }
     if pid <= 0 { return -1 }
     __libc.kill(pid, sig)
 }
@@ -3870,4 +4182,335 @@ fn ichor_os_f64_from_bits(bits: i64) -> f64 {
     let out = vf[0]
     ichor_vec_free(vf)
     out
+}
+
+// ===========================================================================
+// Native OS Multi-Threading, Hardware Atomics & Sync Primitives (POSIX pthreads)
+// ===========================================================================
+fn ichor_thread_trampoline(tbox: Ptr) -> Ptr {
+    let cls = __raw.load_ptr(tbox, 0)
+    let arg = __raw.load64(tbox, 8)
+    let fptr = __raw.load_ptr(cls, 0)
+    let env = __raw.load_ptr(cls, 8)
+    let res = __raw.call2i(fptr, env, __raw.i64_to_ptr(arg))
+    __raw.store64(tbox, 16, res)
+    __raw.i64_to_ptr(res)
+}
+
+fn ichor_thread_spawn(cls: Ptr, arg: i64) -> i64 {
+    let tbox = __raw.calloc(1, 32)
+    __raw.store_ptr(tbox, 0, cls)
+    __raw.store64(tbox, 8, arg)
+    __raw.store64(tbox, 16, 0)
+    let tramp = __raw.thread_trampoline_ptr()
+    if __raw.target_os() == 3 {
+        let nul = __raw.i64_to_ptr(0)
+        let h = __libc.win_create_thread(nul, 0, tramp, tbox, 0, nul)
+        if __raw.is_null(h) == 1 { __raw.free(tbox); return 0 }
+        __raw.store_ptr(tbox, 24, h)
+        return __raw.ptr_to_i64(tbox)
+    }
+    let tid_ptr = __raw.add(tbox, 24)
+    let rc = __libc.pthread_create(tid_ptr, __raw.i64_to_ptr(0), tramp, tbox)
+    if rc != 0 {
+        __raw.free(tbox)
+        return 0
+    }
+    __raw.ptr_to_i64(tbox)
+}
+
+fn ichor_thread_join(handle: i64) -> i64 {
+    if handle == 0 { return 0 }
+    let tbox = __raw.i64_to_ptr(handle)
+    if __raw.target_os() == 3 {
+        let h = __raw.load_ptr(tbox, 24)
+        let _ = __libc.win_wait_obj(h, 0xFFFFFFFF)
+        let _ = __libc.win_close_handle(h)
+        let res = __raw.load64(tbox, 16)
+        __raw.free(tbox)
+        return res
+    }
+    let tid = __raw.load64(tbox, 24)
+    let rslot = __raw.stack_alloc(8)
+    let _ = __libc.pthread_join(tid, rslot)
+    let res = __raw.load64(tbox, 16)
+    __raw.free(tbox)
+    res
+}
+
+fn ichor_thread_current_id() -> i64 {
+    if __raw.target_os() == 3 { return __libc.win_get_tid() }
+    __libc.pthread_self()
+}
+
+fn ichor_thread_cpu_count() -> i64 {
+    if __raw.target_os() == 3 {
+        let si = __raw.stack_alloc(64)
+        __raw.memset(si, 0, 64)
+        __libc.win_get_sys_info(si)
+        // SYSTEM_INFO.dwNumberOfProcessors is u32 at offset 32 on Win64
+        let n = __raw.load32_u(si, 32)
+        return if n < 1 { 1 } else { n }
+    }
+    let key = if __raw.target_os() == 1 { 58 } else { 84 }
+    let n = __libc.sysconf(key)
+    if n < 1 { return 1 }
+    n
+}
+
+fn ichor_atomic_new(init: i64) -> i64 {
+    let p = __raw.calloc(1, 16)
+    __raw.atomic_store(p, init)
+    __raw.ptr_to_i64(p)
+}
+
+fn ichor_atomic_free(h: i64) {
+    if h != 0 { __raw.free(__raw.i64_to_ptr(h)) }
+}
+
+fn ichor_atomic_load(h: i64) -> i64 {
+    if h == 0 { return 0 }
+    __raw.atomic_load(__raw.i64_to_ptr(h))
+}
+
+fn ichor_atomic_store(h: i64, v: i64) {
+    if h != 0 { __raw.atomic_store(__raw.i64_to_ptr(h), v) }
+}
+
+fn ichor_atomic_xadd(h: i64, d: i64) -> i64 {
+    if h == 0 { return 0 }
+    __raw.atomic_xadd(__raw.i64_to_ptr(h), d)
+}
+
+fn ichor_atomic_xchg(h: i64, v: i64) -> i64 {
+    if h == 0 { return 0 }
+    __raw.atomic_xchg(__raw.i64_to_ptr(h), v)
+}
+
+fn ichor_atomic_cas(h: i64, exp: i64, des: i64) -> i64 {
+    if h == 0 { return 0 }
+    __raw.atomic_cas(__raw.i64_to_ptr(h), exp, des)
+}
+
+fn ichor_atomic_fence() {
+    __raw.fence()
+}
+
+fn ichor_mutex_new() -> i64 {
+    let p = __raw.calloc(1, 256)
+    if __raw.target_os() == 3 {
+        __libc.win_srw_init(p)
+        return __raw.ptr_to_i64(p)
+    }
+    let _ = __libc.pthread_mutex_init(p, __raw.i64_to_ptr(0))
+    __raw.ptr_to_i64(p)
+}
+
+fn ichor_mutex_lock(h: i64) {
+    if h == 0 { return }
+    if __raw.target_os() == 3 { __libc.win_srw_lock_ex(__raw.i64_to_ptr(h)); return }
+    let _ = __libc.pthread_mutex_lock(__raw.i64_to_ptr(h))
+}
+
+fn ichor_mutex_trylock(h: i64) -> i64 {
+    if h == 0 { return 0 }
+    if __raw.target_os() == 3 { return if __libc.win_srw_trylock_ex(__raw.i64_to_ptr(h)) != 0 { 1 } else { 0 } }
+    if __libc.pthread_mutex_trylock(__raw.i64_to_ptr(h)) == 0 { 1 } else { 0 }
+}
+
+fn ichor_mutex_unlock(h: i64) {
+    if h == 0 { return }
+    if __raw.target_os() == 3 { __libc.win_srw_unlock_ex(__raw.i64_to_ptr(h)); return }
+    let _ = __libc.pthread_mutex_unlock(__raw.i64_to_ptr(h))
+}
+
+fn ichor_mutex_free(h: i64) {
+    if h != 0 {
+        let p = __raw.i64_to_ptr(h)
+        if __raw.target_os() != 3 { let _ = __libc.pthread_mutex_destroy(p) }
+        __raw.free(p)
+    }
+}
+
+fn ichor_rwlock_new() -> i64 {
+    let p = __raw.calloc(1, 256)
+    if __raw.target_os() == 3 {
+        __libc.win_srw_init(p)
+        __raw.store64(p, 16, 0) // mode: 1 = exclusive, 0 = shared
+        return __raw.ptr_to_i64(p)
+    }
+    let _ = __libc.pthread_rwlock_init(p, __raw.i64_to_ptr(0))
+    __raw.ptr_to_i64(p)
+}
+
+fn ichor_rwlock_rdlock(h: i64) {
+    if h == 0 { return }
+    if __raw.target_os() == 3 { __libc.win_srw_lock_sh(__raw.i64_to_ptr(h)); return }
+    let _ = __libc.pthread_rwlock_rdlock(__raw.i64_to_ptr(h))
+}
+
+fn ichor_rwlock_wrlock(h: i64) {
+    if h == 0 { return }
+    if __raw.target_os() == 3 {
+        let p = __raw.i64_to_ptr(h)
+        __libc.win_srw_lock_ex(p)
+        __raw.store64(p, 16, 1)
+        return
+    }
+    let _ = __libc.pthread_rwlock_wrlock(__raw.i64_to_ptr(h))
+}
+
+fn ichor_rwlock_unlock(h: i64) {
+    if h == 0 { return }
+    if __raw.target_os() == 3 {
+        let p = __raw.i64_to_ptr(h)
+        if __raw.load64(p, 16) == 1 {
+            __raw.store64(p, 16, 0)
+            __libc.win_srw_unlock_ex(p)
+        } else {
+            __libc.win_srw_unlock_sh(p)
+        }
+        return
+    }
+    let _ = __libc.pthread_rwlock_unlock(__raw.i64_to_ptr(h))
+}
+
+fn ichor_rwlock_free(h: i64) {
+    if h != 0 {
+        let p = __raw.i64_to_ptr(h)
+        if __raw.target_os() != 3 { let _ = __libc.pthread_rwlock_destroy(p) }
+        __raw.free(p)
+    }
+}
+
+fn ichor_cond_new() -> i64 {
+    let p = __raw.calloc(1, 256)
+    if __raw.target_os() == 3 {
+        __libc.win_cv_init(p)
+        return __raw.ptr_to_i64(p)
+    }
+    let _ = __libc.pthread_cond_init(p, __raw.i64_to_ptr(0))
+    __raw.ptr_to_i64(p)
+}
+
+fn ichor_cond_wait(c: i64, m: i64) {
+    if c == 0 || m == 0 { return }
+    if __raw.target_os() == 3 {
+        let _ = __libc.win_cv_sleep_srw(__raw.i64_to_ptr(c), __raw.i64_to_ptr(m), 0xFFFFFFFF, 0)
+        return
+    }
+    let _ = __libc.pthread_cond_wait(__raw.i64_to_ptr(c), __raw.i64_to_ptr(m))
+}
+
+fn ichor_cond_signal(c: i64) {
+    if c == 0 { return }
+    if __raw.target_os() == 3 { __libc.win_cv_wake(__raw.i64_to_ptr(c)); return }
+    let _ = __libc.pthread_cond_signal(__raw.i64_to_ptr(c))
+}
+
+fn ichor_cond_broadcast(c: i64) {
+    if c == 0 { return }
+    if __raw.target_os() == 3 { __libc.win_cv_wake_all(__raw.i64_to_ptr(c)); return }
+    let _ = __libc.pthread_cond_broadcast(__raw.i64_to_ptr(c))
+}
+
+fn ichor_cond_free(c: i64) {
+    if c != 0 {
+        let p = __raw.i64_to_ptr(c)
+        if __raw.target_os() != 3 { let _ = __libc.pthread_cond_destroy(p) }
+        __raw.free(p)
+    }
+}
+
+fn ichor_ffi_lookup(lib: Ptr, sym: Ptr) -> Ptr {
+    let nul = __raw.i64_to_ptr(0)
+    if __raw.target_os() == 3 {
+        if __raw.is_null(lib) == 1 || ichor_str_eq(lib, "C") == 1 || ichor_str_eq(lib, "libm") == 1 || ichor_str_eq(lib, "m") == 1 || ichor_str_len(lib) == 0 {
+            let hu = __libc.win_load_lib("ucrtbase.dll")
+            if __raw.is_null(hu) == 0 {
+                let pu = __libc.win_get_proc(hu, sym)
+                if __raw.is_null(pu) == 0 { return pu }
+            }
+            let hm = __libc.win_load_lib("msvcrt.dll")
+            if __raw.is_null(hm) == 0 {
+                let pm = __libc.win_get_proc(hm, sym)
+                if __raw.is_null(pm) == 0 { return pm }
+            }
+            let hk = __libc.win_load_lib("kernel32.dll")
+            if __raw.is_null(hk) == 0 { return __libc.win_get_proc(hk, sym) }
+            return nul
+        }
+        if ichor_str_eq(lib, "libsqlite3") == 1 || ichor_str_eq(lib, "sqlite3") == 1 {
+            let h1 = __libc.win_load_lib("sqlite3.dll")
+            if __raw.is_null(h1) == 0 { return __libc.win_get_proc(h1, sym) }
+            let h2 = __libc.win_load_lib("winsqlite3.dll")
+            if __raw.is_null(h2) == 0 { return __libc.win_get_proc(h2, sym) }
+            return nul
+        }
+        let hl = __libc.win_load_lib(lib)
+        if __raw.is_null(hl) == 0 { return __libc.win_get_proc(hl, sym) }
+        return nul
+    }
+    // "C" or "" -> search main process / libc / libSystem
+    if __raw.is_null(lib) == 1 || ichor_str_eq(lib, "C") == 1 || ichor_str_len(lib) == 0 {
+        let h = __libc.dlopen(nul, 1)
+        if __raw.is_null(h) == 0 {
+            let p = __libc.dlsym(h, sym)
+            if __raw.is_null(p) == 0 { return p }
+        }
+        return nul
+    }
+    if ichor_str_eq(lib, "libm") == 1 || ichor_str_eq(lib, "m") == 1 {
+        let h0 = __libc.dlopen(nul, 1)
+        if __raw.is_null(h0) == 0 {
+            let p0 = __libc.dlsym(h0, sym)
+            if __raw.is_null(p0) == 0 { return p0 }
+        }
+        let hm = __libc.dlopen("libm.so.6", 1)
+        if __raw.is_null(hm) == 0 {
+            let pm = __libc.dlsym(hm, sym)
+            if __raw.is_null(pm) == 0 { return pm }
+        }
+        return nul
+    }
+    if ichor_str_eq(lib, "libsqlite3") == 1 || ichor_str_eq(lib, "sqlite3") == 1 {
+        let h1 = __libc.dlopen("/usr/lib/libsqlite3.dylib", 1)
+        if __raw.is_null(h1) == 0 {
+            let p1 = __libc.dlsym(h1, sym)
+            if __raw.is_null(p1) == 0 { return p1 }
+        }
+        let h2 = __libc.dlopen("libsqlite3.so.0", 1)
+        if __raw.is_null(h2) == 0 {
+            let p2 = __libc.dlsym(h2, sym)
+            if __raw.is_null(p2) == 0 { return p2 }
+        }
+        let h3 = __libc.dlopen("libsqlite3.so", 1)
+        if __raw.is_null(h3) == 0 {
+            let p3 = __libc.dlsym(h3, sym)
+            if __raw.is_null(p3) == 0 { return p3 }
+        }
+        return nul
+    }
+    let hl = __libc.dlopen(lib, 1)
+    if __raw.is_null(hl) == 0 {
+        return __libc.dlsym(hl, sym)
+    }
+    nul
+}
+
+fn ichor_ffi_resolve(slot: Ptr, lib: Ptr, sym: Ptr) -> Ptr {
+    let cached = __raw.load_ptr(slot, 0)
+    if __raw.is_null(cached) == 0 { return cached }
+    let fp = ichor_ffi_lookup(lib, sym)
+    if __raw.is_null(fp) == 1 {
+        ichor_eprintln_cstr("ichor ffi error: failed to resolve external symbol")
+        __libc.exit(1)
+    }
+    __raw.store_ptr(slot, 0, fp)
+    fp
+}
+
+fn ichor_ffi_cstr_to_str(cstr: Ptr) -> Ptr {
+    if __raw.is_null(cstr) == 1 { return rt_str_from_cstr("") }
+    rt_str_from_cstr(cstr)
 }

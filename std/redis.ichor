@@ -8,6 +8,8 @@
 //     `incr`, `incrby`, `hset`, `hget`, `hdel`, `lpush`, `rpush`, `lpop`, `rpop`, `lrange`, `sadd`, `smembers`,
 //     and arbitrary `exec(args: StrVec)`.
 
+use std.tls as tls
+
 pub const REDIS_NIL: i64    = 0
 pub const REDIS_STR: i64    = 1
 pub const REDIS_BULK: i64   = 2
@@ -27,6 +29,8 @@ pub struct RedisVal {
 
 pub struct RedisClient {
     fd: i64,
+    use_tls: i64,
+    tls_conn: TlsConn,
     rbuf: Bytes,
     rpos: i64,
     last_err: str
@@ -64,10 +68,19 @@ impl RedisClient {
     pub fn connect(host: str, port: i64) -> RedisClient with net.Connect {
         let fd = net.tcp_connect(host, port)
         let err = if fd < 0 { "tcp_connect failed" } else { "" }
-        RedisClient { fd: fd, rbuf: Bytes.with_capacity(4096), rpos: 0, last_err: err }
+        RedisClient { fd: fd, use_tls: 0, tls_conn: tls.empty_conn(), rbuf: Bytes.with_capacity(4096), rpos: 0, last_err: err }
+    }
+
+    pub fn connect_tls(host: str, port: i64, verify: i64) -> RedisClient with net.Connect {
+        let tc = tls.connect_opts(host, port, "", verify)
+        if tc.is_open() == 0 {
+            return RedisClient { fd: -1, use_tls: 0, tls_conn: tls.empty_conn(), rbuf: Bytes.with_capacity(16), rpos: 0, last_err: tc.error() }
+        }
+        RedisClient { fd: tc.fd, use_tls: 1, tls_conn: tc, rbuf: Bytes.with_capacity(4096), rpos: 0, last_err: "" }
     }
 
     pub fn is_open(self) -> i64 { if self.fd >= 0 { 1 } else { 0 } }
+    pub fn is_tls(self) -> i64 { self.use_tls }
     pub fn error(self) -> str { self.last_err }
 
     fn ensure_bytes(self, need: i64) -> i64 with net.Connect {
@@ -76,7 +89,7 @@ impl RedisClient {
                 self.rbuf.clear()
                 self.rpos = 0
             }
-            let chunk = net.tcp_recv(self.fd, 4096)
+            let chunk = if self.use_tls == 1 { tls.recv_chunk(self.tls_conn) } else { net.tcp_recv(self.fd, 4096) }
             if chunk.len() <= 0 { return 0 }
             var i: i64 = 0
             while i < chunk.len() { self.rbuf.push(chunk[i]); i += 1 }
@@ -199,8 +212,9 @@ impl RedisClient {
             i += 1
         }
         let wire = sb.finish()
-        if net.tcp_send_str(self.fd, wire) != str.len(wire) {
-            self.last_err = "tcp_send_str failed"
+        let sent = if self.use_tls == 1 { tls.send_str(self.tls_conn, wire) } else { net.tcp_send_str(self.fd, wire) }
+        if sent != str.len(wire) {
+            self.last_err = "send failed"
             return RedisVal.err_val(self.last_err)
         }
         self.read_reply()
@@ -251,6 +265,12 @@ impl RedisClient {
 
     pub fn close(self) -> i64 with net.Connect {
         if self.fd < 0 { return 0 }
+        if self.use_tls == 1 {
+            tls.close(self.tls_conn)
+            self.use_tls = 0
+            self.fd = -1
+            return 0
+        }
         let rc = net.tcp_close(self.fd)
         self.fd = -1
         rc
@@ -259,4 +279,8 @@ impl RedisClient {
 
 pub fn connect(host: str, port: i64) -> RedisClient with net.Connect {
     RedisClient.connect(host, port)
+}
+
+pub fn connect_tls(host: str, port: i64, verify: i64) -> RedisClient with net.Connect {
+    RedisClient.connect_tls(host, port, verify)
 }

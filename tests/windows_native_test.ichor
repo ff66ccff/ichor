@@ -1,0 +1,106 @@
+// tests/windows_native_test.ichor — Native Windows x86-64 (PE32+ Zero-MSVC) End-to-End Suite
+//
+// Exercises Microsoft x64 ABI, Win32 stdio/argv/QPC timer/BCryptGenRandom/CreateThread/SRWLOCK/CondVar,
+// declarative Win32 FFI (`extern "C"` + `extern "kernel32.dll"`), and stdlib (url, compress, regex).
+
+use std.url as url
+use std.compress as compress
+use std.regex as regex
+use std.sync as sy
+
+extern "C" {
+    fn abs(x: i64) -> i64
+    fn c_strlen(s: str) -> i64 = "strlen"
+}
+
+extern "libm" {
+    fn hypot(x: f64, y: f64) -> f64
+}
+
+fn many_args(a0: i64, a1: f64, a2: i64, a3: f64, a4: i64, a5: f64, a6: i64, a7: f64) -> i64 {
+    let s = a0 + a2 + a4 + a6
+    let f = a1 + a3 + a5 + a7
+    s + (f as i64)
+}
+
+fn tail_win(n: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, acc: i64) -> i64 {
+    if n <= 0 { return acc + a1 + a2 + a3 + a4 + a5 }
+    become tail_win(n - 1, a1, a2, a3, a4, a5, acc + n)
+}
+
+pub fn main() -> i64 with sys.Args, sys.Thread, sys.Ffi, fs.Read, fs.Write {
+    println("=== Ichor Native Windows x86-64 PE32+ End-to-End Verification ===")
+    assert sys.argc() >= 1
+
+    // 1. Win64 ABI mixed GPR/FPR >4 stack-arg calls & O(1) stack 7-arg self-tailcall
+    assert many_args(10, 1.5, 20, 2.5, 30, 3.5, 40, 4.5) == 112
+    assert tail_win(20000, 1, 2, 3, 4, 5, 0) == 200010015
+    println("  PASS  Win64 ABI (8-arg mixed GPR/FPR stack args + 20,000-step 7-arg become tailcall)")
+
+    // 2. Win32 QPC timer + BCryptGenRandom + OS env/pid/cwd + File I/O
+    let t0 = time.now_ns()
+    assert t0 > 0
+    let rb = crypto.random_bytes(32)
+    assert rb.len() == 32
+    var nz: i64 = 0
+    var i: i64 = 0
+    while i < 32 { if rb[i] != 0 { nz += 1 }; i += 1 }
+    assert nz > 0
+    assert os.getpid() > 0
+    assert str.len(os.getcwd()) > 0
+    assert fs.write_text("ichor_win_tmp.txt", "hello from zero-MSVC PE32+ Ichor!") == 1
+    assert str.eq(fs.read_text("ichor_win_tmp.txt"), "hello from zero-MSVC PE32+ Ichor!") == 1
+    assert os.unlink("ichor_win_tmp.txt") == 0
+    println("  PASS  Win32 Runtime (QPC timer, BCryptGenRandom, GetCommandLineA, GetCurrentDirectoryA, File I/O)")
+
+    // 3. Stdlib url + compress + ReDoS-proof regex
+    let u = url.parse("https://ichorlang.org:8443/win64?ok=1")
+    assert u.port == 8443 && str.eq(url.query_get(u.query, "ok"), "1") == 1
+    let raw = Bytes.from_str("Windows PE32+ Ichor zero-MSVC zero-LLVM compression test! Windows PE32+ Ichor!")
+    let gz = compress.gzip_compress(raw)
+    assert str.eq(compress.gzip_decompress(gz).to_str(), raw.to_str()) == 1
+    let re = regex.compile("(a+)+b")
+    assert re.is_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac") == 0
+    assert re.is_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab") == 1
+    println("  PASS  Stdlib on Windows (std.url, std.compress gzip, std.regex Thompson NFA)")
+
+    // 4. Declarative Win32 FFI (`msvcrt.dll` LoadLibraryA + GetProcAddress)
+    assert abs(-98765) == 98765
+    assert c_strlen("win64 pe32+") == 11
+    let h = hypot(6.0, 8.0)
+    assert h > 9.9999 && h < 10.0001
+    println("  PASS  Declarative Win32 FFI (msvcrt.dll LoadLibraryA + GetProcAddress)")
+
+    // 5. Native Win32 Multi-Threading (CreateThread + HW LOCK XADD/CMPXCHG + SRWLOCK + ConditionVariable Channel)
+    let ctr = AtomicI64.new(0)
+    let ch = Channel.new()
+    var hs = Vec.with_capacity(4)
+    var t: i64 = 0
+    while t < 4 {
+        let th = thread.spawn(|tid: i64| -> i64 {
+            var k: i64 = 0
+            while k < 10000 { let _ = ctr.fetch_add(1); k += 1 }
+            let _ = ch.send((tid + 1) * 100)
+            tid + 1
+        }, t)
+        hs.push(th)
+        t += 1
+    }
+    var jsum: i64 = 0
+    t = 0
+    while t < 4 { jsum += thread.join(hs[t]); t += 1 }
+    ch.close()
+    var csum: i64 = 0
+    loop {
+        let r = ch.recv()
+        if r.ok == 0 { break }
+        csum += r.val
+    }
+    assert ctr.load() == 40000
+    assert jsum == 10
+    assert csum == 1000
+    ctr.free(); ch.free()
+    println("  PASS  Win32 Multi-Threading (CreateThread, LOCK XADD=40,000, SRWLOCK + CondVar Channel=1,000)")
+    println("=== ALL 5/5 NATIVE WINDOWS x86-64 PE32+ TESTS PASSED ===")
+    0
+}

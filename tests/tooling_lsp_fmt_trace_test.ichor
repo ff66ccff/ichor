@@ -1,0 +1,133 @@
+// tests/tooling_lsp_fmt_trace_test.ichor — End-to-End Verification of:
+//   1. `ichor fmt` (--check, -w, comment/string preservation, idempotence)
+//   2. `ichor lsp` (real JSON-RPC 2.0 Content-Length session: initialize, diagnostics, hover,
+//                   definition, documentSymbol, completion, shutdown/exit)
+//   3. `ichor test` (native test runner with timing)
+//   4. Zero-DWARF source-mapped runtime stack traces via `panic(msg)`
+
+fn str_contains(hay: str, needle: str) -> i64 {
+    let hn = str.len(hay)
+    let nn = str.len(needle)
+    if nn == 0 { return 1 }
+    if nn > hn { return 0 }
+    var i: i64 = 0
+    while i + nn <= hn {
+        if str.eq(str.slice(hay, i, i + nn), needle) == 1 { return 1 }
+        i += 1
+    }
+    0
+}
+
+fn lsp_frame(body: str) -> str {
+    var sb = StringBuilder.with_capacity(str.len(body) + 40)
+    sb.push_str("Content-Length: ")
+    sb.push_i64(str.len(body))
+    sb.push_str("\r\n\r\n")
+    sb.push_str(body)
+    sb.finish()
+}
+
+pub fn main() -> i64 {
+    let ichor_bin = if sys.argc() >= 2 { sys.arg(1) } else { "./ichor" }
+
+    // -----------------------------------------------------------------------
+    // 1. Test `ichor fmt` (--check, -w, comments & braces in strings, idempotence)
+    // -----------------------------------------------------------------------
+    let fmt_file = "/tmp/ichor_p6_fmt_sample.ichor"
+    let messy = "// keep comment { }\nfn foo(x: i64) -> i64 {\nlet s = \"keep { braces }\"   \n\n\nif x > 0 {\nreturn x + 1\n} else {\nreturn 0\n}\n}\n"
+    assert fs.write_text(fmt_file, messy) == 1
+
+    let rc_chk1 = sys.exec(str.concat(ichor_bin, str.concat(" fmt --check ", fmt_file)))
+    assert rc_chk1 != 0
+    let rc_w = sys.exec(str.concat(ichor_bin, str.concat(" fmt -w ", fmt_file)))
+    assert rc_w == 0
+    let formatted1 = fs.read_text(fmt_file)
+    assert str_contains(formatted1, "// keep comment { }") == 1
+    assert str_contains(formatted1, "    let s = \"keep { braces }\"") == 1
+    assert str_contains(formatted1, "        return x + 1") == 1
+    assert str_contains(formatted1, "    } else {") == 1
+
+    let rc_chk2 = sys.exec(str.concat(ichor_bin, str.concat(" fmt --check ", fmt_file)))
+    assert rc_chk2 == 0
+    let rc_w2 = sys.exec(str.concat(ichor_bin, str.concat(" fmt -w ", fmt_file)))
+    assert rc_w2 == 0
+    let formatted2 = fs.read_text(fmt_file)
+    assert str.eq(formatted1, formatted2) == 1
+    println("[1/4] PASS: ichor fmt (--check, -w, string/comment preservation, idempotence)")
+
+    // -----------------------------------------------------------------------
+    // 2. Test `ichor lsp` (real JSON-RPC 2.0 stdio session)
+    // -----------------------------------------------------------------------
+    var reqs = StringBuilder.with_capacity(4096)
+    reqs.push_str(lsp_frame("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":1,\"rootUri\":null,\"capabilities\":{}}}"))
+    reqs.push_str(lsp_frame("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}"))
+    // Open file with capability violation: pure fn calling fs.read_text
+    reqs.push_str(lsp_frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/lsp_demo.ichor\",\"languageId\":\"ichor\",\"version\":1,\"text\":\"fn bad() -> str with pure {\\n    fs.read_text(\\\"a\\\")\\n}\\n\"}}}"))
+    // Fix file via didChange: define struct Point, fn helper, fn main (and str. completion line)
+    let good_src = "struct Point {\\n    x: i64,\\n    y: i64,\\n}\\n\\nfn helper(a: i64, b: i64) -> i64 {\\n    a + b\\n}\\n\\npub fn main() -> i64 {\\n    let r = helper(1, 2)\\n    let n = str.len(\\\"ok\\\")\\n    r + n\\n}\\n"
+    reqs.push_str(lsp_frame(str.concat("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/lsp_demo.ichor\",\"version\":2},\"contentChanges\":[{\"text\":\"", str.concat(good_src, "\"}]}}"))))
+    // Hover over `helper` on line 10, col 14
+    reqs.push_str(lsp_frame("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/lsp_demo.ichor\"},\"position\":{\"line\":10,\"character\":14}}}"))
+    // Definition of `helper` on line 10, col 14
+    reqs.push_str(lsp_frame("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/lsp_demo.ichor\"},\"position\":{\"line\":10,\"character\":14}}}"))
+    // Document symbols
+    reqs.push_str(lsp_frame("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/lsp_demo.ichor\"}}}"))
+    // Dot completion after `str.` on line 11, col 16
+    reqs.push_str(lsp_frame("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/lsp_demo.ichor\"},\"position\":{\"line\":11,\"character\":16}}}"))
+    reqs.push_str(lsp_frame("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"shutdown\",\"params\":null}"))
+    reqs.push_str(lsp_frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}"))
+
+    let lsp_in = "/tmp/ichor_p6_lsp_in.bin"
+    let lsp_out = "/tmp/ichor_p6_lsp_out.bin"
+    assert fs.write_text(lsp_in, reqs.finish()) == 1
+    let rc_lsp = sys.exec(str.concat(ichor_bin, str.concat(" lsp < ", str.concat(lsp_in, str.concat(" > ", lsp_out)))))
+    assert rc_lsp == 0
+    let out_txt = fs.read_text(lsp_out)
+    assert str_contains(out_txt, "\"serverInfo\":{\"name\":\"ichor-lsp\"") == 1
+    assert str_contains(out_txt, "\"capability_violation\"") == 1
+    assert str_contains(out_txt, "\"diagnostics\":[]") == 1
+    assert str_contains(out_txt, "fn helper(i64, i64) -> i64") == 1
+    assert str_contains(out_txt, "\"id\":3,\"result\":{\"uri\":\"file:///tmp/lsp_demo.ichor\",\"range\":{\"start\":{\"line\":5,") == 1
+    assert str_contains(out_txt, "\"name\":\"Point\",\"kind\":23") == 1
+    assert str_contains(out_txt, "\"name\":\"helper\",\"kind\":12") == 1
+    assert str_contains(out_txt, "\"label\":\"concat\"") == 1
+    assert str_contains(out_txt, "\"id\":6,\"result\":null") == 1
+    println("[2/4] PASS: ichor lsp (JSON-RPC 2.0: initialize, diagnostics, hover, definition, documentSymbol, completion)")
+
+    // -----------------------------------------------------------------------
+    // 3. Test `ichor test`
+    // -----------------------------------------------------------------------
+    let tfile = "/tmp/ichor_p6_unit.ichor"
+    let tsrc = "test \"arith\" {\n    assert 20 + 22 == 42\n}\ntest \"strings\" {\n    assert str.len(\"ichor\") == 5\n}\n"
+    assert fs.write_text(tfile, tsrc) == 1
+    let tout = "/tmp/ichor_p6_test_out.txt"
+    let rc_t = sys.exec(str.concat(ichor_bin, str.concat(" test ", str.concat(tfile, str.concat(" > ", tout)))))
+    assert rc_t == 0
+    let ttxt = fs.read_text(tout)
+    assert str_contains(ttxt, "PASS  arith") == 1
+    assert str_contains(ttxt, "PASS  strings") == 1
+    assert str_contains(ttxt, "ichor test: 2 passed") == 1
+    println("[3/4] PASS: ichor test (native timed test runner)")
+
+    // -----------------------------------------------------------------------
+    // 4. Test zero-DWARF hardware-unwound source-mapped stack trace via `panic(msg)`
+    // -----------------------------------------------------------------------
+    let pfile = "/tmp/ichor_p6_panic.ichor"
+    let pbin = "/tmp/ichor_p6_panic_bin"
+    let perr = "/tmp/ichor_p6_panic_err.txt"
+    let psrc = "fn deep_fn(x: i64) -> i64 {\n    if x > 0 {\n        panic(\"boom from deep_fn\")\n    }\n    x\n}\nfn mid_fn(y: i64) -> i64 {\n    deep_fn(y + 1)\n}\npub fn main() -> i64 {\n    mid_fn(41)\n}\n"
+    assert fs.write_text(pfile, psrc) == 1
+    let rc_pb = sys.exec(str.concat(ichor_bin, str.concat(" build ", str.concat(pfile, str.concat(" -o ", pbin)))))
+    assert rc_pb == 0
+    let rc_pr = sys.exec(str.concat(pbin, str.concat(" 2> ", perr)))
+    assert rc_pr != 0
+    let etxt = fs.read_text(perr)
+    assert str_contains(etxt, "ichor runtime panic: boom from deep_fn") == 1
+    assert str_contains(etxt, "stack backtrace:") == 1
+    assert str_contains(etxt, "deep_fn (ichor_p6_panic.ichor:1)") == 1
+    assert str_contains(etxt, "mid_fn (ichor_p6_panic.ichor:7)") == 1
+    assert str_contains(etxt, "main (ichor_p6_panic.ichor:10)") == 1
+    println("[4/4] PASS: source-mapped hardware-unwound stack trace via panic(msg)")
+    println("ALL 4/4 TOOLING, LSP, FMT & STACKTRACE TESTS PASSED!")
+    0
+}

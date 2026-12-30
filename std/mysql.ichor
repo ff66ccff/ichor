@@ -8,6 +8,7 @@
 //     `ColumnDefinition41`, `TextResultsetRow` (with `0xFB` NULL), and transaction helpers.
 
 use std.crypto
+use std.tls as tls
 
 pub struct MysqlResult {
     ok: i64,
@@ -25,6 +26,8 @@ pub struct MysqlResult {
 
 pub struct MysqlClient {
     fd: i64,
+    use_tls: i64,
+    tls_conn: TlsConn,
     conn_id: i64,
     server_version: str,
     err_code: i64,
@@ -165,7 +168,17 @@ impl MysqlClient {
         s
     }
 
-    fn send_packet(fd: i64, seq: i64, payload: Bytes) -> i64 with net.Connect {
+    fn raw_send(self, data: Bytes) -> i64 with net.Connect {
+        if self.use_tls == 1 { return tls.send(self.tls_conn, data) }
+        net.tcp_send(self.fd, data)
+    }
+
+    fn raw_recv_exact(self, need: i64) -> Bytes with net.Connect {
+        if self.use_tls == 1 { return tls.recv_exact(self.tls_conn, need) }
+        net.tcp_recv_exact(self.fd, need)
+    }
+
+    fn send_packet(self, seq: i64, payload: Bytes) -> i64 with net.Connect {
         let ln = payload.len()
         var pkt = Bytes.with_capacity(ln + 4)
         pkt.push(ln & 255)
@@ -174,11 +187,11 @@ impl MysqlClient {
         pkt.push(seq & 255)
         var i: i64 = 0
         while i < ln { pkt.push(payload[i]); i += 1 }
-        if net.tcp_send(fd, pkt) == pkt.len() { 1 } else { 0 }
+        if self.raw_send(pkt) == pkt.len() { 1 } else { 0 }
     }
 
-    fn read_packet(fd: i64, out_seq: Vec) -> Bytes with net.Connect {
-        let hdr = net.tcp_recv_exact(fd, 4)
+    fn read_packet(self, out_seq: Vec) -> Bytes with net.Connect {
+        let hdr = self.raw_recv_exact(4)
         if hdr.len() < 4 {
             out_seq[0] = -1
             return Bytes.with_capacity(1)
@@ -186,7 +199,7 @@ impl MysqlClient {
         let ln = MysqlClient.rd_le24(hdr, 0)
         out_seq[0] = hdr[3] & 255
         if ln <= 0 { return Bytes.with_capacity(1) }
-        net.tcp_recv_exact(fd, ln)
+        self.raw_recv_exact(ln)
     }
 
     // mysql_native_password: SHA1(pass) XOR SHA1(salt || SHA1(SHA1(pass)))
@@ -233,39 +246,47 @@ impl MysqlClient {
         "mysql error"
     }
 
-    pub fn connect(host: str, port: i64, user: str, password: str, database: str) -> MysqlClient with net.Connect {
+    fn fail_conn(ec: i64, es: str, em: str) -> MysqlClient {
+        MysqlClient { fd: -1, use_tls: 0, tls_conn: tls.empty_conn(), conn_id: 0, server_version: "", err_code: ec, sqlstate: es, err_msg: em }
+    }
+
+    pub fn connect_opts(host: str, port: i64, user: str, password: str, database: str, want_tls: i64, verify_tls: i64) -> MysqlClient with net.Connect {
         let fd = net.tcp_connect(host, port)
-        if fd < 0 {
-            return MysqlClient { fd: -1, conn_id: 0, server_version: "", err_code: 2003, sqlstate: "HY000", err_msg: "tcp_connect failed" }
+        if fd < 0 { return MysqlClient.fail_conn(2003, "HY000", "tcp_connect failed") }
+        var client = MysqlClient {
+            fd: fd, use_tls: 0, tls_conn: tls.empty_conn(),
+            conn_id: 0, server_version: "", err_code: 0, sqlstate: "", err_msg: ""
         }
         var seqv = Vec.with_capacity(2); seqv.push(0)
-        let hs = MysqlClient.read_packet(fd, seqv)
+        let hs = client.read_packet(seqv)
         if seqv[0] < 0 || hs.len() < 20 {
             let _ = net.tcp_close(fd)
-            return MysqlClient { fd: -1, conn_id: 0, server_version: "", err_code: 2013, sqlstate: "HY000", err_msg: "handshake EOF" }
+            return MysqlClient.fail_conn(2013, "HY000", "handshake EOF")
         }
         if (hs[0] & 255) == 255 {
             let ec = MysqlClient.parse_err_code(hs)
             let es = MysqlClient.parse_err_state(hs)
             let em = MysqlClient.parse_err_msg(hs)
             let _ = net.tcp_close(fd)
-            return MysqlClient { fd: -1, conn_id: 0, server_version: "", err_code: ec, sqlstate: es, err_msg: em }
+            return MysqlClient.fail_conn(ec, es, em)
         }
         let sver = MysqlClient.rd_cstr(hs, 1)
         var off = 1 + str.len(sver) + 1
         let cid = MysqlClient.rd_le32(hs, off); off += 4
+        client.server_version = sver
+        client.conn_id = cid
         var salt = Bytes.with_capacity(24)
         var si: i64 = 0
         while si < 8 && off + si < hs.len() { salt.push(hs[off + si]); si += 1 }
-        off += 9 // 8 bytes salt1 + 1 filler
+        off += 9
         let cap_lo = MysqlClient.rd_le16(hs, off); off += 2
         var cap_hi: i64 = 0
         var plugin = "mysql_native_password"
         if off + 16 <= hs.len() {
-            off += 3 // charset(1) + status(2)
+            off += 3
             cap_hi = MysqlClient.rd_le16(hs, off); off += 2
             let auth_len = hs[off] & 255; off += 1
-            off += 10 // reserved
+            off += 10
             let rem2 = if auth_len > 8 { auth_len - 8 } else { 13 }
             var s2_n = rem2
             if off + s2_n > hs.len() { s2_n = hs.len() - off }
@@ -282,7 +303,35 @@ impl MysqlClient {
                 if str.len(pn) > 0 { plugin = pn }
             }
         }
-        let _ = cap_lo
+
+        var caps: i64 = 0x00088200
+        if str.len(database) > 0 { caps = caps | 8 }
+        var seq = seqv[0] + 1
+
+        if want_tls == 1 {
+            if (cap_lo & 0x0800) == 0 {
+                let _ = net.tcp_close(fd)
+                return MysqlClient.fail_conn(2026, "HY000", "MySQL server does not advertise CLIENT_SSL")
+            }
+            caps = caps | 0x0800
+            var sslreq = Bytes.with_capacity(32)
+            MysqlClient.push_le32(sslreq, caps)
+            MysqlClient.push_le32(sslreq, 16777216)
+            sslreq.push(45)
+            var szi: i64 = 0
+            while szi < 23 { sslreq.push(0); szi += 1 }
+            if client.send_packet(seq, sslreq) == 0 {
+                let _ = net.tcp_close(fd)
+                return MysqlClient.fail_conn(2026, "HY000", "failed to send MySQL SSLRequest")
+            }
+            seq += 1
+            let tc = tls.upgrade(fd, host, "", verify_tls)
+            if tc.is_open() == 0 {
+                return MysqlClient.fail_conn(2026, "HY000", str.concat("MySQL TLS handshake failed: ", tc.error()))
+            }
+            client.use_tls = 1
+            client.tls_conn = tc
+        }
 
         let auth_resp = if str.eq(plugin, "caching_sha2_password") == 1 {
             MysqlClient.auth_caching_sha2(password, salt)
@@ -290,13 +339,10 @@ impl MysqlClient {
             MysqlClient.auth_native(password, salt)
         }
 
-        // HandshakeResponse41: CLIENT_PROTOCOL_41 (0x200) | CLIENT_SECURE_CONNECTION (0x8000) | CLIENT_PLUGIN_AUTH (0x80000) | opt CLIENT_CONNECT_WITH_DB (0x8)
-        var caps: i64 = 0x00088200
-        if str.len(database) > 0 { caps = caps | 8 }
         var resp = Bytes.with_capacity(128)
         MysqlClient.push_le32(resp, caps)
-        MysqlClient.push_le32(resp, 16777216) // max_packet_size = 16 MiB
-        resp.push(45) // utf8mb4_general_ci
+        MysqlClient.push_le32(resp, 16777216)
+        resp.push(45)
         var zi: i64 = 0
         while zi < 23 { resp.push(0); zi += 1 }
         MysqlClient.push_cstr(resp, user)
@@ -306,33 +352,28 @@ impl MysqlClient {
         if str.len(database) > 0 { MysqlClient.push_cstr(resp, database) }
         MysqlClient.push_cstr(resp, plugin)
 
-        var seq = seqv[0] + 1
-        if MysqlClient.send_packet(fd, seq, resp) == 0 {
-            let _ = net.tcp_close(fd)
-            return MysqlClient { fd: -1, conn_id: 0, server_version: "", err_code: 2006, sqlstate: "HY000", err_msg: "failed to send handshake response" }
+        if client.send_packet(seq, resp) == 0 {
+            let _ = client.close()
+            return MysqlClient.fail_conn(2006, "HY000", "failed to send handshake response")
         }
 
         loop {
-            let pkt = MysqlClient.read_packet(fd, seqv)
+            let pkt = client.read_packet(seqv)
             if seqv[0] < 0 || pkt.len() == 0 {
-                let _ = net.tcp_close(fd)
-                return MysqlClient { fd: -1, conn_id: 0, server_version: "", err_code: 2013, sqlstate: "HY000", err_msg: "auth response EOF" }
+                let _ = client.close()
+                return MysqlClient.fail_conn(2013, "HY000", "auth response EOF")
             }
             seq = seqv[0] + 1
             let hdr0 = pkt[0] & 255
-            if hdr0 == 0 {
-                // OK_Packet -> authenticated!
-                return MysqlClient { fd: fd, conn_id: cid, server_version: sver, err_code: 0, sqlstate: "", err_msg: "" }
-            }
+            if hdr0 == 0 { return client }
             if hdr0 == 255 {
                 let ec = MysqlClient.parse_err_code(pkt)
                 let es = MysqlClient.parse_err_state(pkt)
                 let em = MysqlClient.parse_err_msg(pkt)
-                let _ = net.tcp_close(fd)
-                return MysqlClient { fd: -1, conn_id: 0, server_version: "", err_code: ec, sqlstate: es, err_msg: em }
+                let _ = client.close()
+                return MysqlClient.fail_conn(ec, es, em)
             }
             if hdr0 == 254 {
-                // AuthSwitchRequest (0xFE): plugin_name\0 + auth_data
                 let new_plug = MysqlClient.rd_cstr(pkt, 1)
                 let soff = 1 + str.len(new_plug) + 1
                 var nsalt = Bytes.with_capacity(24)
@@ -347,27 +388,34 @@ impl MysqlClient {
                 } else {
                     MysqlClient.auth_native(password, nsalt)
                 }
-                let _ = MysqlClient.send_packet(fd, seq, sw_resp)
+                let _ = client.send_packet(seq, sw_resp)
                 continue
             }
             if hdr0 == 1 && pkt.len() >= 2 {
-                // AuthMoreData for caching_sha2_password:
-                // 0x03 = fast auth succeeded (next packet is OK); 0x04 = full auth requested (send NUL-terminated password)
                 if (pkt[1] & 255) == 3 { continue }
                 if (pkt[1] & 255) == 4 {
                     var pw_pkt = Bytes.with_capacity(str.len(password) + 2)
                     MysqlClient.push_cstr(pw_pkt, password)
-                    let _ = MysqlClient.send_packet(fd, seq, pw_pkt)
+                    let _ = client.send_packet(seq, pw_pkt)
                     continue
                 }
             }
-            let _ = net.tcp_close(fd)
-            return MysqlClient { fd: -1, conn_id: 0, server_version: "", err_code: 2012, sqlstate: "HY000", err_msg: "unexpected mysql auth packet" }
+            let _ = client.close()
+            return MysqlClient.fail_conn(2012, "HY000", "unexpected mysql auth packet")
         }
-        MysqlClient { fd: -1, conn_id: 0, server_version: "", err_code: 2012, sqlstate: "HY000", err_msg: "unreachable" }
+        MysqlClient.fail_conn(2012, "HY000", "unreachable")
+    }
+
+    pub fn connect(host: str, port: i64, user: str, password: str, database: str) -> MysqlClient with net.Connect {
+        MysqlClient.connect_opts(host, port, user, password, database, 0, 0)
+    }
+
+    pub fn connect_tls(host: str, port: i64, user: str, password: str, database: str, verify: i64) -> MysqlClient with net.Connect {
+        MysqlClient.connect_opts(host, port, user, password, database, 1, verify)
     }
 
     pub fn is_open(self) -> i64 { if self.fd >= 0 { 1 } else { 0 } }
+    pub fn is_tls(self) -> i64 { self.use_tls }
     pub fn version(self) -> str { self.server_version }
     pub fn error(self) -> str { self.err_msg }
     pub fn state(self) -> str { self.sqlstate }
@@ -375,23 +423,23 @@ impl MysqlClient {
     pub fn ping(self) -> i64 with net.Connect {
         if self.fd < 0 { return -1 }
         var p = Bytes.with_capacity(2)
-        p.push(14) // COM_PING
-        if MysqlClient.send_packet(self.fd, 0, p) == 0 { return -1 }
+        p.push(14)
+        if self.send_packet(0, p) == 0 { return -1 }
         var seqv = Vec.with_capacity(2); seqv.push(0)
-        let r = MysqlClient.read_packet(self.fd, seqv)
+        let r = self.read_packet(seqv)
         if seqv[0] >= 0 && r.len() > 0 && (r[0] & 255) == 0 { 0 } else { -1 }
     }
 
     pub fn query(self, sql: str) -> MysqlResult with net.Connect {
         if self.fd < 0 { return MysqlResult.empty_err(2006, "HY000", "not connected") }
         var p = Bytes.with_capacity(str.len(sql) + 2)
-        p.push(3) // COM_QUERY
+        p.push(3)
         MysqlClient.push_str_raw(p, sql)
-        if MysqlClient.send_packet(self.fd, 0, p) == 0 {
+        if self.send_packet(0, p) == 0 {
             return MysqlResult.empty_err(2006, "HY000", "failed to send COM_QUERY")
         }
         var seqv = Vec.with_capacity(2); seqv.push(0)
-        let p0 = MysqlClient.read_packet(self.fd, seqv)
+        let p0 = self.read_packet(seqv)
         if seqv[0] < 0 || p0.len() == 0 {
             return MysqlResult.empty_err(2013, "HY000", "query response EOF")
         }
@@ -417,15 +465,13 @@ impl MysqlClient {
                 err_code: 0, sqlstate: "", err_msg: ""
             }
         }
-        // Resultset: p0 is column count (length-encoded integer)
         var cpos = Vec.with_capacity(2); cpos.push(0)
         let ncols = MysqlClient.rd_lenenc_int(p0, cpos)
         var cnames = StrVec.with_capacity(ncols + 2)
         var ci: i64 = 0
         while ci < ncols {
-            let cp = MysqlClient.read_packet(self.fd, seqv)
+            let cp = self.read_packet(seqv)
             if seqv[0] < 0 { return MysqlResult.empty_err(2013, "HY000", "column def EOF") }
-            // ColumnDefinition41: catalog, schema, table, org_table, name, org_name
             var pos = Vec.with_capacity(2); pos.push(0)
             let _ = MysqlClient.rd_lenenc_str(cp, pos)
             let _ = MysqlClient.rd_lenenc_str(cp, pos)
@@ -435,8 +481,7 @@ impl MysqlClient {
             cnames.push(cname)
             ci += 1
         }
-        // Expect EOF packet after column definitions
-        let eof1 = MysqlClient.read_packet(self.fd, seqv)
+        let eof1 = self.read_packet(seqv)
         if seqv[0] < 0 || eof1.len() == 0 {
             return MysqlResult.empty_err(2013, "HY000", "missing column EOF")
         }
@@ -445,12 +490,12 @@ impl MysqlClient {
         var nulls = Vec.with_capacity(32)
         var nrows: i64 = 0
         loop {
-            let rp = MysqlClient.read_packet(self.fd, seqv)
+            let rp = self.read_packet(seqv)
             if seqv[0] < 0 || rp.len() == 0 {
                 return MysqlResult.empty_err(2013, "HY000", "row stream EOF")
             }
             let r0 = rp[0] & 255
-            if r0 == 254 && rp.len() < 9 { break } // EOF_Packet
+            if r0 == 254 && rp.len() < 9 { break }
             if r0 == 255 {
                 let ec = MysqlClient.parse_err_code(rp)
                 let es = MysqlClient.parse_err_state(rp)
@@ -494,8 +539,14 @@ impl MysqlClient {
     pub fn close(self) -> i64 with net.Connect {
         if self.fd < 0 { return 0 }
         var p = Bytes.with_capacity(2)
-        p.push(1) // COM_QUIT
-        let _ = MysqlClient.send_packet(self.fd, 0, p)
+        p.push(1)
+        let _ = self.send_packet(0, p)
+        if self.use_tls == 1 {
+            tls.close(self.tls_conn)
+            self.use_tls = 0
+            self.fd = -1
+            return 0
+        }
         let rc = net.tcp_close(self.fd)
         self.fd = -1
         rc
@@ -504,4 +555,8 @@ impl MysqlClient {
 
 pub fn connect(host: str, port: i64, user: str, password: str, database: str) -> MysqlClient with net.Connect {
     MysqlClient.connect(host, port, user, password, database)
+}
+
+pub fn connect_tls(host: str, port: i64, user: str, password: str, database: str, verify: i64) -> MysqlClient with net.Connect {
+    MysqlClient.connect_tls(host, port, user, password, database, verify)
 }

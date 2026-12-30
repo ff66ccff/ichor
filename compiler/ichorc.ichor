@@ -15,6 +15,9 @@ use compiler.arm64_isel as a64_isel
 use compiler.x64_isel as x64_isel
 use compiler.macho_linker as macho
 use compiler.elf_linker as elf
+use compiler.pe_linker as pe
+use compiler.fmt as fmt
+use compiler.lsp as lsp
 
 // ===========================================================================
 // Token Kinds
@@ -223,6 +226,10 @@ static mut g_musttail_cnt: i64 = 0
 
 // Codegen tables
 static mut g_fn_ret: StrMap = 0
+static mut g_ext_fn_map: StrMap = 0
+static mut g_ext_fn_libs: StrVec = 0
+static mut g_ext_fn_syms: StrVec = 0
+static mut g_ext_fn_gids: Vec = 0
 static mut g_fn_arity: StrMap = 0
 static mut g_fn_poff: StrMap = 0
 static mut g_fn_pvts: Vec = 0
@@ -401,6 +408,17 @@ static mut g_oct_errors: i64 = 0
 static mut g_ambient_effects: StrVec = 0
 static mut g_cur_fn_name: str = ""
 static mut g_cur_fn_caps: i64 = -1
+static mut g_lsp_mode: i64 = 0
+static mut g_lsp_d_line: Vec = 0
+static mut g_lsp_d_col: Vec = 0
+static mut g_lsp_d_code: StrVec = 0
+static mut g_lsp_d_msg: StrVec = 0
+static mut g_sym_def_name: StrVec = 0
+static mut g_sym_def_kind: Vec = 0
+static mut g_sym_def_line: Vec = 0
+static mut g_sym_def_col: Vec = 0
+static mut g_sym_def_file: StrVec = 0
+static mut g_sym_def_idx: StrMap = 0
 
 fn init_pools() {
     g_tok_k = Vec.with_capacity(16384)
@@ -478,6 +496,10 @@ fn init_pools() {
     g_musttail_cnt = 0
 
     g_fn_ret = StrMap.with_capacity(256)
+    g_ext_fn_map = StrMap.with_capacity(64)
+    g_ext_fn_libs = StrVec.with_capacity(64)
+    g_ext_fn_syms = StrVec.with_capacity(64)
+    g_ext_fn_gids = Vec.with_capacity(64)
     g_fn_arity = StrMap.with_capacity(256)
     g_fn_poff = StrMap.with_capacity(256)
     g_fn_pvts = Vec.with_capacity(1024)
@@ -634,6 +656,58 @@ fn init_pools() {
     g_ambient_effects = StrVec.with_capacity(64)
     g_cur_fn_name = ""
     g_cur_fn_caps = -1
+    g_lsp_d_line = Vec.with_capacity(32)
+    g_lsp_d_col = Vec.with_capacity(32)
+    g_lsp_d_code = StrVec.with_capacity(32)
+    g_lsp_d_msg = StrVec.with_capacity(32)
+    g_sym_def_name = StrVec.with_capacity(128)
+    g_sym_def_kind = Vec.with_capacity(128)
+    g_sym_def_line = Vec.with_capacity(128)
+    g_sym_def_col = Vec.with_capacity(128)
+    g_sym_def_file = StrVec.with_capacity(128)
+    g_sym_def_idx = StrMap.with_capacity(256)
+}
+
+fn lsp_record_diag(ln: i64, col: i64, code: str, msg: str) {
+    if g_lsp_mode == 1 && g_lsp_d_line.len() < 64 {
+        g_lsp_d_line.push(if ln > 0 { ln } else { 1 })
+        g_lsp_d_col.push(if col > 0 { col } else { 1 })
+        g_lsp_d_code.push(code)
+        g_lsp_d_msg.push(msg)
+    }
+}
+
+fn oct_emit_err(node: i64, code: str, msg: str) {
+    if g_lsp_mode == 1 {
+        let nd = if node >= 0 { node } else { g_cur_fn_node }
+        let ln = if nd >= 0 && nd < g_nline.len() { g_nline[nd] } else { 1 }
+        let cl = if nd >= 0 && nd < g_ncol.len() { g_ncol[nd] } else { 1 }
+        lsp_record_diag(ln, cl, code, msg)
+    } else {
+        eprintln(str.concat("error[", str.concat(code, str.concat("]: ", msg))))
+    }
+    g_oct_errors += 1
+}
+
+fn file_of_node(node: i64) -> str {
+    if node >= 0 && node < g_nfid.len() {
+        let fid = g_nfid[node]
+        if fid >= 0 && fid < g_file_paths.len() { return g_file_paths.get(fid) }
+    }
+    if str.len(g_cur_file) > 0 { return g_cur_file }
+    "<input>"
+}
+
+fn record_sym_def(nm: str, kind: i64, ln: i64, col: i64, file: str) {
+    if g_in_rt_parse == 1 || is_ichor_rt_fn(nm) == 1 || is_rt_helper_fn(nm) == 1 { return }
+    if str.len(nm) == 0 || g_sym_def_idx.contains(nm) == 1 { return }
+    let idx = g_sym_def_name.len()
+    g_sym_def_name.push(nm)
+    g_sym_def_kind.push(kind)
+    g_sym_def_line.push(if ln > 0 { ln } else { 1 })
+    g_sym_def_col.push(if col > 0 { col } else { 1 })
+    g_sym_def_file.push(file)
+    g_sym_def_idx.insert(nm, idx)
 }
 
 // ===========================================================================
@@ -720,6 +794,11 @@ fn print_src_caret(ln: i64, col: i64) {
 }
 
 fn syntax_err(ln: i64, col: i64, code: str, msg: str) {
+    if g_lsp_mode == 1 {
+        lsp_record_diag(ln, col, code, msg)
+        g_type_errors += 1
+        return
+    }
     if g_type_errors >= 32 {
         g_type_errors += 1
         return
@@ -1141,6 +1220,7 @@ fn register_fn_sig(it: i64) {
     g_fn_ret.insert(fnm, g_ni0[it])
     g_fn_arity.insert(fnm, g_nc_len[it])
     g_fn_poff.insert(fnm, g_fn_pvts.len())
+    record_sym_def(fnm, 12, g_nline[it], g_ncol[it], file_of_node(it))
     var pi: i64 = 0
     while pi < g_nc_len[it] {
         g_fn_pvts.push(g_ni0[child_at(it, pi)])
@@ -1178,6 +1258,7 @@ fn parse_struct_body(sname: str) {
     g_st_map.insert(sname, sid)
     g_st_names.push(sname)
     g_st_fcount.push(0)
+    record_sym_def(sname, 23, cur_ln(), cur_cl(), g_cur_file)
     let _ = expect(TK_LBRACE, "{")
     var fi: i64 = 0
     while cur_k() != TK_RBRACE && cur_k() != TK_EOF {
@@ -1211,6 +1292,7 @@ fn parse_enum_body(ename: str) {
     let eid = g_en_names.len()
     g_en_map.insert(ename, eid)
     g_en_names.push(ename)
+    record_sym_def(ename, 10, cur_ln(), cur_cl(), g_cur_file)
     let voff = g_ev_name.len()
     g_en_voff.push(voff)
     g_en_vcnt.push(0)
@@ -1437,7 +1519,8 @@ fn intern_fsig(rvt: i64, pvts: Vec) -> i64 {
 fn dir_of_path(path: str) -> str {
     var i = str.len(path) - 1
     while i >= 0 {
-        if str.byte_at(path, i) == 47 { return str.slice(path, 0, i) }
+        let ch = str.byte_at(path, i)
+        if ch == 47 || ch == 92 { return str.slice(path, 0, i) }
         i -= 1
     }
     ""
@@ -1612,6 +1695,58 @@ fn parse_items_into(items: Vec, mod_pref: str) {
             continue
         }
         let _ = eat_kw("pub")
+        if eat_kw("extern") == 1 {
+            var lib_name = "C"
+            if cur_k() == TK_STR { lib_name = cur_s(); g_tpos += 1 }
+            let _ = expect(TK_LBRACE, "{")
+            while cur_k() != TK_RBRACE && cur_k() != TK_EOF {
+                let prev_e = g_tpos
+                let _ = eat_kw("pub")
+                if eat_kw("fn") == 1 {
+                    if cur_k() != TK_IDENT {
+                        syntax_err(cur_ln(), cur_cl(), "expected_token", "expected function name in `extern` block")
+                        g_tpos += 1; continue
+                    }
+                    let raw_nm = cur_s(); g_tpos += 1
+                    let fnm = if str.len(mod_pref) > 0 { str.concat(mod_pref, str.concat("__", raw_nm)) } else { raw_nm }
+                    let _ = expect(TK_LPAREN, "(")
+                    var pvts = Vec.with_capacity(6)
+                    while cur_k() != TK_RPAREN && cur_k() != TK_EOF {
+                        let pprev = g_tpos
+                        let _ = eat_kw("mut"); let _ = eat_kw("ref")
+                        if cur_k() == TK_IDENT { g_tpos += 1 }
+                        if eat(TK_COLON) == 1 { pvts.push(parse_type_vt()) }
+                        let _ = eat(TK_COMMA)
+                        if g_tpos == pprev { g_tpos += 1 }
+                    }
+                    let _ = expect(TK_RPAREN, ")")
+                    var rvt = VT_VOID
+                    if eat(TK_ARROW) == 1 { rvt = parse_type_vt() }
+                    var csym = raw_nm
+                    if eat(TK_EQ) == 1 && cur_k() == TK_STR {
+                        csym = cur_s(); g_tpos += 1
+                    }
+                    let _ = eat(TK_SEMI)
+                    if g_fn_ret.contains(fnm) == 0 {
+                        g_fn_ret.insert(fnm, rvt)
+                        g_fn_arity.insert(fnm, pvts.len())
+                        g_fn_poff.insert(fnm, g_fn_pvts.len())
+                        var pi: i64 = 0
+                        while pi < pvts.len() { g_fn_pvts.push(pvts[pi]); pi += 1 }
+                        g_fn_caps.insert(fnm, 256) // requires `with sys.Ffi`
+                        let eid = g_ext_fn_libs.len()
+                        g_ext_fn_map.insert(fnm, eid)
+                        g_ext_fn_libs.push(lib_name)
+                        g_ext_fn_syms.push(csym)
+                        g_ext_fn_gids.push(-1)
+                    }
+                } else {
+                    if g_tpos == prev_e { g_tpos += 1 }
+                }
+            }
+            let _ = expect(TK_RBRACE, "}")
+            continue
+        }
         if eat_kw("const") == 1 {
             if cur_k() != TK_IDENT {
                 syntax_err(cur_ln(), cur_cl(), "expected_token", "expected constant name after `const`")
@@ -1802,6 +1937,8 @@ fn parse_fn_ex(impl_struct: str, self_vt: i64) -> i64 {
 }
 
 fn parse_fn_body_with_name(fname: str, self_vt: i64) -> i64 {
+    let fn_ln = cur_ln()
+    let fn_cl = cur_cl()
     let _ = expect(TK_LPAREN, "(")
     var params = Vec.with_capacity(8)
     var pseen = StrMap.with_capacity(8)
@@ -1972,12 +2109,16 @@ fn parse_fn_body_with_name(fname: str, self_vt: i64) -> i64 {
                 if has_substr(es, "sys.Args") == 1 { cap_mask = cap_mask | 8 }
                 if has_substr(es, "net.Connect") == 1 { cap_mask = cap_mask | 16 }
                 if has_substr(es, "gui.Window") == 1 { cap_mask = cap_mask | 32 }
+                if has_substr(es, "sys.Thread") == 1 { cap_mask = cap_mask | 128 }
+                if has_substr(es, "sys.Ffi") == 1 { cap_mask = cap_mask | 256 }
             }
         }
     }
     if cap_mask >= 0 { g_fn_caps.insert(fname, cap_mask) }
     let body = parse_block()
     let fid = new_node(NK_FN, rvt, body, 0, fname, "")
+    g_nline[fid] = fn_ln
+    g_ncol[fid] = fn_cl
     set_children(fid, params)
     fid
 }
@@ -3466,7 +3607,8 @@ fn oct_is_pure_stdlib_ns(ns: str) -> i64 {
        str.eq(ns, "Map") == 1 || str.eq(ns, "HashMap") == 1 || str.eq(ns, "BinaryHeap") == 1 ||
        str.eq(ns, "Arena") == 1 || str.eq(ns, "fs") == 1 || str.eq(ns, "sys") == 1 ||
        str.eq(ns, "net") == 1 || str.eq(ns, "gui") == 1 || str.eq(ns, "mem") == 1 ||
-       str.eq(ns, "sqlite") == 1 || str.eq(ns, "sort") == 1 || str.eq(ns, "os") == 1 {
+       str.eq(ns, "sqlite") == 1 || str.eq(ns, "sort") == 1 || str.eq(ns, "os") == 1 ||
+       str.eq(ns, "thread") == 1 || str.eq(ns, "sync") == 1 {
         return 1
     }
     0
@@ -3918,7 +4060,7 @@ fn oct_scan_loop_mut(e: i64, in_nested: i64, mut_vars: StrVec, non_mono: StrMap,
         oct_scan_loop_mut(cal, in_nested, mut_vars, non_mono, step_sum, shrunk_lens, pushed_ctrs, mono_inc_var, mono_inc_by, flags)
         var is_print: i64 = 0
         let cn = ver_resolve_direct_callee(cal, g_cur_mod)
-        if str.eq(cn, "println") == 1 || str.eq(cn, "print") == 1 || str.eq(cn, "eprintln") == 1 { is_print = 1 }
+        if str.eq(cn, "println") == 1 || str.eq(cn, "print") == 1 || str.eq(cn, "eprintln") == 1 || str.eq(cn, "panic") == 1 { is_print = 1 }
         if is_print == 0 {
             flags[0] = 1
             flags[1] = 1
@@ -4332,15 +4474,14 @@ fn oct_check_ensures(rv: i64) {
                 else if op == TK_NEQ { op_s = "!=" }
                 else if op == TK_EQEQ { op_s = "==" }
                 var emsg = StringBuilder.with_capacity(128)
-                emsg.push_str("error[octagon_ensures_violation]: return value in `")
+                emsg.push_str("return value in `")
                 emsg.push_str(g_cur_fn_name)
                 emsg.push_str("` violates `ensures result ")
                 emsg.push_str(op_s)
                 emsg.push_str(" ")
                 emsg.push_i64(cval)
                 emsg.push_str("`")
-                eprintln(emsg.finish())
-                g_oct_errors += 1
+                oct_emit_err(g_cur_fn_node, "octagon_ensures_violation", emsg.finish())
             }
         }
         ei += 1
@@ -4395,6 +4536,10 @@ fn cap_bit_for_mcall(rnm: str, m: str) -> i64 {
         return 3
     }
     if str.eq(rnm, "gui") == 1 { return 32 }
+    if str.eq(rnm, "thread") == 1 {
+        if str.eq(m, "current_id") == 1 || str.eq(m, "hardware_concurrency") == 1 { return 0 }
+        return 128
+    }
     if str.eq(rnm, "os") == 1 {
         if str.eq(m, "str_from_f64") == 1 || str.eq(m, "str_to_f64") == 1 ||
            str.eq(m, "f64_to_bits") == 1 || str.eq(m, "f64_from_bits") == 1 ||
@@ -4671,13 +4816,12 @@ fn oct_check_callee_caps(callee: str) {
     }
     if (need & (~g_cur_fn_caps)) != 0 {
         var cmsg = StringBuilder.with_capacity(160)
-        cmsg.push_str("error[capability_violation]: `")
+        cmsg.push_str("`")
         cmsg.push_str(g_cur_fn_name)
         cmsg.push_str("` calls `")
         cmsg.push_str(callee)
         cmsg.push_str("` which transitively requires undeclared `with` capability")
-        eprintln(cmsg.finish())
-        g_oct_errors += 1
+        oct_emit_err(g_cur_fn_node, "capability_violation", cmsg.finish())
     }
 }
 
@@ -4799,7 +4943,7 @@ fn oct_check_call_requires_snap(cn: str, arg_keys: StrVec, arg_is_const: Vec[i64
                 else if rop == TK_NEQ { op_s = "!=" }
                 else if rop == TK_EQEQ { op_s = "==" }
                 var emsg = StringBuilder.with_capacity(128)
-                emsg.push_str("error[octagon_contract_violation]: call to `")
+                emsg.push_str("call to `")
                 emsg.push_str(cn)
                 emsg.push_str("` in `")
                 emsg.push_str(g_cur_fn_name)
@@ -4811,8 +4955,7 @@ fn oct_check_call_requires_snap(cn: str, arg_keys: StrVec, arg_is_const: Vec[i64
                 if g_req_rhs_pidx[ri] >= 0 { emsg.push_str(g_req_rhs_nm.get(ri)) }
                 else { emsg.push_i64(rval) }
                 emsg.push_str("`")
-                eprintln(emsg.finish())
-                g_oct_errors += 1
+                oct_emit_err(g_cur_fn_node, "octagon_contract_violation", emsg.finish())
             }
         }
         ri += 1
@@ -5196,7 +5339,7 @@ fn oct_verify_expr_ex(e: i64, check_ret_ens: i64) {
         let cal = g_ni0[e]
         let cn = ver_resolve_direct_callee(cal, g_cur_mod)
         var is_print: i64 = 0
-        if str.eq(cn, "println") == 1 || str.eq(cn, "print") == 1 || str.eq(cn, "eprintln") == 1 { is_print = 1 }
+        if str.eq(cn, "println") == 1 || str.eq(cn, "print") == 1 || str.eq(cn, "eprintln") == 1 || str.eq(cn, "panic") == 1 { is_print = 1 }
         // Only evaluate callee expression if NOT a direct non-shadowed function call
         if str.len(cn) == 0 || (is_print == 0 && g_fn_ret.contains(cn) == 0 && g_gfn_map.contains(cn) == 0) {
             oct_verify_expr_ex(cal, 0)
@@ -5242,21 +5385,20 @@ fn oct_verify_expr_ex(e: i64, check_ret_ens: i64) {
                 if cb != 0 {
                     handled_static = 1
                     oct_verify_call_args_and_req("", e, 0, 1)
-                    if str.eq(rnm, "fs") == 1 || str.eq(rnm, "sys") == 1 || str.eq(rnm, "net") == 1 || str.eq(rnm, "gui") == 1 || str.eq(rnm, "sqlite") == 1 || str.eq(rnm, "os") == 1 {
+                    if str.eq(rnm, "fs") == 1 || str.eq(rnm, "sys") == 1 || str.eq(rnm, "net") == 1 || str.eq(rnm, "gui") == 1 || str.eq(rnm, "sqlite") == 1 || str.eq(rnm, "os") == 1 || str.eq(rnm, "thread") == 1 {
                         let eff_call = str.concat(rnm, str.concat(".", m))
                         g_ambient_effects.push(str.concat(g_cur_fn_name, str.concat(" -> ", eff_call)))
                     }
                     if g_cur_fn_caps >= 0 && (g_cur_fn_caps & cb) == 0 {
                         var cmsg = StringBuilder.with_capacity(128)
-                        cmsg.push_str("error[capability_violation]: `")
+                        cmsg.push_str("`")
                         cmsg.push_str(g_cur_fn_name)
                         cmsg.push_str("` calls `")
                         cmsg.push_str(rnm)
                         cmsg.push_str(".")
                         cmsg.push_str(m)
                         cmsg.push_str("` without declaring the required `with` capability")
-                        eprintln(cmsg.finish())
-                        g_oct_errors += 1
+                        oct_emit_err(e, "capability_violation", cmsg.finish())
                     }
                     if str.eq(rnm, "__raw") == 1 || str.eq(rnm, "__libc") == 1 {
                         oct_forget_aliased_containers(1, 1)
@@ -5783,11 +5925,10 @@ fn oct_verify_fn(fn_id: i64) {
         let req_c = g_fn_req_caps.get_or(fname, 0)
         if (req_c & (~g_cur_fn_caps)) != 0 && g_oct_errors == 0 {
             var cmsg = StringBuilder.with_capacity(160)
-            cmsg.push_str("error[capability_violation]: `")
+            cmsg.push_str("`")
             cmsg.push_str(fname)
             cmsg.push_str("` transitively requires undeclared `with` capability")
-            eprintln(cmsg.finish())
-            g_oct_errors += 1
+            oct_emit_err(fn_id, "capability_violation", cmsg.finish())
         }
     }
 }
@@ -5974,6 +6115,13 @@ fn vt_compatible(expected: i64, got: i64) -> i64 {
 
 fn diag_err(node: i64, code: str, msg: str) {
     if g_cur_is_rt == 1 { return }
+    if g_lsp_mode == 1 {
+        let ln = if node >= 0 && node < g_nline.len() { g_nline[node] } else { 1 }
+        let cl = if node >= 0 && node < g_ncol.len() { g_ncol[node] } else { 1 }
+        lsp_record_diag(ln, cl, code, msg)
+        g_type_errors += 1
+        return
+    }
     if g_type_errors >= 32 {
         g_type_errors += 1
         return
@@ -7812,6 +7960,16 @@ fn cg_expr(e: i64) {
         if g_fn_ret.contains(cn) == 0 && g_sym_alias.contains(cn) == 1 {
             cn = g_sym_target_v.get(g_sym_alias.get_or(cn, 0))
         }
+        if str.eq(cn, "panic") == 1 {
+            if g_nc_len[e] >= 1 {
+                cg_expr(child_at(e, 0))
+                let _ = mir_call1("ichor_panic", MTY_VOID, g_last_vr, MTY_PTR)
+            } else {
+                let p0 = mir.emit_addr_str(mir.intern_str("explicit panic"))
+                let _ = mir_call1("ichor_panic", MTY_VOID, p0, MTY_PTR)
+            }
+            g_last_vr = -1; g_last_vt = VT_VOID; return
+        }
         if str.eq(cn, "println") == 1 || str.eq(cn, "eprintln") == 1 || str.eq(cn, "print") == 1 {
             cg_expr(child_at(e, 0))
             if g_last_vt == VT_STR {
@@ -7928,6 +8086,27 @@ fn cg_expr(e: i64) {
             i += 1
         }
         let rvt = g_fn_ret.get_or(cn, VT_VOID)
+        if g_ext_fn_map.contains(cn) == 1 {
+            let eid = g_ext_fn_map.get_or(cn, 0)
+            let lib_s = g_ext_fn_libs.get(eid)
+            let csym = g_ext_fn_syms.get(eid)
+            var cache_gid = g_ext_fn_gids[eid]
+            if cache_gid < 0 {
+                cache_gid = mir.add_global(str.concat("__ichor_ffi_cache_", str.from_i64(eid)), MTY_PTR, 0)
+                g_ext_fn_gids[eid] = cache_gid
+            }
+            let gptr = mir.emit_addr_glob(cache_gid)
+            let lib_vr = mir.emit_addr_str(mir.intern_str(lib_s))
+            let sym_vr = mir.emit_addr_str(mir.intern_str(csym))
+            let fp = mir_call3("ichor_ffi_resolve", MTY_PTR, gptr, MTY_PTR, lib_vr, MTY_PTR, sym_vr, MTY_PTR)
+            let raw_res = mir.emit_call_ind(fp, vt_mty(rvt), ca, ct, -1)
+            if rvt == VT_STR {
+                g_last_vr = mir_call1("ichor_ffi_cstr_to_str", MTY_PTR, raw_res, MTY_PTR)
+            } else {
+                g_last_vr = raw_res
+            }
+            g_last_vt = rvt; return
+        }
         let sym = if is_rt_callee == 1 { cn } else { str.concat("ichor_fn_", cn) }
         g_last_vr = mir.emit_call(sym, vt_mty(rvt), ca, ct)
         g_last_vt = rvt; return
@@ -8371,7 +8550,20 @@ fn cg_raw_call(m: str, e: i64) {
         cg_expr(child_at(e, 1)); let b = g_last_vr
         g_last_vr = mir.emit_bin(MOP_CRC32C_U8, MTY_I64, c, b); g_last_vt = VT_I64; return
     }
-    if str.eq(m, "has_arm_sha2") == 1 || str.eq(m, "has_arm_b64") == 1 || str.eq(m, "has_arm_crc") == 1 || str.eq(m, "has_arm_json") == 1 {
+    if str.eq(m, "has_arm_sha2") == 1 {
+        // Apple Silicon macOS ARM64 guarantees ARMv8.2 Crypto SHA-256 extensions in hardware
+        g_last_vr = mir.emit_const_i64(if g_target_arch == 1 && g_target_os == 1 { 1 } else { 0 })
+        g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "sha256_arm_blocks") == 1 {
+        cg_expr(child_at(e, 0)); let st = g_last_vr
+        cg_expr(child_at(e, 1)); let dp = g_last_vr
+        cg_expr(child_at(e, 2)); let nb = g_last_vr
+        cg_expr(child_at(e, 3)); let kp = g_last_vr
+        mir.emit_sha256_blocks(st, dp, nb, kp)
+        g_last_vr = -1; g_last_vt = VT_VOID; return
+    }
+    if str.eq(m, "has_arm_b64") == 1 || str.eq(m, "has_arm_crc") == 1 || str.eq(m, "has_arm_json") == 1 {
         g_last_vr = mir.emit_const_i64(0); g_last_vt = VT_I64; return
     }
     if str.eq(m, "target_os") == 1 {
@@ -8379,6 +8571,48 @@ fn cg_raw_call(m: str, e: i64) {
     }
     if str.eq(m, "target_arch") == 1 {
         g_last_vr = mir.emit_const_i64(g_target_arch); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "atomic_load") == 1 {
+        cg_expr(child_at(e, 0))
+        g_last_vr = mir.emit_atomic_load(g_last_vr); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "atomic_store") == 1 {
+        cg_expr(child_at(e, 0)); let p = g_last_vr
+        cg_expr(child_at(e, 1)); let v = g_last_vr
+        mir.emit_atomic_store(p, v)
+        g_last_vr = -1; g_last_vt = VT_VOID; return
+    }
+    if str.eq(m, "atomic_xadd") == 1 {
+        cg_expr(child_at(e, 0)); let p = g_last_vr
+        cg_expr(child_at(e, 1)); let d = g_last_vr
+        g_last_vr = mir.emit_atomic_xadd(p, d); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "atomic_xchg") == 1 {
+        cg_expr(child_at(e, 0)); let p = g_last_vr
+        cg_expr(child_at(e, 1)); let v = g_last_vr
+        g_last_vr = mir.emit_atomic_xchg(p, v); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "atomic_cas") == 1 {
+        cg_expr(child_at(e, 0)); let p = g_last_vr
+        cg_expr(child_at(e, 1)); let ex = g_last_vr
+        cg_expr(child_at(e, 2)); let ds = g_last_vr
+        g_last_vr = mir.emit_atomic_cas(p, ex, ds); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "fence") == 1 {
+        mir.emit_fence()
+        g_last_vr = -1; g_last_vt = VT_VOID; return
+    }
+    if str.eq(m, "thread_trampoline_ptr") == 1 {
+        g_last_vr = mir.emit_addr_fn("ichor_thread_trampoline"); g_last_vt = VT_PTR; return
+    }
+    if str.eq(m, "frame_ptr") == 1 {
+        g_last_vr = mir.emit_frame_ptr(); g_last_vt = VT_PTR; return
+    }
+    if str.eq(m, "symtab_ptr") == 1 {
+        g_last_vr = mir.emit_symtab_addr(); g_last_vt = VT_PTR; return
+    }
+    if str.eq(m, "anchor_fn_ptr") == 1 {
+        g_last_vr = mir.emit_addr_fn("ichor_stacktrace_anchor"); g_last_vt = VT_PTR; return
     }
     if str.eq(m, "call0") == 1 {
         cg_expr(child_at(e, 0)); let fp = g_last_vr
@@ -8996,6 +9230,253 @@ fn cg_libc_call(m: str, e: i64) {
         let raw = mir.emit_call_vararg("snprintf", MTY_I64, 3, a, t)
         g_last_vr = mir.emit_un(MOP_SEXT32, MTY_I64, raw); g_last_vt = VT_I64; return
     }
+    if str.eq(m, "pthread_create") == 1 {
+        cg_expr(child_at(e, 0)); let a0 = g_last_vr
+        cg_expr(child_at(e, 1)); let a1 = g_last_vr
+        cg_expr(child_at(e, 2)); let a2 = g_last_vr
+        cg_expr(child_at(e, 3)); let a3 = g_last_vr
+        var a = Vec.with_capacity(4); a.push(a0); a.push(a1); a.push(a2); a.push(a3)
+        var t = Vec.with_capacity(4); t.push(MTY_PTR); t.push(MTY_PTR); t.push(MTY_PTR); t.push(MTY_PTR)
+        let raw = mir.emit_call("pthread_create", MTY_I64, a, t)
+        g_last_vr = mir.emit_un(MOP_SEXT32, MTY_I64, raw); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "pthread_join") == 1 {
+        cg_expr(child_at(e, 0)); let a0 = g_last_vr
+        cg_expr(child_at(e, 1)); let a1 = g_last_vr
+        g_last_vr = mir_call_i32_2("pthread_join", a0, MTY_I64, a1, MTY_PTR); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "pthread_self") == 1 {
+        g_last_vr = mir_call0("pthread_self", MTY_I64); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "pthread_mutex_init") == 1 {
+        cg_expr(child_at(e, 0)); let a0 = g_last_vr
+        cg_expr(child_at(e, 1)); let a1 = g_last_vr
+        g_last_vr = mir_call_i32_2("pthread_mutex_init", a0, MTY_PTR, a1, MTY_PTR); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "pthread_mutex_lock") == 1 {
+        cg_expr(child_at(e, 0))
+        g_last_vr = mir_call_i32_1("pthread_mutex_lock", g_last_vr, MTY_PTR); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "pthread_mutex_trylock") == 1 {
+        cg_expr(child_at(e, 0))
+        g_last_vr = mir_call_i32_1("pthread_mutex_trylock", g_last_vr, MTY_PTR); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "pthread_mutex_unlock") == 1 {
+        cg_expr(child_at(e, 0))
+        g_last_vr = mir_call_i32_1("pthread_mutex_unlock", g_last_vr, MTY_PTR); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "pthread_mutex_destroy") == 1 {
+        cg_expr(child_at(e, 0))
+        g_last_vr = mir_call_i32_1("pthread_mutex_destroy", g_last_vr, MTY_PTR); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "pthread_rwlock_init") == 1 {
+        cg_expr(child_at(e, 0)); let a0 = g_last_vr
+        cg_expr(child_at(e, 1)); let a1 = g_last_vr
+        g_last_vr = mir_call_i32_2("pthread_rwlock_init", a0, MTY_PTR, a1, MTY_PTR); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "pthread_rwlock_rdlock") == 1 {
+        cg_expr(child_at(e, 0))
+        g_last_vr = mir_call_i32_1("pthread_rwlock_rdlock", g_last_vr, MTY_PTR); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "pthread_rwlock_wrlock") == 1 {
+        cg_expr(child_at(e, 0))
+        g_last_vr = mir_call_i32_1("pthread_rwlock_wrlock", g_last_vr, MTY_PTR); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "pthread_rwlock_unlock") == 1 {
+        cg_expr(child_at(e, 0))
+        g_last_vr = mir_call_i32_1("pthread_rwlock_unlock", g_last_vr, MTY_PTR); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "pthread_rwlock_destroy") == 1 {
+        cg_expr(child_at(e, 0))
+        g_last_vr = mir_call_i32_1("pthread_rwlock_destroy", g_last_vr, MTY_PTR); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "pthread_cond_init") == 1 {
+        cg_expr(child_at(e, 0)); let a0 = g_last_vr
+        cg_expr(child_at(e, 1)); let a1 = g_last_vr
+        g_last_vr = mir_call_i32_2("pthread_cond_init", a0, MTY_PTR, a1, MTY_PTR); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "pthread_cond_wait") == 1 {
+        cg_expr(child_at(e, 0)); let a0 = g_last_vr
+        cg_expr(child_at(e, 1)); let a1 = g_last_vr
+        g_last_vr = mir_call_i32_2("pthread_cond_wait", a0, MTY_PTR, a1, MTY_PTR); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "pthread_cond_signal") == 1 {
+        cg_expr(child_at(e, 0))
+        g_last_vr = mir_call_i32_1("pthread_cond_signal", g_last_vr, MTY_PTR); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "pthread_cond_broadcast") == 1 {
+        cg_expr(child_at(e, 0))
+        g_last_vr = mir_call_i32_1("pthread_cond_broadcast", g_last_vr, MTY_PTR); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "pthread_cond_destroy") == 1 {
+        cg_expr(child_at(e, 0))
+        g_last_vr = mir_call_i32_1("pthread_cond_destroy", g_last_vr, MTY_PTR); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "sysconf") == 1 {
+        cg_expr(child_at(e, 0))
+        g_last_vr = mir_call1("sysconf", MTY_I64, g_last_vr, MTY_I64); g_last_vt = VT_I64; return
+    }
+    // Win32 API bindings (emitted only when targeting windows-x64; pruned on macOS/Linux by mir_opt!)
+    if str.eq(m, "win_get_std_handle") == 1 {
+        cg_expr(child_at(e, 0))
+        g_last_vr = mir_call1("GetStdHandle", MTY_PTR, g_last_vr, MTY_I64); g_last_vt = VT_PTR; return
+    }
+    if str.eq(m, "win_write_file") == 1 {
+        cg_expr(child_at(e, 0)); let a0 = g_last_vr
+        cg_expr(child_at(e, 1)); let a1 = g_last_vr
+        cg_expr(child_at(e, 2)); let a2 = g_last_vr
+        cg_expr(child_at(e, 3)); let a3 = g_last_vr
+        cg_expr(child_at(e, 4)); let a4 = g_last_vr
+        g_last_vr = mir_call_i32_5("WriteFile", a0, MTY_PTR, a1, MTY_PTR, a2, MTY_I64, a3, MTY_PTR, a4, MTY_PTR); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "win_get_cmd_line") == 1 {
+        g_last_vr = mir_call0("GetCommandLineA", MTY_PTR); g_last_vt = VT_PTR; return
+    }
+    if str.eq(m, "win_sleep") == 1 {
+        cg_expr(child_at(e, 0))
+        let _ = mir_call1("Sleep", MTY_VOID, g_last_vr, MTY_I64); g_last_vr = -1; g_last_vt = VT_VOID; return
+    }
+    if str.eq(m, "win_get_pid") == 1 {
+        g_last_vr = mir_call0("GetCurrentProcessId", MTY_I64); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "win_get_tid") == 1 {
+        g_last_vr = mir_call0("GetCurrentThreadId", MTY_I64); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "win_get_sys_info") == 1 {
+        cg_expr(child_at(e, 0))
+        let _ = mir_call1("GetSystemInfo", MTY_VOID, g_last_vr, MTY_PTR); g_last_vr = -1; g_last_vt = VT_VOID; return
+    }
+    if str.eq(m, "win_load_lib") == 1 {
+        cg_expr(child_at(e, 0))
+        g_last_vr = mir_call1("LoadLibraryA", MTY_PTR, g_last_vr, MTY_PTR); g_last_vt = VT_PTR; return
+    }
+    if str.eq(m, "win_get_proc") == 1 {
+        cg_expr(child_at(e, 0)); let a0 = g_last_vr
+        cg_expr(child_at(e, 1)); let a1 = g_last_vr
+        g_last_vr = mir_call2("GetProcAddress", MTY_PTR, a0, MTY_PTR, a1, MTY_PTR); g_last_vt = VT_PTR; return
+    }
+    if str.eq(m, "win_create_thread") == 1 {
+        cg_expr(child_at(e, 0)); let a0 = g_last_vr
+        cg_expr(child_at(e, 1)); let a1 = g_last_vr
+        cg_expr(child_at(e, 2)); let a2 = g_last_vr
+        cg_expr(child_at(e, 3)); let a3 = g_last_vr
+        cg_expr(child_at(e, 4)); let a4 = g_last_vr
+        cg_expr(child_at(e, 5)); let a5 = g_last_vr
+        var a = Vec.with_capacity(6); a.push(a0); a.push(a1); a.push(a2); a.push(a3); a.push(a4); a.push(a5)
+        var t = Vec.with_capacity(6); t.push(MTY_PTR); t.push(MTY_I64); t.push(MTY_PTR); t.push(MTY_PTR); t.push(MTY_I64); t.push(MTY_PTR)
+        g_last_vr = mir.emit_call("CreateThread", MTY_PTR, a, t); g_last_vt = VT_PTR; return
+    }
+    if str.eq(m, "win_wait_obj") == 1 {
+        cg_expr(child_at(e, 0)); let a0 = g_last_vr
+        cg_expr(child_at(e, 1)); let a1 = g_last_vr
+        g_last_vr = mir_call_i32_2("WaitForSingleObject", a0, MTY_PTR, a1, MTY_I64); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "win_close_handle") == 1 {
+        cg_expr(child_at(e, 0))
+        g_last_vr = mir_call_i32_1("CloseHandle", g_last_vr, MTY_PTR); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "win_srw_init") == 1 {
+        cg_expr(child_at(e, 0))
+        let _ = mir_call1("InitializeSRWLock", MTY_VOID, g_last_vr, MTY_PTR); g_last_vr = -1; g_last_vt = VT_VOID; return
+    }
+    if str.eq(m, "win_srw_lock_ex") == 1 {
+        cg_expr(child_at(e, 0))
+        let _ = mir_call1("AcquireSRWLockExclusive", MTY_VOID, g_last_vr, MTY_PTR); g_last_vr = -1; g_last_vt = VT_VOID; return
+    }
+    if str.eq(m, "win_srw_trylock_ex") == 1 {
+        cg_expr(child_at(e, 0))
+        g_last_vr = mir_call_i32_1("TryAcquireSRWLockExclusive", g_last_vr, MTY_PTR); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "win_srw_unlock_ex") == 1 {
+        cg_expr(child_at(e, 0))
+        let _ = mir_call1("ReleaseSRWLockExclusive", MTY_VOID, g_last_vr, MTY_PTR); g_last_vr = -1; g_last_vt = VT_VOID; return
+    }
+    if str.eq(m, "win_srw_lock_sh") == 1 {
+        cg_expr(child_at(e, 0))
+        let _ = mir_call1("AcquireSRWLockShared", MTY_VOID, g_last_vr, MTY_PTR); g_last_vr = -1; g_last_vt = VT_VOID; return
+    }
+    if str.eq(m, "win_srw_unlock_sh") == 1 {
+        cg_expr(child_at(e, 0))
+        let _ = mir_call1("ReleaseSRWLockShared", MTY_VOID, g_last_vr, MTY_PTR); g_last_vr = -1; g_last_vt = VT_VOID; return
+    }
+    if str.eq(m, "win_cv_init") == 1 {
+        cg_expr(child_at(e, 0))
+        let _ = mir_call1("InitializeConditionVariable", MTY_VOID, g_last_vr, MTY_PTR); g_last_vr = -1; g_last_vt = VT_VOID; return
+    }
+    if str.eq(m, "win_cv_sleep_srw") == 1 {
+        cg_expr(child_at(e, 0)); let a0 = g_last_vr
+        cg_expr(child_at(e, 1)); let a1 = g_last_vr
+        cg_expr(child_at(e, 2)); let a2 = g_last_vr
+        cg_expr(child_at(e, 3)); let a3 = g_last_vr
+        g_last_vr = mir_call_i32_4("SleepConditionVariableSRW", a0, MTY_PTR, a1, MTY_PTR, a2, MTY_I64, a3, MTY_I64); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "win_cv_wake") == 1 {
+        cg_expr(child_at(e, 0))
+        let _ = mir_call1("WakeConditionVariable", MTY_VOID, g_last_vr, MTY_PTR); g_last_vr = -1; g_last_vt = VT_VOID; return
+    }
+    if str.eq(m, "win_cv_wake_all") == 1 {
+        cg_expr(child_at(e, 0))
+        let _ = mir_call1("WakeAllConditionVariable", MTY_VOID, g_last_vr, MTY_PTR); g_last_vr = -1; g_last_vt = VT_VOID; return
+    }
+    if str.eq(m, "win_wsa_startup") == 1 {
+        cg_expr(child_at(e, 0)); let a0 = g_last_vr
+        cg_expr(child_at(e, 1)); let a1 = g_last_vr
+        g_last_vr = mir_call_i32_2("WSAStartup", a0, MTY_I64, a1, MTY_PTR); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "win_closesocket") == 1 {
+        cg_expr(child_at(e, 0))
+        g_last_vr = mir_call_i32_1("closesocket", g_last_vr, MTY_I64); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "win_bcrypt_random") == 1 {
+        cg_expr(child_at(e, 0)); let a0 = g_last_vr
+        cg_expr(child_at(e, 1)); let a1 = g_last_vr
+        cg_expr(child_at(e, 2)); let a2 = g_last_vr
+        cg_expr(child_at(e, 3)); let a3 = g_last_vr
+        g_last_vr = mir_call_i32_4("BCryptGenRandom", a0, MTY_PTR, a1, MTY_PTR, a2, MTY_I64, a3, MTY_I64); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "win_get_env") == 1 {
+        cg_expr(child_at(e, 0)); let a0 = g_last_vr
+        cg_expr(child_at(e, 1)); let a1 = g_last_vr
+        cg_expr(child_at(e, 2)); let a2 = g_last_vr
+        g_last_vr = mir_call_i32_3("GetEnvironmentVariableA", a0, MTY_PTR, a1, MTY_PTR, a2, MTY_I64); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "win_set_env") == 1 {
+        cg_expr(child_at(e, 0)); let a0 = g_last_vr
+        cg_expr(child_at(e, 1)); let a1 = g_last_vr
+        g_last_vr = mir_call_i32_2("SetEnvironmentVariableA", a0, MTY_PTR, a1, MTY_PTR); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "win_get_cwd") == 1 {
+        cg_expr(child_at(e, 0)); let a0 = g_last_vr
+        cg_expr(child_at(e, 1)); let a1 = g_last_vr
+        g_last_vr = mir_call_i32_2("GetCurrentDirectoryA", a0, MTY_I64, a1, MTY_PTR); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "win_set_cwd") == 1 {
+        cg_expr(child_at(e, 0))
+        g_last_vr = mir_call_i32_1("SetCurrentDirectoryA", g_last_vr, MTY_PTR); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "win_create_dir") == 1 {
+        cg_expr(child_at(e, 0)); let a0 = g_last_vr
+        cg_expr(child_at(e, 1)); let a1 = g_last_vr
+        g_last_vr = mir_call_i32_2("CreateDirectoryA", a0, MTY_PTR, a1, MTY_PTR); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "win_remove_dir") == 1 {
+        cg_expr(child_at(e, 0))
+        g_last_vr = mir_call_i32_1("RemoveDirectoryA", g_last_vr, MTY_PTR); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "win_delete_file") == 1 {
+        cg_expr(child_at(e, 0))
+        g_last_vr = mir_call_i32_1("DeleteFileA", g_last_vr, MTY_PTR); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "win_move_file") == 1 {
+        cg_expr(child_at(e, 0)); let a0 = g_last_vr
+        cg_expr(child_at(e, 1)); let a1 = g_last_vr
+        cg_expr(child_at(e, 2)); let a2 = g_last_vr
+        g_last_vr = mir_call_i32_3("MoveFileExA", a0, MTY_PTR, a1, MTY_PTR, a2, MTY_I64); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "win_get_file_attrs") == 1 {
+        cg_expr(child_at(e, 0))
+        g_last_vr = mir_call_i32_1("GetFileAttributesA", g_last_vr, MTY_PTR); g_last_vt = VT_I64; return
+    }
     g_last_vr = mir.emit_const_i64(0); g_last_vt = VT_I64
 }
 
@@ -9359,6 +9840,70 @@ fn cg_mcall(e: i64) {
                     cg_expr(child_at(e, 1)); let a1 = g_last_vr
                     g_last_vr = mir_call2("ichor_sqlite_busy_timeout", MTY_I64, a0, MTY_I64, a1, MTY_I64); g_last_vt = VT_I64; return
                 }
+            }
+            if str.eq(ns, "thread") == 1 {
+                if str.eq(m, "spawn") == 1 {
+                    cg_expr(child_at(e, 0)); let a0 = g_last_vr
+                    cg_expr(child_at(e, 1)); let a1 = g_last_vr
+                    g_last_vr = mir_call2("ichor_thread_spawn", MTY_I64, a0, MTY_PTR, a1, MTY_I64); g_last_vt = VT_I64; return
+                }
+                if str.eq(m, "join") == 1 {
+                    cg_expr(child_at(e, 0))
+                    g_last_vr = mir_call1("ichor_thread_join", MTY_I64, g_last_vr, MTY_I64); g_last_vt = VT_I64; return
+                }
+                if str.eq(m, "sleep_ms") == 1 {
+                    cg_expr(child_at(e, 0))
+                    let _ = mir_call1("ichor_sys_sleep_ms", MTY_VOID, g_last_vr, MTY_I64)
+                    g_last_vr = -1; g_last_vt = VT_VOID; return
+                }
+                if str.eq(m, "current_id") == 1 {
+                    g_last_vr = mir_call0("ichor_thread_current_id", MTY_I64); g_last_vt = VT_I64; return
+                }
+                if str.eq(m, "hardware_concurrency") == 1 {
+                    g_last_vr = mir_call0("ichor_thread_cpu_count", MTY_I64); g_last_vt = VT_I64; return
+                }
+            }
+            if str.eq(ns, "sync") == 1 {
+                if str.eq(m, "atomic_new") == 1 { cg_expr(child_at(e, 0)); g_last_vr = mir_call1("ichor_atomic_new", MTY_I64, g_last_vr, MTY_I64); g_last_vt = VT_I64; return }
+                if str.eq(m, "atomic_free") == 1 { cg_expr(child_at(e, 0)); let _ = mir_call1("ichor_atomic_free", MTY_VOID, g_last_vr, MTY_I64); g_last_vr = -1; g_last_vt = VT_VOID; return }
+                if str.eq(m, "atomic_load") == 1 { cg_expr(child_at(e, 0)); g_last_vr = mir_call1("ichor_atomic_load", MTY_I64, g_last_vr, MTY_I64); g_last_vt = VT_I64; return }
+                if str.eq(m, "atomic_store") == 1 {
+                    cg_expr(child_at(e, 0)); let a0 = g_last_vr; cg_expr(child_at(e, 1)); let a1 = g_last_vr
+                    let _ = mir_call2("ichor_atomic_store", MTY_VOID, a0, MTY_I64, a1, MTY_I64); g_last_vr = -1; g_last_vt = VT_VOID; return
+                }
+                if str.eq(m, "atomic_xadd") == 1 {
+                    cg_expr(child_at(e, 0)); let a0 = g_last_vr; cg_expr(child_at(e, 1)); let a1 = g_last_vr
+                    g_last_vr = mir_call2("ichor_atomic_xadd", MTY_I64, a0, MTY_I64, a1, MTY_I64); g_last_vt = VT_I64; return
+                }
+                if str.eq(m, "atomic_xchg") == 1 {
+                    cg_expr(child_at(e, 0)); let a0 = g_last_vr; cg_expr(child_at(e, 1)); let a1 = g_last_vr
+                    g_last_vr = mir_call2("ichor_atomic_xchg", MTY_I64, a0, MTY_I64, a1, MTY_I64); g_last_vt = VT_I64; return
+                }
+                if str.eq(m, "atomic_cas") == 1 {
+                    cg_expr(child_at(e, 0)); let a0 = g_last_vr; cg_expr(child_at(e, 1)); let a1 = g_last_vr; cg_expr(child_at(e, 2)); let a2 = g_last_vr
+                    g_last_vr = mir_call3("ichor_atomic_cas", MTY_I64, a0, MTY_I64, a1, MTY_I64, a2, MTY_I64); g_last_vt = VT_I64; return
+                }
+                if str.eq(m, "fence") == 1 {
+                    let _ = mir_call0("ichor_atomic_fence", MTY_VOID); g_last_vr = -1; g_last_vt = VT_VOID; return
+                }
+                if str.eq(m, "mutex_new") == 1 { g_last_vr = mir_call0("ichor_mutex_new", MTY_I64); g_last_vt = VT_I64; return }
+                if str.eq(m, "mutex_lock") == 1 { cg_expr(child_at(e, 0)); let _ = mir_call1("ichor_mutex_lock", MTY_VOID, g_last_vr, MTY_I64); g_last_vr = -1; g_last_vt = VT_VOID; return }
+                if str.eq(m, "mutex_trylock") == 1 { cg_expr(child_at(e, 0)); g_last_vr = mir_call1("ichor_mutex_trylock", MTY_I64, g_last_vr, MTY_I64); g_last_vt = VT_I64; return }
+                if str.eq(m, "mutex_unlock") == 1 { cg_expr(child_at(e, 0)); let _ = mir_call1("ichor_mutex_unlock", MTY_VOID, g_last_vr, MTY_I64); g_last_vr = -1; g_last_vt = VT_VOID; return }
+                if str.eq(m, "mutex_free") == 1 { cg_expr(child_at(e, 0)); let _ = mir_call1("ichor_mutex_free", MTY_VOID, g_last_vr, MTY_I64); g_last_vr = -1; g_last_vt = VT_VOID; return }
+                if str.eq(m, "rwlock_new") == 1 { g_last_vr = mir_call0("ichor_rwlock_new", MTY_I64); g_last_vt = VT_I64; return }
+                if str.eq(m, "rwlock_rdlock") == 1 { cg_expr(child_at(e, 0)); let _ = mir_call1("ichor_rwlock_rdlock", MTY_VOID, g_last_vr, MTY_I64); g_last_vr = -1; g_last_vt = VT_VOID; return }
+                if str.eq(m, "rwlock_wrlock") == 1 { cg_expr(child_at(e, 0)); let _ = mir_call1("ichor_rwlock_wrlock", MTY_VOID, g_last_vr, MTY_I64); g_last_vr = -1; g_last_vt = VT_VOID; return }
+                if str.eq(m, "rwlock_unlock") == 1 { cg_expr(child_at(e, 0)); let _ = mir_call1("ichor_rwlock_unlock", MTY_VOID, g_last_vr, MTY_I64); g_last_vr = -1; g_last_vt = VT_VOID; return }
+                if str.eq(m, "rwlock_free") == 1 { cg_expr(child_at(e, 0)); let _ = mir_call1("ichor_rwlock_free", MTY_VOID, g_last_vr, MTY_I64); g_last_vr = -1; g_last_vt = VT_VOID; return }
+                if str.eq(m, "cond_new") == 1 { g_last_vr = mir_call0("ichor_cond_new", MTY_I64); g_last_vt = VT_I64; return }
+                if str.eq(m, "cond_wait") == 1 {
+                    cg_expr(child_at(e, 0)); let a0 = g_last_vr; cg_expr(child_at(e, 1)); let a1 = g_last_vr
+                    let _ = mir_call2("ichor_cond_wait", MTY_VOID, a0, MTY_I64, a1, MTY_I64); g_last_vr = -1; g_last_vt = VT_VOID; return
+                }
+                if str.eq(m, "cond_signal") == 1 { cg_expr(child_at(e, 0)); let _ = mir_call1("ichor_cond_signal", MTY_VOID, g_last_vr, MTY_I64); g_last_vr = -1; g_last_vt = VT_VOID; return }
+                if str.eq(m, "cond_broadcast") == 1 { cg_expr(child_at(e, 0)); let _ = mir_call1("ichor_cond_broadcast", MTY_VOID, g_last_vr, MTY_I64); g_last_vr = -1; g_last_vt = VT_VOID; return }
+                if str.eq(m, "cond_free") == 1 { cg_expr(child_at(e, 0)); let _ = mir_call1("ichor_cond_free", MTY_VOID, g_last_vr, MTY_I64); g_last_vr = -1; g_last_vt = VT_VOID; return }
             }
             if str.eq(ns, "os") == 1 {
                 if str.eq(m, "read_fd") == 1 {
@@ -9914,9 +10459,13 @@ fn cg_fn(fn_id: i64) {
         oct_verify_fn(fn_id)
     }
 
+    let fn_loc_s = if is_rt == 0 && is_rth == 0 {
+        str.concat(base_of_path(file_of_node(fn_id)), str.concat(":", str.from_i64(g_nline[fn_id])))
+    } else { "" }
     if g_cur_is_main == 1 {
         var ptys = Vec.with_capacity(2); ptys.push(MTY_I64); ptys.push(MTY_PTR)
-        let _ = mir.begin_fn("main", MTY_I64, ptys, 1)
+        let mfid = mir.begin_fn("main", MTY_I64, ptys, 1)
+        if str.len(fn_loc_s) > 0 { mir.set_fn_loc(mfid, fn_loc_s) }
         let argc_raw = mir.emit_param(0, MTY_I64)
         let argv_v = mir.emit_param(1, MTY_PTR)
         emit_init_str_globals()
@@ -9933,7 +10482,8 @@ fn cg_fn(fn_id: i64) {
             ptys.push(vt_mty(g_ni0[child_at(fn_id, pi)]))
             pi += 1
         }
-        let _ = mir.begin_fn(sym, vt_mty(rvt), ptys, 0)
+        let mfid = mir.begin_fn(sym, vt_mty(rvt), ptys, 0)
+        if str.len(fn_loc_s) > 0 { mir.set_fn_loc(mfid, fn_loc_s) }
         var pvrs = Vec.with_capacity(np + 1)
         pi = 0
         while pi < np {
@@ -10083,25 +10633,53 @@ fn emit_rt_helpers_mir() {
     // 2. __ichor_time_now_ns() -> i64
     var p_0 = Vec.with_capacity(1)
     let _ = mir.begin_fn("__ichor_time_now_ns", MTY_I64, p_0, 0)
-    let ts_slot = mir.new_slot(MTY_PTR, 16)
-    let ts = mir.emit_slot_addr(ts_slot)
-    let clk_id = mir.emit_const_i64(if g_target_os == 1 { 6 } else { 1 })
-    let _ = mir_call2("clock_gettime", MTY_I64, clk_id, MTY_I64, ts, MTY_PTR)
-    let sec = mir.emit_load(MOP_LOAD64, MTY_I64, ts, 0)
-    let nsec = mir.emit_load(MOP_LOAD64, MTY_I64, ts, 8)
-    let bill = mir.emit_const_i64(1000000000)
-    let ms = mir.emit_bin(MOP_MUL, MTY_I64, sec, bill)
-    let tot = mir.emit_bin(MOP_ADD, MTY_I64, ms, nsec)
-    mir.emit_ret(MTY_I64, tot)
+    if g_target_os == 3 {
+        let q_slot = mir.new_slot(MTY_I64, 8)
+        let f_slot = mir.new_slot(MTY_I64, 8)
+        let qp = mir.emit_slot_addr(q_slot)
+        let fp = mir.emit_slot_addr(f_slot)
+        let _ = mir_call1("QueryPerformanceCounter", MTY_I64, qp, MTY_PTR)
+        let _ = mir_call1("QueryPerformanceFrequency", MTY_I64, fp, MTY_PTR)
+        let qv = mir.emit_load(MOP_LOAD64, MTY_I64, qp, 0)
+        let fv = mir.emit_load(MOP_LOAD64, MTY_I64, fp, 0)
+        let c1000 = mir.emit_const_i64(1000)
+        let c1m = mir.emit_const_i64(1000000)
+        let qm = mir.emit_bin(MOP_MUL, MTY_I64, qv, c1m)
+        let us = mir.emit_bin(MOP_SDIV, MTY_I64, qm, fv)
+        let ns = mir.emit_bin(MOP_MUL, MTY_I64, us, c1000)
+        mir.emit_ret(MTY_I64, ns)
+    } else {
+        let ts_slot = mir.new_slot(MTY_PTR, 16)
+        let ts = mir.emit_slot_addr(ts_slot)
+        let clk_id = mir.emit_const_i64(if g_target_os == 1 { 6 } else { 1 })
+        let _ = mir_call2("clock_gettime", MTY_I64, clk_id, MTY_I64, ts, MTY_PTR)
+        let sec = mir.emit_load(MOP_LOAD64, MTY_I64, ts, 0)
+        let nsec = mir.emit_load(MOP_LOAD64, MTY_I64, ts, 8)
+        let bill = mir.emit_const_i64(1000000000)
+        let ms = mir.emit_bin(MOP_MUL, MTY_I64, sec, bill)
+        let tot = mir.emit_bin(MOP_ADD, MTY_I64, ms, nsec)
+        mir.emit_ret(MTY_I64, tot)
+    }
     mir.end_fn()
 
     // 3. __ichor_exec_timed(cmd: ptr) -> i64
-    let sh_path_sid = mir.intern_raw_cstr("/bin/sh")
-    let sh_arg0_sid = mir.intern_raw_cstr("sh")
-    let sh_arg1_sid = mir.intern_raw_cstr("-c")
     var p_e = Vec.with_capacity(1); p_e.push(MTY_PTR)
     let _ = mir.begin_fn("__ichor_exec_timed", MTY_I64, p_e, 0)
     let cmd_v = mir.emit_param(0, MTY_PTR)
+    if g_target_os == 3 {
+        let t0 = mir_call0("__ichor_time_now_ns", MTY_I64)
+        let rc = mir_call_i32_1("system", cmd_v, MTY_PTR)
+        let t1 = mir_call0("__ichor_time_now_ns", MTY_I64)
+        let dt = mir.emit_bin(MOP_SUB, MTY_I64, t1, t0)
+        let gp_ns = mir.emit_addr_glob(g_last_ns_gid)
+        mir.emit_store(MOP_STORE64, gp_ns, dt, 0)
+        mir.emit_ret(MTY_I64, rc)
+        mir.end_fn()
+        return
+    }
+    let sh_path_sid = mir.intern_raw_cstr("/bin/sh")
+    let sh_arg0_sid = mir.intern_raw_cstr("sh")
+    let sh_arg1_sid = mir.intern_raw_cstr("-c")
     let st_slot = mir.new_slot(MTY_I64, 8)
     let ru_slot = mir.new_slot(MTY_PTR, 160)
     let st_p = mir.emit_slot_addr(st_slot)
@@ -10399,14 +10977,18 @@ fn compile_to_native_bytes(src: str, target_arch: i64, target_os: i64, ident: st
         return macho.link_arm64(ident)
     }
     if target_arch == 2 && target_os == 2 {
-        x64_isel.compile_module_x64()
+        x64_isel.compile_module_x64_os(2)
         return elf.link_elf64(2)
+    }
+    if target_arch == 2 && target_os == 3 {
+        x64_isel.compile_module_x64_os(3)
+        return pe.link_pe64()
     }
     if target_arch == 1 && target_os == 2 {
         a64_isel.compile_module_arm64(2)
         return elf.link_elf64(1)
     }
-    eprintln("ichor: unsupported native target (supported: macos-arm64, linux-x64, linux-arm64, wasm32)")
+    eprintln("ichor: unsupported native target (supported: macos-arm64, linux-x64, linux-arm64, windows-x64, wasm32)")
     g_type_errors += 1
     Bytes.with_capacity(1)
 }
@@ -11926,29 +12508,313 @@ fn compile_to_wasm(src: str) -> Bytes {
 }
 
 // ===========================================================================
+// ===========================================================================
+// 5b. Built-in LSP 3.17 Server (`ichor lsp`) & Formatter (`ichor fmt`)
+// ===========================================================================
+fn lsp_analyze_doc(uri: str, text: str) -> str {
+    g_lsp_mode = 1
+    g_include_rt = 0
+    g_target_arch = 0
+    g_target_os = 0
+    g_cur_file = lsp.uri_to_path(uri)
+    compile_to_mir(text)
+    g_lsp_mode = 0
+    lsp.build_diag_notif(uri, g_lsp_d_line, g_lsp_d_col, g_lsp_d_code, g_lsp_d_msg)
+}
+
+fn lsp_hover_md(word: str) -> str {
+    if str.len(word) == 0 { return "" }
+    if g_fn_ret.contains(word) == 1 {
+        let arity = g_fn_arity.get_or(word, 0)
+        let poff = g_fn_poff.get_or(word, 0)
+        let rvt = g_fn_ret.get_or(word, VT_VOID)
+        var sb = StringBuilder.with_capacity(128)
+        sb.push_str("```ichor\nfn ")
+        sb.push_str(word)
+        sb.push_str("(")
+        var pi: i64 = 0
+        while pi < arity {
+            if pi > 0 { sb.push_str(", ") }
+            sb.push_str(vt_name(g_fn_pvts[poff + pi]))
+            pi += 1
+        }
+        sb.push_str(")")
+        if rvt != VT_VOID {
+            sb.push_str(" -> ")
+            sb.push_str(vt_name(rvt))
+        }
+        sb.push_str("\n```")
+        return sb.finish()
+    }
+    if g_st_map.contains(word) == 1 {
+        let sid = g_st_map.get_or(word, 0)
+        return str.concat("```ichor\nstruct ", str.concat(word, str.concat(" { /* ", str.concat(str.from_i64(g_st_fcount[sid]), " fields */ }\n```"))))
+    }
+    if g_en_map.contains(word) == 1 {
+        let eid = g_en_map.get_or(word, 0)
+        return str.concat("```ichor\nenum ", str.concat(word, str.concat(" { /* ", str.concat(str.from_i64(g_en_vcnt[eid]), " variants */ }\n```"))))
+    }
+    if g_const_has.contains(word) == 1 {
+        return str.concat("```ichor\nconst ", str.concat(word, str.concat(": ", str.concat(vt_name(g_const_vt.get_or(word, VT_I64)), "\n```"))))
+    }
+    if str.eq(word, "panic") == 1 { return "```ichor\nfn panic(msg: str)\n```\nAbort execution with a source-mapped hardware stack trace." }
+    if str.eq(word, "become") == 1 { return "`become fn(args...)` — guaranteed O(1)-stack tail-call optimization." }
+    if str.eq(word, "with") == 1 { return "`with pure | fs.Read | fs.Write | net.Net | sys.Exec | sys.Thread | sys.Ffi` — static capability clause." }
+    if str.eq(word, "requires") == 1 { return "`requires <expr>` — precondition verified statically by the 2n x 2n Octagon DBM solver." }
+    if str.eq(word, "ensures") == 1 { return "`ensures result <op> <const>` — postcondition verified statically by the Octagon DBM solver." }
+    ""
+}
+
+fn lsp_doc_symbols_resp(id_raw: str, cur_file: str) -> str {
+    var sb = StringBuilder.with_capacity(512)
+    sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":"); sb.push_str(id_raw); sb.push_str(",\"result\":[")
+    var emitted: i64 = 0
+    var i: i64 = 0
+    while i < g_sym_def_name.len() {
+        let sf = g_sym_def_file.get(i)
+        if str.len(cur_file) == 0 || str.eq(sf, cur_file) == 1 {
+            if emitted > 0 { sb.push_str(",") }
+            let ln0 = if g_sym_def_line[i] > 0 { g_sym_def_line[i] - 1 } else { 0 }
+            let cl0 = if g_sym_def_col[i] > 0 { g_sym_def_col[i] - 1 } else { 0 }
+            sb.push_str("{\"name\":\""); sb.push_str(lsp.json_escape(g_sym_def_name.get(i)))
+            sb.push_str("\",\"kind\":"); sb.push_i64(g_sym_def_kind[i])
+            sb.push_str(",\"range\":{\"start\":{\"line\":"); sb.push_i64(ln0); sb.push_str(",\"character\":"); sb.push_i64(cl0)
+            sb.push_str("},\"end\":{\"line\":"); sb.push_i64(ln0); sb.push_str(",\"character\":"); sb.push_i64(cl0 + 1)
+            sb.push_str("}},\"selectionRange\":{\"start\":{\"line\":"); sb.push_i64(ln0); sb.push_str(",\"character\":"); sb.push_i64(cl0)
+            sb.push_str("},\"end\":{\"line\":"); sb.push_i64(ln0); sb.push_str(",\"character\":"); sb.push_i64(cl0 + 1)
+            sb.push_str("}}}")
+            emitted += 1
+        }
+        i += 1
+    }
+    sb.push_str("]}")
+    sb.finish()
+}
+
+fn lsp_push_comp(sb: StringBuilder, cnt: Vec[i64], label: str, kind: i64, detail: str) {
+    if cnt[0] > 0 { sb.push_str(",") }
+    sb.push_str("{\"label\":\""); sb.push_str(lsp.json_escape(label))
+    sb.push_str("\",\"kind\":"); sb.push_i64(kind)
+    sb.push_str(",\"detail\":\""); sb.push_str(lsp.json_escape(detail))
+    sb.push_str("\"}")
+    cnt[0] = cnt[0] + 1
+}
+
+fn lsp_completion_resp(id_raw: str, src: str, line0: i64, col0: i64) -> str {
+    let pref = lsp.dot_prefix_at_pos(src, line0, col0)
+    var sb = StringBuilder.with_capacity(1024)
+    sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":"); sb.push_str(id_raw); sb.push_str(",\"result\":[")
+    var cnt = Vec.with_capacity(2); cnt.push(0)
+    if str.eq(pref, "str") == 1 {
+        lsp_push_comp(sb, cnt, "len", 3, "fn(str) -> i64")
+        lsp_push_comp(sb, cnt, "eq", 3, "fn(str, str) -> i64")
+        lsp_push_comp(sb, cnt, "concat", 3, "fn(str, str) -> str")
+        lsp_push_comp(sb, cnt, "slice", 3, "fn(str, i64, i64) -> str")
+        lsp_push_comp(sb, cnt, "byte_at", 3, "fn(str, i64) -> i64")
+        lsp_push_comp(sb, cnt, "from_i64", 3, "fn(i64) -> str")
+        lsp_push_comp(sb, cnt, "to_i64", 3, "fn(str) -> i64")
+        lsp_push_comp(sb, cnt, "starts_with", 3, "fn(str, str) -> i64")
+    } else if str.eq(pref, "thread") == 1 {
+        lsp_push_comp(sb, cnt, "spawn", 3, "fn(fn() -> i64) -> i64")
+        lsp_push_comp(sb, cnt, "join", 3, "fn(i64) -> i64")
+        lsp_push_comp(sb, cnt, "sleep_ms", 3, "fn(i64)")
+        lsp_push_comp(sb, cnt, "hardware_concurrency", 3, "fn() -> i64")
+    } else if str.eq(pref, "fs") == 1 {
+        lsp_push_comp(sb, cnt, "read_text", 3, "fn(str) -> str")
+        lsp_push_comp(sb, cnt, "write_text", 3, "fn(str, str) -> i64")
+        lsp_push_comp(sb, cnt, "read_bytes", 3, "fn(str) -> Bytes")
+        lsp_push_comp(sb, cnt, "write_bytes", 3, "fn(str, Bytes) -> i64")
+    } else if str.eq(pref, "net") == 1 {
+        lsp_push_comp(sb, cnt, "tcp_connect", 3, "fn(str, i64) -> i64")
+        lsp_push_comp(sb, cnt, "tcp_listen", 3, "fn(str, i64) -> i64")
+        lsp_push_comp(sb, cnt, "tcp_accept", 3, "fn(i64) -> i64")
+        lsp_push_comp(sb, cnt, "tcp_send", 3, "fn(i64, Bytes) -> i64")
+        lsp_push_comp(sb, cnt, "tcp_recv", 3, "fn(i64, i64) -> Bytes")
+    } else {
+        var i: i64 = 0
+        while i < g_sym_def_name.len() && cnt[0] < 128 {
+            let k = g_sym_def_kind[i]
+            let ck = if k == 12 { 3 } else if k == 23 { 22 } else { 13 }
+            let dt = if k == 12 { "fn" } else if k == 23 { "struct" } else { "enum" }
+            lsp_push_comp(sb, cnt, g_sym_def_name.get(i), ck, dt)
+            i += 1
+        }
+        lsp_push_comp(sb, cnt, "println", 3, "builtin")
+        lsp_push_comp(sb, cnt, "eprintln", 3, "builtin")
+        lsp_push_comp(sb, cnt, "panic", 3, "fn(str)")
+        lsp_push_comp(sb, cnt, "Vec", 7, "type")
+        lsp_push_comp(sb, cnt, "Bytes", 7, "type")
+        lsp_push_comp(sb, cnt, "StrVec", 7, "type")
+        lsp_push_comp(sb, cnt, "StrMap", 7, "type")
+        lsp_push_comp(sb, cnt, "StringBuilder", 7, "type")
+    }
+    sb.push_str("]}")
+    sb.finish()
+}
+
+fn run_lsp_server() -> i64 {
+    lsp.lsp_io_init()
+    var doc_uris = StrVec.with_capacity(16)
+    var doc_texts = StrVec.with_capacity(16)
+    var doc_map = StrMap.with_capacity(32)
+    var last_uri = ""
+    loop {
+        let msg = lsp.read_message()
+        if str.len(msg) == 0 { break }
+        let method = lsp.json_get_str(msg, "method")
+        let id_raw = lsp.json_get_id_raw(msg)
+        if str.eq(method, "initialize") == 1 {
+            lsp.write_message(lsp.build_initialize_resp(id_raw))
+        } else if str.eq(method, "shutdown") == 1 {
+            lsp.write_message(lsp.build_null_resp(id_raw))
+        } else if str.eq(method, "exit") == 1 {
+            break
+        } else if str.eq(method, "textDocument/didOpen") == 1 || str.eq(method, "textDocument/didChange") == 1 {
+            let uri = lsp.json_get_str(msg, "uri")
+            let text = lsp.json_get_str(msg, "text")
+            if doc_map.contains(uri) == 1 {
+                let idx = doc_map.get_or(uri, 0)
+                doc_texts.set(idx, text)
+            } else {
+                doc_map.insert(uri, doc_uris.len())
+                doc_uris.push(uri)
+                doc_texts.push(text)
+            }
+            last_uri = uri
+            let notif = lsp_analyze_doc(uri, text)
+            lsp.write_message(notif)
+        } else if str.eq(method, "textDocument/didClose") == 1 {
+            let uri = lsp.json_get_str(msg, "uri")
+            var e1 = Vec.with_capacity(1); var e2 = Vec.with_capacity(1)
+            var e3 = StrVec.with_capacity(1); var e4 = StrVec.with_capacity(1)
+            lsp.write_message(lsp.build_diag_notif(uri, e1, e2, e3, e4))
+        } else if str.eq(method, "textDocument/hover") == 1 {
+            let uri = lsp.json_get_str(msg, "uri")
+            let ln = lsp.json_get_int(msg, "line")
+            let ch = lsp.json_get_int(msg, "character")
+            if doc_map.contains(uri) == 1 {
+                let src = doc_texts.get(doc_map.get_or(uri, 0))
+                if str.eq(last_uri, uri) == 0 { let _ = lsp_analyze_doc(uri, src); last_uri = uri }
+                let word = lsp.word_at_pos(src, ln, ch)
+                lsp.write_message(lsp.build_hover_resp(id_raw, lsp_hover_md(word)))
+            } else {
+                lsp.write_message(lsp.build_null_resp(id_raw))
+            }
+        } else if str.eq(method, "textDocument/definition") == 1 {
+            let uri = lsp.json_get_str(msg, "uri")
+            let ln = lsp.json_get_int(msg, "line")
+            let ch = lsp.json_get_int(msg, "character")
+            if doc_map.contains(uri) == 1 {
+                let src = doc_texts.get(doc_map.get_or(uri, 0))
+                if str.eq(last_uri, uri) == 0 { let _ = lsp_analyze_doc(uri, src); last_uri = uri }
+                let word = lsp.word_at_pos(src, ln, ch)
+                if g_sym_def_idx.contains(word) == 1 {
+                    let sidx = g_sym_def_idx.get_or(word, 0)
+                    lsp.write_message(lsp.build_def_resp(id_raw, lsp.path_to_uri(g_sym_def_file.get(sidx)), g_sym_def_line[sidx], g_sym_def_col[sidx]))
+                } else {
+                    lsp.write_message(lsp.build_null_resp(id_raw))
+                }
+            } else {
+                lsp.write_message(lsp.build_null_resp(id_raw))
+            }
+        } else if str.eq(method, "textDocument/documentSymbol") == 1 {
+            let uri = lsp.json_get_str(msg, "uri")
+            if doc_map.contains(uri) == 1 {
+                let src = doc_texts.get(doc_map.get_or(uri, 0))
+                if str.eq(last_uri, uri) == 0 { let _ = lsp_analyze_doc(uri, src); last_uri = uri }
+                lsp.write_message(lsp_doc_symbols_resp(id_raw, lsp.uri_to_path(uri)))
+            } else {
+                lsp.write_message(lsp.build_null_resp(id_raw))
+            }
+        } else if str.eq(method, "textDocument/completion") == 1 {
+            let uri = lsp.json_get_str(msg, "uri")
+            let ln = lsp.json_get_int(msg, "line")
+            let ch = lsp.json_get_int(msg, "character")
+            if doc_map.contains(uri) == 1 {
+                let src = doc_texts.get(doc_map.get_or(uri, 0))
+                if str.eq(last_uri, uri) == 0 { let _ = lsp_analyze_doc(uri, src); last_uri = uri }
+                lsp.write_message(lsp_completion_resp(id_raw, src, ln, ch))
+            } else {
+                lsp.write_message(lsp.build_null_resp(id_raw))
+            }
+        } else if str.len(id_raw) > 0 {
+            lsp.write_message(lsp.build_null_resp(id_raw))
+        }
+    }
+    0
+}
+
+// ===========================================================================
 // 6. Self-Hosted Zero-LLVM CLI Entry Point
 // ===========================================================================
 pub fn main() -> i64 {
     let argc = sys.argc()
     if argc < 2 {
-        println("ichor 0.4.0 (100% pure-ichor self-hosted, 0% LLVM, 0% Clang, 0% Go, 0% C, octagon-dbm, arm64, x86-64, wasm32)")
+        println("ichor 0.5.0 (100% pure-ichor self-hosted, 0% LLVM, 0% Clang, 0% Go, 0% C, octagon-dbm, arm64, x86-64, windows-x64, wasm32)")
         return 0
     }
     let cmd = sys.arg(1)
     if str.eq(cmd, "--version") == 1 || str.eq(cmd, "-V") == 1 || str.eq(cmd, "version") == 1 {
-        println("ichor 0.4.0 (100% pure-ichor self-hosted, 0% LLVM, 0% Clang, 0% Go, 0% C, octagon-dbm, arm64, x86-64, wasm32)")
+        println("ichor 0.5.0 (100% pure-ichor self-hosted, 0% LLVM, 0% Clang, 0% Go, 0% C, octagon-dbm, arm64, x86-64, windows-x64, wasm32)")
         return 0
     }
     if str.eq(cmd, "--help") == 1 || str.eq(cmd, "-h") == 1 || str.eq(cmd, "help") == 1 {
-        println("Ichor 0.4.0 — 100% Pure-Ichor Zero-LLVM Self-Hosted Systems Compiler (0% LLVM, 0% Clang, 0% C)")
-        println("  ichor build <file.ichor> [--target native|macos-arm64|linux-x64|linux-arm64|wasm32] [--emit-mir] [-o out]")
+        println("Ichor 0.5.0 — 100% Pure-Ichor Zero-LLVM Self-Hosted Systems Compiler (0% LLVM, 0% Clang, 0% MSVC, 0% C)")
+        println("  ichor build <file.ichor> [--target native|macos-arm64|linux-x64|linux-arm64|windows-x64|wasm32] [--emit-mir] [-o out]")
         println("  ichor run <file.ichor>        Compile and execute natively (zero external toolchain)")
-        println("  ichor test <file.ichor>       Compile and run all `test \"...\" { ... }` blocks")
+        println("  ichor test <file.ichor...>    Compile and run all `test \"...\" { ... }` blocks with timing")
+        println("  ichor fmt [--check|-w] <file> Format Ichor source code deterministically")
+        println("  ichor lsp                     Start built-in LSP 3.17 language server over stdio")
         println("  ichor check <file.ichor>      Parse & verify with 2n x 2n Octagon DBM")
         println("  ichor verify <file.ichor>     Print Octagon DBM proof statistics")
         println("  ichor audit <file.ichor>      Audit declared effects & capabilities")
         println("  ichor emit-mir <in> <out.mir> Emit optimized typed SSA MIR")
         println("  ichor --version               Print compiler version")
+        return 0
+    }
+    if str.eq(cmd, "lsp") == 1 {
+        return run_lsp_server()
+    }
+    if str.eq(cmd, "fmt") == 1 && argc >= 3 {
+        var check_only: i64 = 0
+        var write_in_place: i64 = 0
+        var files = StrVec.with_capacity(8)
+        var ai: i64 = 2
+        while ai < argc {
+            let a = sys.arg(ai)
+            if str.eq(a, "--check") == 1 { check_only = 1 }
+            else if str.eq(a, "-w") == 1 || str.eq(a, "--write") == 1 { write_in_place = 1 }
+            else { files.push(a) }
+            ai += 1
+        }
+        if files.len() == 0 {
+            eprintln("ichor fmt: missing input file")
+            return 1
+        }
+        var unformatted: i64 = 0
+        var fi: i64 = 0
+        while fi < files.len() {
+            let fp = files.get(fi)
+            let src = fs.read_text(fp)
+            let out = fmt.format_source(src)
+            if check_only == 1 {
+                if str.eq(src, out) == 0 {
+                    eprintln(str.concat("ichor fmt: unformatted: ", fp))
+                    unformatted += 1
+                }
+            } else if write_in_place == 1 {
+                if str.eq(src, out) == 0 {
+                    if fs.write_text(fp, out) == 0 {
+                        eprintln(str.concat("ichor fmt: write failed: ", fp))
+                        return 1
+                    }
+                }
+            } else {
+                print(out)
+            }
+            fi += 1
+        }
+        if check_only == 1 && unformatted > 0 { return 1 }
         return 0
     }
     if (str.eq(cmd, "emit-mir") == 1 || str.eq(cmd, "emit-ir") == 1) && argc >= 4 {
@@ -12041,7 +12907,7 @@ pub fn main() -> i64 {
         let src = fs.read_text(in_path)
         let bin = compile_to_native_bytes(src, detect_host_arch(), detect_host_os(), base_of_path(in_path))
         if g_oct_errors > 0 || g_type_errors > 0 { return 1 }
-        let bin_path = "/tmp/ichor_run_tmp"
+        let bin_path = if detect_host_os() == 3 { "ichor_run_tmp.exe" } else { "/tmp/ichor_run_tmp" }
         if ichor_fs_write_exec(bin_path, bin) == 0 {
             eprintln("ichor run: failed to write executable")
             return 1
@@ -12051,21 +12917,47 @@ pub fn main() -> i64 {
         return 0
     }
     if str.eq(cmd, "test") == 1 && argc >= 3 {
-        g_include_rt = 1
-        let in_path = sys.arg(2)
-        g_cur_file = in_path
-        let src = fs.read_text(in_path)
-        g_test_mode = 1
-        let bin = compile_to_native_bytes(src, detect_host_arch(), detect_host_os(), base_of_path(in_path))
-        g_test_mode = 0
-        if g_oct_errors > 0 || g_type_errors > 0 { return 1 }
-        let bin_path = "/tmp/ichor_test_tmp"
-        if ichor_fs_write_exec(bin_path, bin) == 0 {
-            eprintln("ichor test: failed to write executable")
-            return 1
+        var passed_files: i64 = 0
+        var failed_files: i64 = 0
+        let t_all = time.now_ns()
+        var ai: i64 = 2
+        while ai < argc {
+            let in_path = sys.arg(ai)
+            let t0 = time.now_ns()
+            g_include_rt = 1
+            g_cur_file = in_path
+            let src = fs.read_text(in_path)
+            g_test_mode = 1
+            let bin = compile_to_native_bytes(src, detect_host_arch(), detect_host_os(), base_of_path(in_path))
+            g_test_mode = 0
+            if g_oct_errors > 0 || g_type_errors > 0 {
+                failed_files += 1
+                ai += 1
+                continue
+            }
+            let bin_path = if detect_host_os() == 3 { "ichor_test_tmp.exe" } else { "/tmp/ichor_test_tmp" }
+            if ichor_fs_write_exec(bin_path, bin) == 0 {
+                eprintln("ichor test: failed to write executable")
+                failed_files += 1
+                ai += 1
+                continue
+            }
+            let rrc = sys.exec(bin_path)
+            let dt_ms = (time.now_ns() - t0) / 1000000
+            if rrc != 0 {
+                eprintln(str.concat("FAIL  ", str.concat(in_path, str.concat(" (", str.concat(str.from_i64(dt_ms), " ms)")))))
+                failed_files += 1
+            } else {
+                println(str.concat("PASS  ", str.concat(in_path, str.concat(" (", str.concat(str.from_i64(dt_ms), " ms)")))))
+                passed_files += 1
+            }
+            ai += 1
         }
-        let rrc = sys.exec(bin_path)
-        if rrc != 0 { return 1 }
+        if argc > 3 {
+            let total_ms = (time.now_ns() - t_all) / 1000000
+            println(str.concat("ichor test summary: ", str.concat(str.from_i64(passed_files), str.concat(" files passed, ", str.concat(str.from_i64(failed_files), str.concat(" failed (", str.concat(str.from_i64(total_ms), " ms)")))))))
+        }
+        if failed_files > 0 { return 1 }
         return 0
     }
     if str.eq(cmd, "build") == 1 && argc >= 3 {
@@ -12115,6 +13007,8 @@ pub fn main() -> i64 {
             t_arch = 2; t_os = 2
         } else if str.eq(target, "linux-arm64") == 1 || str.eq(target, "linux-aarch64") == 1 {
             t_arch = 1; t_os = 2
+        } else if str.eq(target, "windows-x64") == 1 || str.eq(target, "windows-x86_64") == 1 || str.eq(target, "win64") == 1 || str.eq(target, "windows") == 1 {
+            t_arch = 2; t_os = 3
         } else {
             t_arch = detect_host_arch()
             t_os = detect_host_os()

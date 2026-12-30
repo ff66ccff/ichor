@@ -1,0 +1,347 @@
+// std/url.ichor — 100% Pure-Ichor RFC 3986 / WHATWG URL Parser, Resolver & Query Codec (`std.url`)
+//
+// Zero external dependencies, zero C:
+//   - Parses `scheme://[userinfo@]host[:port][/path][?query][#fragment]` (incl. IPv6 `[::1]:port`)
+//   - Built-in default ports for `http`, `https`, `ws`, `wss`, `postgres`/`postgresql`, `mysql`, `redis`, `rediss`
+//   - RFC 3986 percent-encoding / decoding, path normalization (`.` / `..`), relative URL resolution,
+//     and query string lookup (`query_get`).
+
+pub struct Url {
+    scheme: str,
+    userinfo: str,
+    host: str,
+    port: i64,
+    path: str,
+    query: str,
+    fragment: str,
+    raw: str
+}
+
+fn lower_ascii(s: str) -> str {
+    let n = str.len(s)
+    var sb = StringBuilder.with_capacity(n + 4)
+    var i: i64 = 0
+    while i < n {
+        var c = str.byte_at(s, i)
+        if c >= 65 && c <= 90 { c += 32 }
+        sb.push_byte(c)
+        i += 1
+    }
+    sb.finish()
+}
+
+fn trim_ws(s: str) -> str {
+    let n = str.len(s)
+    var a: i64 = 0
+    while a < n {
+        let c = str.byte_at(s, a)
+        if c == 32 || c == 9 || c == 10 || c == 13 { a += 1 } else { break }
+    }
+    var b = n
+    while b > a {
+        let c = str.byte_at(s, b - 1)
+        if c == 32 || c == 9 || c == 10 || c == 13 { b -= 1 } else { break }
+    }
+    str.slice(s, a, b)
+}
+
+fn hex_val(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    return -1
+}
+
+fn hex_char(v: i64) -> i64 {
+    let d = v & 15
+    if d < 10 { return 48 + d }
+    return 55 + d
+}
+
+pub fn default_port(scheme: str) -> i64 {
+    if str.eq(scheme, "http") == 1 || str.eq(scheme, "ws") == 1 { return 80 }
+    if str.eq(scheme, "https") == 1 || str.eq(scheme, "wss") == 1 { return 443 }
+    if str.eq(scheme, "postgres") == 1 || str.eq(scheme, "postgresql") == 1 { return 5432 }
+    if str.eq(scheme, "mysql") == 1 { return 3306 }
+    if str.eq(scheme, "redis") == 1 || str.eq(scheme, "rediss") == 1 { return 6379 }
+    return 0
+}
+
+pub fn percent_encode(s: str) -> str {
+    let n = str.len(s)
+    var sb = StringBuilder.with_capacity(n + 16)
+    var i: i64 = 0
+    while i < n {
+        let c = str.byte_at(s, i) & 255
+        let unreserved = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+                         (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95 || c == 126
+        if unreserved {
+            sb.push_byte(c)
+        } else {
+            sb.push_byte(37)
+            sb.push_byte(hex_char(c >> 4))
+            sb.push_byte(hex_char(c & 15))
+        }
+        i += 1
+    }
+    sb.finish()
+}
+
+pub fn percent_decode(s: str) -> str {
+    let n = str.len(s)
+    var sb = StringBuilder.with_capacity(n + 8)
+    var i: i64 = 0
+    while i < n {
+        let c = str.byte_at(s, i)
+        if c == 37 && i + 2 < n {
+            let h1 = hex_val(str.byte_at(s, i + 1))
+            let h2 = hex_val(str.byte_at(s, i + 2))
+            if h1 >= 0 && h2 >= 0 {
+                sb.push_byte((h1 << 4) | h2)
+                i += 3
+                continue
+            }
+        }
+        sb.push_byte(c)
+        i += 1
+    }
+    sb.finish()
+}
+
+pub fn normalize_path(path: str) -> str {
+    let n = str.len(path)
+    if n == 0 { return "/" }
+    var segs = StrVec.with_capacity(16)
+    var i: i64 = 0
+    let trailing_slash = if n > 0 && str.byte_at(path, n - 1) == 47 { 1 } else { 0 }
+    while i < n {
+        while i < n && str.byte_at(path, i) == 47 { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && str.byte_at(path, i) != 47 { i += 1 }
+        let seg = str.slice(path, start, i)
+        if str.eq(seg, ".") == 1 {
+            continue
+        } else if str.eq(seg, "..") == 1 {
+            if segs.len() > 0 { let _ = segs.pop() }
+        } else {
+            segs.push(seg)
+        }
+    }
+    var sb = StringBuilder.with_capacity(n + 8)
+    sb.push_byte(47)
+    var k: i64 = 0
+    while k < segs.len() {
+        if k > 0 { sb.push_byte(47) }
+        sb.push_str(segs.get(k))
+        k += 1
+    }
+    if trailing_slash == 1 && segs.len() > 0 { sb.push_byte(47) }
+    sb.finish()
+}
+
+pub fn parse(raw_in: str) -> Url {
+    let s = trim_ws(raw_in)
+    let n = str.len(s)
+    var colon: i64 = -1
+    var i: i64 = 0
+    while i < n {
+        let c = str.byte_at(s, i)
+        if c == 58 { colon = i; break }
+        let ok = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) ||
+                 (i > 0 && ((c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46))
+        if ok == 0 { break }
+        i += 1
+    }
+    var scheme = "https"
+    var rest_start: i64 = 0
+    if colon > 0 {
+        scheme = lower_ascii(str.slice(s, 0, colon))
+        rest_start = colon + 1
+    }
+    var frag_pos = n
+    i = rest_start
+    while i < n {
+        if str.byte_at(s, i) == 35 { frag_pos = i; break }
+        i += 1
+    }
+    let frag = if frag_pos < n { str.slice(s, frag_pos + 1, n) } else { "" }
+    let before_frag = str.slice(s, rest_start, frag_pos)
+    let bn = str.len(before_frag)
+    if str.eq(scheme, "file") == 1 {
+        var fp = before_frag
+        if str.starts_with(fp, "//") == 1 { fp = str.slice(fp, 2, str.len(fp)) }
+        return Url { scheme: "file", userinfo: "", host: "", port: 0, path: fp, query: "", fragment: frag, raw: s }
+    }
+    var auth_start: i64 = 0
+    if bn >= 2 && str.byte_at(before_frag, 0) == 47 && str.byte_at(before_frag, 1) == 47 {
+        auth_start = 2
+    }
+    var path_pos = bn
+    i = auth_start
+    while i < bn {
+        let c = str.byte_at(before_frag, i)
+        if c == 47 || c == 63 { path_pos = i; break }
+        i += 1
+    }
+    var auth = str.slice(before_frag, auth_start, path_pos)
+    let an = str.len(auth)
+    var at_pos: i64 = -1
+    i = 0
+    while i < an {
+        if str.byte_at(auth, i) == 64 { at_pos = i }
+        i += 1
+    }
+    var userinfo = ""
+    if at_pos >= 0 {
+        userinfo = str.slice(auth, 0, at_pos)
+        auth = str.slice(auth, at_pos + 1, an)
+    }
+    var host = ""
+    var port = default_port(scheme)
+    let hn = str.len(auth)
+    if hn > 0 && str.byte_at(auth, 0) == 91 {
+        var rb = hn
+        i = 1
+        while i < hn {
+            if str.byte_at(auth, i) == 93 { rb = i; break }
+            i += 1
+        }
+        host = lower_ascii(str.slice(auth, 1, rb))
+        if rb + 2 < hn && str.byte_at(auth, rb + 1) == 58 {
+            let pv = str.to_i64(str.slice(auth, rb + 2, hn))
+            if pv > 0 && pv <= 65535 { port = pv }
+        }
+    } else {
+        var pcol: i64 = -1
+        i = 0
+        while i < hn {
+            if str.byte_at(auth, i) == 58 { pcol = i; break }
+            i += 1
+        }
+        if pcol >= 0 {
+            host = lower_ascii(str.slice(auth, 0, pcol))
+            let pv = str.to_i64(str.slice(auth, pcol + 1, hn))
+            if pv > 0 && pv <= 65535 { port = pv }
+        } else {
+            host = lower_ascii(auth)
+        }
+    }
+    let pq = if path_pos < bn { str.slice(before_frag, path_pos, bn) } else { "/" }
+    let pqn = str.len(pq)
+    var qpos = pqn
+    i = 0
+    while i < pqn {
+        if str.byte_at(pq, i) == 63 { qpos = i; break }
+        i += 1
+    }
+    var path = if qpos == 0 { "/" } else { str.slice(pq, 0, qpos) }
+    let query = if qpos < pqn { str.slice(pq, qpos + 1, pqn) } else { "" }
+    if str.len(path) == 0 || str.byte_at(path, 0) != 47 {
+        path = str.concat("/", path)
+    }
+    Url { scheme: scheme, userinfo: userinfo, host: host, port: port, path: path, query: query, fragment: frag, raw: s }
+}
+
+pub fn origin(u: Url) -> str {
+    var sb = StringBuilder.with_capacity(64)
+    sb.push_str(u.scheme)
+    sb.push_str("://")
+    sb.push_str(u.host)
+    let def_p = default_port(u.scheme)
+    if u.port != def_p && u.port > 0 {
+        sb.push_byte(58)
+        sb.push_i64(u.port)
+    }
+    sb.finish()
+}
+
+pub fn host_header(u: Url) -> str {
+    let def_p = default_port(u.scheme)
+    if u.port != def_p && u.port > 0 {
+        var sb = StringBuilder.with_capacity(str.len(u.host) + 8)
+        sb.push_str(u.host)
+        sb.push_byte(58)
+        sb.push_i64(u.port)
+        return sb.finish()
+    }
+    u.host
+}
+
+pub fn request_target(u: Url) -> str {
+    if str.len(u.query) == 0 { return u.path }
+    str.concat(u.path, str.concat("?", u.query))
+}
+
+pub fn resolve(base_str: str, rel_in: str) -> str {
+    let rel = trim_ws(rel_in)
+    let rn = str.len(rel)
+    if rn == 0 { return base_str }
+    var i: i64 = 0
+    while i < rn {
+        let c = str.byte_at(rel, i)
+        if c == 58 && i > 0 { return rel }
+        let ok = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) ||
+                 (i > 0 && ((c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46))
+        if ok == 0 { break }
+        i += 1
+    }
+    let b = parse(base_str)
+    if rn >= 2 && str.byte_at(rel, 0) == 47 && str.byte_at(rel, 1) == 47 {
+        return str.concat(b.scheme, str.concat(":", rel))
+    }
+    if str.byte_at(rel, 0) == 35 {
+        let base_no_frag = if str.len(b.query) > 0 {
+            str.concat(origin(b), str.concat(b.path, str.concat("?", b.query)))
+        } else {
+            str.concat(origin(b), b.path)
+        }
+        return str.concat(base_no_frag, rel)
+    }
+    if str.byte_at(rel, 0) == 63 {
+        return str.concat(origin(b), str.concat(b.path, rel))
+    }
+    var split_pos = rn
+    i = 0
+    while i < rn {
+        let c = str.byte_at(rel, i)
+        if c == 63 || c == 35 { split_pos = i; break }
+        i += 1
+    }
+    let rpath = str.slice(rel, 0, split_pos)
+    let rsuf = str.slice(rel, split_pos, rn)
+    var full_path = ""
+    if str.len(rpath) > 0 && str.byte_at(rpath, 0) == 47 {
+        full_path = normalize_path(rpath)
+    } else {
+        var last_sl: i64 = 0
+        let bp = b.path
+        let bpn = str.len(bp)
+        i = 0
+        while i < bpn {
+            if str.byte_at(bp, i) == 47 { last_sl = i }
+            i += 1
+        }
+        let dir = str.slice(bp, 0, last_sl + 1)
+        full_path = normalize_path(str.concat(dir, rpath))
+    }
+    str.concat(origin(b), str.concat(full_path, rsuf))
+}
+
+pub fn query_get(query: str, key: str) -> str {
+    let n = str.len(query)
+    var pos: i64 = 0
+    while pos < n {
+        var amp = pos
+        while amp < n && str.byte_at(query, amp) != 38 { amp += 1 }
+        var eq = pos
+        while eq < amp && str.byte_at(query, eq) != 61 { eq += 1 }
+        let k = percent_decode(str.slice(query, pos, eq))
+        if str.eq(k, key) == 1 {
+            if eq < amp { return percent_decode(str.slice(query, eq + 1, amp)) }
+            return ""
+        }
+        pos = amp + 1
+    }
+    ""
+}

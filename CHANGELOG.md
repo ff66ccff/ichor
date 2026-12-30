@@ -4,6 +4,70 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.5.0] - 2026-12-30
+
+### Summary — Five Production Pillars in 100% Pure `.ichor` (0% LLVM, 0% Clang, 0% MSVC, 35/35 Audit)
+
+Completes all five major production-readiness pillars across **macOS ARM64**, **Linux x86-64 / ARM64**, **native Windows x86-64 (PE32+ `.exe`)**, and **Wasm32** with zero external toolchains and zero foreign source files:
+
+1. **Stdlib TLS 1.3 + Encrypted Clients + Core Stdlib (`std/tls.ichor`, `std/url.ichor`, `std/compress.ichor`, `std/regex.ichor`, `std/http.ichor`, `std/pg.ichor`, `std/mysql.ichor`, `std/redis.ichor`)**:
+   - **`std/tls.ichor`**: Pure-Ichor TLS 1.3 / 1.2 client (`X25519`, `AES-128-GCM`, `ChaCha20-Poly1305`, `HKDF-SHA256`, X.509 ASN.1 DER parsing, RFC 6125 hostname & wildcard verification, system CA PEM loader, and STARTTLS `upgrade`).
+   - **`std/url.ichor`**: RFC 3986 URL parser/builder (IPv6, query params, percent codec, relative resolution, default DB/TLS ports).
+   - **`std/compress.ichor`**: Real LZ77 + Huffman Deflate (RFC 1951), Zlib (RFC 1950), Gzip (RFC 1952), IEEE CRC-32, and Adler-32.
+   - **`std/regex.ichor`**: Linear-time Thompson NFA regex engine (ReDoS-proof: `(a+)+b` over 60 chars completes in < 200 ms), supporting classes, quantifiers `{m,n}`, `find_all`, `replace`, and `split`.
+   - **Encrypted Clients**: `std/http.ichor` gains `https://`, automatic `301–308` redirect following, and `Content-Encoding: gzip`/`deflate` auto-decompression (verified live against `https://ichorlang.org/` in CI); `std/pg.ichor` adds `connect_tls` via PostgreSQL `SSLRequest`; `std/mysql.ichor` adds `connect_tls` via `CLIENT_SSL`; `std/redis.ichor` adds `connect_tls`.
+2. **Native OS Multi-Threading, Hardware Atomics & Synchronization (`std/thread.ichor`, `std/sync.ichor`)**:
+   - Hardware atomic MIR ops (`MOP_ATOMIC_LOAD/STORE/XADD/XCHG/CAS`, `MOP_FENCE`) lowered directly to **ARM64 `LDAR`/`STLR`/`LDAXR`/`STLXR`/`DMB ISH`** and **x86-64 `LOCK XADD`/`LOCK CMPXCHG`/`XCHG`/`MFENCE`**.
+   - Native POSIX `pthreads` (macOS/Linux) and Win32 `CreateThread`/`SRWLOCK`/`CONDITION_VARIABLE` (Windows) threads supporting both named functions and capturing closures, capability-gated under `with sys.Thread` (rejected inside `with pure`).
+   - `std/sync.ichor`: `AtomicI64`, OS `Mutex`, `RwLock`, `CondVar`, and bounded/unbounded MPMC `Channel`. Stress-verified across macOS ARM64, Linux x86-64, and native Windows 11 (8 threads × 50k HW `fetch_add` + CAS, 6-thread Mutex, RwLock, 4p+4c MPMC Channel).
+3. **Declarative `extern "<lib>"` FFI (`compiler/ichorc.ichor`, `runtime/runtime.ichor`)**:
+   - `extern "<lib>" { fn name(...) -> ret [= "csym"] }` supporting `"C"`, `"libm"`, `"libsqlite3"`, and arbitrary `.dylib`/`.so`/`.dll` libraries via cached global function-pointer slots (`dlopen`/`dlsym` on POSIX; `LoadLibraryA`/`GetProcAddress` with `ucrtbase.dll` → `msvcrt.dll` → `kernel32.dll` lookup on Windows), automatic C-string ↔ Ichor `str` marshaling, and static capability gating under `with sys.Ffi` (rejected inside `with pure`).
+4. **Native Windows x86-64 (`--target windows-x64`) PE32+ Linker & Win64 ABI (`compiler/pe_linker.ichor`, `compiler/x64_isel.ichor`, `runtime/runtime.ichor`)**:
+   - Direct zero-MSVC / zero-MinGW PE32+ `.exe` linker emitting `.text`, `.rdata`, `.data`, and `.idata` (importing only `KERNEL32.dll`, `msvcrt.dll`, `ws2_32.dll`, `bcrypt.dll`).
+   - Full Microsoft x64 ABI (32-byte shadow space, positional `RCX/RDX/R8/R9` & `XMM0..3`, callee-saved `RDI/RSI/XMM6..15`, varargs float mirroring, 4 KiB stack guard probing) and Win32 runtime (`QueryPerformanceCounter`, `BCryptGenRandom`, `GetCommandLineA`, Win32 threads/SRWLOCK/CondVar, Winsock2).
+   - **3-OS Bit-Identical Self-Hosting**: `ichor.exe` cross-compiled on macOS ARM64 == cross-compiled on Linux x86-64 == self-hosted Stage-1 == self-hosted Stage-2 on real **Windows 11** (`dc2fbc4c...`), passing 5/5 native Windows 11 tests + GitHub Actions `windows-latest` CI.
+5. **Developer Tooling (`ichor lsp`, `ichor fmt`, `ichor test`) + Zero-DWARF Source-Mapped Stack Traces (`compiler/lsp.ichor`, `compiler/fmt.ichor`, `compiler/native_obj.ichor`, `runtime/runtime.ichor`)**:
+   - **`ichor lsp`**: Built-in JSON-RPC 2.0 LSP 3.17 language server over stdio (`initialize`, live Octagon/capability/type `publishDiagnostics`, `hover`, `definition`, `documentSymbol`, `completion`, `shutdown`/`exit`).
+   - **`ichor fmt [--check|-w] <file...>`**: Deterministic, comment/string-preserving, idempotent source formatter.
+   - **`ichor test <file...>`**: Multi-file timed native test runner.
+   - **Source-Mapped Runtime Stack Traces & `panic(msg)`**: Compact PC → `(fn, file:line)` table embedded directly in `.rodata` (`__ICHOR_SYMTAB__`) with hardware FP-chain unwinding (`X29/LR` on ARM64, `RBP/RIP` on x86-64) on macOS, Linux, and Windows — zero DWARF, zero PDB, zero `libunwind`.
+
+### Zero-LLVM Native Backend Optimizations — Measured ABBA Before (`v0.4.1`) → After (`v0.5.0`)
+
+Added in [`compiler/mir_opt.ichor`](compiler/mir_opt.ichor), [`compiler/arm64_enc.ichor`](compiler/arm64_enc.ichor), [`compiler/arm64_isel.ichor`](compiler/arm64_isel.ichor), and [`compiler/x64_isel.ichor`](compiler/x64_isel.ichor):
+- **Small-function MIR inliner** (acyclic leaf & bounds-check helpers), **loop-invariant `f64` constant hoisting** to dominating call-free pre-headers, **dead write-only `slot.store` elimination**, **trivial jump threading**, **nested `(icmp ...) == 0|1` branch fusion**, **exact signed power-of-2 `SDIV`/`SREM` shift-bias lowering**, **immediate shift & `[base + imm]` load/store offset folding**, **per-slot call-crossing analysis** promoting hot `f64`/GPR slots to caller-saved registers inside non-leaf functions (e.g. `main()`), and **ARMv8.2 Crypto Hardware SHA-256 (`SHA256H`/`SHA256H2`/`SHA256SU0`/`SHA256SU1` + NEON)** on macOS ARM64.
+
+Reproducible paired ABBA runs (median of 3 runs, bit-exact checksum parity verified on all 9/9 + 256/256 `diff_fuzz` == `8222573548489961324` + 18/18 `bench/run_vs_grace.ichor`):
+
+| Benchmark | Apple Silicon ARM64 (`mote`, CPU ms) `v0.4.1 → v0.5.0` | ARM64 Speedup | Linux x86-64 (`xiaomi-gpu` WSL2, wall ms) `v0.4.1 → v0.5.0` | x86-64 Speedup | Bit-Exact |
+|---|---:|---:|---:|---:|---|
+| **`sha256` (64 MB)** | `592.4 → 28.9 ms` | **20.47×** | `2071.7 → 2075.4 ms` | `1.00×` | OK |
+| **`quicksort` (2M i64)** | `261.0 → 174.5 ms` | **1.50×** | `716.4 → 481.4 ms` | **1.49×** | OK |
+| **`spectral_norm` (N=2000)** | `377.7 → 279.0 ms` | **1.35×** | `2132.3 → 1694.8 ms` | **1.26×** | OK |
+| **`nbody` (5M steps)** | `249.4 → 189.3 ms` | **1.32×** | `1876.8 → 1777.3 ms` | **1.06×** | OK |
+| **`mandelbrot` (2000×2000)** | `1297.7 → 1287.0 ms` | `1.01×` | `9274.0 → 7561.2 ms` | **1.23×** | OK |
+| **`sort` (1M i64)** | `31.9 → 30.7 ms` | **1.04×** | `119.6 → 98.4 ms` | **1.22×** | OK |
+| **`json` (16 MB)** | `12.6 → 13.5 ms` | `0.94×` | `62.7 → 56.9 ms` | **1.10×** | OK |
+| **`sieve_50m` (50M)** | `223.6 → 224.0 ms` | `1.00×` | `454.2 → 486.3 ms` | `0.93×` | OK |
+| **`crc32c` (64 MB)** | `19.8 → 20.0 ms` | `0.99×` | `48.8 → 60.0 ms` | `0.81×` | OK |
+
+*Honest negative boundaries & tradeoffs*:
+- Hardware SHA-256 (`SHA256H/H2/SU0/SU1`) is enabled only on macOS ARM64 (`target_arch == 1 && target_os == 1`, where Apple Silicon guarantees ARMv8.2 Crypto); Linux ARM64 and x86-64 stay on portable scalar SHA-256 (`1.00×`) for universal CPU compatibility.
+- On Linux x86-64, `crc32c` (`48.8 → 60.0 ms`) and `sieve_50m` (`454.2 → 486.3 ms`) showed modest regression (`0.81×` / `0.93×`) from extra inlined bounds-check code layout/alignment shifts, and full compiler self-host time increased from `2.34 s → 2.64 s` on WSL2 due to the MIR inliner/LICM passes and ~1,800 LOC of new PE32+/LSP/fmt compiler code. All passes are isolated in `compiler/mir_opt.ichor` and can be toggled independently.
+
+### Verified 4-Platform Cross-Arch Bit-Identical SHA-256 Checksums (`v0.5.0`)
+
+Verified bit-for-bit identical across native **macOS ARM64**, **Linux x86-64**, and (for `windows-x64`) native **Windows 11**:
+
+```text
+265de7b009a267e24a6b31e33a33b74ada1d2a97447a48a7f937edc97b4e23bb  ichor-0.5.0-darwin-arm64 (1,223,561 B)
+b9d779b61301fd37622b19113ccddab1b65fe31b1e74784d375fc2973d8b2fa9  ichor-0.5.0-linux-x64    (1,707,928 B)
+9372ea8168d35da92e9916ad56e8c61a653a4f37090f57387be19ca41eb9866d  ichor-0.5.0-linux-arm64  (1,249,176 B)
+dc2fbc4c3e2cb508201432a2474ad98cefec9144dd3e5e6383d370295c87c4a7  ichor-0.5.0-windows-x64.exe (1,610,752 B)
+```
+
+---
+
 ## [0.4.1] - 2026-12-30
 
 ### Interactive TUI & Real-World Neovim Compatibility Fixes
