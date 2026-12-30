@@ -100,8 +100,875 @@ fn is_libm_sym(s: str) -> i64 {
     0
 }
 
+fn is_static_x64_sym(s: str) -> i64 {
+    if str.eq(s, "malloc") == 1 || str.eq(s, "calloc") == 1 || str.eq(s, "realloc") == 1 || str.eq(s, "free") == 1 ||
+       str.eq(s, "memcpy") == 1 || str.eq(s, "memmove") == 1 || str.eq(s, "memset") == 1 || str.eq(s, "memcmp") == 1 ||
+       str.eq(s, "strlen") == 1 || str.eq(s, "madvise") == 1 ||
+       str.eq(s, "printf") == 1 || str.eq(s, "puts") == 1 || str.eq(s, "write") == 1 ||
+       str.eq(s, "fopen") == 1 || str.eq(s, "fseek") == 1 || str.eq(s, "ftell") == 1 ||
+       str.eq(s, "fread") == 1 || str.eq(s, "fclose") == 1 ||
+       str.eq(s, "abort") == 1 || str.eq(s, "exit") == 1 || str.eq(s, "_exit") == 1 || str.eq(s, "getenv") == 1 {
+        return 1
+    }
+    0
+}
+
+fn rodata_has_f64_fmt(ro: Bytes) -> i64 {
+    // Check for "%.15g" (37, 46, 49, 53, 103) — programs formatting f64 use dynamic glibc printf
+    let n = ro.len()
+    var i: i64 = 0
+    while i + 5 <= n {
+        if ro[i] == 37 && ro[i + 1] == 46 && ro[i + 2] == 49 && ro[i + 3] == 53 && ro[i + 4] == 103 {
+            return 1
+        }
+        i += 1
+    }
+    0
+}
+
+fn strvec_has(sv: StrVec, s: str) -> i64 {
+    var i: i64 = 0
+    while i < sv.len() {
+        if str.eq(sv.get(i), s) == 1 { return 1 }
+        i += 1
+    }
+    0
+}
+
+fn strvec_find(sv: StrVec, s: str) -> i64 {
+    var i: i64 = 0
+    while i < sv.len() {
+        if str.eq(sv.get(i), s) == 1 { return i }
+        i += 1
+    }
+    return -1
+}
+
+// Linux x86-64 Zero-Libc Static Direct-Syscall ELF64 Linker
+// Eliminates ld-linux.so / libc.so.6 dynamic startup overhead (<0.4 ms startup, <1 KiB minimal ELF, ~0.6 MiB RSS floor!)
+fn link_elf64_static_x64(imps: StrVec) -> Bytes {
+    let BASE: i64 = 0x400000
+    let SEG_ALIGN: i64 = 0x1000
+
+    // Expand internal stub dependencies (calloc -> malloc, realloc -> malloc + free)
+    var need = StrVec.with_capacity(imps.len() + 4)
+    var i: i64 = 0
+    while i < imps.len() { need.push(imps.get(i)); i += 1 }
+    if strvec_has(need, "calloc") == 1 && strvec_has(need, "malloc") == 0 { need.push("malloc") }
+    if strvec_has(need, "realloc") == 1 {
+        if strvec_has(need, "malloc") == 0 { need.push("malloc") }
+        if strvec_has(need, "free") == 0 { need.push("free") }
+    }
+    let need_bss: i64 = if strvec_has(need, "malloc") == 1 || strvec_has(need, "calloc") == 1 ||
+                           strvec_has(need, "realloc") == 1 || strvec_has(need, "free") == 1 ||
+                           strvec_has(need, "getenv") == 1 { 1 } else { 0 }
+
+    let code = obj.code_buf()
+    let rodata = obj.rodata_buf()
+    let data = obj.data_buf()
+    let has_rw: i64 = if data.len() > 0 || need_bss == 1 { 1 } else { 0 }
+
+    // Emit _start + only the referenced static direct-syscall stubs into `stubs`
+    var stubs = Bytes.with_capacity(1024)
+    var stub_names = StrVec.with_capacity(24)
+    var stub_offs = Vec.with_capacity(24)
+    var bss_fix_offs = Vec.with_capacity(32)
+    var bss_fix_disps = Vec.with_capacity(32)
+    var icall_fix_offs = Vec.with_capacity(16)
+    var icall_fix_syms = StrVec.with_capacity(16)
+
+    // _start (offset 0 of stubs)
+    x64.xor_rr(stubs, X64_RBP, X64_RBP)
+    x64.mov_rm64(stubs, X64_RDI, X64_RSP, 0)         // argc
+    x64.lea_m(stubs, X64_RSI, X64_RSP, 8)            // argv
+    if need_bss == 1 {
+        x64.lea_sib(stubs, X64_RDX, X64_RSI, X64_RDI, 3, 8) // envp = argv + argc*8 + 8
+        bss_fix_offs.push(x64.mov_mr64_rip(stubs, 0, X64_RDX)); bss_fix_disps.push(0)
+    }
+    x64.and_ri32(stubs, X64_RSP, -16)
+    icall_fix_offs.push(x64.call_rel32(stubs, 0)); icall_fix_syms.push("__MAIN__")
+    x64.mov_rr(stubs, X64_RDI, X64_RAX)
+    x64.mov_ri64(stubs, X64_RAX, 231)                // SYS_exit_group
+    x64.syscall_op(stubs)
+    x64.ud2(stubs)
+
+    // Emit each needed stub
+    if strvec_has(need, "memcpy") == 1 {
+        stub_names.push("memcpy"); stub_offs.push(stubs.len())
+        x64.mov_rr(stubs, X64_RAX, X64_RDI)
+        x64.mov_rr(stubs, X64_RCX, X64_RDX)
+        x64.rep_movsb(stubs)
+        x64.ret(stubs)
+    }
+    if strvec_has(need, "memmove") == 1 {
+        stub_names.push("memmove"); stub_offs.push(stubs.len())
+        x64.mov_rr(stubs, X64_RAX, X64_RDI)
+        x64.mov_rr(stubs, X64_RCX, X64_RDX)
+        x64.test_rr(stubs, X64_RCX, X64_RCX)
+        let j_z = x64.jcc_rel32(stubs, XCC_E, 0)
+        x64.cmp_rr(stubs, X64_RDI, X64_RSI)
+        let j_fwd1 = x64.jcc_rel32(stubs, XCC_BE, 0)
+        x64.lea_sib(stubs, X64_R8, X64_RSI, X64_RDX, 0, 0)
+        x64.cmp_rr(stubs, X64_RDI, X64_R8)
+        let j_fwd2 = x64.jcc_rel32(stubs, XCC_AE, 0)
+        x64.lea_sib(stubs, X64_RDI, X64_RDI, X64_RCX, 0, -1)
+        x64.lea_sib(stubs, X64_RSI, X64_RSI, X64_RCX, 0, -1)
+        x64.std_op(stubs)
+        x64.rep_movsb(stubs)
+        x64.cld_op(stubs)
+        x64.ret(stubs)
+        let lbl_fwd = stubs.len()
+        x64.patch32(stubs, j_fwd1, lbl_fwd - (j_fwd1 + 4))
+        x64.patch32(stubs, j_fwd2, lbl_fwd - (j_fwd2 + 4))
+        x64.rep_movsb(stubs)
+        let lbl_ret = stubs.len()
+        x64.patch32(stubs, j_z, lbl_ret - (j_z + 4))
+        x64.ret(stubs)
+    }
+    if strvec_has(need, "memset") == 1 {
+        stub_names.push("memset"); stub_offs.push(stubs.len())
+        x64.mov_rr(stubs, X64_R8, X64_RDI)
+        x64.mov32_rr(stubs, X64_RAX, X64_RSI)
+        x64.mov_rr(stubs, X64_RCX, X64_RDX)
+        x64.rep_stosb(stubs)
+        x64.mov_rr(stubs, X64_RAX, X64_R8)
+        x64.ret(stubs)
+    }
+    if strvec_has(need, "memcmp") == 1 {
+        stub_names.push("memcmp"); stub_offs.push(stubs.len())
+        x64.xor_rr(stubs, X64_RAX, X64_RAX)
+        x64.test_rr(stubs, X64_RDX, X64_RDX)
+        let j_dn = x64.jcc_rel32(stubs, XCC_E, 0)
+        let lp = stubs.len()
+        x64.movzx_rm8(stubs, X64_RCX, X64_RDI, 0)
+        x64.movzx_rm8(stubs, X64_R8, X64_RSI, 0)
+        x64.sub_rr(stubs, X64_RCX, X64_R8)
+        let j_df = x64.jcc_rel32(stubs, XCC_NE, 0)
+        x64.add_ri32(stubs, X64_RDI, 1)
+        x64.add_ri32(stubs, X64_RSI, 1)
+        x64.sub_ri32(stubs, X64_RDX, 1)
+        let j_bk = x64.jcc_rel32(stubs, XCC_NE, 0)
+        x64.patch32(stubs, j_bk, lp - (j_bk + 4))
+        x64.ret(stubs)
+        let lbl_df = stubs.len()
+        x64.patch32(stubs, j_df, lbl_df - (j_df + 4))
+        x64.mov_rr(stubs, X64_RAX, X64_RCX)
+        let lbl_dn = stubs.len()
+        x64.patch32(stubs, j_dn, lbl_dn - (j_dn + 4))
+        x64.ret(stubs)
+    }
+    if strvec_has(need, "strlen") == 1 {
+        stub_names.push("strlen"); stub_offs.push(stubs.len())
+        x64.mov_rr(stubs, X64_R8, X64_RDI)
+        let lp = stubs.len()
+        x64.cmp_mr8_imm(stubs, X64_R8, 0, 0)
+        let j_dn = x64.jcc_rel32(stubs, XCC_E, 0)
+        x64.add_ri32(stubs, X64_R8, 1)
+        let j_bk = x64.jmp_rel32(stubs, 0)
+        x64.patch32(stubs, j_bk, lp - (j_bk + 4))
+        let lbl_dn = stubs.len()
+        x64.patch32(stubs, j_dn, lbl_dn - (j_dn + 4))
+        x64.mov_rr(stubs, X64_RAX, X64_R8)
+        x64.sub_rr(stubs, X64_RAX, X64_RDI)
+        x64.ret(stubs)
+    }
+    if strvec_has(need, "write") == 1 {
+        stub_names.push("write"); stub_offs.push(stubs.len())
+        x64.mov_ri64(stubs, X64_RAX, 1)
+        x64.syscall_op(stubs)
+        x64.ret(stubs)
+    }
+    if strvec_has(need, "madvise") == 1 {
+        stub_names.push("madvise"); stub_offs.push(stubs.len())
+        x64.mov_ri64(stubs, X64_RAX, 28)
+        x64.syscall_op(stubs)
+        x64.ret(stubs)
+    }
+    if strvec_has(need, "exit") == 1 {
+        stub_names.push("exit"); stub_offs.push(stubs.len())
+        x64.mov_ri64(stubs, X64_RAX, 231)
+        x64.syscall_op(stubs)
+        x64.ud2(stubs)
+    }
+    if strvec_has(need, "_exit") == 1 {
+        stub_names.push("_exit"); stub_offs.push(stubs.len())
+        x64.mov_ri64(stubs, X64_RAX, 231)
+        x64.syscall_op(stubs)
+        x64.ud2(stubs)
+    }
+    if strvec_has(need, "abort") == 1 {
+        stub_names.push("abort"); stub_offs.push(stubs.len())
+        x64.mov_ri64(stubs, X64_RAX, 39)             // SYS_getpid
+        x64.syscall_op(stubs)
+        x64.mov_rr(stubs, X64_RDI, X64_RAX)
+        x64.mov_ri64(stubs, X64_RSI, 6)              // SIGABRT
+        x64.mov_ri64(stubs, X64_RAX, 62)             // SYS_kill
+        x64.syscall_op(stubs)
+        x64.mov_ri64(stubs, X64_RDI, 134)
+        x64.mov_ri64(stubs, X64_RAX, 231)            // SYS_exit_group
+        x64.syscall_op(stubs)
+        x64.ud2(stubs)
+    }
+    if strvec_has(need, "puts") == 1 {
+        stub_names.push("puts"); stub_offs.push(stubs.len())
+        x64.mov_rr(stubs, X64_RSI, X64_RDI)
+        x64.mov_rr(stubs, X64_R9, X64_RDI)
+        let lp = stubs.len()
+        x64.cmp_mr8_imm(stubs, X64_R9, 0, 0)
+        let j_wr = x64.jcc_rel32(stubs, XCC_E, 0)
+        x64.add_ri32(stubs, X64_R9, 1)
+        let j_bk = x64.jmp_rel32(stubs, 0)
+        x64.patch32(stubs, j_bk, lp - (j_bk + 4))
+        let lbl_wr = stubs.len()
+        x64.patch32(stubs, j_wr, lbl_wr - (j_wr + 4))
+        x64.mov_rr(stubs, X64_RDX, X64_R9)
+        x64.sub_rr(stubs, X64_RDX, X64_RSI)
+        x64.test_rr(stubs, X64_RDX, X64_RDX)
+        let j_nl = x64.jcc_rel32(stubs, XCC_E, 0)
+        x64.mov_ri64(stubs, X64_RDI, 1)
+        x64.mov_ri64(stubs, X64_RAX, 1)
+        x64.syscall_op(stubs)
+        let lbl_nl = stubs.len()
+        x64.patch32(stubs, j_nl, lbl_nl - (j_nl + 4))
+        x64.sub_ri32(stubs, X64_RSP, 16)
+        x64.mov_mr8_imm(stubs, X64_RSP, 0, 10)
+        x64.mov_ri64(stubs, X64_RDI, 1)
+        x64.mov_rr(stubs, X64_RSI, X64_RSP)
+        x64.mov_ri64(stubs, X64_RDX, 1)
+        x64.mov_ri64(stubs, X64_RAX, 1)
+        x64.syscall_op(stubs)
+        x64.add_ri32(stubs, X64_RSP, 16)
+        x64.xor_rr(stubs, X64_RAX, X64_RAX)
+        x64.ret(stubs)
+    }
+    if strvec_has(need, "printf") == 1 {
+        // Supports "%lld", "%lld\n", "%s", and literal C-strings (exact for all i64 incl. INT64_MIN!)
+        stub_names.push("printf"); stub_offs.push(stubs.len())
+        x64.cmp_mr8_imm(stubs, X64_RDI, 0, 37)       // '%'
+        let j_lit1 = x64.jcc_rel32(stubs, XCC_NE, 0)
+        x64.cmp_mr8_imm(stubs, X64_RDI, 1, 115)      // 's'
+        let j_dos = x64.jcc_rel32(stubs, XCC_E, 0)
+        x64.cmp_mr8_imm(stubs, X64_RDI, 1, 108)      // 'l'
+        let j_lit2 = x64.jcc_rel32(stubs, XCC_NE, 0)
+        // Format signed 64-bit integer in RSI into stack buffer
+        x64.sub_ri32(stubs, X64_RSP, 40)
+        x64.lea_m(stubs, X64_R9, X64_RSP, 38)
+        x64.mov_rr(stubs, X64_R10, X64_R9)
+        x64.cmp_mr8_imm(stubs, X64_RDI, 4, 10)       // '\n' in "%lld\n"
+        let j_nonl = x64.jcc_rel32(stubs, XCC_NE, 0)
+        x64.mov_mr8_imm(stubs, X64_R10, 0, 10)
+        x64.add_ri32(stubs, X64_R10, 1)
+        let lbl_nonl = stubs.len()
+        x64.patch32(stubs, j_nonl, lbl_nonl - (j_nonl + 4))
+        x64.xor_rr(stubs, X64_R8, X64_R8)            // is_neg = 0
+        x64.mov_rr(stubs, X64_RAX, X64_RSI)
+        x64.cmp_ri32(stubs, X64_RAX, 0)
+        let j_pos = x64.jcc_rel32(stubs, XCC_GE, 0)
+        x64.mov_ri64(stubs, X64_R8, 1)
+        x64.neg_r(stubs, X64_RAX)
+        let lbl_pos = stubs.len()
+        x64.patch32(stubs, j_pos, lbl_pos - (j_pos + 4))
+        x64.mov_ri64(stubs, X64_RCX, 10)
+        let dig_lp = stubs.len()
+        x64.xor_rr(stubs, X64_RDX, X64_RDX)
+        x64.div_r(stubs, X64_RCX)
+        x64.add_ri32(stubs, X64_RDX, 48)
+        x64.sub_ri32(stubs, X64_R9, 1)
+        x64.mov_mr8(stubs, X64_R9, 0, X64_RDX)
+        x64.test_rr(stubs, X64_RAX, X64_RAX)
+        let j_dig = x64.jcc_rel32(stubs, XCC_NE, 0)
+        x64.patch32(stubs, j_dig, dig_lp - (j_dig + 4))
+        x64.test_rr(stubs, X64_R8, X64_R8)
+        let j_nmin = x64.jcc_rel32(stubs, XCC_E, 0)
+        x64.sub_ri32(stubs, X64_R9, 1)
+        x64.mov_mr8_imm(stubs, X64_R9, 0, 45)        // '-'
+        let lbl_nmin = stubs.len()
+        x64.patch32(stubs, j_nmin, lbl_nmin - (j_nmin + 4))
+        x64.mov_ri64(stubs, X64_RDI, 1)
+        x64.mov_rr(stubs, X64_RSI, X64_R9)
+        x64.mov_rr(stubs, X64_RDX, X64_R10)
+        x64.sub_rr(stubs, X64_RDX, X64_R9)
+        x64.mov_ri64(stubs, X64_RAX, 1)
+        x64.syscall_op(stubs)
+        x64.add_ri32(stubs, X64_RSP, 40)
+        x64.ret(stubs)
+        // Literal fmt fallback -> print RDI as string
+        let lbl_lit = stubs.len()
+        x64.patch32(stubs, j_lit1, lbl_lit - (j_lit1 + 4))
+        x64.patch32(stubs, j_lit2, lbl_lit - (j_lit2 + 4))
+        x64.mov_rr(stubs, X64_RSI, X64_RDI)
+        // "%s" -> print C-string in RSI
+        let lbl_dos = stubs.len()
+        x64.patch32(stubs, j_dos, lbl_dos - (j_dos + 4))
+        x64.test_rr(stubs, X64_RSI, X64_RSI)
+        let j_s0 = x64.jcc_rel32(stubs, XCC_E, 0)
+        x64.mov_rr(stubs, X64_R9, X64_RSI)
+        let slp = stubs.len()
+        x64.cmp_mr8_imm(stubs, X64_R9, 0, 0)
+        let j_swr = x64.jcc_rel32(stubs, XCC_E, 0)
+        x64.add_ri32(stubs, X64_R9, 1)
+        let j_sbk = x64.jmp_rel32(stubs, 0)
+        x64.patch32(stubs, j_sbk, slp - (j_sbk + 4))
+        let lbl_swr = stubs.len()
+        x64.patch32(stubs, j_swr, lbl_swr - (j_swr + 4))
+        x64.mov_rr(stubs, X64_RDX, X64_R9)
+        x64.sub_rr(stubs, X64_RDX, X64_RSI)
+        x64.mov_ri64(stubs, X64_RDI, 1)
+        x64.mov_ri64(stubs, X64_RAX, 1)
+        x64.syscall_op(stubs)
+        x64.ret(stubs)
+        let lbl_s0 = stubs.len()
+        x64.patch32(stubs, j_s0, lbl_s0 - (j_s0 + 4))
+        x64.xor_rr(stubs, X64_RAX, X64_RAX)
+        x64.ret(stubs)
+    }
+    if strvec_has(need, "getenv") == 1 {
+        stub_names.push("getenv"); stub_offs.push(stubs.len())
+        bss_fix_offs.push(x64.mov_rm64_rip(stubs, X64_R8, 0)); bss_fix_disps.push(0)
+        x64.test_rr(stubs, X64_R8, X64_R8)
+        let j_n0 = x64.jcc_rel32(stubs, XCC_E, 0)
+        let outer = stubs.len()
+        x64.mov_rm64(stubs, X64_R9, X64_R8, 0)
+        x64.test_rr(stubs, X64_R9, X64_R9)
+        let j_n1 = x64.jcc_rel32(stubs, XCC_E, 0)
+        x64.add_ri32(stubs, X64_R8, 8)
+        x64.mov_rr(stubs, X64_R10, X64_RDI)
+        x64.mov_rr(stubs, X64_R11, X64_R9)
+        let cmp_lp = stubs.len()
+        x64.movzx_rm8(stubs, X64_RAX, X64_R10, 0)
+        x64.test_rr(stubs, X64_RAX, X64_RAX)
+        let j_end = x64.jcc_rel32(stubs, XCC_E, 0)
+        x64.movzx_rm8(stubs, X64_RCX, X64_R11, 0)
+        x64.cmp_rr(stubs, X64_RAX, X64_RCX)
+        let j_ne = x64.jcc_rel32(stubs, XCC_NE, 0)
+        x64.patch32(stubs, j_ne, outer - (j_ne + 4))
+        x64.add_ri32(stubs, X64_R10, 1)
+        x64.add_ri32(stubs, X64_R11, 1)
+        let j_cb = x64.jmp_rel32(stubs, 0)
+        x64.patch32(stubs, j_cb, cmp_lp - (j_cb + 4))
+        let lbl_end = stubs.len()
+        x64.patch32(stubs, j_end, lbl_end - (j_end + 4))
+        x64.cmp_mr8_imm(stubs, X64_R11, 0, 61)       // '='
+        let j_ne2 = x64.jcc_rel32(stubs, XCC_NE, 0)
+        x64.patch32(stubs, j_ne2, outer - (j_ne2 + 4))
+        x64.lea_m(stubs, X64_RAX, X64_R11, 1)
+        x64.ret(stubs)
+        let lbl_null = stubs.len()
+        x64.patch32(stubs, j_n0, lbl_null - (j_n0 + 4))
+        x64.patch32(stubs, j_n1, lbl_null - (j_n1 + 4))
+        x64.xor_rr(stubs, X64_RAX, X64_RAX)
+        x64.ret(stubs)
+    }
+    if strvec_has(need, "fopen") == 1 {
+        // Read-only fopen(path, "rb") -> returns (fd + 1) as opaque non-null handle!
+        stub_names.push("fopen"); stub_offs.push(stubs.len())
+        x64.cmp_mr8_imm(stubs, X64_RSI, 0, 114)      // 'r'
+        let j_null1 = x64.jcc_rel32(stubs, XCC_NE, 0)
+        x64.mov_rr(stubs, X64_RSI, X64_RDI)          // path
+        x64.mov_ri64(stubs, X64_RDI, -100)           // AT_FDCWD
+        x64.xor_rr(stubs, X64_RDX, X64_RDX)          // O_RDONLY
+        x64.xor_rr(stubs, X64_R10, X64_R10)          // mode = 0
+        x64.mov_ri64(stubs, X64_RAX, 257)            // SYS_openat
+        x64.syscall_op(stubs)
+        x64.cmp_ri32(stubs, X64_RAX, 0)
+        let j_null2 = x64.jcc_rel32(stubs, XCC_L, 0)
+        x64.add_ri32(stubs, X64_RAX, 1)
+        x64.ret(stubs)
+        let lbl_null = stubs.len()
+        x64.patch32(stubs, j_null1, lbl_null - (j_null1 + 4))
+        x64.patch32(stubs, j_null2, lbl_null - (j_null2 + 4))
+        x64.xor_rr(stubs, X64_RAX, X64_RAX)
+        x64.ret(stubs)
+    }
+    if strvec_has(need, "fseek") == 1 {
+        stub_names.push("fseek"); stub_offs.push(stubs.len())
+        x64.sub_ri32(stubs, X64_RDI, 1)
+        x64.mov_ri64(stubs, X64_RAX, 8)              // SYS_lseek
+        x64.syscall_op(stubs)
+        x64.cmp_ri32(stubs, X64_RAX, 0)
+        let j_err = x64.jcc_rel32(stubs, XCC_L, 0)
+        x64.xor_rr(stubs, X64_RAX, X64_RAX)
+        x64.ret(stubs)
+        let lbl_err = stubs.len()
+        x64.patch32(stubs, j_err, lbl_err - (j_err + 4))
+        x64.mov_ri64(stubs, X64_RAX, -1)
+        x64.ret(stubs)
+    }
+    if strvec_has(need, "ftell") == 1 {
+        stub_names.push("ftell"); stub_offs.push(stubs.len())
+        x64.sub_ri32(stubs, X64_RDI, 1)
+        x64.xor_rr(stubs, X64_RSI, X64_RSI)
+        x64.mov_ri64(stubs, X64_RDX, 1)              // SEEK_CUR
+        x64.mov_ri64(stubs, X64_RAX, 8)              // SYS_lseek
+        x64.syscall_op(stubs)
+        x64.ret(stubs)
+    }
+    if strvec_has(need, "fread") == 1 {
+        // fread(buf=rdi, size=rsi, nmemb=rdx, f=rcx) -> loops SYS_read until EOF or total reached
+        stub_names.push("fread"); stub_offs.push(stubs.len())
+        x64.lea_m(stubs, X64_R8, X64_RCX, -1)        // fd
+        x64.mov_rr(stubs, X64_R9, X64_RSI)           // size
+        x64.imul_rr(stubs, X64_RDX, X64_RSI)
+        x64.mov_rr(stubs, X64_R10, X64_RDX)          // remaining
+        x64.mov_rr(stubs, X64_RSI, X64_RDI)          // cur_buf
+        x64.push_r(stubs, X64_R10)                   // save orig total
+        let rlp = stubs.len()
+        x64.test_rr(stubs, X64_R10, X64_R10)
+        let j_dn1 = x64.jcc_rel32(stubs, XCC_E, 0)
+        x64.mov_rr(stubs, X64_RDI, X64_R8)
+        x64.mov_rr(stubs, X64_RDX, X64_R10)
+        x64.xor_rr(stubs, X64_RAX, X64_RAX)          // SYS_read = 0
+        x64.syscall_op(stubs)
+        x64.cmp_ri32(stubs, X64_RAX, 0)
+        let j_dn2 = x64.jcc_rel32(stubs, XCC_LE, 0)
+        x64.add_rr(stubs, X64_RSI, X64_RAX)
+        x64.sub_rr(stubs, X64_R10, X64_RAX)
+        let j_rbk = x64.jmp_rel32(stubs, 0)
+        x64.patch32(stubs, j_rbk, rlp - (j_rbk + 4))
+        let lbl_dn = stubs.len()
+        x64.patch32(stubs, j_dn1, lbl_dn - (j_dn1 + 4))
+        x64.patch32(stubs, j_dn2, lbl_dn - (j_dn2 + 4))
+        x64.pop_r(stubs, X64_RAX)
+        x64.sub_rr(stubs, X64_RAX, X64_R10)          // bytes_read
+        x64.cmp_ri32(stubs, X64_R9, 1)
+        let j_r1 = x64.jcc_rel32(stubs, XCC_LE, 0)
+        x64.xor_rr(stubs, X64_RDX, X64_RDX)
+        x64.div_r(stubs, X64_R9)
+        let lbl_r1 = stubs.len()
+        x64.patch32(stubs, j_r1, lbl_r1 - (j_r1 + 4))
+        x64.ret(stubs)
+    }
+    if strvec_has(need, "fclose") == 1 {
+        stub_names.push("fclose"); stub_offs.push(stubs.len())
+        x64.sub_ri32(stubs, X64_RDI, 1)
+        x64.mov_ri64(stubs, X64_RAX, 3)              // SYS_close
+        x64.syscall_op(stubs)
+        x64.xor_rr(stubs, X64_RAX, X64_RAX)
+        x64.ret(stubs)
+    }
+    if strvec_has(need, "malloc") == 1 {
+        // 8-class power-of-2 slab allocator (32B..4096B) + 2-slot <=16MiB mmap cache + mmap
+        stub_names.push("malloc"); stub_offs.push(stubs.len())
+        x64.cmp_ri32(stubs, X64_RDI, 4080)
+        let j_large = x64.jcc_rel32(stubs, XCC_A, 0)
+        // Small slab path
+        x64.lea_m(stubs, X64_R8, X64_RDI, 16)
+        x64.mov_ri64(stubs, X64_R9, 32)
+        x64.xor_rr(stubs, X64_RCX, X64_RCX)
+        let cls_lp = stubs.len()
+        x64.cmp_rr(stubs, X64_R9, X64_R8)
+        let j_cok = x64.jcc_rel32(stubs, XCC_AE, 0)
+        x64.shl_i(stubs, X64_R9, 1)
+        x64.add_ri32(stubs, X64_RCX, 1)
+        let j_cbk = x64.jmp_rel32(stubs, 0)
+        x64.patch32(stubs, j_cbk, cls_lp - (j_cbk + 4))
+        let lbl_cok = stubs.len()
+        x64.patch32(stubs, j_cok, lbl_cok - (j_cok + 4))
+        bss_fix_offs.push(x64.lea_rip_rel32(stubs, X64_R10, 0)); bss_fix_disps.push(24) // BSS_BINS
+        x64.mov_rm64_sib(stubs, X64_RAX, X64_R10, X64_RCX, 3, 0)
+        x64.test_rr(stubs, X64_RAX, X64_RAX)
+        let j_bump = x64.jcc_rel32(stubs, XCC_E, 0)
+        x64.mov_rm64(stubs, X64_R11, X64_RAX, 0)
+        x64.mov_mr64_sib(stubs, X64_R10, X64_RCX, 3, 0, X64_R11)
+        x64.mov_mr64(stubs, X64_RAX, 0, X64_RCX)
+        x64.add_ri32(stubs, X64_RAX, 16)
+        x64.ret(stubs)
+        // Bump from 64 KiB slab chunk
+        let lbl_bump = stubs.len()
+        x64.patch32(stubs, j_bump, lbl_bump - (j_bump + 4))
+        bss_fix_offs.push(x64.mov_rm64_rip(stubs, X64_RAX, 0)); bss_fix_disps.push(8)  // BSS_BUMP_CUR
+        bss_fix_offs.push(x64.mov_rm64_rip(stubs, X64_R11, 0)); bss_fix_disps.push(16) // BSS_BUMP_END
+        x64.lea_sib(stubs, X64_RDX, X64_RAX, X64_R9, 0, 0)
+        x64.cmp_rr(stubs, X64_RDX, X64_R11)
+        let j_bok = x64.jcc_rel32(stubs, XCC_BE, 0)
+        // Refill 64 KiB slab via mmap
+        x64.push_r(stubs, X64_RCX)
+        x64.push_r(stubs, X64_R9)
+        x64.xor_rr(stubs, X64_RDI, X64_RDI)
+        x64.mov_ri64(stubs, X64_RSI, 65536)
+        x64.mov_ri64(stubs, X64_RDX, 3)              // PROT_READ|PROT_WRITE
+        x64.mov_ri64(stubs, X64_R10, 34)             // MAP_PRIVATE|MAP_ANONYMOUS
+        x64.mov_ri64(stubs, X64_R8, -1)
+        x64.xor_rr(stubs, X64_R9, X64_R9)
+        x64.mov_ri64(stubs, X64_RAX, 9)              // SYS_mmap
+        x64.syscall_op(stubs)
+        x64.pop_r(stubs, X64_R9)
+        x64.pop_r(stubs, X64_RCX)
+        x64.cmp_ri32(stubs, X64_RAX, -4095)
+        let j_oom1 = x64.jcc_rel32(stubs, XCC_AE, 0)
+        x64.lea_m(stubs, X64_R11, X64_RAX, 65536)
+        bss_fix_offs.push(x64.mov_mr64_rip(stubs, 0, X64_R11)); bss_fix_disps.push(16)
+        x64.lea_sib(stubs, X64_RDX, X64_RAX, X64_R9, 0, 0)
+        let lbl_bok = stubs.len()
+        x64.patch32(stubs, j_bok, lbl_bok - (j_bok + 4))
+        bss_fix_offs.push(x64.mov_mr64_rip(stubs, 0, X64_RDX)); bss_fix_disps.push(8)
+        x64.mov_mr64(stubs, X64_RAX, 0, X64_RCX)
+        x64.add_ri32(stubs, X64_RAX, 16)
+        x64.ret(stubs)
+        // Large mmap path (> 4080 bytes) with 2-slot exact-size reuse cache
+        let lbl_large = stubs.len()
+        x64.patch32(stubs, j_large, lbl_large - (j_large + 4))
+        x64.lea_m(stubs, X64_RSI, X64_RDI, 4111)
+        x64.and_ri32(stubs, X64_RSI, -4096)
+        // Check cache slot 0
+        bss_fix_offs.push(x64.mov_rm64_rip(stubs, X64_RAX, 0)); bss_fix_disps.push(88)
+        x64.test_rr(stubs, X64_RAX, X64_RAX)
+        let j_c1a = x64.jcc_rel32(stubs, XCC_E, 0)
+        bss_fix_offs.push(x64.mov_rm64_rip(stubs, X64_RDX, 0)); bss_fix_disps.push(96)
+        x64.cmp_rr(stubs, X64_RDX, X64_RSI)
+        let j_c1b = x64.jcc_rel32(stubs, XCC_NE, 0)
+        x64.xor_rr(stubs, X64_RDX, X64_RDX)
+        bss_fix_offs.push(x64.mov_mr64_rip(stubs, 0, X64_RDX)); bss_fix_disps.push(88)
+        x64.mov_mr64(stubs, X64_RAX, 0, X64_RSI)
+        x64.add_ri32(stubs, X64_RAX, 16)
+        x64.ret(stubs)
+        // Check cache slot 1
+        let lbl_c1 = stubs.len()
+        x64.patch32(stubs, j_c1a, lbl_c1 - (j_c1a + 4))
+        x64.patch32(stubs, j_c1b, lbl_c1 - (j_c1b + 4))
+        bss_fix_offs.push(x64.mov_rm64_rip(stubs, X64_RAX, 0)); bss_fix_disps.push(104)
+        x64.test_rr(stubs, X64_RAX, X64_RAX)
+        let j_mm1 = x64.jcc_rel32(stubs, XCC_E, 0)
+        bss_fix_offs.push(x64.mov_rm64_rip(stubs, X64_RDX, 0)); bss_fix_disps.push(112)
+        x64.cmp_rr(stubs, X64_RDX, X64_RSI)
+        let j_mm2 = x64.jcc_rel32(stubs, XCC_NE, 0)
+        x64.xor_rr(stubs, X64_RDX, X64_RDX)
+        bss_fix_offs.push(x64.mov_mr64_rip(stubs, 0, X64_RDX)); bss_fix_disps.push(104)
+        x64.mov_mr64(stubs, X64_RAX, 0, X64_RSI)
+        x64.add_ri32(stubs, X64_RAX, 16)
+        x64.ret(stubs)
+        // Fresh mmap
+        let lbl_mm = stubs.len()
+        x64.patch32(stubs, j_mm1, lbl_mm - (j_mm1 + 4))
+        x64.patch32(stubs, j_mm2, lbl_mm - (j_mm2 + 4))
+        x64.xor_rr(stubs, X64_RDI, X64_RDI)
+        x64.mov_ri64(stubs, X64_RDX, 3)
+        x64.mov_ri64(stubs, X64_R10, 34)
+        x64.mov_ri64(stubs, X64_R8, -1)
+        x64.xor_rr(stubs, X64_R9, X64_R9)
+        x64.mov_ri64(stubs, X64_RAX, 9)
+        x64.syscall_op(stubs)
+        x64.cmp_ri32(stubs, X64_RAX, -4095)
+        let j_oom2 = x64.jcc_rel32(stubs, XCC_AE, 0)
+        x64.mov_mr64(stubs, X64_RAX, 0, X64_RSI)
+        x64.add_ri32(stubs, X64_RAX, 16)
+        x64.ret(stubs)
+        let lbl_oom = stubs.len()
+        x64.patch32(stubs, j_oom1, lbl_oom - (j_oom1 + 4))
+        x64.patch32(stubs, j_oom2, lbl_oom - (j_oom2 + 4))
+        x64.xor_rr(stubs, X64_RAX, X64_RAX)
+        x64.ret(stubs)
+    }
+    if strvec_has(need, "free") == 1 {
+        stub_names.push("free"); stub_offs.push(stubs.len())
+        x64.test_rr(stubs, X64_RDI, X64_RDI)
+        let j_z = x64.jcc_rel32(stubs, XCC_E, 0)
+        x64.sub_ri32(stubs, X64_RDI, 16)
+        x64.mov_rm64(stubs, X64_RSI, X64_RDI, 0)
+        x64.cmp_ri32(stubs, X64_RSI, 8)
+        let j_lg = x64.jcc_rel32(stubs, XCC_AE, 0)
+        bss_fix_offs.push(x64.lea_rip_rel32(stubs, X64_R10, 0)); bss_fix_disps.push(24)
+        x64.mov_rm64_sib(stubs, X64_RDX, X64_R10, X64_RSI, 3, 0)
+        x64.mov_mr64(stubs, X64_RDI, 0, X64_RDX)
+        x64.mov_mr64_sib(stubs, X64_R10, X64_RSI, 3, 0, X64_RDI)
+        x64.ret(stubs)
+        let lbl_lg = stubs.len()
+        x64.patch32(stubs, j_lg, lbl_lg - (j_lg + 4))
+        x64.cmp_ri32(stubs, X64_RSI, 37748736)       // cache <= 36 MiB (e.g. base64 32 MiB reuse); immediately munmap > 36 MiB!
+        let j_um1 = x64.jcc_rel32(stubs, XCC_A, 0)
+        bss_fix_offs.push(x64.mov_rm64_rip(stubs, X64_RAX, 0)); bss_fix_disps.push(88)
+        x64.test_rr(stubs, X64_RAX, X64_RAX)
+        let j_tc1 = x64.jcc_rel32(stubs, XCC_NE, 0)
+        bss_fix_offs.push(x64.mov_mr64_rip(stubs, 0, X64_RDI)); bss_fix_disps.push(88)
+        bss_fix_offs.push(x64.mov_mr64_rip(stubs, 0, X64_RSI)); bss_fix_disps.push(96)
+        x64.ret(stubs)
+        let lbl_tc1 = stubs.len()
+        x64.patch32(stubs, j_tc1, lbl_tc1 - (j_tc1 + 4))
+        bss_fix_offs.push(x64.mov_rm64_rip(stubs, X64_RAX, 0)); bss_fix_disps.push(104)
+        x64.test_rr(stubs, X64_RAX, X64_RAX)
+        let j_um2 = x64.jcc_rel32(stubs, XCC_NE, 0)
+        bss_fix_offs.push(x64.mov_mr64_rip(stubs, 0, X64_RDI)); bss_fix_disps.push(104)
+        bss_fix_offs.push(x64.mov_mr64_rip(stubs, 0, X64_RSI)); bss_fix_disps.push(112)
+        x64.ret(stubs)
+        let lbl_um = stubs.len()
+        x64.patch32(stubs, j_um1, lbl_um - (j_um1 + 4))
+        x64.patch32(stubs, j_um2, lbl_um - (j_um2 + 4))
+        x64.mov_ri64(stubs, X64_RAX, 11)             // SYS_munmap
+        x64.syscall_op(stubs)
+        let lbl_z = stubs.len()
+        x64.patch32(stubs, j_z, lbl_z - (j_z + 4))
+        x64.ret(stubs)
+    }
+    if strvec_has(need, "calloc") == 1 {
+        stub_names.push("calloc"); stub_offs.push(stubs.len())
+        x64.imul_rr(stubs, X64_RDI, X64_RSI)
+        x64.cmp_ri32(stubs, X64_RDI, 4080)
+        let j_mmz = x64.jcc_rel32(stubs, XCC_A, 0)
+        x64.push_r(stubs, X64_RDI)
+        icall_fix_offs.push(x64.call_rel32(stubs, 0)); icall_fix_syms.push("malloc")
+        x64.pop_r(stubs, X64_RCX)
+        x64.test_rr(stubs, X64_RAX, X64_RAX)
+        let j_ret0 = x64.jcc_rel32(stubs, XCC_E, 0)
+        x64.mov_rr(stubs, X64_R8, X64_RAX)
+        x64.mov_rr(stubs, X64_RDI, X64_RAX)
+        x64.xor_rr(stubs, X64_RAX, X64_RAX)
+        x64.rep_stosb(stubs)
+        x64.mov_rr(stubs, X64_RAX, X64_R8)
+        x64.ret(stubs)
+        // Demand-zeroed kernel anonymous mmap (> 4080 bytes); flush large cache first so Peak RSS stays minimal!
+        let lbl_mmz = stubs.len()
+        x64.patch32(stubs, j_mmz, lbl_mmz - (j_mmz + 4))
+        x64.push_r(stubs, X64_RDI)
+        bss_fix_offs.push(x64.mov_rm64_rip(stubs, X64_RDI, 0)); bss_fix_disps.push(88)
+        x64.test_rr(stubs, X64_RDI, X64_RDI)
+        let j_nf0 = x64.jcc_rel32(stubs, XCC_E, 0)
+        bss_fix_offs.push(x64.mov_rm64_rip(stubs, X64_RSI, 0)); bss_fix_disps.push(96)
+        x64.xor_rr(stubs, X64_RAX, X64_RAX)
+        bss_fix_offs.push(x64.mov_mr64_rip(stubs, 0, X64_RAX)); bss_fix_disps.push(88)
+        x64.mov_ri64(stubs, X64_RAX, 11)             // SYS_munmap
+        x64.syscall_op(stubs)
+        let lbl_nf0 = stubs.len()
+        x64.patch32(stubs, j_nf0, lbl_nf0 - (j_nf0 + 4))
+        bss_fix_offs.push(x64.mov_rm64_rip(stubs, X64_RDI, 0)); bss_fix_disps.push(104)
+        x64.test_rr(stubs, X64_RDI, X64_RDI)
+        let j_nf1 = x64.jcc_rel32(stubs, XCC_E, 0)
+        bss_fix_offs.push(x64.mov_rm64_rip(stubs, X64_RSI, 0)); bss_fix_disps.push(112)
+        x64.xor_rr(stubs, X64_RAX, X64_RAX)
+        bss_fix_offs.push(x64.mov_mr64_rip(stubs, 0, X64_RAX)); bss_fix_disps.push(104)
+        x64.mov_ri64(stubs, X64_RAX, 11)             // SYS_munmap
+        x64.syscall_op(stubs)
+        let lbl_nf1 = stubs.len()
+        x64.patch32(stubs, j_nf1, lbl_nf1 - (j_nf1 + 4))
+        x64.pop_r(stubs, X64_RDI)
+        x64.lea_m(stubs, X64_RSI, X64_RDI, 4111)
+        x64.and_ri32(stubs, X64_RSI, -4096)
+        x64.xor_rr(stubs, X64_RDI, X64_RDI)
+        x64.mov_ri64(stubs, X64_RDX, 3)
+        x64.mov_ri64(stubs, X64_R10, 34)
+        x64.mov_ri64(stubs, X64_R8, -1)
+        x64.xor_rr(stubs, X64_R9, X64_R9)
+        x64.mov_ri64(stubs, X64_RAX, 9)
+        x64.syscall_op(stubs)
+        x64.cmp_ri32(stubs, X64_RAX, -4095)
+        let j_oom = x64.jcc_rel32(stubs, XCC_AE, 0)
+        x64.mov_mr64(stubs, X64_RAX, 0, X64_RSI)
+        x64.add_ri32(stubs, X64_RAX, 16)
+        x64.ret(stubs)
+        let lbl_oom = stubs.len()
+        x64.patch32(stubs, j_oom, lbl_oom - (j_oom + 4))
+        x64.xor_rr(stubs, X64_RAX, X64_RAX)
+        let lbl_ret0 = stubs.len()
+        x64.patch32(stubs, j_ret0, lbl_ret0 - (j_ret0 + 4))
+        x64.ret(stubs)
+    }
+    if strvec_has(need, "realloc") == 1 {
+        stub_names.push("realloc"); stub_offs.push(stubs.len())
+        x64.test_rr(stubs, X64_RDI, X64_RDI)
+        let j_nn = x64.jcc_rel32(stubs, XCC_NE, 0)
+        x64.mov_rr(stubs, X64_RDI, X64_RSI)
+        icall_fix_offs.push(x64.jmp_rel32(stubs, 0)); icall_fix_syms.push("malloc")
+        let lbl_nn = stubs.len()
+        x64.patch32(stubs, j_nn, lbl_nn - (j_nn + 4))
+        x64.lea_m(stubs, X64_R8, X64_RDI, -16)
+        x64.mov_rm64(stubs, X64_R9, X64_R8, 0)
+        x64.cmp_ri32(stubs, X64_R9, 8)
+        let j_wmm = x64.jcc_rel32(stubs, XCC_AE, 0)
+        // Slab realloc
+        x64.mov_rr(stubs, X64_RCX, X64_R9)
+        x64.mov_ri64(stubs, X64_R10, 32)
+        x64.shl_cl(stubs, X64_R10)
+        x64.sub_ri32(stubs, X64_R10, 16)
+        x64.cmp_rr(stubs, X64_RSI, X64_R10)
+        let j_keep1 = x64.jcc_rel32(stubs, XCC_BE, 0)
+        x64.push_r(stubs, X64_RDI)
+        x64.push_r(stubs, X64_R10)
+        x64.sub_ri32(stubs, X64_RSP, 8)
+        x64.mov_rr(stubs, X64_RDI, X64_RSI)
+        icall_fix_offs.push(x64.call_rel32(stubs, 0)); icall_fix_syms.push("malloc")
+        x64.add_ri32(stubs, X64_RSP, 8)
+        x64.pop_r(stubs, X64_RCX)
+        x64.pop_r(stubs, X64_RSI)
+        x64.test_rr(stubs, X64_RAX, X64_RAX)
+        let j_ret0 = x64.jcc_rel32(stubs, XCC_E, 0)
+        x64.mov_rr(stubs, X64_R8, X64_RAX)
+        x64.mov_rr(stubs, X64_RDI, X64_RAX)
+        x64.mov_rr(stubs, X64_R9, X64_RSI)
+        x64.rep_movsb(stubs)
+        x64.push_r(stubs, X64_R8)
+        x64.mov_rr(stubs, X64_RDI, X64_R9)
+        icall_fix_offs.push(x64.call_rel32(stubs, 0)); icall_fix_syms.push("free")
+        x64.pop_r(stubs, X64_RAX)
+        x64.ret(stubs)
+        // Zero-copy mremap for mmap blocks
+        let lbl_wmm = stubs.len()
+        x64.patch32(stubs, j_wmm, lbl_wmm - (j_wmm + 4))
+        x64.lea_m(stubs, X64_R10, X64_R9, -16)
+        x64.cmp_rr(stubs, X64_RSI, X64_R10)
+        let j_keep2 = x64.jcc_rel32(stubs, XCC_BE, 0)
+        x64.lea_m(stubs, X64_RDX, X64_RSI, 4111)
+        x64.and_ri32(stubs, X64_RDX, -4096)
+        x64.mov_rr(stubs, X64_RDI, X64_R8)
+        x64.mov_rr(stubs, X64_RSI, X64_R9)
+        x64.mov_ri64(stubs, X64_R10, 1)              // MREMAP_MAYMOVE
+        x64.mov_ri64(stubs, X64_RAX, 25)             // SYS_mremap
+        x64.syscall_op(stubs)
+        x64.cmp_ri32(stubs, X64_RAX, -4095)
+        let j_oom = x64.jcc_rel32(stubs, XCC_AE, 0)
+        x64.mov_mr64(stubs, X64_RAX, 0, X64_RDX)
+        x64.add_ri32(stubs, X64_RAX, 16)
+        x64.ret(stubs)
+        let lbl_keep = stubs.len()
+        x64.patch32(stubs, j_keep1, lbl_keep - (j_keep1 + 4))
+        x64.patch32(stubs, j_keep2, lbl_keep - (j_keep2 + 4))
+        x64.mov_rr(stubs, X64_RAX, X64_RDI)
+        x64.ret(stubs)
+        let lbl_oom = stubs.len()
+        x64.patch32(stubs, j_oom, lbl_oom - (j_oom + 4))
+        x64.xor_rr(stubs, X64_RAX, X64_RAX)
+        let lbl_ret0 = stubs.len()
+        x64.patch32(stubs, j_ret0, lbl_ret0 - (j_ret0 + 4))
+        x64.ret(stubs)
+    }
+
+    // Compute compact segment layout (2 PHDRs if no RW data/BSS, else 3 PHDRs!)
+    let nphdrs: i64 = if has_rw == 1 { 3 } else { 2 }
+    let phdrs_off: i64 = 64
+    let stubs_off = align_up(phdrs_off + nphdrs * 56, 16)
+    let stubs_vaddr = BASE + stubs_off
+    let text_off = align_up(stubs_off + stubs.len(), 16)
+    let text_vaddr = BASE + text_off
+    let rodata_off = align_up(text_off + code.len(), 16)
+    let rodata_vaddr = BASE + rodata_off
+    let rx_filesz = rodata_off + rodata.len()
+
+    let rw_vaddr = if has_rw == 1 { align_up(BASE + rx_filesz, SEG_ALIGN) } else { 0 }
+    let rw_fileoff = if data.len() > 0 { align_up(rx_filesz, SEG_ALIGN) } else { 0 }
+    let data_vaddr = rw_vaddr
+    let bss_off_in_rw = align_up(data.len(), 16)
+    let bss_vaddr = rw_vaddr + bss_off_in_rw
+    let rw_filesz = data.len()
+    let rw_memsz = bss_off_in_rw + (if need_bss == 1 { 128 } else { 0 })
+
+    // Patch BSS RIP-relative fixups & internal stub calls
+    let main_off = obj.fn_offset(obj.entry_fn())
+    assert main_off >= 0
+    let main_vaddr = text_vaddr + main_off
+
+    var fi: i64 = 0
+    while fi < bss_fix_offs.len() {
+        let boff = bss_fix_offs[fi]
+        let tgt = bss_vaddr + bss_fix_disps[fi]
+        x64.patch32(stubs, boff, tgt - (stubs_vaddr + boff + 4))
+        fi += 1
+    }
+    fi = 0
+    while fi < icall_fix_offs.len() {
+        let coff = icall_fix_offs[fi]
+        let sym = icall_fix_syms.get(fi)
+        let tgt = if str.eq(sym, "__MAIN__") == 1 {
+            main_vaddr
+        } else {
+            let si = strvec_find(stub_names, sym)
+            assert si >= 0
+            stubs_vaddr + stub_offs[si]
+        }
+        x64.patch32(stubs, coff, tgt - (stubs_vaddr + coff + 4))
+        fi += 1
+    }
+
+    // Patch all user/runtime code relocations
+    var patched_code = Bytes.with_capacity(code.len() + 16)
+    append_bytes(patched_code, code)
+    var ri: i64 = 0
+    while ri < obj.reloc_count() {
+        let rk = obj.reloc_kind(ri)
+        let roff = obj.reloc_off(ri)
+        let rsym = obj.reloc_sym(ri)
+        let radd = obj.reloc_addend(ri)
+        let pc = text_vaddr + roff
+        if rk == REL_X64_CALL32 || rk == REL_X64_JMP32 || rk == REL_X64_LEA_FUNC {
+            var target: i64 = 0
+            if obj.has_fn(rsym) == 1 {
+                target = text_vaddr + obj.fn_offset(rsym)
+            } else {
+                let si = strvec_find(stub_names, rsym)
+                assert si >= 0
+                target = stubs_vaddr + stub_offs[si]
+            }
+            x64.patch32(patched_code, roff, target - (pc + 4))
+        } else if rk == REL_X64_LEA_RODATA {
+            let eff_add = if str.eq(rsym, "__ICHOR_SYMTAB__") == 1 { obj.symtab_rodata_off() } else { radd }
+            x64.patch32(patched_code, roff, (rodata_vaddr + eff_add) - (pc + 4))
+        } else if rk == REL_X64_LEA_DATA {
+            x64.patch32(patched_code, roff, (data_vaddr + radd) - (pc + 4))
+        }
+        ri += 1
+    }
+
+    // Assemble final static ELF64 binary
+    let total_file = if data.len() > 0 { rw_fileoff + rw_filesz } else { rx_filesz }
+    var out = Bytes.with_capacity(total_file + 32)
+    out.push(0x7F); out.push(69); out.push(76); out.push(70)
+    out.push(2); out.push(1); out.push(1); out.push(0)
+    push_zeros(out, 8)
+    push_u16_le(out, 2)                              // ET_EXEC
+    push_u16_le(out, 62)                             // EM_X86_64
+    push_u32_le(out, 1)
+    push_u64_le(out, stubs_vaddr)                    // e_entry = _start
+    push_u64_le(out, phdrs_off)
+    push_u64_le(out, 0)                              // e_shoff = 0 (no section headers)
+    push_u32_le(out, 0)
+    push_u16_le(out, 64)
+    push_u16_le(out, 56)
+    push_u16_le(out, nphdrs)
+    push_u16_le(out, 64)
+    push_u16_le(out, 0)
+    push_u16_le(out, 0)
+
+    emit_phdr(out, 1, 5, 0, BASE, rx_filesz, rx_filesz, SEG_ALIGN) // PT_LOAD (RX)
+    if has_rw == 1 {
+        emit_phdr(out, 1, 6, rw_fileoff, rw_vaddr, rw_filesz, rw_memsz, SEG_ALIGN) // PT_LOAD (RW + BSS)
+    }
+    emit_phdr(out, 0x6474E551, 6, 0, 0, 0, 0, 16)    // PT_GNU_STACK (RW, non-exec)
+
+    push_zeros(out, stubs_off - out.len())
+    append_bytes(out, stubs)
+    push_zeros(out, text_off - out.len())
+    append_bytes(out, patched_code)
+    push_zeros(out, rodata_off - out.len())
+    append_bytes(out, rodata)
+    if data.len() > 0 {
+        push_zeros(out, rw_fileoff - out.len())
+        append_bytes(out, data)
+    }
+    out
+}
+
 // arch: 2 = x86-64 (EM_X86_64=62), 1 = ARM64 (EM_AARCH64=183)
 pub fn link_elf64(arch: i64) -> Bytes {
+    if arch == 2 && str.eq(os.getenv("ICHOR_DYNAMIC_ELF"), "1") == 0 && rodata_has_f64_fmt(obj.rodata_buf()) == 0 {
+        var static_ok: i64 = 1
+        var simps = StrVec.with_capacity(24)
+        var sri: i64 = 0
+        while sri < obj.reloc_count() {
+            let rk = obj.reloc_kind(sri)
+            if rk == REL_X64_CALL32 || rk == REL_X64_JMP32 || rk == REL_X64_LEA_FUNC {
+                let sym = obj.reloc_sym(sri)
+                if obj.has_fn(sym) == 0 {
+                    if is_static_x64_sym(sym) == 0 {
+                        static_ok = 0
+                        break
+                    }
+                    if strvec_has(simps, sym) == 0 { simps.push(sym) }
+                }
+            }
+            sri += 1
+        }
+        if static_ok == 1 {
+            return link_elf64_static_x64(simps)
+        }
+    }
+
     let SEG_ALIGN: i64 = if arch == 2 { 0x1000 } else { 0x10000 }
     let BASE: i64 = 0x400000
 

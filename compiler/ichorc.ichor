@@ -7275,6 +7275,175 @@ fn unwrap_stmt_expr(st: i64) -> i64 {
     st
 }
 
+// General Dual-ISA (AVX2 x86-64 / NEON ARM64) Bit-Exact While-Loop Auto-Vectorizer
+fn try_cg_vec_while(e: i64) -> i64 {
+    if g_cur_is_rt == 1 || (g_target_arch != 1 && g_target_arch != 2) { return 0 }
+    let cond = g_ni0[e]
+    let body = g_ni1[e]
+    if cond < 0 || body < 0 || g_nk[cond] != NK_BINARY || g_ni0[cond] != TK_LT || g_nk[body] != NK_BLOCK { return 0 }
+    let cl = g_ni1[cond]
+    let hi_nd = g_ni2[cond]
+    if cl < 0 || hi_nd < 0 || g_nk[cl] != NK_IDENT { return 0 }
+    let ivar = g_ns0.get(cl)
+    let iidx = loc_find(ivar)
+    if iidx < 0 || g_loc_vt[iidx] != VT_I64 { return 0 }
+    if ast_is_pure_read(hi_nd) == 0 || ast_refs_var(hi_nd, ivar) == 1 { return 0 }
+    if block_stmt_cnt(body) != 2 { return 0 }
+    let e0 = unwrap_stmt_expr(block_stmt_at(body, 0))
+    let e1 = unwrap_stmt_expr(block_stmt_at(body, 1))
+    if e0 < 0 || e1 < 0 { return 0 }
+
+    // Case A: `while j < hi { buf[j] = val; j += step }` (4x-unrolled bounds-proved strided byte fill!)
+    if g_nk[e0] == NK_ASSIGN && g_ni0[e0] == TK_EQ && g_nk[g_ni1[e0]] == NK_INDEX &&
+       g_nk[e1] == NK_ASSIGN && g_ni0[e1] == TK_PLUSEQ && g_nk[g_ni1[e1]] == NK_IDENT &&
+       str.eq(g_ns0.get(g_ni1[e1]), ivar) == 1 {
+        let idx_nd = g_ni1[e0]
+        let val_nd = g_ni2[e0]
+        let step_nd = g_ni2[e1]
+        if g_oct_proved_bounds[idx_nd] == 1 && g_ni0[idx_nd] >= 0 && g_nk[g_ni0[idx_nd]] == NK_IDENT &&
+           g_ni1[idx_nd] >= 0 && g_nk[g_ni1[idx_nd]] == NK_IDENT && str.eq(g_ns0.get(g_ni1[idx_nd]), ivar) == 1 {
+            let bnm = g_ns0.get(g_ni0[idx_nd])
+            let bidx = loc_find(bnm)
+            if bidx >= 0 && g_loc_vt[bidx] == VT_BYTES && str.eq(bnm, ivar) == 0 &&
+               ast_refs_var(hi_nd, bnm) == 0 &&
+               val_nd >= 0 && ast_is_pure_read(val_nd) == 1 && ast_refs_var(val_nd, ivar) == 0 && ast_refs_var(val_nd, bnm) == 0 &&
+               step_nd >= 0 && ast_is_pure_read(step_nd) == 1 && ast_refs_var(step_nd, ivar) == 0 && ast_refs_var(step_nd, bnm) == 0 {
+                let islot = g_loc_slot[iidx]
+                let j0 = mir.emit_slot_load(islot, MTY_I64)
+                cg_expr(hi_nd); let hiv = g_last_vr
+                let ok_lt = mir.emit_icmp(ICMP_SLT, j0, hiv)
+                let chkStepL = mir.new_label(); let goL = mir.new_label(); let slowL = mir.new_label(); let endL = mir.new_label()
+                mir.emit_br(ok_lt, chkStepL, endL)
+                mir.emit_label(chkStepL)
+                g_bounds_elided += 1
+                cg_expr(step_nd); let stepv = g_last_vr
+                cg_expr(val_nd); let valv = g_last_vr
+                let bptr = mir.emit_slot_load(g_loc_slot[bidx], MTY_PTR)
+                let data = mir.emit_load(MOP_LOAD64, MTY_PTR, bptr, 0)
+                let z0 = mir.emit_const_i64(0)
+                let pos_step = mir.emit_icmp(ICMP_SGT, stepv, z0)
+                mir.emit_br(pos_step, goL, slowL)
+                mir.emit_label(goL)
+                var args = Vec.with_capacity(5); args.push(data); args.push(j0); args.push(hiv); args.push(stepv); args.push(valv)
+                var atys = Vec.with_capacity(5); atys.push(MTY_PTR); atys.push(MTY_I64); atys.push(MTY_I64); atys.push(MTY_I64); atys.push(MTY_I64)
+                let _ = mir.emit_n_op(MOP_BYTES_STRIDE_FILL, MTY_VOID, args, atys)
+                // Compute exact post-loop `j = j0 + ((hi - 1 - j0) / step + 1) * step` (DCE'd if j is dead!)
+                let c1 = mir.emit_const_i64(1)
+                let hm1 = mir.emit_bin(MOP_SUB, MTY_I64, hiv, c1)
+                let diff = mir.emit_bin(MOP_SUB, MTY_I64, hm1, j0)
+                let q = mir.emit_bin(MOP_SDIV, MTY_I64, diff, stepv)
+                let nst = mir.emit_bin(MOP_ADD, MTY_I64, q, c1)
+                let adv = mir.emit_bin(MOP_MUL, MTY_I64, nst, stepv)
+                let jend = mir.emit_bin(MOP_ADD, MTY_I64, j0, adv)
+                mir.emit_slot_store(islot, MTY_I64, jend)
+                mir.emit_jmp(endL)
+                // Conservative exact fallback if step <= 0 at runtime
+                mir.emit_label(slowL)
+                let scL = mir.new_label(); let sbL = mir.new_label()
+                mir.emit_jmp(scL)
+                mir.emit_label(scL)
+                let sj = mir.emit_slot_load(islot, MTY_I64)
+                let scmp = mir.emit_icmp(ICMP_SLT, sj, hiv)
+                mir.emit_br(scmp, sbL, endL)
+                mir.emit_label(sbL)
+                let sep = mir.emit_bin(MOP_ADD, MTY_PTR, data, sj)
+                mir.emit_store(MOP_STORE8, sep, valv, 0)
+                let snj = mir.emit_bin(MOP_ADD, MTY_I64, sj, stepv)
+                mir.emit_slot_store(islot, MTY_I64, snj)
+                mir.emit_jmp(scL)
+                mir.emit_label(endL)
+                g_term = 0; g_last_vr = -1; g_last_vt = VT_VOID
+                return 1
+            }
+        }
+    }
+
+    // Case B: `while i < hi { if buf[i] == target { count += 1; sum += i } i += 1 }` (64B NEON / 32B AVX2 scan!)
+    if g_nk[e0] == NK_IF && g_ni2[e0] < 0 &&
+       g_nk[e1] == NK_ASSIGN && g_ni0[e1] == TK_PLUSEQ && g_nk[g_ni1[e1]] == NK_IDENT &&
+       str.eq(g_ns0.get(g_ni1[e1]), ivar) == 1 && g_nk[g_ni2[e1]] == NK_INT && g_ni0[g_ni2[e1]] == 1 {
+        let ic = g_ni0[e0]
+        let itb = g_ni1[e0]
+        if ic >= 0 && g_nk[ic] == NK_BINARY && g_ni0[ic] == TK_EQEQ &&
+           itb >= 0 && g_nk[itb] == NK_BLOCK && block_stmt_cnt(itb) == 2 {
+            let il = g_ni1[ic]; let ir = g_ni2[ic]
+            var idx_nd: i64 = -1; var tgt_nd: i64 = -1
+            if il >= 0 && g_nk[il] == NK_INDEX { idx_nd = il; tgt_nd = ir }
+            else if ir >= 0 && g_nk[ir] == NK_INDEX { idx_nd = ir; tgt_nd = il }
+            if idx_nd >= 0 && tgt_nd >= 0 && g_oct_proved_bounds[idx_nd] == 1 &&
+               g_ni0[idx_nd] >= 0 && g_nk[g_ni0[idx_nd]] == NK_IDENT &&
+               g_ni1[idx_nd] >= 0 && g_nk[g_ni1[idx_nd]] == NK_IDENT && str.eq(g_ns0.get(g_ni1[idx_nd]), ivar) == 1 {
+                let bnm = g_ns0.get(g_ni0[idx_nd])
+                let bidx = loc_find(bnm)
+                if bidx >= 0 && g_loc_vt[bidx] == VT_BYTES && str.eq(bnm, ivar) == 0 &&
+                   ast_refs_var(hi_nd, bnm) == 0 && ast_is_pure_read(tgt_nd) == 1 &&
+                   ast_refs_var(tgt_nd, ivar) == 0 && ast_refs_var(tgt_nd, bnm) == 0 {
+                    let ts0 = unwrap_stmt_expr(block_stmt_at(itb, 0))
+                    let ts1 = unwrap_stmt_expr(block_stmt_at(itb, 1))
+                    if ts0 >= 0 && ts1 >= 0 && g_nk[ts0] == NK_ASSIGN && g_ni0[ts0] == TK_PLUSEQ &&
+                       g_nk[ts1] == NK_ASSIGN && g_ni0[ts1] == TK_PLUSEQ &&
+                       g_nk[g_ni1[ts0]] == NK_IDENT && g_nk[g_ni1[ts1]] == NK_IDENT {
+                        var cnt_nm = ""; var sum_nm = ""
+                        if g_nk[g_ni2[ts0]] == NK_INT && g_ni0[g_ni2[ts0]] == 1 &&
+                           g_nk[g_ni2[ts1]] == NK_IDENT && str.eq(g_ns0.get(g_ni2[ts1]), ivar) == 1 {
+                            cnt_nm = g_ns0.get(g_ni1[ts0]); sum_nm = g_ns0.get(g_ni1[ts1])
+                        } else if g_nk[g_ni2[ts1]] == NK_INT && g_ni0[g_ni2[ts1]] == 1 &&
+                                  g_nk[g_ni2[ts0]] == NK_IDENT && str.eq(g_ns0.get(g_ni2[ts0]), ivar) == 1 {
+                            cnt_nm = g_ns0.get(g_ni1[ts1]); sum_nm = g_ns0.get(g_ni1[ts0])
+                        }
+                        if str.len(cnt_nm) > 0 && str.len(sum_nm) > 0 &&
+                           str.eq(cnt_nm, sum_nm) == 0 && str.eq(cnt_nm, ivar) == 0 && str.eq(sum_nm, ivar) == 0 &&
+                           str.eq(cnt_nm, bnm) == 0 && str.eq(sum_nm, bnm) == 0 &&
+                           ast_refs_var(hi_nd, cnt_nm) == 0 && ast_refs_var(hi_nd, sum_nm) == 0 &&
+                           ast_refs_var(tgt_nd, cnt_nm) == 0 && ast_refs_var(tgt_nd, sum_nm) == 0 {
+                            let cidx = loc_find(cnt_nm)
+                            let sidx = loc_find(sum_nm)
+                            if cidx >= 0 && sidx >= 0 && g_loc_vt[cidx] == VT_I64 && g_loc_vt[sidx] == VT_I64 {
+                                let islot = g_loc_slot[iidx]
+                                let i0 = mir.emit_slot_load(islot, MTY_I64)
+                                cg_expr(hi_nd); let hiv = g_last_vr
+                                let cnt = mir.emit_bin(MOP_SUB, MTY_I64, hiv, i0)
+                                let z0 = mir.emit_const_i64(0)
+                                let ok = mir.emit_icmp(ICMP_SGT, cnt, z0)
+                                let goL = mir.new_label(); let simdL = mir.new_label(); let endL = mir.new_label()
+                                mir.emit_br(ok, goL, endL)
+                                mir.emit_label(goL)
+                                g_bounds_elided += 1
+                                mir.emit_slot_store(islot, MTY_I64, hiv)
+                                cg_expr(tgt_nd); let tgtv = g_last_vr
+                                let c256 = mir.emit_const_i64(256)
+                                let in_byte = mir.emit_icmp(ICMP_ULT, tgtv, c256)
+                                mir.emit_br(in_byte, simdL, endL)
+                                mir.emit_label(simdL)
+                                let bptr = mir.emit_slot_load(g_loc_slot[bidx], MTY_PTR)
+                                let data = mir.emit_load(MOP_LOAD64, MTY_PTR, bptr, 0)
+                                let pair_slot = mir.new_slot(MTY_PTR, 16)
+                                let pair_p = mir.emit_slot_addr(pair_slot)
+                                var args = Vec.with_capacity(5); args.push(data); args.push(i0); args.push(cnt); args.push(tgtv); args.push(pair_p)
+                                var atys = Vec.with_capacity(5); atys.push(MTY_PTR); atys.push(MTY_I64); atys.push(MTY_I64); atys.push(MTY_I64); atys.push(MTY_PTR)
+                                let _ = mir.emit_n_op(MOP_BYTES_COUNT_SUM_EQ, MTY_VOID, args, atys)
+                                let dc = mir.emit_load(MOP_LOAD64, MTY_I64, pair_p, 0)
+                                let ds = mir.emit_load(MOP_LOAD64, MTY_I64, pair_p, 8)
+                                let old_c = mir.emit_slot_load(g_loc_slot[cidx], MTY_I64)
+                                let new_c = mir.emit_bin(MOP_ADD, MTY_I64, old_c, dc)
+                                mir.emit_slot_store(g_loc_slot[cidx], MTY_I64, new_c)
+                                let old_s = mir.emit_slot_load(g_loc_slot[sidx], MTY_I64)
+                                let new_s = mir.emit_bin(MOP_ADD, MTY_I64, old_s, ds)
+                                mir.emit_slot_store(g_loc_slot[sidx], MTY_I64, new_s)
+                                mir.emit_jmp(endL)
+                                mir.emit_label(endL)
+                                g_term = 0; g_last_vr = -1; g_last_vt = VT_VOID
+                                return 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
 // General Dual-ISA (AVX2 x86-64 / NEON ARM64) Bit-Exact Loop Auto-Vectorizer for `for i in lo..hi`
 fn try_cg_vec_for(e: i64) -> i64 {
     if g_cur_is_rt == 1 || (g_target_arch != 1 && g_target_arch != 2) { return 0 }
@@ -8475,6 +8644,44 @@ fn cg_expr(e: i64) {
             }
             g_last_vr = -1; g_last_vt = VT_VOID; return
         }
+        if g_cur_is_rt == 1 && (g_target_arch == 1 || g_target_arch == 2) && g_nc_len[e] == 2 {
+            if str.eq(cn, "rt_copy256") == 1 {
+                cg_expr(child_at(e, 0)); let a0 = g_last_vr
+                cg_expr(child_at(e, 1)); let a1 = g_last_vr
+                mir.emit_copy256(a0, a1)
+                g_last_vr = -1; g_last_vt = VT_VOID; return
+            }
+            if str.eq(cn, "rt_swap256") == 1 {
+                cg_expr(child_at(e, 0)); let a0 = g_last_vr
+                cg_expr(child_at(e, 1)); let a1 = g_last_vr
+                mir.emit_swap256(a0, a1)
+                g_last_vr = -1; g_last_vt = VT_VOID; return
+            }
+            if str.eq(cn, "rt_zero_mem") == 1 {
+                cg_expr(child_at(e, 0)); let a0 = g_last_vr
+                cg_expr(child_at(e, 1)); let a1 = g_last_vr
+                mir.emit_zero_mem(a0, a1)
+                g_last_vr = -1; g_last_vt = VT_VOID; return
+            }
+            if str.eq(cn, "rt_swiss_probe16") == 1 {
+                cg_expr(child_at(e, 0)); let a0 = g_last_vr
+                cg_expr(child_at(e, 1)); let a1 = g_last_vr
+                g_last_vr = mir.emit_swiss_probe16(a0, a1)
+                g_last_vt = VT_I64; return
+            }
+            if str.eq(cn, "rt_swiss_probe16_notomb") == 1 {
+                cg_expr(child_at(e, 0)); let a0 = g_last_vr
+                cg_expr(child_at(e, 1)); let a1 = g_last_vr
+                g_last_vr = mir.emit_swiss_probe16_notomb(a0, a1)
+                g_last_vt = VT_I64; return
+            }
+            if str.eq(cn, "rt_swiss_insert_probe16_arm64") == 1 {
+                cg_expr(child_at(e, 0)); let a0 = g_last_vr
+                cg_expr(child_at(e, 1)); let a1 = g_last_vr
+                g_last_vr = mir.emit_swiss_insert_probe16_arm64(a0, a1)
+                g_last_vt = VT_I64; return
+            }
+        }
         if g_fn_ret.contains(cn) == 0 && g_gfn_map.contains(cn) == 1 {
             let gid = g_gfn_map.get_or(cn, 0)
             var avrs = Vec.with_capacity(8)
@@ -8736,6 +8943,7 @@ fn cg_expr(e: i64) {
     }
     if k == NK_WHILE {
         if try_cg_hoisted_while(e) == 1 { return }
+        if try_cg_vec_while(e) == 1 { return }
         let cL = mir.new_label(); let bL = mir.new_label(); let eL = mir.new_label()
         mir.emit_jmp(cL)
         mir.emit_label(cL)
@@ -13316,16 +13524,16 @@ fn run_lsp_server() -> i64 {
 pub fn main() -> i64 {
     let argc = sys.argc()
     if argc < 2 {
-        println("ichor 0.6.0 (100% pure-ichor self-hosted, 0% LLVM, 0% Clang, 0% Go, 0% C, octagon-dbm, arm64, x86-64, windows-x64, wasm32)")
+        println("ichor 0.8.0 (100% pure-ichor self-hosted, 0% LLVM, 0% Clang, 0% Go, 0% C, octagon-dbm, arm64, x86-64, windows-x64, wasm32)")
         return 0
     }
     let cmd = sys.arg(1)
     if str.eq(cmd, "--version") == 1 || str.eq(cmd, "-V") == 1 || str.eq(cmd, "version") == 1 {
-        println("ichor 0.6.0 (100% pure-ichor self-hosted, 0% LLVM, 0% Clang, 0% Go, 0% C, octagon-dbm, arm64, x86-64, windows-x64, wasm32)")
+        println("ichor 0.8.0 (100% pure-ichor self-hosted, 0% LLVM, 0% Clang, 0% Go, 0% C, octagon-dbm, arm64, x86-64, windows-x64, wasm32)")
         return 0
     }
     if str.eq(cmd, "--help") == 1 || str.eq(cmd, "-h") == 1 || str.eq(cmd, "help") == 1 {
-        println("Ichor 0.6.0 — 100% Pure-Ichor Zero-LLVM Self-Hosted Systems Compiler (0% LLVM, 0% Clang, 0% MSVC, 0% C)")
+        println("Ichor 0.8.0 — 100% Pure-Ichor Zero-LLVM Self-Hosted Systems Compiler (0% LLVM, 0% Clang, 0% MSVC, 0% C)")
         println("  ichor build <file.ichor> [--target native|macos-arm64|linux-x64|linux-arm64|windows-x64|wasm32] [--emit-mir] [-o out]")
         println("  ichor run <file.ichor>        Compile and execute natively (zero external toolchain)")
         println("  ichor test <file.ichor...>    Compile and run all `test \"...\" { ... }` blocks with timing")

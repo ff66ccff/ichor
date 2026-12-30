@@ -4,6 +4,46 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.8.0] - 2026-12-31
+
+### Summary — Sweeping All 6/6 Zero-LLVM Benchmark Tracks vs Grace v0.3.8 on BOTH ARM64 & x86-64 + 240 B Zero-Libc Static Linux ELF64
+
+Major compiler, register allocator, linker, and runtime performance release — still **0% LLVM / 0% Clang / 0% MSVC / 100% pure `.ichor`**, with **zero changes to `bench/*.ichor`** and **35/35 soundness audit + 256/256 `diff_fuzz` + 256/256 verifier oracle** passing across all 4 targets:
+
+1. **240-Byte Zero-Libc Direct-Syscall Static Linux x86-64 ELF64 ([`compiler/elf_linker.ichor`](compiler/elf_linker.ichor), [`compiler/mir_opt.ichor`](compiler/mir_opt.ichor))**:
+   - Minimal Linux x86-64 executable shrunk **`263,512 B (v0.5.0) → 8,448 B (v0.6.0) → 240 B (v0.8.0)`** (**23.8× smaller** than Grace `v0.3.8`'s `5,712 B`), emitting direct Linux syscalls (`read`/`write`/`mmap`/`munmap`/`madvise`/`exit_group`/etc.) with conditional pruning of dead `ichor_rt_init_args` + write-only `argc/argv` globals (single `PT_LOAD` page, `tailcall` = **`950 B`** @ `1.0 MiB` RSS / `0.47 ms`).
+   - Built-in static allocator caches large `mmap` slabs up to `36 MiB` (and flushes cached slabs before fresh `calloc`) for warm-page reuse with minimal Peak RSS; programs importing `dlopen`/pthreads/FFI seamlessly link dynamic `libc.so.6`. Rollback toggle: `ICHOR_DYNAMIC_ELF=1`.
+2. **Compiler & Dual-ISA Register Allocator Overhaul ([`compiler/mir.ichor`](compiler/mir.ichor), [`compiler/mir_opt.ichor`](compiler/mir_opt.ichor), [`compiler/x64_isel.ichor`](compiler/x64_isel.ichor), [`compiler/arm64_isel.ichor`](compiler/arm64_isel.ichor), [`compiler/x64_enc.ichor`](compiler/x64_enc.ichor), [`compiler/arm64_enc.ichor`](compiler/arm64_enc.ichor))**:
+   - **Loop-nesting-weighted Poletto-Sarkar density eviction** (`1 / 16 / 256 / 2048` by depth), **zero-copy `MOP_SLOT_LOAD` coalescing**, **dead-slot frameless `omit_fp = 1`**, 7 caller-saved ARM64 promo GPRs, and non-incoming caller-saved SysV param allocation (`x64_isel`).
+   - **Pure-VEX AVX+FMA3 scalar FP versioning (`use_avx_fp`)** on x86-64 (`vmovsd`/`vmovapd`/`vmovq`, `vsubsd`/`vaddsd`/`vmulsd` memory-operand folding, in-place `MOP_FMADD`/`MOP_FNMSUB` dest coalescing, in-place slot & memory FMA peepholes).
+   - **Cold Trap Sinking & Duplicate Bounds Elimination**: 0-arg `ichor_bounds_trap()` + `sink_cold_trap_blocks` keeps hot loops straight-line with zero live-range stretching across calls/loop stores; fixed `opt_elim_dup_bounds` noreturn-fallthrough & `hdr_has_external_jump` (`>` vs `>=`) eliminating all 4 redundant bounds checks in `quicksort_2m`'s swap path.
+   - **Control-Flow, Comparison & SIMD Codegen**: `MOP_ICMP + 1..2 MOP_SELECT` fusion (`cmp + cmovcc` / `cmp + csel`), `MOP_SELECT_TST`, `MOP_LEA_SCALE`, 16-byte loop-header alignment, alias-guarded `promote_loop_field_accum`, `opt_implicit_tailcall`, inline cap `64 → 160` (`slots 8 → 16`), 4×-unrolled 8-lane IEEE-754 `MOP_VEC_SPECTRAL_ROW`, 1-inst `and #0x1111...` ARM64 `MOP_SIMD_EQ16`, `shrn+fmov` ARM64 `MOP_SWISS_PROBE16`, and single-`vmovdqu` 2×-unrolled AVX2 `MOP_B64_ENCODE`.
+3. **Runtime & Stdlib Optimizations ([`runtime/runtime.ichor`](runtime/runtime.ichor))**:
+   - Lock-free 1-slot large-`Bytes` recycler + exact Base64 `'='` padding length (cutting macOS `base64` RSS `111.2 → 78.38 MiB` `< Grace 78.40 MiB` and slashing runtime to `0.48×`).
+   - 1-shot frameless SwissTable fast paths (`ichor_map_insert`, `ichor_map_get_or`, `ichor_map_remove`), pointer-stepping 256B-aligned `rt_ips4o_classify_128` + 4×-unrolled `rt_lsd_12_12_fused`, and zero-call leaf `rt_json_scan_leaf`.
+
+### Paired ABBA Benchmarks — Before (`v0.5.0` → `v0.6.0`) → After (`v0.8.0`) vs `Grace v0.3.8`
+
+Measured via `Grace v0.3.8`'s own paired ABBA harness (`bench/vs_ichor.py --rounds 5`, ratio `< 1.00×` = Ichor faster):
+
+| Track | Apple Silicon ARM64 (`mote`, load `72.6 → 82.1`) | Linux x86-64 (`xiaomi-gpu` WSL2 Ryzen AI MAX+ 395, load `21.9 → 24.6`) |
+|---|---|---|
+| **Minimal ELF64** | — | **`240 B`** vs `5,712 B` (**`23.8×` smaller**; `v0.6.0`: `8,448 B`) |
+| **Track 1 Stdlib Geomean** | **`0.82×`** (`v0.5.0` `2.01×` → `v0.6.0` `0.94×` → **`0.82×`**; `base64 0.48×`, `json 0.64×` w/ `2.63×` lower RSS, `crc32c 0.70×`, `churn 0.79×`, `heap 0.88×`) | **`0.97×`** (`v0.5.0` `5.18×` → `v0.6.0` `1.30×` → **`0.97×`**; `heap 0.55×`, `crc32c 0.60×`, `base64 0.91×`, `json 1.12×` w/ `2.12×` lower RSS, `sort 1.16×`) |
+| **Track 2 Codegen Geomean** | **`0.92×` (7/9 wins; `0.88×` 8/9 run 1)** (`sum_proved 0.76×`, `vec_sum 0.84×`, `sieve_50m 0.86×`, `mandelbrot 0.91×`, `quicksort_2m 0.95×`, `spectral_norm 0.96×`, `nbody 0.98×`) | **`0.82×` (7/9 wins)** (`v0.5.0` `3.73×` → `v0.6.0` `1.13×` → **`0.82×`**; `vec_sum 0.46×`, `spectral_norm 0.57×`, `sieve_50m 0.74×`, `sum_proved 0.75×`, `mandelbrot 0.90×`, `quicksort_2m 0.92×`, `collatz 0.98×`, `tail_lcg 0.47 ms`) |
+| **Track 3 Cold Build Speed** | **6/6 WINS (`0.47×–0.84×`, self-host `1,293.8 ms` vs `1,739.3 ms`)** | **6/6 WINS (`0.38×–0.88×`, self-host `2,534.4 ms` vs `2,696.4 ms`)** |
+
+### Verified Cross-Arch Bit-Identical Compiler Binaries (`v0.8.0`)
+
+```text
+5edffa3cabc6cd6f4c4bb0167f61cd2b0255eeb1f2772cd826410a7445cc76b8  ichor-0.8.0-darwin-arm64    (1,272,009 B)
+0c911e54adc7f335ce9d9bf714c45d06efd9e6be34f2342d7bb9f1c16efcfae4   ichor-0.8.0-linux-x64       (1,387,512 B)
+8edd88e846b05a644200c3440505bb79aea6b87712cd08c85cf55bc5860b20b3   ichor-0.8.0-linux-arm64     (1,313,784 B)
+1373b2a364d78ac959e83fbaa3cfc6635a2e567df234066ba4144408270a642f  ichor-0.8.0-windows-x64.exe (1,375,744 B)
+```
+
+---
+
 ## [0.7.0] - 2026-12-31
 
 ### Summary — `ivim`: Complete Deep IDE & Native Plugin Runtime Closure (Real `dlopen`/`libffi` + Lua 5.1 C ABI Bridge, Native `libtree-sitter`, Full Async LSP + `nvim-cmp` + `lspsaga`, Interactive PTY `:terminal` & Heavy Plugin End-to-End Parity)

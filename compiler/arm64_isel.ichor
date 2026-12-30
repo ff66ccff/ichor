@@ -88,8 +88,50 @@ fn low_bitmask_nbits(v: i64) -> i64 {
 
 fn is_bulk_arg_op_a64(op: i64) -> i64 {
     if op == MOP_SHA256_BLOCK || op == MOP_B64_ENCODE || op == MOP_B64_DECODE || op == MOP_CRC32C_BLOCK4 ||
+       op == MOP_BYTES_COUNT_SUM_EQ || op == MOP_BYTES_STRIDE_FILL ||
        (op >= MOP_VEC_SUM_I64 && op <= MOP_VEC_ESCAPE_F64) {
         return 1
+    }
+    0
+}
+
+fn a64_call_needs_stage(idx: i64, op: i64, target_os: i64, vloc: Vec[i64], is_self_tc: i64) -> i64 {
+    let aoff = mir.inst_aoff(idx)
+    let alen = mir.inst_alen(idx)
+    let fixed_n = if op == MOP_CALL_VARARG { mir.inst_imm(idx) } else { alen }
+    if is_self_tc == 1 && alen > 8 { return 1 }
+    var dcls = Vec.with_capacity(alen + 2)
+    var dreg = Vec.with_capacity(alen + 2)
+    var ng: i64 = 0
+    var nf: i64 = 0
+    var ai: i64 = 0
+    while ai < alen {
+        let aty = mir.arg_ty(aoff + ai)
+        if op == MOP_CALL_VARARG && target_os == 1 && ai >= fixed_n {
+            dcls.push(0); dreg.push(-1)
+        } else if aty == MTY_F64 {
+            if nf < 8 { dcls.push(2); dreg.push(nf); nf += 1 }
+            else { dcls.push(0); dreg.push(-1) }
+        } else {
+            if ng < 8 { dcls.push(1); dreg.push(ng); ng += 1 }
+            else { dcls.push(0); dreg.push(-1) }
+        }
+        ai += 1
+    }
+    var i: i64 = 0
+    while i < alen {
+        if dcls[i] > 0 {
+            let dc = dcls[i]
+            let dr = dreg[i]
+            var j = i + 1
+            while j < alen {
+                let jav = mir.arg_vreg(aoff + j)
+                let jcls = if mir.arg_ty(aoff + j) == MTY_F64 { 2 } else { 1 }
+                if jcls == dc && jav >= 0 && vloc[jav] == dr { return 1 }
+                j += 1
+            }
+        }
+        i += 1
     }
     0
 }
@@ -232,7 +274,11 @@ fn finish_fpr(code: Bytes, reg: i64, vr: i64, vloc: Vec[i64], spills_off: i64) {
     }
 }
 
-fn emit_epilogue_and_ret(code: Bytes, frame_size: i64, saved_gpr_off: i64, used_cgprs: Vec[i64], saved_fpr_off: i64, used_cfprs: Vec[i64], is_tail: i64) {
+fn emit_epilogue_and_ret(code: Bytes, frame_size: i64, saved_gpr_off: i64, used_cgprs: Vec[i64], saved_fpr_off: i64, used_cfprs: Vec[i64], is_tail: i64, omit_fp: i64) {
+    if omit_fp == 1 {
+        if is_tail == 0 { a64.ret(code) }
+        return
+    }
     var i: i64 = 0
     while i < used_cgprs.len() {
         a64.ldr_any(code, used_cgprs[i], A64_SP, saved_gpr_off + i * 8)
@@ -264,17 +310,19 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
     let nslots = mir.fn_nslots(fid)
     let nlbls = mir.fn_nlabels(fid)
 
-    // 1. Compute live intervals & call-crossing flags
+    // 1. Compute live intervals, vreg use counts & call-crossing flags
     var def_pos = Vec.with_capacity(nv + 4)
     var last_use = Vec.with_capacity(nv + 4)
     var cross_call = Vec.with_capacity(nv + 4)
     var vloc = Vec.with_capacity(nv + 4)
+    var vuses = Vec.with_capacity(nv + 4)
     var v: i64 = 0
     while v < nv {
         def_pos.push(1000000000)
         last_use.push(-1)
         cross_call.push(0)
         vloc.push(-1)
+        vuses.push(0)
         v += 1
     }
 
@@ -283,9 +331,11 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
     while li < nlbls { lbl_pos.push(0); li += 1 }
 
     var call_positions = Vec.with_capacity(64)
+    var fpr_clobber_positions = Vec.with_capacity(16)
     var max_out_stack_args: i64 = 0
     var max_call_args: i64 = 0
     var has_self_tail: i64 = 0
+    var has_any_call_or_trap: i64 = 0
 
     var k: i64 = 0
     while k < ilen {
@@ -305,9 +355,18 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
         let a = mir.inst_a(idx)
         let b = mir.inst_b(idx)
         let c = mir.inst_c(idx)
-        if a >= 0 && a < nv && op != MOP_JMP && op != MOP_PARAM { if k > last_use[a] { last_use[a] = k } }
-        if b >= 0 && b < nv && op != MOP_BR && op != MOP_JMP && op != MOP_PARAM { if k > last_use[b] { last_use[b] = k } }
-        if c >= 0 && c < nv && op != MOP_BR && op != MOP_BR_CMP && op != MOP_BR_FCMP { if k > last_use[c] { last_use[c] = k } }
+        if a >= 0 && a < nv && op != MOP_JMP && op != MOP_PARAM {
+            if k > last_use[a] { last_use[a] = k }
+            vuses[a] = vuses[a] + 1
+        }
+        if b >= 0 && b < nv && op != MOP_BR && op != MOP_JMP && op != MOP_PARAM && op != MOP_LEA_SCALE {
+            if k > last_use[b] { last_use[b] = k }
+            vuses[b] = vuses[b] + 1
+        }
+        if c >= 0 && c < nv && op != MOP_BR && op != MOP_BR_CMP && op != MOP_BR_FCMP {
+            if k > last_use[c] { last_use[c] = k }
+            vuses[c] = vuses[c] + 1
+        }
 
         if op == MOP_CALL || op == MOP_TAILCALL || op == MOP_CALL_IND || op == MOP_CALL_VARARG {
             let aoff = mir.inst_aoff(idx)
@@ -320,7 +379,10 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
             let fixed_n = if op == MOP_CALL_VARARG { mir.inst_imm(idx) } else { alen }
             while ai < alen {
                 let av = mir.arg_vreg(aoff + ai)
-                if av >= 0 && av < nv && k > last_use[av] { last_use[av] = k }
+                if av >= 0 && av < nv {
+                    if k > last_use[av] { last_use[av] = k }
+                    vuses[av] = vuses[av] + 1
+                }
                 let aty = mir.arg_ty(aoff + ai)
                 if op == MOP_CALL_VARARG && target_os == 1 && ai >= fixed_n {
                     nstk += 1
@@ -335,28 +397,46 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
             if op == MOP_TAILCALL && str.eq(mir.sym_name(mir.inst_sym(idx)), fname) == 1 {
                 has_self_tail = 1
             } else if op != MOP_TAILCALL {
+                has_any_call_or_trap = 1
                 if op != MOP_CALL || is_noreturn_sym(mir.sym_name(mir.inst_sym(idx))) == 0 {
                     call_positions.push(k)
                 }
+            } else if nstk > 0 {
+                has_any_call_or_trap = 1
             }
         } else if is_bulk_arg_op_a64(op) == 1 {
+            has_any_call_or_trap = 1
             let aoff = mir.inst_aoff(idx)
             let alen = mir.inst_alen(idx)
             if alen > max_call_args { max_call_args = alen }
             var ai: i64 = 0
             while ai < alen {
                 let av = mir.arg_vreg(aoff + ai)
-                if av >= 0 && av < nv && k > last_use[av] { last_use[av] = k }
+                if av >= 0 && av < nv {
+                    if k > last_use[av] { last_use[av] = k }
+                    vuses[av] = vuses[av] + 1
+                }
                 ai += 1
             }
             call_positions.push(k)
         } else if op == MOP_JSON_SCAN64 {
-            call_positions.push(k)
+            fpr_clobber_positions.push(k)
         } else if op == MOP_MEMCPY || op == MOP_MEMMOVE || op == MOP_MEMSET {
+            has_any_call_or_trap = 1
             call_positions.push(k)
+        } else if op == MOP_TRAP || op == MOP_FRAME_PTR {
+            has_any_call_or_trap = 1
         }
         k += 1
     }
+
+    // Save raw last_use before loop back-edge extension & detect loop headers
+    var v_raw_lu = Vec.with_capacity(nv + 4)
+    v = 0
+    while v < nv { v_raw_lu.push(last_use[v]); v += 1 }
+    var is_loop_hdr = Vec.with_capacity(nlbls + 4)
+    li = 0
+    while li < nlbls { is_loop_hdr.push(0); li += 1 }
 
     // Extend live ranges across backward branches (loops) until fixed point
     var changed: i64 = 1
@@ -379,6 +459,7 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
                 if lid >= 0 && lid < nlbls {
                     let lp = lbl_pos[lid]
                     if lp < k {
+                        is_loop_hdr[lid] = 1
                         v = 0
                         while v < nv {
                             if def_pos[v] < lp && last_use[v] >= lp && last_use[v] < k {
@@ -407,13 +488,25 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
         }
     }
 
-    // Mark vregs crossing any call
+    // Mark vregs crossing any call (and FPRs crossing FPR-only clobbers like MOP_JSON_SCAN64)
     var ci: i64 = 0
     while ci < call_positions.len() {
         let cp = call_positions[ci]
         v = 0
         while v < nv {
             if def_pos[v] < cp && last_use[v] > cp {
+                cross_call[v] = 1
+            }
+            v += 1
+        }
+        ci += 1
+    }
+    ci = 0
+    while ci < fpr_clobber_positions.len() {
+        let cp = fpr_clobber_positions[ci]
+        v = 0
+        while v < nv {
+            if mir.fn_vreg_ty(fid, v) == MTY_F64 && def_pos[v] < cp && last_use[v] > cp {
                 cross_call[v] = 1
             }
             v += 1
@@ -487,6 +580,43 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
     while k < ilen {
         ldepth += loop_diff[k]
         if ldepth > 0 { in_loop[k] = 1 }
+        k += 1
+    }
+
+    // Precompute incoming parameter GPR count so we can safely promote up to 7 call-free slots into caller-saved regs!
+    let nparams0 = mir.fn_nparams(fid)
+    var png_cnt: i64 = 0
+    var pi0: i64 = 0
+    while pi0 < nparams0 {
+        if mir.fn_param_ty(fid, pi0) != MTY_F64 { png_cnt += 1 }
+        pi0 += 1
+    }
+
+    // Compute per-vreg loop-weighted spill cost for Poletto-Sarkar density eviction
+    var v_weight = Vec.with_capacity(nv + 4)
+    v = 0
+    while v < nv { v_weight.push(0); v += 1 }
+    k = 0
+    while k < ilen {
+        let idx = ioff + k
+        let op = mir.inst_op(idx)
+        if op != MOP_NOP && op != MOP_LABEL {
+            let w = if in_loop[k] == 1 { 16 } else { 1 }
+            let wd = mir.inst_dst(idx); let wa = mir.inst_a(idx); let wb = mir.inst_b(idx); let wc = mir.inst_c(idx)
+            if wd >= 0 && wd < nv { v_weight[wd] = v_weight[wd] + w }
+            if wa >= 0 && wa < nv && op != MOP_JMP && op != MOP_PARAM { v_weight[wa] = v_weight[wa] + w }
+            if wb >= 0 && wb < nv && op != MOP_BR && op != MOP_JMP && op != MOP_PARAM && op != MOP_LEA_SCALE { v_weight[wb] = v_weight[wb] + w }
+            if wc >= 0 && wc < nv && op != MOP_BR && op != MOP_BR_CMP && op != MOP_BR_FCMP { v_weight[wc] = v_weight[wc] + w }
+            if op == MOP_CALL || op == MOP_TAILCALL || op == MOP_CALL_IND || op == MOP_CALL_VARARG || is_bulk_arg_op_a64(op) == 1 {
+                let aoff = mir.inst_aoff(idx); let alen = mir.inst_alen(idx)
+                var ai: i64 = 0
+                while ai < alen {
+                    let av = mir.arg_vreg(aoff + ai)
+                    if av >= 0 && av < nv { v_weight[av] = v_weight[av] + w }
+                    ai += 1
+                }
+            }
+        }
         k += 1
     }
 
@@ -575,9 +705,12 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
         ci += 1
     }
 
-    // First promote call-free hot slots into caller-saved regs (zero prologue save cost!)
-    var gpr_promo_cs = Vec.with_capacity(4)
+    // First promote call-free hot slots into caller-saved regs (zero prologue save cost -> keeps leaf funcs frameless!)
+    var gpr_promo_cs = Vec.with_capacity(8)
     gpr_promo_cs.push(A64_X13); gpr_promo_cs.push(A64_X14); gpr_promo_cs.push(A64_X15); gpr_promo_cs.push(A64_X8)
+    if png_cnt <= 7 { gpr_promo_cs.push(A64_X7) }
+    if png_cnt <= 6 { gpr_promo_cs.push(A64_X6) }
+    if png_cnt <= 5 { gpr_promo_cs.push(A64_X5) }
     var pgi: i64 = 0
     while pgi < gpr_promo_cs.len() {
         var best_s: i64 = -1; var best_w: i64 = 2
@@ -650,15 +783,92 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
         pfi += 1
     }
 
-    // Mark MOP_PARAM vregs so they never get allocated to incoming arg regs X0..X7 / D0..D7
+    // Precompute incoming parameter ABI map so call-free params can stay pinned in X0..X7 / D0..D7!
+    var param_vregs = Vec.with_capacity(16)
+    var param_tys = Vec.with_capacity(16)
+    var param_idxs = Vec.with_capacity(16)
     var is_param_vreg = Vec.with_capacity(nv + 4)
     v = 0
     while v < nv { is_param_vreg.push(0); v += 1 }
     k = 0
     while k < ilen {
-        if mir.inst_op(ioff + k) == MOP_PARAM {
-            let pd = mir.inst_dst(ioff + k)
+        let idx = ioff + k
+        if mir.inst_op(idx) == MOP_PARAM {
+            let pd = mir.inst_dst(idx)
+            param_vregs.push(pd)
+            param_tys.push(mir.inst_ty(idx))
+            param_idxs.push(mir.inst_imm(idx))
             if pd >= 0 && pd < nv { is_param_vreg[pd] = 1 }
+        }
+        k += 1
+    }
+    let nparams = mir.fn_nparams(fid)
+    var p_in_is_stk = Vec.with_capacity(nparams + 4)
+    var p_in_num = Vec.with_capacity(nparams + 4)
+    var png: i64 = 0
+    var pnf: i64 = 0
+    var pnstk: i64 = 0
+    var pi2: i64 = 0
+    while pi2 < nparams {
+        if mir.fn_param_ty(fid, pi2) == MTY_F64 {
+            if pnf < 8 { p_in_is_stk.push(0); p_in_num.push(pnf); pnf += 1 }
+            else { p_in_is_stk.push(1); p_in_num.push(pnstk); pnstk += 1 }
+        } else {
+            if png < 8 { p_in_is_stk.push(0); p_in_num.push(png); png += 1 }
+            else { p_in_is_stk.push(1); p_in_num.push(pnstk); pnstk += 1 }
+        }
+        pi2 += 1
+    }
+    if has_self_tail == 0 {
+        pi2 = 0
+        while pi2 < param_vregs.len() {
+            let pidx = param_idxs[pi2]
+            let pvr = param_vregs[pi2]
+            let pty = param_tys[pi2]
+            if pidx >= 0 && pidx < nparams && p_in_is_stk[pidx] == 0 && pvr >= 0 && pvr < nv && last_use[pvr] >= 0 && cross_call[pvr] == 0 {
+                let in_r = p_in_num[pidx]
+                if pty == MTY_F64 {
+                    if fpr_busy_until[in_r] < def_pos[pvr] {
+                        vloc[pvr] = in_r
+                        fpr_busy_until[in_r] = last_use[pvr]
+                        fpr_used_flag[in_r] = 1
+                    }
+                } else {
+                    if gpr_busy_until[in_r] < def_pos[pvr] {
+                        vloc[pvr] = in_r
+                        gpr_busy_until[in_r] = last_use[pvr]
+                        gpr_used_flag[in_r] = 1
+                    }
+                }
+            }
+            pi2 += 1
+        }
+    }
+
+    // Zero-copy MOP_SLOT_LOAD coalescing: when v = slot.load s (promoted to sreg), doesn't cross a back-edge,
+    // and s is never stored in (dp..lu], bind vloc[v] = sreg directly (zero MOVs, frees a register)!
+    k = 0
+    while k < ilen {
+        let idx = ioff + k
+        if mir.inst_op(idx) == MOP_SLOT_LOAD {
+            let dv = mir.inst_dst(idx)
+            let sid = mir.inst_imm(idx)
+            if dv >= 0 && dv < nv && vloc[dv] < 0 && sid >= 0 && sid < nslots && slot_reg[sid] >= 0 {
+                let lu = last_use[dv]
+                if lu >= k && lu == v_raw_lu[dv] && lu <= slot_last[sid] {
+                    var ok_coal: i64 = 1
+                    var ck = k + 1
+                    while ck <= lu {
+                        let cop = mir.inst_op(ioff + ck)
+                        if cop == MOP_SLOT_STORE && mir.inst_imm(ioff + ck) == sid { ok_coal = 0; break }
+                        if cop == MOP_LABEL && is_loop_hdr[mir.inst_imm(ioff + ck)] == 1 { ok_coal = 0; break }
+                        ck += 1
+                    }
+                    if ok_coal == 1 {
+                        vloc[dv] = slot_reg[sid]
+                    }
+                }
+            }
         }
         k += 1
     }
@@ -690,14 +900,21 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
         k += 1
     }
 
+    var gpr_owner = Vec.with_capacity(32)
+    var fpr_owner = Vec.with_capacity(32)
+    ri = 0
+    while ri < 32 { gpr_owner.push(-1); fpr_owner.push(-1); ri += 1 }
+
     var oi: i64 = 0
     while oi < v_order.len() {
         v = v_order[oi]
+        if vloc[v] >= 0 { oi += 1; continue }
         let dp = def_pos[v]
         let lu = last_use[v]
         let vty = mir.fn_vreg_ty(fid, v)
         let cc = cross_call[v]
         let is_p = is_param_vreg[v]
+        let v_sc = (v_weight[v] * 64) / (lu - dp + 1)
         var picked: i64 = -1
         if vty == MTY_F64 {
             if cc == 0 {
@@ -716,8 +933,33 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
                     pi += 1
                 }
             }
+            if picked < 0 {
+                var ev_r: i64 = -1; var ev_sc: i64 = v_sc + 1; var ev_lu: i64 = -1
+                if cc == 0 {
+                    var pi: i64 = 0
+                    while pi < fpr_caller.len() {
+                        let pr = fpr_caller[pi]; let vic = fpr_owner[pr]
+                        if (is_p == 0 || pr >= 8) && vic >= 0 && fpr_busy_until[pr] > lu {
+                            let vlu = last_use[vic]; let vsc = (v_weight[vic] * 64) / (vlu - def_pos[vic] + 1)
+                            if vsc < v_sc && (vsc < ev_sc || (vsc == ev_sc && vlu > ev_lu)) { ev_r = pr; ev_sc = vsc; ev_lu = vlu }
+                        }
+                        pi += 1
+                    }
+                }
+                var pi: i64 = 0
+                while pi < fpr_callee.len() {
+                    let pr = fpr_callee[pi]; let vic = fpr_owner[pr]
+                    if vic >= 0 && fpr_busy_until[pr] > lu {
+                        let vlu = last_use[vic]; let vsc = (v_weight[vic] * 64) / (vlu - def_pos[vic] + 1)
+                        if vsc < v_sc && (vsc < ev_sc || (vsc == ev_sc && vlu > ev_lu)) { ev_r = pr; ev_sc = vsc; ev_lu = vlu }
+                    }
+                    pi += 1
+                }
+                if ev_r >= 0 { let vic = fpr_owner[ev_r]; vloc[vic] = -1 - n_spills; n_spills += 1; picked = ev_r }
+            }
             if picked >= 0 {
                 fpr_busy_until[picked] = lu
+                fpr_owner[picked] = v
                 fpr_used_flag[picked] = 1
                 vloc[v] = picked
             } else {
@@ -741,8 +983,37 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
                     pi += 1
                 }
             }
+            if picked < 0 {
+                var ev_r: i64 = -1; var ev_sc: i64 = v_sc + 1; var ev_lu: i64 = -1
+                if cc == 0 {
+                    var pi: i64 = 0
+                    while pi < gpr_caller.len() {
+                        let pr = gpr_caller[pi]; let vic = gpr_owner[pr]
+                        if (is_p == 0 || pr >= 8) && vic >= 0 && gpr_busy_until[pr] > lu {
+                            let vlu = last_use[vic]; let vsc = (v_weight[vic] * 64) / (vlu - def_pos[vic] + 1)
+                            if (vsc < v_sc || (vsc == v_sc && vlu > lu + 4)) && (vsc < ev_sc || (vsc == ev_sc && vlu > ev_lu)) {
+                                ev_r = pr; ev_sc = vsc; ev_lu = vlu
+                            }
+                        }
+                        pi += 1
+                    }
+                }
+                var pi: i64 = 0
+                while pi < gpr_callee.len() {
+                    let pr = gpr_callee[pi]; let vic = gpr_owner[pr]
+                    if vic >= 0 && gpr_busy_until[pr] > lu {
+                        let vlu = last_use[vic]; let vsc = (v_weight[vic] * 64) / (vlu - def_pos[vic] + 1)
+                        if (vsc < v_sc || (vsc == v_sc && vlu > lu + 4)) && (vsc < ev_sc || (vsc == ev_sc && vlu > ev_lu)) {
+                            ev_r = pr; ev_sc = vsc; ev_lu = vlu
+                        }
+                    }
+                    pi += 1
+                }
+                if ev_r >= 0 { let vic = gpr_owner[ev_r]; vloc[vic] = -1 - n_spills; n_spills += 1; picked = ev_r }
+            }
             if picked >= 0 {
                 gpr_busy_until[picked] = lu
+                gpr_owner[picked] = v
                 gpr_used_flag[picked] = 1
                 vloc[v] = picked
             } else {
@@ -769,16 +1040,36 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
         gi += 1
     }
 
+    // Check whether any call/bulk op actually needs staging stack space
+    var any_stage_needed: i64 = 0
+    k = 0
+    while k < ilen {
+        let idx = ioff + k
+        let op = mir.inst_op(idx)
+        if is_bulk_arg_op_a64(op) == 1 {
+            any_stage_needed = 1
+            break
+        }
+        if op == MOP_CALL || op == MOP_CALL_IND || op == MOP_CALL_VARARG || op == MOP_TAILCALL {
+            let is_stc = if op == MOP_TAILCALL && str.eq(mir.sym_name(mir.inst_sym(idx)), fname) == 1 { 1 } else { 0 }
+            if a64_call_needs_stage(idx, op, target_os, vloc, is_stc) == 1 {
+                any_stage_needed = 1
+                break
+            }
+        }
+        k += 1
+    }
+
     // 3. Compute stack frame layout (strictly 16-byte aligned!)
     let out_args_sz = align16(max_out_stack_args * 8)
     let stage_off = out_args_sz
-    let stage_sz = align16(max_call_args * 8)
+    let stage_sz = if any_stage_needed == 1 { align16(max_call_args * 8) } else { 0 }
     let slots_off = stage_off + stage_sz
     var slot_offs = Vec.with_capacity(nslots + 4)
     var cur_off = slots_off
     var si: i64 = 0
     while si < nslots {
-        if slot_reg[si] >= 0 {
+        if slot_reg[si] >= 0 || (slot_uses[si] == 0 && slot_addr_taken[si] == 0) {
             slot_offs.push(0)
         } else {
             slot_offs.push(cur_off)
@@ -792,56 +1083,32 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
     let saved_gpr_off = align16(saved_fpr_off + used_cfprs.len() * 8)
     let fp_lr_off = align16(saved_gpr_off + used_cgprs.len() * 8)
     let frame_size = align16(fp_lr_off + 16)
-
-    // 4. Emit Prologue
-    a64.sub_sp_imm(code, A64_SP, A64_SP, frame_size)
-    a64.str_any(code, A64_X29, A64_SP, frame_size - 16)
-    a64.str_any(code, A64_X30, A64_SP, frame_size - 8)
-    a64.add_sp_imm(code, A64_X29, A64_SP, frame_size - 16)
-    gi = 0
-    while gi < used_cgprs.len() {
-        a64.str_any(code, used_cgprs[gi], A64_SP, saved_gpr_off + gi * 8)
-        gi += 1
-    }
-    gi = 0
-    while gi < used_cfprs.len() {
-        a64.str_d_any(code, used_cfprs[gi], A64_SP, saved_fpr_off + gi * 8)
-        gi += 1
+    let omit_fp = if has_any_call_or_trap == 0 && used_cgprs.len() == 0 && used_cfprs.len() == 0 &&
+                     n_spills == 0 && cur_off == slots_off && max_out_stack_args == 0 && pnstk == 0 && any_stage_needed == 0 {
+        1
+    } else {
+        0
     }
 
-    // Collect incoming MOP_PARAM instructions & move them safely via staging if needed
-    var param_vregs = Vec.with_capacity(16)
-    var param_tys = Vec.with_capacity(16)
-    var param_idxs = Vec.with_capacity(16)
-    k = 0
-    while k < ilen {
-        let idx = ioff + k
-        if mir.inst_op(idx) == MOP_PARAM {
-            param_vregs.push(mir.inst_dst(idx))
-            param_tys.push(mir.inst_ty(idx))
-            param_idxs.push(mir.inst_imm(idx))
+    // 4. Emit Prologue (0 bytes for frameless leaf functions!)
+    if omit_fp == 0 {
+        a64.sub_sp_imm(code, A64_SP, A64_SP, frame_size)
+        a64.str_any(code, A64_X29, A64_SP, frame_size - 16)
+        a64.str_any(code, A64_X30, A64_SP, frame_size - 8)
+        a64.add_sp_imm(code, A64_X29, A64_SP, frame_size - 16)
+        gi = 0
+        while gi < used_cgprs.len() {
+            a64.str_any(code, used_cgprs[gi], A64_SP, saved_gpr_off + gi * 8)
+            gi += 1
         }
-        k += 1
-    }
-    // Map each param index -> incoming reg (0..7) or incoming stack index (0..)
-    let nparams = mir.fn_nparams(fid)
-    var p_in_is_stk = Vec.with_capacity(nparams + 4)
-    var p_in_num = Vec.with_capacity(nparams + 4)
-    var png: i64 = 0
-    var pnf: i64 = 0
-    var pnstk: i64 = 0
-    var pi2: i64 = 0
-    while pi2 < nparams {
-        if mir.fn_param_ty(fid, pi2) == MTY_F64 {
-            if pnf < 8 { p_in_is_stk.push(0); p_in_num.push(pnf); pnf += 1 }
-            else { p_in_is_stk.push(1); p_in_num.push(pnstk); pnstk += 1 }
-        } else {
-            if png < 8 { p_in_is_stk.push(0); p_in_num.push(png); png += 1 }
-            else { p_in_is_stk.push(1); p_in_num.push(pnstk); pnstk += 1 }
+        gi = 0
+        while gi < used_cfprs.len() {
+            a64.str_d_any(code, used_cfprs[gi], A64_SP, saved_fpr_off + gi * 8)
+            gi += 1
         }
-        pi2 += 1
     }
-    // Move incoming params into their vreg homes (guaranteed non-overlapping with X0..X7 / D0..D7!)
+
+    // Move incoming params into their vreg homes (pinned params emit 0 bytes!)
     let fn_after_prologue = code.len()
     pi2 = 0
     while pi2 < param_vregs.len() {
@@ -889,6 +1156,7 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
         let imm = mir.inst_imm(idx)
 
         if op == MOP_LABEL {
+            if is_loop_hdr[imm] == 1 { a64.nop_align(code, 16) }
             lbl_code_off[imm] = code.len()
         } else if op == MOP_CONST_I64 {
             let dr = dst_gpr(dst, vloc, A64_X9)
@@ -944,8 +1212,59 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
         } else if op == MOP_SLOT_LOAD {
             let sreg = slot_reg[imm]
             if sreg >= 0 {
-                if ty == MTY_F64 { store_fpr(code, sreg, dst, vloc, spills_off) }
-                else { store_gpr(code, sreg, dst, vloc, spills_off) }
+                // In-place peephole: `v1 = slot.load s; v2 = add v1, #imm1; slot.store s, v2` -> single `add sreg, sreg, #imm1`!
+                var did_inc: i64 = 0
+                if ty != MTY_F64 && dst >= 0 && vuses[dst] == 1 {
+                    var k1 = k + 1
+                    while k1 < ilen && mir.inst_op(ioff + k1) == MOP_NOP { k1 += 1 }
+                    if k1 < ilen && mir.inst_op(ioff + k1) == MOP_ADD && mir.inst_a(ioff + k1) == dst && mir.inst_b(ioff + k1) < 0 {
+                        let d1 = mir.inst_dst(ioff + k1)
+                        let inc_v = mir.inst_imm(ioff + k1)
+                        if d1 >= 0 && vuses[d1] == 1 && inc_v >= -4095 && inc_v <= 4095 {
+                            var k2 = k1 + 1
+                            while k2 < ilen && mir.inst_op(ioff + k2) == MOP_NOP { k2 += 1 }
+                            if k2 < ilen && mir.inst_op(ioff + k2) == MOP_SLOT_STORE && mir.inst_imm(ioff + k2) == imm && mir.inst_a(ioff + k2) == d1 {
+                                if inc_v > 0 { a64.add_i(code, sreg, sreg, inc_v) }
+                                else if inc_v < 0 { a64.sub_i(code, sreg, sreg, 0 - inc_v) }
+                                k = k2
+                                did_inc = 1
+                            }
+                        }
+                    }
+                }
+                // In-place FMA-into-promoted-f64-slot peephole: `v1 = slot.load s; v2 = fmadd/fnmsub a, b, v1; slot.store s, v2`
+                if did_inc == 0 && ty == MTY_F64 && dst >= 0 && vuses[dst] == 1 {
+                    var k1 = k + 1
+                    while k1 < ilen && mir.inst_op(ioff + k1) == MOP_NOP { k1 += 1 }
+                    if k1 < ilen {
+                        let i1 = ioff + k1
+                        let op1 = mir.inst_op(i1)
+                        let d1 = mir.inst_dst(i1)
+                        if (op1 == MOP_FMADD || op1 == MOP_FNMSUB) && mir.inst_c(i1) == dst && d1 >= 0 && vuses[d1] == 1 {
+                            let a1 = mir.inst_a(i1)
+                            let b1 = mir.inst_b(i1)
+                            if a1 != dst && b1 != dst {
+                                var k2 = k1 + 1
+                                while k2 < ilen && mir.inst_op(ioff + k2) == MOP_NOP { k2 += 1 }
+                                if k2 < ilen && mir.inst_op(ioff + k2) == MOP_SLOT_STORE &&
+                                   mir.inst_imm(ioff + k2) == imm && mir.inst_a(ioff + k2) == d1 {
+                                    let fa = load_fpr(code, 16, a1, vloc, spills_off)
+                                    let fb = load_fpr(code, 17, b1, vloc, spills_off)
+                                    if op1 == MOP_FMADD { a64.fmadd_d(code, sreg, fa, fb, sreg) }
+                                    else { a64.fmsub_d(code, sreg, fa, fb, sreg) }
+                                    k = k2
+                                    did_inc = 1
+                                }
+                            }
+                        }
+                    }
+                }
+                if did_inc == 0 {
+                    if dst >= 0 && vloc[dst] != sreg {
+                        if ty == MTY_F64 { store_fpr(code, sreg, dst, vloc, spills_off) }
+                        else { store_gpr(code, sreg, dst, vloc, spills_off) }
+                    }
+                }
             } else {
                 let soff = slot_offs[imm]
                 if ty == MTY_F64 {
@@ -985,9 +1304,39 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
                 a64.ldr_any(code, dr, base, off)
                 finish_gpr(code, dr, dst, vloc, spills_off)
             } else if op == MOP_LOAD_F64 {
-                let dr = dst_fpr(dst, vloc, 16)
-                a64.ldr_d_any(code, dr, base, off)
-                finish_fpr(code, dr, dst, vloc, spills_off)
+                // In-place `load.f64 [base+off] + fmadd/fnmsub + store.f64 [base+off]` using scratch D18!
+                var did_mem_fma: i64 = 0
+                if dst >= 0 && vuses[dst] == 1 {
+                    var k1 = k + 1
+                    while k1 < ilen && mir.inst_op(ioff + k1) == MOP_NOP { k1 += 1 }
+                    if k1 < ilen {
+                        let i1 = ioff + k1
+                        let op1 = mir.inst_op(i1)
+                        let d1 = mir.inst_dst(i1)
+                        if (op1 == MOP_FMADD || op1 == MOP_FNMSUB) && mir.inst_c(i1) == dst && d1 >= 0 && vuses[d1] == 1 {
+                            let a1 = mir.inst_a(i1)
+                            let b1 = mir.inst_b(i1)
+                            if a1 != dst && b1 != dst && vloc[a1] >= 0 && vloc[b1] >= 0 {
+                                var k2 = k1 + 1
+                                while k2 < ilen && mir.inst_op(ioff + k2) == MOP_NOP { k2 += 1 }
+                                if k2 < ilen && mir.inst_op(ioff + k2) == MOP_STORE_F64 &&
+                                   mir.inst_a(ioff + k2) == a && mir.inst_imm(ioff + k2) == imm && mir.inst_b(ioff + k2) == d1 {
+                                    a64.ldr_d_any(code, 18, base, off)
+                                    if op1 == MOP_FMADD { a64.fmadd_d(code, 18, vloc[a1], vloc[b1], 18) }
+                                    else { a64.fmsub_d(code, 18, vloc[a1], vloc[b1], 18) }
+                                    a64.str_d_any(code, 18, base, off)
+                                    did_mem_fma = 1
+                                    k = k2
+                                }
+                            }
+                        }
+                    }
+                }
+                if did_mem_fma == 0 {
+                    let dr = dst_fpr(dst, vloc, 16)
+                    a64.ldr_d_any(code, dr, base, off)
+                    finish_fpr(code, dr, dst, vloc, spills_off)
+                }
             } else {
                 if off < 0 || off > 4095 || ((op == MOP_LOAD16) && (off & 1) != 0) || ((op == MOP_LOAD32 || op == MOP_LOAD32_S) && (off & 3) != 0) {
                     a64.mov_imm64(code, A64_X11, off)
@@ -1082,11 +1431,67 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
                 else if op == MOP_MULHI_U64 { a64.umulh(code, dr, ra, rb) }
                 else if op == MOP_ROTR32 { a64.rorv_w(code, dr, ra, rb) }
                 else if op == MOP_ICMP {
-                    a64.cmp_r(code, ra, rb)
-                    a64.cset(code, dr, icmp_to_a64_cc(imm))
+                    // Fused `icmp + 1 or 2 consecutive select` -> single `cmp + csel` (+ optional 2nd `csel`)!
+                    var did_sel_fuse: i64 = 0
+                    if dst >= 0 && (vuses[dst] == 1 || vuses[dst] == 2) {
+                        var k1 = k + 1
+                        while k1 < ilen && mir.inst_op(ioff + k1) == MOP_NOP { k1 += 1 }
+                        if k1 < ilen && mir.inst_op(ioff + k1) == MOP_SELECT &&
+                           mir.inst_c(ioff + k1) == dst && mir.inst_a(ioff + k1) != dst && mir.inst_b(ioff + k1) != dst {
+                            var k2: i64 = -1
+                            if vuses[dst] == 2 {
+                                var p2 = k1 + 1
+                                while p2 < ilen && mir.inst_op(ioff + p2) == MOP_NOP { p2 += 1 }
+                                if p2 < ilen && mir.inst_op(ioff + p2) == MOP_SELECT &&
+                                   mir.inst_c(ioff + p2) == dst && mir.inst_a(ioff + p2) != dst && mir.inst_b(ioff + p2) != dst {
+                                    let d1_chk = mir.inst_dst(ioff + k1)
+                                    let a2_chk = mir.inst_a(ioff + p2)
+                                    let b2_chk = mir.inst_b(ioff + p2)
+                                    if d1_chk != a2_chk && d1_chk != b2_chk &&
+                                       (d1_chk < 0 || vloc[d1_chk] < 0 || (vloc[d1_chk] != vloc[a2_chk] && vloc[d1_chk] != vloc[b2_chk])) {
+                                        k2 = p2
+                                    }
+                                }
+                            }
+                            if vuses[dst] == 1 || k2 >= 0 {
+                                a64.cmp_r(code, ra, rb)
+                                let cc = icmp_to_a64_cc(imm)
+                                var si2: i64 = 0
+                                let n_sels = if k2 >= 0 { 2 } else { 1 }
+                                while si2 < n_sels {
+                                    let sidx = ioff + (if si2 == 0 { k1 } else { k2 })
+                                    let sty = mir.inst_ty(sidx)
+                                    let sd = mir.inst_dst(sidx)
+                                    let sa = mir.inst_a(sidx)
+                                    let sb = mir.inst_b(sidx)
+                                    if sty == MTY_F64 {
+                                        let fa = load_fpr(code, 16, sa, vloc, spills_off)
+                                        let fb = load_fpr(code, 17, sb, vloc, spills_off)
+                                        let fdr = dst_fpr(sd, vloc, 18)
+                                        a64.fcsel_d(code, fdr, fa, fb, cc)
+                                        finish_fpr(code, fdr, sd, vloc, spills_off)
+                                    } else {
+                                        let sra = load_gpr(code, A64_X9, sa, vloc, spills_off)
+                                        let srb = load_gpr(code, A64_X10, sb, vloc, spills_off)
+                                        let sdr = dst_gpr(sd, vloc, A64_X11)
+                                        a64.csel(code, sdr, sra, srb, cc)
+                                        finish_gpr(code, sdr, sd, vloc, spills_off)
+                                    }
+                                    si2 += 1
+                                }
+                                k = if k2 >= 0 { k2 } else { k1 }
+                                did_sel_fuse = 1
+                            }
+                        }
+                    }
+                    if did_sel_fuse == 0 {
+                        a64.cmp_r(code, ra, rb)
+                        a64.cset(code, dr, icmp_to_a64_cc(imm))
+                        finish_gpr(code, dr, dst, vloc, spills_off)
+                    }
                 }
             }
-            finish_gpr(code, dr, dst, vloc, spills_off)
+            if op != MOP_ICMP { finish_gpr(code, dr, dst, vloc, spills_off) }
         } else if op >= MOP_FADD && op <= MOP_BITS_TO_F64 {
             if op == MOP_SITOFP {
                 let ra = load_gpr(code, A64_X9, a, vloc, spills_off)
@@ -1142,22 +1547,274 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
                 }
                 finish_fpr(code, dr, dst, vloc, spills_off)
             }
-        } else if op == MOP_SELECT {
+        } else if op == MOP_SELECT || op == MOP_SELECT_TST {
+            var direct_sreg: i64 = -1
+            var skip_k: i64 = -1
+            if dst >= 0 && vuses[dst] == 1 {
+                var k1 = k + 1
+                while k1 < ilen && mir.inst_op(ioff + k1) == MOP_NOP { k1 += 1 }
+                if k1 < ilen && mir.inst_op(ioff + k1) == MOP_SLOT_STORE && mir.inst_a(ioff + k1) == dst {
+                    let ss = mir.inst_imm(ioff + k1)
+                    if ss >= 0 && ss < nslots && slot_reg[ss] >= 0 {
+                        direct_sreg = slot_reg[ss]
+                        skip_k = k1
+                    }
+                }
+            }
             let rc = load_gpr(code, A64_X12, c, vloc, spills_off)
-            a64.cmp_i(code, rc, 0)
+            if op == MOP_SELECT_TST {
+                let nb = low_bitmask_nbits(imm)
+                if nb > 0 { a64.tst_mask_low(code, rc, nb) }
+                else { a64.mov_imm64(code, A64_X16, imm); a64.tst_r(code, rc, A64_X16) }
+            } else {
+                a64.cmp_i(code, rc, 0)
+            }
             if ty == MTY_F64 {
                 let fa = load_fpr(code, 16, a, vloc, spills_off)
                 let fb = load_fpr(code, 17, b, vloc, spills_off)
-                let dr = dst_fpr(dst, vloc, 18)
-                a64.fcsel_d(code, dr, fa, fb, A64_CC_NE)
-                finish_fpr(code, dr, dst, vloc, spills_off)
+                if direct_sreg >= 0 {
+                    a64.fcsel_d(code, direct_sreg, fa, fb, A64_CC_NE)
+                    k = skip_k
+                } else {
+                    let dr = dst_fpr(dst, vloc, 18)
+                    a64.fcsel_d(code, dr, fa, fb, A64_CC_NE)
+                    finish_fpr(code, dr, dst, vloc, spills_off)
+                }
             } else {
                 let ra = load_gpr(code, A64_X9, a, vloc, spills_off)
                 let rb = load_gpr(code, A64_X10, b, vloc, spills_off)
-                let dr = dst_gpr(dst, vloc, A64_X11)
-                a64.csel(code, dr, ra, rb, A64_CC_NE)
-                finish_gpr(code, dr, dst, vloc, spills_off)
+                if direct_sreg >= 0 {
+                    a64.csel(code, direct_sreg, ra, rb, A64_CC_NE)
+                    k = skip_k
+                } else {
+                    let dr = dst_gpr(dst, vloc, A64_X11)
+                    a64.csel(code, dr, ra, rb, A64_CC_NE)
+                    finish_gpr(code, dr, dst, vloc, spills_off)
+                }
             }
+        } else if op == MOP_FMADD || op == MOP_FNMSUB {
+            let fa = load_fpr(code, 16, a, vloc, spills_off)
+            let fb = load_fpr(code, 17, b, vloc, spills_off)
+            let fc = load_fpr(code, 18, c, vloc, spills_off)
+            let dr = dst_fpr(dst, vloc, 18)
+            if op == MOP_FMADD { a64.fmadd_d(code, dr, fa, fb, fc) }
+            else { a64.fmsub_d(code, dr, fa, fb, fc) }
+            finish_fpr(code, dr, dst, vloc, spills_off)
+        } else if op == MOP_LEA_SCALE {
+            let ra = load_gpr(code, A64_X9, a, vloc, spills_off)
+            let dr = dst_gpr(dst, vloc, A64_X11)
+            let sh = if b == 3 { 1 } else if b == 5 { 2 } else { 3 }
+            a64.add_lsl(code, dr, ra, ra, sh)
+            if imm > 0 && imm <= 4095 { a64.add_i(code, dr, dr, imm) }
+            else if imm < 0 && imm >= -4095 { a64.sub_i(code, dr, dr, 0 - imm) }
+            else if imm != 0 { a64.mov_imm64(code, A64_X10, imm); a64.add_r(code, dr, dr, A64_X10) }
+            finish_gpr(code, dr, dst, vloc, spills_off)
+        } else if op == MOP_SWISS_PROBE16 {
+            let rp = load_gpr(code, A64_X9, a, vloc, spills_off)
+            let rt = load_gpr(code, A64_X10, b, vloc, spills_off)
+            let dr = dst_gpr(dst, vloc, A64_X11)
+            if imm == 2 {
+                // Ultra-fast 11-inst single-LDR ARM64 insert probe (no tombstones):
+                // returns < 0 if any tag matches, 0 if no empty slot, else > 0 nibble mask where ctz(dr)>>2 is first empty!
+                a64.ldr_q(code, 16, rp)
+                a64.dup_16b_w(code, 17, rt)
+                a64.cmeq_16b(code, 17, 16, 17)
+                a64.shrn_8b_4(code, 17, 17)
+                a64.fmov_x_d(code, A64_X12, 17)
+                a64.cmlt_16b_zero(code, 16, 16)
+                a64.shrn_8b_4(code, 16, 16)
+                a64.fmov_x_d(code, dr, 16)
+                a64.and_imm_0x1111(code, dr, dr)
+                a64.mov_imm64(code, A64_X10, -1)
+                a64.cmp_i(code, A64_X12, 0)
+                a64.csel(code, dr, A64_X10, dr, A64_CC_NE)
+            } else {
+                // Single-load dual-match NEON SwissTable probe -> (empty_mask16 << 16) | tag_mask16 (ZERO clobbers!)
+                a64.ldr_q(code, 16, rp)
+                a64.dup_16b_w(code, 17, rt)
+                a64.cmeq_16b(code, 17, 16, 17)
+                if imm == 1 {
+                    a64.cmlt_16b_zero(code, 16, 16)
+                } else {
+                    a64.movz(code, A64_X12, 0x80, 0)
+                    a64.dup_16b_w(code, 18, A64_X12)
+                    a64.cmeq_16b(code, 16, 16, 18)
+                }
+                a64.mov_imm64(code, A64_X12, 0x8040201008040201)
+                a64.dup_2d_x(code, 18, A64_X12)
+                a64.and_16b(code, 17, 17, 18)
+                a64.and_16b(code, 16, 16, 18)
+                a64.addp_16b(code, 17, 17, 16)
+                a64.addp_16b(code, 17, 17, 17)
+                a64.addp_16b(code, 17, 17, 17)
+                a64.fmov_x_d(code, dr, 17)
+                a64.uxtw(code, dr, dr)
+            }
+            finish_gpr(code, dr, dst, vloc, spills_off)
+        } else if op == MOP_COPY256 {
+            // 256-byte NEON LDP/STP Q-pair copy (ZERO allocatable GPR/FPR clobbers!)
+            let rd = load_gpr(code, A64_X9, a, vloc, spills_off)
+            let rs = load_gpr(code, A64_X10, b, vloc, spills_off)
+            var ck: i64 = 0
+            while ck < 256 {
+                a64.ldp_q(code, 16, 17, rs, ck)
+                a64.stp_q(code, 16, 17, rd, ck)
+                ck += 32
+            }
+        } else if op == MOP_SWAP256 {
+            // 256-byte NEON register swap (ZERO allocatable GPR/FPR clobbers!)
+            let r1 = load_gpr(code, A64_X9, a, vloc, spills_off)
+            let r2 = load_gpr(code, A64_X10, b, vloc, spills_off)
+            var ck: i64 = 0
+            while ck < 256 {
+                a64.ldr_q_off(code, 16, r1, ck)
+                a64.ldr_q_off(code, 17, r2, ck)
+                a64.str_q_off(code, 17, r1, ck)
+                a64.str_q_off(code, 16, r2, ck)
+                ck += 16
+            }
+        } else if op == MOP_ZERO_MEM {
+            // Fast NEON 64B/iter zeroing (ZERO allocatable GPR/FPR clobbers!)
+            load_gpr_into(code, A64_X9, a, vloc, spills_off)
+            load_gpr_into(code, A64_X10, b, vloc, spills_off)
+            a64.cmp_i(code, A64_X10, 0)
+            let j_done0 = code.len(); a64.b_cond(code, A64_CC_LE, 0)
+            a64.dup_2d_x(code, 16, A64_XZR)
+            a64.cmp_i(code, A64_X10, 64)
+            let j_lt64 = code.len(); a64.b_cond(code, A64_CC_LT, 0)
+            let l64 = code.len()
+            a64.stp_q(code, 16, 16, A64_X9, 0)
+            a64.stp_q(code, 16, 16, A64_X9, 32)
+            a64.add_i(code, A64_X9, A64_X9, 64)
+            a64.sub_i(code, A64_X10, A64_X10, 64)
+            a64.cmp_i(code, A64_X10, 64)
+            let jb64 = code.len(); a64.b_cond(code, A64_CC_GE, (l64 - jb64) >> 2)
+            let lbl_lt64 = code.len()
+            a64.patch_b_cond(code, j_lt64, A64_CC_LT, (lbl_lt64 - j_lt64) >> 2)
+            let j_done1 = code.len(); a64.cbz(code, A64_X10, 0)
+            let l1 = code.len()
+            a64.strb_u(code, A64_XZR, A64_X9, 0)
+            a64.add_i(code, A64_X9, A64_X9, 1)
+            a64.sub_i(code, A64_X10, A64_X10, 1)
+            let jb1 = code.len(); a64.cbnz(code, A64_X10, (l1 - jb1) >> 2)
+            let done_pos = code.len()
+            a64.patch_b_cond(code, j_done0, A64_CC_LE, (done_pos - j_done0) >> 2)
+            a64_patch_cbz(code, j_done1, A64_X10, done_pos)
+        } else if op == MOP_BYTES_STRIDE_FILL {
+            // 4x-unrolled strided byte fill: args=[data, j0, hi, step, val]
+            let aoff = mir.inst_aoff(idx)
+            var ai: i64 = 0
+            while ai < 5 {
+                let gr = load_gpr(code, A64_X9, mir.arg_vreg(aoff + ai), vloc, spills_off)
+                a64.str_any(code, gr, A64_SP, stage_off + ai * 8)
+                ai += 1
+            }
+            a64.ldr_any(code, A64_X0, A64_SP, stage_off + 0)
+            a64.ldr_any(code, A64_X1, A64_SP, stage_off + 8)
+            a64.ldr_any(code, A64_X2, A64_SP, stage_off + 16)
+            a64.ldr_any(code, A64_X3, A64_SP, stage_off + 24)
+            a64.ldr_any(code, A64_X4, A64_SP, stage_off + 32)
+            a64.cmp_i(code, A64_X3, 0)
+            let j_done0 = code.len(); a64.b_cond(code, A64_CC_LE, 0)
+            a64.cmp_r(code, A64_X1, A64_X2)
+            let j_done1 = code.len(); a64.b_cond(code, A64_CC_GE, 0)
+            a64.add_r(code, A64_X5, A64_X0, A64_X1) // cur ptr
+            a64.add_r(code, A64_X6, A64_X0, A64_X2) // end ptr
+            a64.lsl_i(code, A64_X7, A64_X3, 1)      // step*2
+            a64.add_r(code, A64_X8, A64_X7, A64_X3) // step*3
+            a64.lsl_i(code, A64_X9, A64_X3, 2)      // step*4
+            a64.sub_r(code, A64_X10, A64_X6, A64_X5) // rem = end - cur
+            a64.cmp_r(code, A64_X10, A64_X9)
+            let j_tail = code.len(); a64.b_cond(code, A64_CC_LT, 0)
+            a64.sub_r(code, A64_X10, A64_X6, A64_X8) // limit4 = end - step*3
+            let loop4 = code.len()
+            a64.strb_u(code, A64_X4, A64_X5, 0)
+            a64.strb_r(code, A64_X4, A64_X5, A64_X3)
+            a64.strb_r(code, A64_X4, A64_X5, A64_X7)
+            a64.strb_r(code, A64_X4, A64_X5, A64_X8)
+            a64.add_r(code, A64_X5, A64_X5, A64_X9)
+            a64.cmp_r(code, A64_X5, A64_X10)
+            let jb4 = code.len(); a64.b_cond(code, A64_CC_LT, (loop4 - jb4) >> 2)
+            let lbl_tail = code.len()
+            a64.patch_b_cond(code, j_tail, A64_CC_LT, (lbl_tail - j_tail) >> 2)
+            a64.cmp_r(code, A64_X5, A64_X6)
+            let j_done2 = code.len(); a64.b_cond(code, A64_CC_GE, 0)
+            let loop1 = code.len()
+            a64.strb_u(code, A64_X4, A64_X5, 0)
+            a64.add_r(code, A64_X5, A64_X5, A64_X3)
+            a64.cmp_r(code, A64_X5, A64_X6)
+            let jb1 = code.len(); a64.b_cond(code, A64_CC_LT, (loop1 - jb1) >> 2)
+            let done_pos = code.len()
+            a64.patch_b_cond(code, j_done0, A64_CC_LE, (done_pos - j_done0) >> 2)
+            a64.patch_b_cond(code, j_done1, A64_CC_GE, (done_pos - j_done1) >> 2)
+            a64.patch_b_cond(code, j_done2, A64_CC_GE, (done_pos - j_done2) >> 2)
+        } else if op == MOP_BYTES_COUNT_SUM_EQ {
+            // NEON 64B/iter count + index-sum of bytes == target: args=[data, lo, cnt, target, out_pair_ptr]
+            let aoff = mir.inst_aoff(idx)
+            var ai: i64 = 0
+            while ai < 5 {
+                let gr = load_gpr(code, A64_X9, mir.arg_vreg(aoff + ai), vloc, spills_off)
+                a64.str_any(code, gr, A64_SP, stage_off + ai * 8)
+                ai += 1
+            }
+            a64.ldr_any(code, A64_X0, A64_SP, stage_off + 0)
+            a64.ldr_any(code, A64_X1, A64_SP, stage_off + 8)
+            a64.ldr_any(code, A64_X2, A64_SP, stage_off + 16)
+            a64.ldr_any(code, A64_X3, A64_SP, stage_off + 24)
+            a64.ldr_any(code, A64_X4, A64_SP, stage_off + 32)
+            a64.add_r(code, A64_X0, A64_X0, A64_X1)
+            a64.movz(code, A64_X5, 0, 0) // count
+            a64.movz(code, A64_X6, 0, 0) // sum
+            a64.cmp_i(code, A64_X2, 0)
+            let j_done0 = code.len(); a64.b_cond(code, A64_CC_LE, 0)
+            a64.cmp_i(code, A64_X2, 64)
+            let j_small = code.len(); a64.b_cond(code, A64_CC_LT, 0)
+            a64.dup_16b_w(code, 21, A64_X3)
+            a64.mov_imm64(code, A64_X10, 0x8040201008040201)
+            a64.dup_2d_x(code, 20, A64_X10)
+            let loop64 = code.len()
+            a64.ldp_q(code, 0, 1, A64_X0, 0)
+            a64.ldp_q(code, 2, 3, A64_X0, 32)
+            a64.cmeq_16b(code, 4, 0, 21)
+            a64.cmeq_16b(code, 5, 1, 21)
+            a64.cmeq_16b(code, 6, 2, 21)
+            a64.cmeq_16b(code, 7, 3, 21)
+            a64_neon_movemask64(code, A64_X7, 4, 5, 6, 7, 20)
+            let j_skip = code.len(); a64.cbz(code, A64_X7, 0)
+            let bit_loop = code.len()
+            a64.rbit(code, A64_X9, A64_X7)
+            a64.clz(code, A64_X9, A64_X9)
+            a64.add_r(code, A64_X10, A64_X1, A64_X9)
+            a64.add_r(code, A64_X6, A64_X6, A64_X10)
+            a64.add_i(code, A64_X5, A64_X5, 1)
+            a64.sub_i(code, A64_X11, A64_X7, 1)
+            a64.and_r(code, A64_X7, A64_X7, A64_X11)
+            let jbl = code.len(); a64.cbnz(code, A64_X7, (bit_loop - jbl) >> 2)
+            a64_patch_cbz(code, j_skip, A64_X7, code.len())
+            a64.add_i(code, A64_X0, A64_X0, 64)
+            a64.add_i(code, A64_X1, A64_X1, 64)
+            a64.sub_i(code, A64_X2, A64_X2, 64)
+            a64.cmp_i(code, A64_X2, 64)
+            let jb64 = code.len(); a64.b_cond(code, A64_CC_GE, (loop64 - jb64) >> 2)
+            let lbl_scalar = code.len()
+            a64.patch_b_cond(code, j_small, A64_CC_LT, (lbl_scalar - j_small) >> 2)
+            let j_done1 = code.len(); a64.cbz(code, A64_X2, 0)
+            let sloop = code.len()
+            a64.ldrb_u(code, A64_X9, A64_X0, 0)
+            a64.cmp_r(code, A64_X9, A64_X3)
+            let j_ne = code.len(); a64.b_cond(code, A64_CC_NE, 0)
+            a64.add_i(code, A64_X5, A64_X5, 1)
+            a64.add_r(code, A64_X6, A64_X6, A64_X1)
+            a64.patch_b_cond(code, j_ne, A64_CC_NE, (code.len() - j_ne) >> 2)
+            a64.add_i(code, A64_X0, A64_X0, 1)
+            a64.add_i(code, A64_X1, A64_X1, 1)
+            a64.sub_i(code, A64_X2, A64_X2, 1)
+            let jbs = code.len(); a64.cbnz(code, A64_X2, (sloop - jbs) >> 2)
+            let done_pos = code.len()
+            a64.patch_b_cond(code, j_done0, A64_CC_LE, (done_pos - j_done0) >> 2)
+            a64_patch_cbz(code, j_done1, A64_X2, done_pos)
+            a64.str_u(code, A64_X5, A64_X4, 0)
+            a64.str_u(code, A64_X6, A64_X4, 8)
         } else if op == MOP_CRC32C_U64 || op == MOP_CRC32C_U8 {
             let ra = load_gpr(code, A64_X9, a, vloc, spills_off)
             let rb = load_gpr(code, A64_X10, b, vloc, spills_off)
@@ -1175,8 +1832,7 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
             a64.cmeq_16b(code, 16, 16, 17)
             a64.shrn_8b_4(code, 16, 16)
             a64.fmov_x_d(code, dr, 16)
-            a64.mov_imm64(code, A64_X12, 1229782938247303441) // 0x1111111111111111
-            a64.and_r(code, dr, dr, A64_X12)
+            a64.and_imm_0x1111(code, dr, dr)
             finish_gpr(code, dr, dst, vloc, spills_off)
         } else if op == MOP_SIMD_JSON16 {
             // 16-byte nibble mask where byte is '"'(34), '\\'(92), or < 32
@@ -1374,52 +2030,50 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
             a64.patch32(code, j_bad, 0x35000000 | ((((done_pos - j_bad) >> 2) & 0x7FFFF) << 5) | (A64_X10 & 31))
             store_gpr(code, A64_X4, dst, vloc, spills_off)
         } else if op == MOP_JSON_SCAN64 {
-            // ARM64 NEON 64-byte SIMDJSON structural classifier (zero V8..V15 touched!)
+            // ARM64 NEON 64-byte SIMDJSON structural classifier (ZERO allocatable GPRs touched, zero V8..V15 touched!)
             load_gpr_into(code, A64_X9, a, vloc, spills_off)
             load_gpr_into(code, A64_X10, b, vloc, spills_off)
-            a64.mov_r(code, A64_X0, A64_X9)
-            a64.mov_r(code, A64_X1, A64_X10)
-            a64.ldr_q_off(code, 0, A64_X0, 0)
-            a64.ldr_q_off(code, 1, A64_X0, 16)
-            a64.ldr_q_off(code, 2, A64_X0, 32)
-            a64.ldr_q_off(code, 3, A64_X0, 48)
-            a64_load_v_const128(code, 20, 0x8040201008040201, 0x8040201008040201)
+            a64.ldp_q(code, 0, 1, A64_X9, 0)
+            a64.ldp_q(code, 2, 3, A64_X9, 32)
+            a64.mov_imm64(code, A64_X11, 0x8040201008040201)
+            a64.dup_2d_x(code, 20, A64_X11)
             // 1. quotes (34)
-            a64.movz(code, A64_X10, 34, 0); a64.dup_16b_w(code, 21, A64_X10)
+            a64.movz(code, A64_X11, 34, 0); a64.dup_16b_w(code, 21, A64_X11)
             var qk: i64 = 0
             while qk < 4 { a64.cmeq_16b(code, 4 + qk, qk, 21); qk += 1 }
-            a64_neon_movemask64(code, A64_X11, 4, 5, 6, 7, 20)
-            a64.str_u(code, A64_X11, A64_X1, 0)
+            a64_neon_movemask64(code, A64_X12, 4, 5, 6, 7, 20)
+            a64.str_u(code, A64_X12, A64_X10, 0)
             // 2. backslash (92)
-            a64.movz(code, A64_X10, 92, 0); a64.dup_16b_w(code, 21, A64_X10)
+            a64.movz(code, A64_X11, 92, 0); a64.dup_16b_w(code, 21, A64_X11)
             qk = 0
             while qk < 4 { a64.cmeq_16b(code, 4 + qk, qk, 21); qk += 1 }
-            a64_neon_movemask64(code, A64_X11, 4, 5, 6, 7, 20)
-            a64.str_u(code, A64_X11, A64_X1, 8)
+            a64_neon_movemask64(code, A64_X12, 4, 5, 6, 7, 20)
+            a64.str_u(code, A64_X12, A64_X10, 8)
             // 3. nuls (0) & ctrl ((b & 0xE0) == 0)
-            a64.movz(code, A64_X10, 0, 0); a64.dup_16b_w(code, 22, A64_X10)
+            a64.movz(code, A64_X11, 0, 0); a64.dup_16b_w(code, 22, A64_X11)
             qk = 0
             while qk < 4 { a64.cmeq_16b(code, 4 + qk, qk, 22); qk += 1 }
-            a64_neon_movemask64(code, A64_X11, 4, 5, 6, 7, 20)
-            a64.str_u(code, A64_X11, A64_X1, 40)
-            a64.movz(code, A64_X10, 0xE0, 0); a64.dup_16b_w(code, 21, A64_X10)
+            a64_neon_movemask64(code, A64_X12, 4, 5, 6, 7, 20)
+            a64.str_u(code, A64_X12, A64_X10, 40)
+            a64.movz(code, A64_X11, 0xE0, 0); a64.dup_16b_w(code, 21, A64_X11)
             qk = 0
             while qk < 4 { a64.and_16b(code, 4 + qk, qk, 21); a64.cmeq_16b(code, 4 + qk, 4 + qk, 22); qk += 1 }
-            a64_neon_movemask64(code, A64_X11, 4, 5, 6, 7, 20)
-            a64.str_u(code, A64_X11, A64_X1, 16)
+            a64_neon_movemask64(code, A64_X12, 4, 5, 6, 7, 20)
+            a64.str_u(code, A64_X12, A64_X10, 16)
             // 4. ws_m (' ', '\t', '\n', '\r') via 16B nibble LUT
-            a64.movz(code, A64_X10, 0x0F, 0); a64.dup_16b_w(code, 21, A64_X10)
-            a64_load_v_const128(code, 22, 0x0000000000000020, 0x00000D00000A0900)
+            a64.movz(code, A64_X11, 0x0F, 0); a64.dup_16b_w(code, 21, A64_X11)
+            a64.mov_imm64(code, A64_X11, 0x0000000000000020); a64.ins_d_x(code, 22, 0, A64_X11)
+            a64.mov_imm64(code, A64_X11, 0x00000D00000A0900); a64.ins_d_x(code, 22, 1, A64_X11)
             qk = 0
             while qk < 4 { a64.and_16b(code, 4 + qk, qk, 21); a64.tbl1_16b(code, 4 + qk, 22, 4 + qk); a64.cmeq_16b(code, 4 + qk, qk, 4 + qk); qk += 1 }
-            a64_neon_movemask64(code, A64_X11, 4, 5, 6, 7, 20)
-            a64.str_u(code, A64_X11, A64_X1, 32)
+            a64_neon_movemask64(code, A64_X12, 4, 5, 6, 7, 20)
+            a64.str_u(code, A64_X12, A64_X10, 32)
             // 5. op_m ({ } [ ] : ,)
-            a64.movz(code, A64_X10, 0x20, 0); a64.dup_16b_w(code, 21, A64_X10)
-            a64.movz(code, A64_X10, 0x7B, 0); a64.dup_16b_w(code, 22, A64_X10)
-            a64.movz(code, A64_X10, 0x7D, 0); a64.dup_16b_w(code, 23, A64_X10)
-            a64.movz(code, A64_X10, 0x3A, 0); a64.dup_16b_w(code, 24, A64_X10)
-            a64.movz(code, A64_X10, 0x2C, 0); a64.dup_16b_w(code, 25, A64_X10)
+            a64.movz(code, A64_X11, 0x20, 0); a64.dup_16b_w(code, 21, A64_X11)
+            a64.movz(code, A64_X11, 0x7B, 0); a64.dup_16b_w(code, 22, A64_X11)
+            a64.movz(code, A64_X11, 0x7D, 0); a64.dup_16b_w(code, 23, A64_X11)
+            a64.movz(code, A64_X11, 0x3A, 0); a64.dup_16b_w(code, 24, A64_X11)
+            a64.movz(code, A64_X11, 0x2C, 0); a64.dup_16b_w(code, 25, A64_X11)
             qk = 0
             while qk < 4 {
                 a64.orr_16b(code, 26, qk, 21)
@@ -1429,10 +2083,10 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
                 a64.cmeq_16b(code, 27, qk, 25); a64.orr_16b(code, 4 + qk, 4 + qk, 27)
                 qk += 1
             }
-            a64_neon_movemask64(code, A64_X11, 4, 5, 6, 7, 20)
-            a64.str_u(code, A64_X11, A64_X1, 24)
+            a64_neon_movemask64(code, A64_X12, 4, 5, 6, 7, 20)
+            a64.str_u(code, A64_X12, A64_X10, 24)
         } else if op == MOP_VEC_SUM_I64 {
-            // ARM64 NEON 4x-unrolled i64 sum (8 elems = 64B/iter, zero V8..V15 touched!)
+            // ARM64 NEON 8x-unrolled LDP Q-pair i64 sum (16 elems = 128B/iter, zero V8..V15 touched!)
             let aoff = mir.inst_aoff(idx)
             var ai: i64 = 0
             while ai < 3 {
@@ -1447,25 +2101,29 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
             a64.movz(code, A64_X3, 0, 0)
             a64.cmp_i(code, A64_X2, 0)
             let j_done0 = code.len(); a64.b_cond(code, A64_CC_LE, 0)
-            a64.cmp_i(code, A64_X2, 8)
+            a64.cmp_i(code, A64_X2, 16)
             let j_small = code.len(); a64.b_cond(code, A64_CC_LT, 0)
             a64.dup_2d_x(code, 0, A64_XZR)
             a64.dup_2d_x(code, 1, A64_XZR)
             a64.dup_2d_x(code, 2, A64_XZR)
             a64.dup_2d_x(code, 3, A64_XZR)
-            let loop8 = code.len()
-            a64.ldr_q_off(code, 4, A64_X0, 0)
-            a64.ldr_q_off(code, 5, A64_X0, 16)
-            a64.ldr_q_off(code, 6, A64_X0, 32)
-            a64.ldr_q_off(code, 7, A64_X0, 48)
+            let loop16 = code.len()
+            a64.ldp_q(code, 4, 5, A64_X0, 0)
+            a64.ldp_q(code, 6, 7, A64_X0, 32)
             a64.add_2d(code, 0, 0, 4)
             a64.add_2d(code, 1, 1, 5)
             a64.add_2d(code, 2, 2, 6)
             a64.add_2d(code, 3, 3, 7)
-            a64.add_i(code, A64_X0, A64_X0, 64)
-            a64.sub_i(code, A64_X2, A64_X2, 8)
-            a64.cmp_i(code, A64_X2, 8)
-            let jb8 = code.len(); a64.b_cond(code, A64_CC_GE, (loop8 - jb8) >> 2)
+            a64.ldp_q(code, 16, 17, A64_X0, 64)
+            a64.ldp_q(code, 18, 19, A64_X0, 96)
+            a64.add_2d(code, 0, 0, 16)
+            a64.add_2d(code, 1, 1, 17)
+            a64.add_2d(code, 2, 2, 18)
+            a64.add_2d(code, 3, 3, 19)
+            a64.add_i(code, A64_X0, A64_X0, 128)
+            a64.sub_i(code, A64_X2, A64_X2, 16)
+            a64.cmp_i(code, A64_X2, 16)
+            let jb16 = code.len(); a64.b_cond(code, A64_CC_GE, (loop16 - jb16) >> 2)
             a64.add_2d(code, 0, 0, 1)
             a64.add_2d(code, 2, 2, 3)
             a64.add_2d(code, 0, 0, 2)
@@ -1547,7 +2205,7 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
             a64.patch_b_cond(code, j_done0, A64_CC_LE, (done_pos - j_done0) >> 2)
             a64_patch_cbz(code, j_done1, A64_X2, done_pos)
         } else if op == MOP_VEC_FILL_MOD {
-            // ARM64 NEON 4x-unrolled additive-modular affine fill (8 i64 = 64B/iter) + exact signed sdiv fallback
+            // ARM64 NEON 32-bit 4S modular recurrence + UXTL/UXTL2 + STP Q-pair (16 i64 = 128B/iter!) + exact signed sdiv fallback
             let aoff = mir.inst_aoff(idx)
             var ai: i64 = 0
             while ai < 6 {
@@ -1563,8 +2221,8 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
             a64.ldr_any(code, A64_X5, A64_SP, stage_off + 40)
             a64.cmp_i(code, A64_X2, 0)
             let j_done0 = code.len(); a64.b_cond(code, A64_CC_LE, 0)
-            // Runtime overflow/sign safety guard
-            a64.cmp_i(code, A64_X2, 8)
+            // Runtime overflow/sign safety guard (m < 2^30 guarantees r + step16 < 2^31 in signed 32-bit 4S!)
+            a64.cmp_i(code, A64_X2, 16)
             let jf0 = code.len(); a64.b_cond(code, A64_CC_LT, 0)
             a64.mov_imm64(code, A64_X9, 1073741824)
             a64.cmp_r(code, A64_X2, A64_X9)
@@ -1584,23 +2242,23 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
             let jf7 = code.len(); a64.b_cond(code, A64_CC_GT, 0)
             a64.cmp_i(code, A64_X5, 1)
             let jf8 = code.len(); a64.b_cond(code, A64_CC_LT, 0)
-            a64.mov_imm64(code, A64_X9, 2147483647)
+            a64.mov_imm64(code, A64_X9, 1073741823)
             a64.cmp_r(code, A64_X5, A64_X9)
             let jf9 = code.len(); a64.b_cond(code, A64_CC_GT, 0)
-            // Fast NEON modular recurrence: X6=a_mod, X7=r0, X11=step8
+            // Fast 32-bit 4S NEON modular recurrence: X6=a_mod, X7=r0, X11=step16
             a64.udiv(code, A64_X9, A64_X3, A64_X5); a64.msub(code, A64_X6, A64_X9, A64_X5, A64_X3)
             a64.mul(code, A64_X9, A64_X1, A64_X3); a64.add_r(code, A64_X9, A64_X9, A64_X4)
             a64.udiv(code, A64_X10, A64_X9, A64_X5); a64.msub(code, A64_X7, A64_X10, A64_X5, A64_X9)
-            a64.lsl_i(code, A64_X9, A64_X6, 3)
+            a64.lsl_i(code, A64_X9, A64_X6, 4)
             a64.udiv(code, A64_X10, A64_X9, A64_X5); a64.msub(code, A64_X11, A64_X10, A64_X5, A64_X9)
-            a64.dup_2d_x(code, 16, A64_X5)
-            a64.dup_2d_x(code, 17, A64_X11)
+            a64.dup_4s_w(code, 16, A64_X5)
+            a64.dup_4s_w(code, 17, A64_X11)
             a64.sub_i(code, A64_X9, A64_X5, 1)
-            a64.dup_2d_x(code, 18, A64_X9)
+            a64.dup_4s_w(code, 18, A64_X9)
             var lk: i64 = 0
-            while lk < 8 {
-                a64.ins_d_x(code, lk >> 1, lk & 1, A64_X7)
-                if lk < 7 {
+            while lk < 16 {
+                a64.ins_s_w(code, lk >> 2, lk & 3, A64_X7)
+                if lk < 15 {
                     a64.add_r(code, A64_X7, A64_X7, A64_X6)
                     a64.sub_r(code, A64_X9, A64_X7, A64_X5)
                     a64.cmp_r(code, A64_X7, A64_X5)
@@ -1608,32 +2266,32 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
                 }
                 lk += 1
             }
-            let loop8 = code.len()
-            a64.str_q_off(code, 0, A64_X0, 0)
-            a64.str_q_off(code, 1, A64_X0, 16)
-            a64.str_q_off(code, 2, A64_X0, 32)
-            a64.str_q_off(code, 3, A64_X0, 48)
-            a64.add_2d(code, 0, 0, 17)
-            a64.add_2d(code, 1, 1, 17)
-            a64.add_2d(code, 2, 2, 17)
-            a64.add_2d(code, 3, 3, 17)
-            a64.cmgt_2d(code, 4, 0, 18)
-            a64.cmgt_2d(code, 5, 1, 18)
-            a64.cmgt_2d(code, 6, 2, 18)
-            a64.cmgt_2d(code, 7, 3, 18)
+            let loop16 = code.len()
+            a64.uxtl_2d_4s(code, 4, 0); a64.uxtl2_2d_4s(code, 5, 0); a64.stp_q(code, 4, 5, A64_X0, 0)
+            a64.uxtl_2d_4s(code, 6, 1); a64.uxtl2_2d_4s(code, 7, 1); a64.stp_q(code, 6, 7, A64_X0, 32)
+            a64.uxtl_2d_4s(code, 4, 2); a64.uxtl2_2d_4s(code, 5, 2); a64.stp_q(code, 4, 5, A64_X0, 64)
+            a64.uxtl_2d_4s(code, 6, 3); a64.uxtl2_2d_4s(code, 7, 3); a64.stp_q(code, 6, 7, A64_X0, 96)
+            a64.add_4s(code, 0, 0, 17)
+            a64.add_4s(code, 1, 1, 17)
+            a64.add_4s(code, 2, 2, 17)
+            a64.add_4s(code, 3, 3, 17)
+            a64.cmgt_4s(code, 4, 0, 18)
+            a64.cmgt_4s(code, 5, 1, 18)
+            a64.cmgt_4s(code, 6, 2, 18)
+            a64.cmgt_4s(code, 7, 3, 18)
             a64.and_16b(code, 4, 4, 16)
             a64.and_16b(code, 5, 5, 16)
             a64.and_16b(code, 6, 6, 16)
             a64.and_16b(code, 7, 7, 16)
-            a64.sub_2d(code, 0, 0, 4)
-            a64.sub_2d(code, 1, 1, 5)
-            a64.sub_2d(code, 2, 2, 6)
-            a64.sub_2d(code, 3, 3, 7)
-            a64.add_i(code, A64_X0, A64_X0, 64)
-            a64.sub_i(code, A64_X2, A64_X2, 8)
-            a64.cmp_i(code, A64_X2, 8)
-            let jb8 = code.len(); a64.b_cond(code, A64_CC_GE, (loop8 - jb8) >> 2)
-            a64.fmov_x_d(code, A64_X7, 0)
+            a64.sub_4s(code, 0, 0, 4)
+            a64.sub_4s(code, 1, 1, 5)
+            a64.sub_4s(code, 2, 2, 6)
+            a64.sub_4s(code, 3, 3, 7)
+            a64.add_i(code, A64_X0, A64_X0, 128)
+            a64.sub_i(code, A64_X2, A64_X2, 16)
+            a64.cmp_i(code, A64_X2, 16)
+            let jb16 = code.len(); a64.b_cond(code, A64_CC_GE, (loop16 - jb16) >> 2)
+            a64.umov_w_s0(code, A64_X7, 0)
             let j_done1 = code.len(); a64.cbz(code, A64_X2, 0)
             let ftail = code.len()
             a64.str_u(code, A64_X7, A64_X0, 0)
@@ -1671,7 +2329,7 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
             a64_patch_cbz(code, j_done1, A64_X2, done_pos)
             a64.patch_b(code, j_done2, (done_pos - j_done2) >> 2)
         } else if op == MOP_VEC_SPECTRAL_ROW {
-            // ARM64 NEON 2x-unrolled f64x2 spectral row with STRICT sequential lane 0->1->2->3 accumulation (100% IEEE-754 bit-exact!)
+            // ARM64 NEON 4x-unrolled (8-lane = 4 x fdiv_2d saturating all 4 FP pipes + LDP Q-pair, zero V8..V15 touched, 100% IEEE-754 bit-exact!)
             let aoff = mir.inst_aoff(idx)
             var ai: i64 = 0
             while ai < 4 {
@@ -1687,7 +2345,7 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
             a64.movz(code, A64_X4, 0, 0)
             a64.cmp_i(code, A64_X1, 0)
             let j_done0 = code.len(); a64.b_cond(code, A64_CC_LE, 0)
-            a64.cmp_i(code, A64_X1, 4)
+            a64.cmp_i(code, A64_X1, 8)
             let jf0 = code.len(); a64.b_cond(code, A64_CC_LT, 0)
             a64.cmp_i(code, A64_X2, 0)
             let jf1 = code.len(); a64.b_cond(code, A64_CC_LT, 0)
@@ -1697,9 +2355,9 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
             let jf2 = code.len(); a64.b_cond(code, A64_CC_GE, 0)
             a64.mov_imm64(code, A64_X9, 4607182418800017408)
             a64.dup_2d_x(code, 16, A64_X9)
-            a64.movz(code, A64_X9, 16, 0)
+            a64.movz(code, A64_X9, 64, 0)
             a64.dup_2d_x(code, 17, A64_X9)
-            // Build V2=[d0,d1], V3=[d2,d3], V4=[s0,s1], V5=[s2,s3]
+            // Build V1..V4 = [d0..d7], V24..V27 = [s0..s7] where s_k = 8*(i + mode + k) + 36
             a64.add_i(code, A64_X9, A64_X2, 1)
             a64.mul(code, A64_X9, A64_X2, A64_X9)
             a64.asr_i(code, A64_X9, A64_X9, 1)
@@ -1708,41 +2366,54 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
             a64.cmp_i(code, A64_X3, 0)
             a64.csel(code, A64_X9, A64_X10, A64_X9, A64_CC_EQ)
             a64.add_r(code, A64_X10, A64_X2, A64_X3); a64.add_i(code, A64_X10, A64_X10, 1)
-            a64.ins_d_x(code, 2, 0, A64_X9); a64.add_r(code, A64_X9, A64_X9, A64_X10); a64.add_i(code, A64_X10, A64_X10, 1)
-            a64.ins_d_x(code, 2, 1, A64_X9); a64.add_r(code, A64_X9, A64_X9, A64_X10); a64.add_i(code, A64_X10, A64_X10, 1)
-            a64.ins_d_x(code, 3, 0, A64_X9); a64.add_r(code, A64_X9, A64_X9, A64_X10)
-            a64.ins_d_x(code, 3, 1, A64_X9)
+            var dk: i64 = 0
+            while dk < 8 {
+                a64.ins_d_x(code, 1 + (dk >> 1), dk & 1, A64_X9)
+                if dk < 7 { a64.add_r(code, A64_X9, A64_X9, A64_X10); a64.add_i(code, A64_X10, A64_X10, 1) }
+                dk += 1
+            }
             a64.add_r(code, A64_X9, A64_X2, A64_X3)
-            a64.lsl_i(code, A64_X9, A64_X9, 2)
-            a64.add_i(code, A64_X9, A64_X9, 10)
-            a64.ins_d_x(code, 4, 0, A64_X9); a64.add_i(code, A64_X9, A64_X9, 4)
-            a64.ins_d_x(code, 4, 1, A64_X9); a64.add_i(code, A64_X9, A64_X9, 4)
-            a64.ins_d_x(code, 5, 0, A64_X9); a64.add_i(code, A64_X9, A64_X9, 4)
-            a64.ins_d_x(code, 5, 1, A64_X9)
-            let loop4 = code.len()
+            a64.lsl_i(code, A64_X9, A64_X9, 3)
+            a64.add_i(code, A64_X9, A64_X9, 36)
+            dk = 0
+            while dk < 8 {
+                a64.ins_d_x(code, 24 + (dk >> 1), dk & 1, A64_X9)
+                if dk < 7 { a64.add_i(code, A64_X9, A64_X9, 8) }
+                dk += 1
+            }
+            a64.nop_align(code, 16)
+            let loop8 = code.len()
+            a64.scvtf_2d(code, 5, 1)
             a64.scvtf_2d(code, 6, 2)
             a64.scvtf_2d(code, 7, 3)
+            a64.scvtf_2d(code, 18, 4)
+            a64.fdiv_2d(code, 5, 16, 5)
             a64.fdiv_2d(code, 6, 16, 6)
             a64.fdiv_2d(code, 7, 16, 7)
-            a64.ldr_q_off(code, 18, A64_X0, 0)
-            a64.ldr_q_off(code, 19, A64_X0, 16)
-            a64.fmul_2d(code, 6, 6, 18)
-            a64.fmul_2d(code, 7, 7, 19)
-            a64.add_2d(code, 2, 2, 4)
-            a64.add_2d(code, 3, 3, 5)
-            a64.add_2d(code, 4, 4, 17)
-            a64.add_2d(code, 5, 5, 17)
-            a64.fadd_d(code, 0, 0, 6)
-            a64.dup_d_d1(code, 20, 6)
-            a64.fadd_d(code, 0, 0, 20)
-            a64.fadd_d(code, 0, 0, 7)
-            a64.dup_d_d1(code, 20, 7)
-            a64.fadd_d(code, 0, 0, 20)
-            a64.add_i(code, A64_X0, A64_X0, 32)
-            a64.add_i(code, A64_X4, A64_X4, 4)
-            a64.sub_i(code, A64_X1, A64_X1, 4)
-            a64.cmp_i(code, A64_X1, 4)
-            let jb4 = code.len(); a64.b_cond(code, A64_CC_GE, (loop4 - jb4) >> 2)
+            a64.fdiv_2d(code, 18, 16, 18)
+            a64.ldp_q(code, 19, 20, A64_X0, 0)
+            a64.ldp_q(code, 21, 22, A64_X0, 32)
+            a64.add_2d(code, 1, 1, 24)
+            a64.add_2d(code, 2, 2, 25)
+            a64.add_2d(code, 3, 3, 26)
+            a64.add_2d(code, 4, 4, 27)
+            a64.add_2d(code, 24, 24, 17)
+            a64.add_2d(code, 25, 25, 17)
+            a64.add_2d(code, 26, 26, 17)
+            a64.add_2d(code, 27, 27, 17)
+            a64.fmul_2d(code, 5, 5, 19)
+            a64.fmul_2d(code, 6, 6, 20)
+            a64.fmul_2d(code, 7, 7, 21)
+            a64.fmul_2d(code, 18, 18, 22)
+            a64.fadd_d(code, 0, 0, 5); a64.dup_d_d1(code, 23, 5); a64.fadd_d(code, 0, 0, 23)
+            a64.fadd_d(code, 0, 0, 6); a64.dup_d_d1(code, 23, 6); a64.fadd_d(code, 0, 0, 23)
+            a64.fadd_d(code, 0, 0, 7); a64.dup_d_d1(code, 23, 7); a64.fadd_d(code, 0, 0, 23)
+            a64.fadd_d(code, 0, 0, 18); a64.dup_d_d1(code, 23, 18); a64.fadd_d(code, 0, 0, 23)
+            a64.add_i(code, A64_X0, A64_X0, 64)
+            a64.add_i(code, A64_X4, A64_X4, 8)
+            a64.sub_i(code, A64_X1, A64_X1, 8)
+            a64.cmp_i(code, A64_X1, 8)
+            let jb8 = code.len(); a64.b_cond(code, A64_CC_GE, (loop8 - jb8) >> 2)
             let lbl_scalar = code.len()
             a64.patch_b_cond(code, jf0, A64_CC_LT, (lbl_scalar - jf0) >> 2)
             a64.patch_b_cond(code, jf1, A64_CC_LT, (lbl_scalar - jf1) >> 2)
@@ -2033,7 +2704,7 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
                 fix_off.push(code.len()); fix_kind.push(0); fix_cc.push(0); fix_lbl.push(f_lbl)
                 a64.b_off(code, 0)
             }
-        } else if op == MOP_LOAD64_IDX || op == MOP_LOAD_F64_IDX || op == MOP_LOAD8_IDX {
+        } else if op == MOP_LOAD64_IDX || op == MOP_LOAD_F64_IDX || op == MOP_LOAD8_IDX || op == MOP_LOAD16_IDX {
             let base = load_gpr(code, A64_X9, a, vloc, spills_off)
             let iv = load_gpr(code, A64_X10, b, vloc, spills_off)
             if op == MOP_LOAD_F64_IDX {
@@ -2043,10 +2714,11 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
             } else {
                 let dr = dst_gpr(dst, vloc, A64_X11)
                 if op == MOP_LOAD64_IDX { a64.ldr_r_lsl3(code, dr, base, iv) }
+                else if op == MOP_LOAD16_IDX { a64.ldrh_r_lsl1(code, dr, base, iv) }
                 else { a64.ldrb_r(code, dr, base, iv) }
                 finish_gpr(code, dr, dst, vloc, spills_off)
             }
-        } else if op == MOP_STORE64_IDX || op == MOP_STORE_F64_IDX || op == MOP_STORE8_IDX {
+        } else if op == MOP_STORE64_IDX || op == MOP_STORE_F64_IDX || op == MOP_STORE8_IDX || op == MOP_STORE16_IDX {
             let base = load_gpr(code, A64_X9, a, vloc, spills_off)
             let iv = load_gpr(code, A64_X10, b, vloc, spills_off)
             if op == MOP_STORE_F64_IDX {
@@ -2055,6 +2727,7 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
             } else {
                 let vr = load_gpr(code, A64_X11, c, vloc, spills_off)
                 if op == MOP_STORE64_IDX { a64.str_r_lsl3(code, vr, base, iv) }
+                else if op == MOP_STORE16_IDX { a64.strh_r_lsl1(code, vr, base, iv) }
                 else { a64.strb_r(code, vr, base, iv) }
             }
         } else if op == MOP_UDIV_CONST || op == MOP_UREM_CONST {
@@ -2103,20 +2776,17 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
             let alen = mir.inst_alen(idx)
             let fixed_n = if op == MOP_CALL_VARARG { imm } else { alen }
 
-            // Check if any arg vreg is in X0..X7 / D0..D7 (could collide while setting up call args)
+            // Exact collision check so direct-pinned pass-through calls/tailcalls need ZERO staging!
             var is_self_tc: i64 = 0
             if op == MOP_TAILCALL && str.eq(mir.sym_name(mir.inst_sym(idx)), fname) == 1 {
                 is_self_tc = 1
             }
-            var need_stage: i64 = 0
+            let need_stage = a64_call_needs_stage(idx, op, target_os, vloc, is_self_tc)
             var ai: i64 = 0
-            while ai < alen {
-                let av = mir.arg_vreg(aoff + ai)
-                if vloc[av] >= 0 && vloc[av] < 8 { need_stage = 1 }
-                ai += 1
+
+            if op == MOP_CALL_IND {
+                load_gpr_into(code, A64_X12, a, vloc, spills_off)
             }
-            if op == MOP_CALL_IND && vloc[a] >= 0 && vloc[a] < 8 { need_stage = 1 }
-            if is_self_tc == 1 && alen > 8 { need_stage = 1 }
 
             if need_stage == 1 {
                 ai = 0
@@ -2132,10 +2802,6 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
                     }
                     ai += 1
                 }
-            }
-
-            if op == MOP_CALL_IND {
-                load_gpr_into(code, A64_X12, a, vloc, spills_off)
             }
 
             // Place arguments into registers & outgoing stack slots (self-tailcall writes directly to [X29 + 16 + nstk*8]!)
@@ -2191,7 +2857,7 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
                     let boff = code.len()
                     a64.b_off(code, (fn_after_prologue - boff) >> 2)
                 } else if nstk == 0 {
-                    emit_epilogue_and_ret(code, frame_size, saved_gpr_off, used_cgprs, saved_fpr_off, used_cfprs, 1)
+                    emit_epilogue_and_ret(code, frame_size, saved_gpr_off, used_cgprs, saved_fpr_off, used_cfprs, 1, omit_fp)
                     let boff = code.len()
                     a64.b_off(code, 0)
                     obj.add_reloc(REL_ARM64_B26, boff, 0, tsym, 0)
@@ -2200,7 +2866,7 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
                     let boff = code.len()
                     a64.bl_off(code, 0)
                     obj.add_reloc(REL_ARM64_BL26, boff, 0, tsym, 0)
-                    emit_epilogue_and_ret(code, frame_size, saved_gpr_off, used_cgprs, saved_fpr_off, used_cfprs, 0)
+                    emit_epilogue_and_ret(code, frame_size, saved_gpr_off, used_cgprs, saved_fpr_off, used_cfprs, 0, omit_fp)
                 }
             } else if op == MOP_CALL_IND {
                 a64.blr(code, A64_X12)
@@ -2229,7 +2895,7 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
                 if ty == MTY_F64 { load_fpr_into(code, 0, a, vloc, spills_off) }
                 else { load_gpr_into(code, A64_X0, a, vloc, spills_off) }
             }
-            emit_epilogue_and_ret(code, frame_size, saved_gpr_off, used_cgprs, saved_fpr_off, used_cfprs, 0)
+            emit_epilogue_and_ret(code, frame_size, saved_gpr_off, used_cgprs, saved_fpr_off, used_cfprs, 0, omit_fp)
         } else if op == MOP_SDIV_POW2 || op == MOP_SREM_POW2 {
             let ra = load_gpr(code, A64_X9, a, vloc, spills_off)
             let dr = dst_gpr(dst, vloc, A64_X11)
@@ -2250,7 +2916,7 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
             }
             finish_gpr(code, dr, dst, vloc, spills_off)
         } else if op == MOP_SHA256_BLOCK {
-            // ARMv8.2 Hardware Crypto SHA-256 (SHA256H / SHA256H2 / SHA256SU0 / SHA256SU1 + NEON)
+            // ARMv8.2 Hardware Crypto SHA-256 with K[0..13] preloaded into V0..V7,V24,V27..V31 (zero V8..V15 touched!)
             // args: [st_ptr, data_ptr, nblocks, k_ptr]
             let aoff = mir.inst_aoff(idx)
             load_gpr_into(code, A64_X9, mir.arg_vreg(aoff + 0), vloc, spills_off)
@@ -2259,13 +2925,23 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
             load_gpr_into(code, A64_X12, mir.arg_vreg(aoff + 3), vloc, spills_off)
             let cbz_done = code.len()
             a64.cbz(code, A64_X11, 0)
-            a64.ldr_q_off(code, 16, A64_X9, 0)
-            a64.ldr_q_off(code, 17, A64_X9, 16)
+            a64.ldp_q(code, 16, 17, A64_X9, 0)
+            // Preload K[0..13] outside the block loop (eliminates 14 loads per 64B block!)
+            a64.ldp_q(code, 0, 1, A64_X12, 0)
+            a64.ldp_q(code, 2, 3, A64_X12, 32)
+            a64.ldp_q(code, 4, 5, A64_X12, 64)
+            a64.ldp_q(code, 6, 7, A64_X12, 96)
+            a64.ldr_q_off(code, 24, A64_X12, 128)
+            a64.ldp_q(code, 27, 28, A64_X12, 144)
+            a64.ldp_q(code, 29, 30, A64_X12, 176)
+            a64.ldr_q_off(code, 31, A64_X12, 208)
             let loop_top = code.len()
-            a64.ldr_q_off(code, 18, A64_X10, 0); a64.rev32_16b(code, 18, 18)
-            a64.ldr_q_off(code, 19, A64_X10, 16); a64.rev32_16b(code, 19, 19)
-            a64.ldr_q_off(code, 20, A64_X10, 32); a64.rev32_16b(code, 20, 20)
-            a64.ldr_q_off(code, 21, A64_X10, 48); a64.rev32_16b(code, 21, 21)
+            a64.ldp_q(code, 18, 19, A64_X10, 0)
+            a64.ldp_q(code, 20, 21, A64_X10, 32)
+            a64.rev32_16b(code, 18, 18)
+            a64.rev32_16b(code, 19, 19)
+            a64.rev32_16b(code, 20, 20)
+            a64.rev32_16b(code, 21, 21)
             a64.mov_16b(code, 25, 16)
             a64.mov_16b(code, 26, 17)
             var r4: i64 = 0
@@ -2274,8 +2950,12 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
                 let m1 = 18 + ((r4 + 1) & 3)
                 let m2 = 18 + ((r4 + 2) & 3)
                 let m3 = 18 + ((r4 + 3) & 3)
-                a64.ldr_q_off(code, 24, A64_X12, r4 * 16)
-                a64.add_4s(code, 22, m0, 24)
+                var kreg: i64 = 23
+                if r4 < 8 { kreg = r4 }
+                else if r4 == 8 { kreg = 24 }
+                else if r4 < 14 { kreg = 27 + (r4 - 9) }
+                else { a64.ldr_q_off(code, 23, A64_X12, r4 * 16) }
+                a64.add_4s(code, 22, m0, kreg)
                 a64.mov_16b(code, 23, 16)
                 a64.sha256h(code, 16, 17, 22)
                 a64.sha256h2(code, 17, 23, 22)
@@ -2291,8 +2971,7 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
             a64.sub_i(code, A64_X11, A64_X11, 1)
             let b_off = code.len()
             a64.cbnz(code, A64_X11, (loop_top - b_off) >> 2)
-            a64.str_q_off(code, 16, A64_X9, 0)
-            a64.str_q_off(code, 17, A64_X9, 16)
+            a64.stp_q(code, 16, 17, A64_X9, 0)
             let done_pos = code.len()
             let skip_w = (done_pos - cbz_done) >> 2
             a64.patch32(code, cbz_done, 0xB4000000 | ((skip_w & 0x7FFFF) << 5) | (A64_X11 & 31))
@@ -2306,7 +2985,7 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
     }
 
     // Safety trailing epilogue in case function ended without explicit RET
-    emit_epilogue_and_ret(code, frame_size, saved_gpr_off, used_cgprs, saved_fpr_off, used_cfprs, 0)
+    emit_epilogue_and_ret(code, frame_size, saved_gpr_off, used_cgprs, saved_fpr_off, used_cfprs, 0, omit_fp)
     obj.finish_last_fn(code.len())
 
     // 7. Patch internal label branches

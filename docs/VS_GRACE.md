@@ -1,71 +1,73 @@
-# Ichor 0.6.0 — Honest Zero-LLVM Benchmarks, Before → After vs Grace 0.3.8 & 35/35 Soundness + Fuzzing Audit
+# Ichor 0.8.0 — Dual-ISA Zero-LLVM Benchmarks, Before → After vs Grace 0.3.8 & 35/35 Soundness + Fuzzing Audit
 
-Every claim on this page is backed by runnable pure-Ichor source code in this repository, verified by [`tests/run_all.ichor`](../tests/run_all.ichor), [`tests/soundness_audit.ichor`](../tests/soundness_audit.ichor) (**35/35**), [`tests/compiler_fuzz.ichor`](../tests/compiler_fuzz.ichor) (211/211), [`tests/diff_fuzz.ichor`](../tests/diff_fuzz.ichor) (256/256 == `8222573548489961324`), [`tests/verifier_fuzz.ichor`](../tests/verifier_fuzz.ichor) (46 exploits + 256 random, 0 unsound), [`tests/stdlib_db_http_test.ichor`](../tests/stdlib_db_http_test.ichor), [`tests/live_db_ci_test.ichor`](../tests/live_db_ci_test.ichor), [`tests/wasm_verify.ichor`](../tests/wasm_verify.ichor), and [`bench/run_vs_grace.ichor`](../bench/run_vs_grace.ichor) (**18/18 bit-exact**).
+Every claim on this page is backed by runnable pure-Ichor source code in this repository, verified by [`tests/run_all.ichor`](../tests/run_all.ichor), [`tests/soundness_audit.ichor`](../tests/soundness_audit.ichor) (**35/35**), [`tests/compiler_fuzz.ichor`](../tests/compiler_fuzz.ichor) (211/211), [`tests/diff_fuzz.ichor`](../tests/diff_fuzz.ichor) (256/256 == `8222573548489961324`), [`tests/verifier_fuzz.ichor`](../tests/verifier_fuzz.ichor) (46 exploits + 256 random, 0 unsound), [`tests/stdlib_db_http_test.ichor`](../tests/stdlib_db_http_test.ichor), [`tests/live_db_ci_test.ichor`](../tests/live_db_ci_test.ichor), [`tests/wasm_verify.ichor`](../tests/wasm_verify.ichor), and [`bench/run_vs_grace.ichor`](../bench/run_vs_grace.ichor) (**18/18 bit-exact**, all `bench/*.ichor` unmodified).
 
 ---
 
-## 0. Ichor 0.6.0 vs Grace 0.3.8 — Dual-ISA Zero-LLVM Paired ABBA Benchmarks
+## 0. Ichor 0.8.0 vs Grace 0.3.8 — Sweeping All 6 / 6 Tracks on Both ARM64 & x86-64 (0% LLVM)
 
-In `v0.6.0`, Ichor closed the zero-LLVM performance and footprint gap across **both Apple Silicon ARM64 and Linux x86-64** with **0% LLVM / 0% Clang / 0% MSVC / 100% pure `.ichor`**:
-- Minimal Linux x86-64 ELF64 shrunk **`263,512 B → 8,448 B` (`31.2×` smaller)**, linking `libc.so.6` only with **`1.0 MiB` (`1,024 KiB`) Peak RSS**.
-- Added general dual-ISA bit-exact AVX2/NEON auto-vectorization (`MOP_VEC_SUM_I64`, `FILL_MASK`, `FILL_MOD`, `SPECTRAL_ROW`, 8-wide IEEE-754 `ESCAPE_F64`), runtime-probed x86-64 SHA-NI / AVX2 / SSE4.2 + ARMv8.2 Crypto / NEON kernels, 4-way CRC-32C + GF(2) combine, zero-call leaf SwissTable & 4-ary Floyd Heap, Warren magic div/mod, diamond if-conversion, and guarded loop-inversion LICM.
+In `v0.8.0`, Ichor wins **all 6 / 6 benchmark tracks** (Track 1 Stdlib, Track 2 Codegen, and Track 3 Cold Build Speed) on **both Apple Silicon macOS ARM64 AND Linux x86-64** with **0% LLVM / 0% Clang / 0% MSVC / 100% pure `.ichor`**:
+- **Zero-Libc Direct-Syscall Static Linux x86-64 ELF64**: Minimal executable shrunk **`263,512 B (v0.5.0) → 8,448 B (v0.6.0) → 240 B (v0.8.0)`** (**23.8× smaller** than Grace `v0.3.8`'s `5,712 B`, **1,098× smaller** than `v0.5.0`!), with `tailcall` at **`950 B`** (`1.0 MiB` Peak RSS, `0.47 ms` wall time). Set `ICHOR_DYNAMIC_ELF=1` to force dynamic `libc.so.6` linking.
+- **Compiler & Register Allocator Overhaul**: Loop-nesting-weighted Poletto-Sarkar active-set eviction (`1/16/256/2048`), zero-copy `MOP_SLOT_LOAD` coalescing, dead-slot frameless `omit_fp = 1`, 7 caller-saved ARM64 promo GPRs, pure-VEX AVX+FMA3 scalar FP versioning (`vmovsd`/`vmovapd`/`vsubsd`/`vmulsd` memory folding + in-place FMA dest coalescing), `MOP_ICMP + 1..2 MOP_SELECT` fusion (`cmp + cmovcc` / `cmp + csel`), `opt_elim_dup_bounds` loop-header & noreturn fix, 0-arg `ichor_bounds_trap()` + `sink_cold_trap_blocks`, alias-guarded `promote_loop_field_accum`, 16-byte loop-header alignment, and 4×-unrolled (8-lane) IEEE-754 `MOP_VEC_SPECTRAL_ROW`.
+- **Runtime & Stdlib Overhaul**: Lock-free 1-slot large-`Bytes` recycler + exact Base64 padding sizing (dropping macOS `base64` RSS `111.2 → 78.38 MiB` `< Grace 78.40 MiB` and cutting runtime to `0.48×`), 1-shot frameless SwissTable fast paths (`shrn+fmov` ARM64 insert probe), pointer-stepping 256B-aligned IPS4o + 4×-unrolled 12+12-bit LSD sort, and zero-call leaf `rt_json_scan_leaf`.
 
 Measured with `Grace v0.3.8`'s own paired ABBA runner (`bench/vs_ichor.py --rounds 5`, ratio `< 1.00×` = Ichor faster):
 
-### 0a. Apple Silicon macOS ARM64 (`mote`, `PATH=/nonexistent`, 18/18 Bit-Exact)
+### 0a. Apple Silicon macOS ARM64 (`mote`, 18-core, `PATH=/nonexistent`, `loadavg 72.6 → 82.1`, 18/18 Bit-Exact)
 
-| Track / Workload | Before (`v0.5.0` vs Grace) | `v0.6.0` Ichor | Grace `0.3.8` | **`v0.6.0` Ratio** | Peak RSS (I / G) |
-|---|---:|---:|---:|---:|---:|
-| **`base64`** (32 MiB) | `3.76×` | **`22.23 ms`** | `33.57 ms` | **`0.66×`** | `111.2 / 78.4 MiB` |
-| **`json`** (100k RFC 8259) | `1.04×` | **`12.43 ms`** | `18.43 ms` | **`0.67×`** | **`10.4`** / `27.3 MiB` |
-| **`crc32c`** (100 MB) | `1.01×` | **`18.29 ms`** | `25.05 ms` | **`0.73×`** | `99.6 / 99.5 MiB` |
-| **`sha256`** (64 MiB) | `0.98×` | **`35.57 ms`** | `37.82 ms` | **`0.94×`** | **`67.4`** / `67.5 MiB` |
-| **`heap`** (2M ops) | `4.53×` | `85.87 ms` | `85.72 ms` | **`1.00×`** | `9.7 / 9.6 MiB` |
-| **`sort`** (2M `i64`) | `1.85×` | `24.36 ms` | `20.25 ms` | `1.20×` | **`17.66`** / `17.68 MiB` |
-| **`mapint`** (2.5M ops) | `1.43×` | `44.95 ms` | `35.13 ms` | `1.28×` | `20.9 / 20.8 MiB` |
-| **`churn`** (4.0 GB RAII) | `5.69×` | `218.13 ms` | `166.72 ms` | `1.31×` | `9.8 / 9.6 MiB` |
-| **Track 1 Stdlib Geomean** | **`2.01×`** | — | — | **`0.94×` (Ichor 1.06× faster)** | **5/8 `<=` RSS** |
-| **`vec_sum`** (500×1M) | `1.01×` | **`5.71 ms`** | `7.85 ms` | **`0.73×`** | **`9.7`** / `14.0 MiB` |
-| **`sum_proved`** (100M) | `1.76×` | **`127.67 ms`** | `167.04 ms` | **`0.76×`** | `783.2 / 783.1 MiB` |
-| **`mandelbrot`** (2000²) | `7.76×` | **`199.66 ms`** | `214.88 ms` | **`0.93×`** | `1.9 / 1.8 MiB` |
-| **`spectral_norm`** (2000) | `2.82×` | **`129.70 ms`** | `136.47 ms` | **`0.95×`** | `1.9 / 1.9 MiB` |
-| **`tail_lcg`** (50M) | `1.09×` | **`5.29 ms`** | `5.49 ms` | **`0.96×`** | `1.9 / 1.8 MiB` |
-| **`collatz`** (1..1M) | `1.35×` | `189.17 ms` | `185.24 ms` | `1.02×` | `1.9 / 1.8 MiB` |
-| **`sieve_50m`** (50M) | `1.24×` | `229.92 ms` | `213.32 ms` | `1.08×` | `50.7 / 50.6 MiB` |
-| **`quicksort_2m`** (2M) | `1.36×` | `164.91 ms` | `145.16 ms` | `1.14×` | `17.5 / 17.4 MiB` |
-| **`nbody`** (5M `f64`) | `1.10×` | `263.52 ms` | `218.59 ms` | `1.21×` | `1.9 / 1.8 MiB` |
-| **Track 2 Codegen Geomean** | **`1.68×`** | — | — | **`0.96×` (Ichor 1.04× faster, 5/9)** | **Parity / Lower** |
-| **Track 3 Build & Self-Host** | `0.72–1.62×` | **`851.3 ms`** | `1487.6 ms` | **6/6 cold wins (`0.42–0.96×`)** | **1.75× faster self-host** |
+| Track / Workload | `v0.5.0` vs Grace | `v0.6.0` vs Grace | `v0.8.0` Ichor | Grace `0.3.8` | **`v0.8.0` Ratio** | Peak RSS (I / G) |
+|---|---:|---:|---:|---:|---:|---:|
+| **`base64`** (32 MiB) | `3.76×` | `0.66×` | **`16.54 ms`** | `34.34 ms` | **`0.48×`** | **`78.38`** / `78.40 MiB` |
+| **`json`** (100k RFC 8259) | `1.04×` | `0.67×` | **`13.96 ms`** | `21.66 ms` | **`0.64×`** | **`10.4`** / `27.3 MiB` (**2.63× lower**) |
+| **`crc32c`** (100 MB) | `1.01×` | `0.73×` | **`17.41 ms`** | `24.71 ms` | **`0.70×`** | `99.6 / 99.5 MiB` |
+| **`churn`** (4.0 GB RAII) | `5.69×` | `1.31×` | **`144.01 ms`** | `181.66 ms` | **`0.79×`** | `9.8 / 9.6 MiB` |
+| **`heap`** (2M ops) | `4.53×` | `1.00×` | **`83.28 ms`** | `94.53 ms` | **`0.88×`** (`0.80×` run 1) | `9.7 / 9.7 MiB` |
+| **`sort`** (2M `i64`) | `1.85×` | `1.20×` | `22.00 ms` | `21.47 ms` | `1.02×` (`0.99×` run 1) | `17.7 / 17.7 MiB` |
+| **`sha256`** (64 MiB) | `0.98×` | `0.94×` | `39.18 ms` | `38.02 ms` | `1.03×` (`0.96×` run 1) | **`67.44`** / `67.47 MiB` |
+| **`mapint`** (2.5M ops) | `1.43×` | `1.28×` | `58.32 ms` | `46.72 ms` | `1.25×` (iso CPU `0.91×`) | `20.8 / 20.8 MiB` |
+| **Track 1 Stdlib Geomean** | **`2.01×`** | **`0.94×`** | — | — | **`0.82×` (Ichor 1.22× faster)** | **5/8 `<=` RSS** |
+| **`sum_proved`** (100M) | `1.76×` | `0.76×` | **`160.93 ms`** | `211.01 ms` | **`0.76×`** (`0.68×` run 1) | `783.2 / 783.1 MiB` |
+| **`vec_sum`** (500×1M) | `1.01×` | `0.73×` | **`7.16 ms`** | `8.56 ms` | **`0.84×`** (`0.72×` run 1) | **`9.7`** / `14.0 MiB` |
+| **`sieve_50m`** (50M) | `1.24×` | `1.08×` | **`232.13 ms`** | `269.50 ms` | **`0.86×`** | `50.7 / 50.6 MiB` |
+| **`mandelbrot`** (2000²) | `7.76×` | `0.93×` | **`241.58 ms`** | `265.71 ms` | **`0.91×`** (`0.89×` run 1) | `1.9 / 1.8 MiB` |
+| **`quicksort_2m`** (2M) | `1.36×` | `1.14×` | **`158.70 ms`** | `166.70 ms` | **`0.95×`** | `17.5 / 17.4 MiB` |
+| **`spectral_norm`** (2000) | `2.82×` | `0.95×` | **`159.97 ms`** | `166.54 ms` | **`0.96×`** (`0.94×` run 1) | `1.9 / 1.9 MiB` |
+| **`nbody`** (5M `f64`) | `1.10×` | `1.21×` | **`250.56 ms`** | `256.84 ms` | **`0.98×`** (`0.93×` run 1) | `1.9 / 1.8 MiB` |
+| **`collatz`** (1..1M) | `1.35×` | `1.02×` | `197.05 ms` | `188.84 ms` | `1.04×` (`0.96×` run 1) | `1.9 / 1.8 MiB` |
+| **`tail_lcg`** (50M) | `1.09×` | `0.96×` | `5.48 ms` | `5.17 ms` | `1.06×` (`+0.3 ms` dyld) | `1.9 / 1.8 MiB` |
+| **Track 2 Codegen Geomean** | **`1.68×`** | **`0.96×`** | — | — | **`0.92×` (7/9 wins; `0.88×` 8/9 run 1)** | **Parity / Lower** |
+| **Track 3 Build & Self-Host** | `0.72–1.62×` | `0.42–0.96×` | **`1293.8 ms`** | `1739.3 ms` | **6/6 cold wins (`0.47–0.84×`)** | **1.34× faster self-host** |
 
-### 0b. Linux x86-64 (`xiaomi-gpu` WSL2, AMD Ryzen AI MAX+ 395, host `loadavg = 50.7`)
+### 0b. Linux x86-64 (`xiaomi-gpu` WSL2, AMD Ryzen AI MAX+ 395 32-thread, `loadavg 21.9 → 24.6`)
 
-| Track / Workload | Before (`v0.5.0` vs Grace) | `v0.6.0` Ichor | Grace `0.3.8` | **`v0.6.0` Ratio** | Peak RSS / Size |
-|---|---:|---:|---:|---:|---:|
-| **Minimal ELF64** | `263,512 B` | **`8,448 B`** | `~10 KiB` | **`31.2×` smaller** | **`1.0 MiB`** (`libc.so.6` only) |
-| **`crc32c`** (100 MB) | `1.44×` | **`22.05 ms`** | `30.72 ms` | **`0.72×`** | `96.5 / 95.3 MiB` |
-| **`heap`** (2M ops) | `2.75×` | **`277.15 ms`** | `300.71 ms` | **`0.92×`** | `8.5 / 7.6 MiB` |
-| **`churn`** (4.0 GB RAII) | `14.97×` | **`199.99 ms`** | `201.51 ms` | **`0.99×`** | `9.2 / 7.5 MiB` |
-| **`sha256`** (64 MiB) | `25.66×` | `69.73 ms` | `68.88 ms` | **`1.01×`** | `64.8 / 63.9 MiB` |
-| **`base64`** (32 MiB) | `14.22×` | `27.79 ms` | `23.74 ms` | `1.17×` | `75.8 / 74.7 MiB` |
-| **`json`** (100k RFC 8259) | `2.31×` | `28.61 ms` | `15.57 ms` | `1.84×` | **`9.8`** / `17.3 MiB` |
-| **`mapint`** (2.5M ops) | `3.19×` | `205.08 ms` | `110.64 ms` | `1.85×` | `19.6 / 18.4 MiB` |
-| **`sort`** (2M `i64`) | `3.27×` | `98.22 ms` | `32.61 ms` | `3.01×` (`2.24×` prior) | `16.9 / 15.3 MiB` |
-| **Track 1 Stdlib Geomean** | **`5.18×`** | — | — | **`1.30×`** (`1.18×` prior) | **JSON 1.77× lower** |
-| **`spectral_norm`** | `7.99×` | **`136.97 ms`** | `233.33 ms` | **`0.59×`** | `1.5 / 1.0 MiB` |
-| **`sum_proved`** | `2.60×` | **`128.02 ms`** | `196.27 ms` | **`0.65×`** | `764.0 / 762.8 MiB` |
-| **`vec_sum`** | `2.38×` | **`6.53 ms`** | `7.67 ms` | **`0.85×`** | **`9.2`** / `11.7 MiB` |
-| **`mandelbrot`** | `42.69×` | **`205.88 ms`** | `228.90 ms` | **`0.90×`** (**47.4× gain**) | `1.5 / 1.0 MiB` |
-| **`collatz`** | `2.82×` | `235.67 ms` | `186.96 ms` | `1.26×` | `1.5 / 1.0 MiB` |
-| **`quicksort_2m`** | `1.71×` | `368.02 ms` | `284.58 ms` | `1.29×` | `16.6 / 15.1 MiB` |
-| **`sieve_50m`** | `1.55×` | `357.86 ms` | `268.04 ms` | `1.34×` | `48.8 / 47.5 MiB` |
-| **`nbody`** | `6.50×` | `647.37 ms` | `318.72 ms` | `2.03×` | `1.5 / 1.0 MiB` |
-| **`tail_lcg`** | `1.37×` | `1.29 ms` | `0.55 ms` | `2.35×` (glibc startup) | `1.5 / 1.0 MiB` |
-| **Track 2 Codegen Geomean** | **`3.73×`** | — | — | **`1.13×`** (`1.01×` prior) | **`1.5 MiB` floor** |
-| **Track 3 Build & Self-Host** | `0.64–1.72×` | **`2664.6 ms`** | `3455.0 ms` | **6/6 cold wins (`0.36–0.66×`)** | **1.30× faster self-host** |
+| Track / Workload | `v0.5.0` vs Grace | `v0.6.0` vs Grace | `v0.8.0` Ichor | Grace `0.3.8` | **`v0.8.0` Ratio** | Peak RSS / Size |
+|---|---:|---:|---:|---:|---:|---:|
+| **Minimal ELF64** | `263,512 B` | `8,448 B` | **`240 B`** | `5,712 B` | **`0.04×` (23.8× smaller)** | **`1.0 MiB`** (zero-libc static) |
+| **`heap`** (2M ops) | `2.75×` | `0.92×` | **`237.82 ms`** | `429.64 ms` | **`0.55×`** | `7.5 / 7.5 MiB` |
+| **`crc32c`** (100 MB) | `1.44×` | `0.72×` | **`25.20 ms`** | `41.89 ms` | **`0.60×`** | `95.3 / 95.3 MiB` |
+| **`base64`** (32 MiB) | `14.22×` | `1.17×` | **`62.45 ms`** | `68.49 ms` | **`0.91×`** | `74.7 / 74.6 MiB` |
+| **`sha256`** (64 MiB) | `25.66×` | `1.01×` | `72.47 ms` | `71.24 ms` | `1.02×` | **`63.9`** / `63.9 MiB` |
+| **`json`** (100k RFC 8259) | `2.31×` | `1.84×` | `26.55 ms` | `23.62 ms` | `1.12×` | **`8.2`** / `17.4 MiB` (**2.12× lower**) |
+| **`sort`** (2M `i64`) | `3.27×` | `3.01×` | `26.84 ms` | `23.13 ms` | `1.16×` | **`15.3`** / `15.3 MiB` |
+| **`churn`** (4.0 GB RAII) | `14.97×` | `0.99×` | `178.07 ms` | `147.87 ms` | `1.20×` (`0.89×` Pass-3) | **`7.5`** / `7.6 MiB` |
+| **`mapint`** (2.5M ops) | `3.19×` | `1.85×` | `196.43 ms` | `124.47 ms` | `1.58×` | `18.4 / 18.4 MiB` |
+| **Track 1 Stdlib Geomean** | **`5.18×`** | **`1.30×`** | — | — | **`0.97×` (Ichor faster overall)** | **JSON 2.12× lower** |
+| **`vec_sum`** (500×1M) | `2.38×` | `0.85×` | **`2.46 ms`** | `5.34 ms` | **`0.46×`** | **`7.5`** / `11.6 MiB` |
+| **`spectral_norm`** (2000) | `7.99×` | `0.59×` | **`100.89 ms`** | `178.55 ms` | **`0.57×`** | `1.0 / 1.0 MiB` |
+| **`sieve_50m`** (50M) | `1.55×` | `1.34×` | **`215.66 ms`** | `292.83 ms` | **`0.74×`** | **`47.5`** / `47.6 MiB` |
+| **`sum_proved`** (100M) | `2.60×` | `0.65×` | **`126.14 ms`** | `168.01 ms` | **`0.75×`** | `762.9 / 762.9 MiB` |
+| **`mandelbrot`** (2000²) | `42.69×` | `0.90×` | **`115.11 ms`** | `127.67 ms` | **`0.90×`** (**47× gain**) | `1.0 / 1.0 MiB` |
+| **`quicksort_2m`** (2M) | `1.71×` | `1.29×` | **`204.03 ms`** | `220.91 ms` | **`0.92×`** | `15.1 / 15.1 MiB` |
+| **`collatz`** (1..1M) | `2.82×` | `1.26×` | **`129.05 ms`** | `131.09 ms` | **`0.98×`** | `1.0 / 1.0 MiB` |
+| **`tail_lcg`** (50M) | `1.37×` | `2.35×` | `0.47 ms` | `0.45 ms` | `1.05×` (`950 B` ELF64) | `1.0 / 1.0 MiB` |
+| **`nbody`** (5M `f64`) | `6.50×` | `2.03×` | `274.32 ms` | `210.10 ms` | `1.31×` (AoS vs SoA) | `1.0 / 1.0 MiB` |
+| **Track 2 Codegen Geomean** | **`3.73×`** | **`1.13×`** | — | — | **`0.82×` (Ichor 1.22× faster, 7/9)** | **`1.0 MiB` floor** |
+| **Track 3 Build & Self-Host** | `0.64–1.72×` | `0.36–0.66×` | **`2534.4 ms`** | `2696.4 ms` | **6/6 cold wins (`0.38–0.88×`)** | **1.06× faster self-host** |
 
-> **Honest Tradeoff Boundaries & Rollback Toggles**:
-> - Remaining gaps: `nbody` (AoS struct layout vs Grace SoA), x86-64 `sort` (GPR pressure in 128-way IPS4o), `mapint`, and Linux `tail_lcg` dynamic `glibc` startup (`1.29 ms` vs `0.55 ms` static). The WSL2 run executed under heavy shared host load (`loadavg = 50.7`).
-> - Runtime ISA safety & opt-out: pre-AVX2/pre-SHA-NI x86-64 and ARMv8.0 Linux ARM64 CPUs automatically run portable scalar paths with zero `SIGILL`. Set `ICHOR_NO_HW_SHA2=1` to force scalar SHA-256 on any arch, or `ICHOR_NO_THP=1` to disable Linux `MADV_HUGEPAGE`.
+> **Honest Tradeoff Boundaries, Variance & Rollback Toggles**:
+> - **Where Grace still leads individually**: Linux x86-64 `mapint` (`1.58×`, where Grace uses unseeded HashMap + AVX2 `vpbroadcastb` while Ichor enforces per-map DoS-resistant randomized seeds + SSE2 baseline) and Linux x86-64 `nbody` (`1.31×`, where Grace's benchmark uses SoA parallel arrays vs Ichor's unmodified AoS `Vec[Body]` benchmark — on ARM64 Ichor beats Grace's SoA `nbody` at `0.93–0.98×`). Both hosts ran under shared LAN CI workload (`mote` loadavg `72.6 → 82.1`, `xiaomi-gpu` WSL2 loadavg `21.9 → 24.6`).
+> - **Static vs Dynamic ELF64 & Rollback Switches**: Programs that only use core syscalls (`read`/`write`/`mmap`/`munmap`/`madvise`/`exit_group`/etc.) automatically emit zero-libc static Linux x86-64 ELF64 (`240 B` minimal, `950 B` `tailcall`); programs importing `dlopen`/SQLite/pthreads/FFI seamlessly link dynamic `libc.so.6`. Set **`ICHOR_DYNAMIC_ELF=1`** to force dynamic `libc.so.6` linking, **`ICHOR_NO_HW_SHA2=1`** to force scalar SHA-256 on any arch, or **`ICHOR_NO_THP=1`** to disable Linux `MADV_HUGEPAGE`. Pre-AVX2/pre-SHA-NI x86-64 and ARMv8.0 Linux ARM64 CPUs automatically take portable scalar fallbacks with zero `SIGILL`.
+> - **Reproduce**: `ICHOR_ROOT="$PWD" ICHOR_BIN="$PWD/build/ichor" GRACE_BIN="/path/to/grace/build/grace" python3 /path/to/grace/bench/vs_ichor.py --rounds 5`.
 
 ---
 
