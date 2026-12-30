@@ -13,7 +13,8 @@
   <a href="docs/BROWSER.md"><strong>100% Pure-Ichor Web Browser</strong></a> ·
   <a href="std/ui.ichor"><code>std/ui.ichor</code> Wasm32 UI Lib</a> ·
   <a href="docs/SPEC.md">Language Spec (v0.2.0)</a> ·
-  <a href="docs/VS_GRACE.md">Honest Benchmarks &amp; 28/28 Audit</a>
+  <a href="docs/VS_GRACE.md">Honest Benchmarks &amp; 28/28 Audit</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
 </p>
 
 ---
