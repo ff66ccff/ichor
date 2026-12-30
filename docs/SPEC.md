@@ -56,7 +56,7 @@ To be completely transparent about what v0.5.0 does **not** yet include:
 - Memory safety uses escape-aware lexical RAII + `take` move tracking rather than a full Rust-style lifetime/alias or `Send`/`Sync` borrow checker; escaping heap strings (`str.concat`) and escaping cyclic graphs are not ref-counted or GC'd.
 - Zero-DWARF source-mapped stack traces work natively on macOS, Linux, and Windows, while full DWARF/PDB debugger stepping line tables are not yet emitted.
 - Supported targets are `macos-arm64`, `linux-x64`, `linux-arm64`, `windows-x64` (PE32+ `.exe`), and `wasm32`.
-- Hardware ARMv8.2 Crypto SHA-256 is enabled on macOS ARM64 (`20.47×` speedup); Linux ARM64 and x86-64 stay on portable scalar SHA-256 for universal CPU compatibility.
+- Hardware ARMv8.2 Crypto SHA-256 (`SHA256H`/`SHA256H2`/`SHA256SU0`/`SHA256SU1`) is enabled on **both `macos-arm64` and `linux-arm64`** (Linux ARM64 probes `getauxval(AT_HWCAP) & HWCAP_SHA2` at runtime with automatic scalar fallback on ARMv8.0 CPUs; `ICHOR_NO_HW_SHA2=1` forces scalar fallback); x86-64 uses portable scalar SHA-256.
 
 ## 5. Self-Hosted CLI Commands
 

@@ -21,6 +21,7 @@ static mut g_rt_argc: i64 = 0
 static mut g_rt_argv: Ptr = 0
 static mut g_rt_argv_strs: Ptr = 0
 static mut g_rt_thp_state: i64 = 0
+static mut g_rt_arm_sha2_state: i64 = 0
 
 // ===========================================================================
 // 1. Traps, Assertions, IO & Process / FS Runtime
@@ -1976,6 +1977,49 @@ fn rt_sha256_block_scalar(st: Ptr, blk: Ptr, ktab: Ptr) {
     __raw.store32(st, 28, (__raw.load32(st, 28) + h) & 0xFFFFFFFF)
 }
 
+fn rt_use_arm_sha2() -> i64 {
+    if __raw.has_arm_sha2() == 0 { return 0 }
+    if g_rt_arm_sha2_state != 0 {
+        return if g_rt_arm_sha2_state > 0 { 1 } else { 0 }
+    }
+    // Instant opt-out / differential-verification toggle: ICHOR_NO_HW_SHA2=1 forces scalar FIPS 180-4
+    let ev = __libc.getenv("ICHOR_NO_HW_SHA2")
+    if __raw.is_null(ev) == 0 && __raw.load8(ev, 0) == 49 {
+        g_rt_arm_sha2_state = -1
+        return 0
+    }
+    if __raw.target_os() == 1 {
+        // Apple Silicon macOS ARM64 guarantees ARMv8.2 Crypto SHA-256 extensions in hardware
+        g_rt_arm_sha2_state = 1
+        return 1
+    }
+    if __raw.target_os() == 2 {
+        // Linux ARM64: runtime AT_HWCAP (16) check for HWCAP_SHA2 (1 << 6 = 64) -> zero SIGILL on ARMv8.0!
+        let hwcap = __libc.getauxval(16)
+        if (hwcap & 64) != 0 {
+            g_rt_arm_sha2_state = 1
+            return 1
+        }
+    }
+    g_rt_arm_sha2_state = -1
+    0
+}
+
+fn rt_sha256_compress_blocks(st: Ptr, data: Ptr, nblocks: i64) {
+    if nblocks <= 0 { return }
+    if __raw.has_arm_sha2() == 1 {
+        if rt_use_arm_sha2() == 1 {
+            __raw.sha256_arm_blocks(st, data, nblocks, g_rt_sha_k)
+            return
+        }
+    }
+    var bi: i64 = 0
+    while bi < nblocks {
+        rt_sha256_block_scalar(st, __raw.add(data, bi * 64), g_rt_sha_k)
+        bi += 1
+    }
+}
+
 fn rt_sha256_hex(data: Ptr, len: i64) -> Ptr {
     rt_sha256_init_k()
     let st = __raw.stack_alloc(32)
@@ -1986,15 +2030,7 @@ fn rt_sha256_hex(data: Ptr, len: i64) -> Ptr {
     let nblocks = len / 64
     let done_bytes = nblocks * 64
     if nblocks > 0 {
-        if __raw.has_arm_sha2() == 1 {
-            __raw.sha256_arm_blocks(st, data, nblocks, g_rt_sha_k)
-        } else {
-            var bi: i64 = 0
-            while bi < nblocks {
-                rt_sha256_block_scalar(st, __raw.add(data, bi * 64), g_rt_sha_k)
-                bi += 1
-            }
-        }
+        rt_sha256_compress_blocks(st, data, nblocks)
     }
     let tail = __raw.stack_alloc(128)
     __raw.memset(tail, 0, 128)
@@ -2008,12 +2044,7 @@ fn rt_sha256_hex(data: Ptr, len: i64) -> Ptr {
         __raw.store8(tail, total_blk - 1 - k, __raw.lshr(nbits, k * 8) & 255)
         k += 1
     }
-    if __raw.has_arm_sha2() == 1 {
-        __raw.sha256_arm_blocks(st, tail, total_blk / 64, g_rt_sha_k)
-    } else {
-        rt_sha256_block_scalar(st, tail, g_rt_sha_k)
-        if total_blk == 128 { rt_sha256_block_scalar(st, __raw.add(tail, 64), g_rt_sha_k) }
-    }
+    rt_sha256_compress_blocks(st, tail, total_blk / 64)
     let hex = "0123456789abcdef"
     let out = rt_str_alloc(64, 1)
     k = 0
@@ -2053,15 +2084,7 @@ fn rt_sha256_raw(data: Ptr, len: i64) -> Ptr {
     let nblocks = len / 64
     let done_bytes = nblocks * 64
     if nblocks > 0 {
-        if __raw.has_arm_sha2() == 1 {
-            __raw.sha256_arm_blocks(st, data, nblocks, g_rt_sha_k)
-        } else {
-            var bi: i64 = 0
-            while bi < nblocks {
-                rt_sha256_block_scalar(st, __raw.add(data, bi * 64), g_rt_sha_k)
-                bi += 1
-            }
-        }
+        rt_sha256_compress_blocks(st, data, nblocks)
     }
     let tail = __raw.stack_alloc(128)
     __raw.memset(tail, 0, 128)
@@ -2075,12 +2098,7 @@ fn rt_sha256_raw(data: Ptr, len: i64) -> Ptr {
         __raw.store8(tail, total_blk - 1 - k, __raw.lshr(nbits, k * 8) & 255)
         k += 1
     }
-    if __raw.has_arm_sha2() == 1 {
-        __raw.sha256_arm_blocks(st, tail, total_blk / 64, g_rt_sha_k)
-    } else {
-        rt_sha256_block_scalar(st, tail, g_rt_sha_k)
-        if total_blk == 128 { rt_sha256_block_scalar(st, __raw.add(tail, 64), g_rt_sha_k) }
-    }
+    rt_sha256_compress_blocks(st, tail, total_blk / 64)
     let out = ichor_bytes_zeroed(32)
     let op = __raw.load_hdr_ptr(out, 0)
     k = 0

@@ -121,21 +121,21 @@ See [`docs/IVIM.md`](docs/IVIM.md) for architecture, differential parity details
   <sub><a href="https://ichorlang.org"><strong>ichorlang.org — Rendered Directly by <code>std/ui.ichor</code> in WebAssembly</strong></a> · <a href="https://ichorlang.org/ichor_promo.mp4">Direct 4K MP4</a></sub>
 </p>
 
-## Verification & Reproducible Builds (`v0.5.0`)
+## Verification & Reproducible Builds (`v0.5.2`)
 
-Every commit runs on `ubuntu-latest`, `macos-latest`, and `windows-latest` with zero Clang, LLVM, or MSVC installed:
+Every commit runs on `ubuntu-latest`, `ubuntu-24.04-arm`, `macos-latest`, and `windows-latest` with zero Clang, LLVM, or MSVC installed:
 
-- **35/35 Soundness & Fuzzing Suite** ([`tests/soundness_audit.ichor`](tests/soundness_audit.ichor)): Anti-cheat mutation tests, strict parser/type/move/capability checks, Wasm32 `f64`/cast VM execution & validation, **211** crash-fuzz cases ([`tests/compiler_fuzz.ichor`](tests/compiler_fuzz.ichor)), **256** differential codegen kernels ([`tests/diff_fuzz.ichor`](tests/diff_fuzz.ichor)), **machine-checkable randomized verifier soundness oracle** ([`tests/verifier_fuzz.ichor`](tests/verifier_fuzz.ichor): 46 crafted exploits + 256 random programs, `0` unsound accepts), live DB/HTTP/HTTPS TLS 1.3 suites, 8-thread HW atomics/Mutex/RwLock/Channel stress tests, declarative `extern` FFI + capability rejection, `ichor lsp`/`fmt`/`test` + source-mapped `panic()` stack traces, and zero-MSVC Windows PE32+ verification.
+- **35/35 Soundness & Fuzzing Suite** ([`tests/soundness_audit.ichor`](tests/soundness_audit.ichor)): Anti-cheat mutation tests, strict parser/type/move/capability checks, Wasm32 `f64`/cast VM execution & validation, **211** crash-fuzz cases ([`tests/compiler_fuzz.ichor`](tests/compiler_fuzz.ichor)), **256** differential codegen kernels ([`tests/diff_fuzz.ichor`](tests/diff_fuzz.ichor)), **machine-checkable randomized verifier soundness oracle** ([`tests/verifier_fuzz.ichor`](tests/verifier_fuzz.ichor): 46 crafted exploits + 256 random programs, `0` unsound accepts), live DB/HTTP/HTTPS TLS 1.3 suites, 8-thread HW atomics/Mutex/RwLock/Channel stress tests, declarative `extern` FFI + capability rejection, `ichor lsp`/`fmt`/`test` + source-mapped `panic()` stack traces, HW+scalar SHA-256 parity (`ICHOR_NO_HW_SHA2=1`), and zero-MSVC Windows PE32+ verification.
 - **`ivim` (Neovim v0.13.0 + LuaJIT/FFI) & POSIX OS Suite** ([`ivim/test_suite.ichor`](ivim/test_suite.ichor), [`tests/os_runtime_test.ichor`](tests/os_runtime_test.ichor)): 7-layer pure-Ichor CI suite + **62/62 differential oracle parity** against official upstream `NVIM v0.13.0` (379/379 options, 169 APIs, 69/69 UI events, LuaJIT FFI parity, 3-direction live Msgpack-RPC cross-interop, interactive PTY TUI, and live upstream **`lazy.nvim`** verification).
-- **18/18 Bit-Exact Benchmarks & Measured ABBA Optimizations**: `v0.5.0` adds MIR inlining, loop-invariant `f64` hoisting, per-slot call-crossing register promotion, signed pow2 division strength reduction, and ARMv8.2 Crypto HW SHA-256 (**20.47×** on Apple Silicon: `592.4 → 28.9 ms` for 64 MB; **1.50×** `quicksort`; **1.35×/1.26×** `spectral_norm`; **1.32×** `nbody`; **1.23×** x86-64 `mandelbrot`; full ABBA tables & honest tradeoffs in [`CHANGELOG.md`](CHANGELOG.md) and [`docs/VS_GRACE.md`](docs/VS_GRACE.md)).
-- **4-Platform Cross-Arch Bit-Identical Seeds**: All four `v0.5.0` compiler binaries match bit-for-bit across native macOS ARM64, Linux x86-64, and (for `windows-x64`) native Windows 11 self-hosting:
+- **18/18 Bit-Exact Benchmarks & Measured ABBA Optimizations**: Adds MIR inlining, loop-invariant `f64` hoisting, per-slot call-crossing register promotion, signed pow2 division strength reduction, and ARMv8.2 Crypto HW SHA-256 on **both macOS ARM64 and Linux ARM64** (Linux ARM64 probes `getauxval(AT_HWCAP) & HWCAP_SHA2` at runtime with automatic scalar fallback; full ABBA tables & honest tradeoffs in [`CHANGELOG.md`](CHANGELOG.md) and [`docs/VS_GRACE.md`](docs/VS_GRACE.md)).
+- **4-Platform Cross-Arch Bit-Identical Seeds**: All four `v0.5.2` compiler binaries match bit-for-bit across native macOS ARM64, Linux x86-64, Linux ARM64 (`ubuntu-24.04-arm`), and Windows 11 self-hosting:
 
-| Target | Binary Size | Bootstrap Seed | Verified `v0.5.0` SHA-256 |
+| Target | Binary Size | Bootstrap Seed | Verified `v0.5.2` SHA-256 |
 |---|---:|---|---|
-| **`macos-arm64`** | 1,223,561 B | [`bootstrap/ichor_stage0.macos-arm64.gz`](bootstrap/ichor_stage0.macos-arm64.gz) | `265de7b009a267e24a6b31e33a33b74ada1d2a97447a48a7f937edc97b4e23bb` |
-| **`linux-x64`** | 1,707,928 B | [`bootstrap/ichor_stage0.linux-x64.gz`](bootstrap/ichor_stage0.linux-x64.gz) | `b9d779b61301fd37622b19113ccddab1b65fe31b1e74784d375fc2973d8b2fa9` |
-| **`linux-arm64`** | 1,249,176 B | [`bootstrap/ichor_stage0.linux-arm64.gz`](bootstrap/ichor_stage0.linux-arm64.gz) | `9372ea8168d35da92e9916ad56e8c61a653a4f37090f57387be19ca41eb9866d` |
-| **`windows-x64`** | 1,610,752 B | [`bootstrap/ichor_stage0.windows-x64.gz`](bootstrap/ichor_stage0.windows-x64.gz) | `dc2fbc4c3e2cb508201432a2474ad98cefec9144dd3e5e6383d370295c87c4a7` |
+| **`macos-arm64`** | 1,223,561 B | [`bootstrap/ichor_stage0.macos-arm64.gz`](bootstrap/ichor_stage0.macos-arm64.gz) | `acfc6ff2d38c0f7f74c7e9056ae013bf9478375b1421d3541b898ec932a930f0` |
+| **`linux-x64`** | 1,707,936 B | [`bootstrap/ichor_stage0.linux-x64.gz`](bootstrap/ichor_stage0.linux-x64.gz) | `c094073abe38b9e3cabcca65b1300cf92ebb1400a53750921e4b2d2013ef6ca1` |
+| **`linux-arm64`** | 1,249,184 B | [`bootstrap/ichor_stage0.linux-arm64.gz`](bootstrap/ichor_stage0.linux-arm64.gz) | `24daeae75b71ef7d45a7fdf0007ba6564b82aad29df3b2d5efe32d462a27e761` |
+| **`windows-x64`** | 1,611,264 B | [`bootstrap/ichor_stage0.windows-x64.gz`](bootstrap/ichor_stage0.windows-x64.gz) | `bab8e47800631095cc94924d9e9fd00c7ef6bdb5692fbe33259b76783a5660d2` |
 
 ## Current Scope & Limitations
 
@@ -143,7 +143,7 @@ Every commit runs on `ubuntu-latest`, `macos-latest`, and `windows-latest` with 
 - Lexical escape-aware RAII + `take` move checking rather than a full Rust lifetime borrow checker (and no static `Send`/`Sync` race-freedom proof yet).
 - Zero-DWARF source-mapped stack traces (`fn (file:line)`) work natively on macOS, Linux, and Windows, while full DWARF/PDB debugger stepping (`lldb`/`gdb`/`windbg` line tables) is not yet emitted.
 - Wasm32 target supports `i64`/`f64`/`str`/structs/linear memory (not `Vec`/`Bytes`/closures/`match`, which are rejected at compile time).
-- Hardware SHA-256 is enabled on Apple Silicon (`macos-arm64`); Linux ARM64 and x86-64 use portable scalar SHA-256 for universal CPU compatibility. On Linux hosts with THP `madvise`, `>= 2 MiB` heap buffers hint `MADV_HUGEPAGE` (set `ICHOR_NO_THP=1` to opt out).
+- Hardware ARMv8.2 Crypto SHA-256 is enabled on **both `macos-arm64` and `linux-arm64`** (Linux ARM64 probes `getauxval(AT_HWCAP) & HWCAP_SHA2` at runtime for zero-`SIGILL` fallback on ARMv8.0 CPUs; set `ICHOR_NO_HW_SHA2=1` to force scalar fallback). x86-64 uses portable scalar SHA-256. On Linux hosts with THP `madvise`, `>= 2 MiB` heap buffers hint `MADV_HUGEPAGE` (set `ICHOR_NO_THP=1` to opt out).
 
 ## License
 
