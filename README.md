@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <strong>100% Pure-Ichor Repository (0% Go · 0% C · 0% Rust · 0% Python · 0% Shell · 0% JS/HTML/CSS) · Stage-1 == Stage-2 · Zero GC · Sound 2n×2n Octagon DBM · Pure-Ichor Wasm32 UI Lib (<code>std/ui.ichor</code>) · 14/14 Soundness Suite</strong>
+  <strong>100% Pure-Ichor Repository (0% Go · 0% C · 0% Rust · 0% Python · 0% Shell · 0% JS/HTML/CSS) · Stage-1 == Stage-2 · Zero GC · Sound 2n×2n Octagon DBM · Pure-Ichor Wasm32 UI Lib (<code>std/ui.ichor</code>) · 21/21 Soundness Suite</strong>
 </p>
 
 <p align="center">
@@ -13,7 +13,7 @@
   <a href="docs/BROWSER.md"><strong>100% Pure-Ichor Web Browser</strong></a> ·
   <a href="std/ui.ichor"><code>std/ui.ichor</code> Wasm32 UI Lib</a> ·
   <a href="docs/SPEC.md">Language Spec</a> ·
-  <a href="docs/VS_GRACE.md">Benchmarks &amp; 14/14 Soundness Audit</a> ·
+  <a href="docs/VS_GRACE.md">Benchmarks &amp; 21/21 Soundness Audit</a> ·
   <a href="bench/results_3way.json">3-Way JSON</a> ·
   <a href="bench/results_strict.json">Strict C/Go JSON</a>
 </p>
@@ -104,7 +104,7 @@ Ichor's [official website (`ichorlang.org`)](https://ichorlang.org) is **rendere
 
 ---
 
-## Zero Cheats, Zero Stubs — 14 / 14 Soundness & Completeness Audit (100% Pure Ichor)
+## Zero Cheats, Zero Stubs — 21 / 21 Soundness & Completeness Audit (100% Pure Ichor)
 
 [`tests/soundness_audit.ichor`](tests/soundness_audit.ichor) runs on every CI build (`ubuntu-latest` + `macos-latest`) in **100% pure Ichor**:
 
@@ -114,6 +114,7 @@ Ichor's [official website (`ichorlang.org`)](https://ichorlang.org) is **rendere
 - **Audit 8 & 11 (Differential Stdlib + Strict RFC 8259 JSON)**: Dynamic clock-seeded SHA-256/Base64/sort + rejects 9 invalid RFC 8259 inputs (`01`, `-01`, `1.`, `1e+`, `"\q"`, `"\u123"`, `""`, `"1 2"`, `"[1,]"`) + verifies `get_i64`/`get_str`/`at_get_i64`.
 - **Audit 10 (`Bytes[i]` Bounds Safety)**: Unproved out-of-bounds `b[10]` traps non-zero at runtime; Octagon-proved `while i < n` elides checks (`bounds_elided=1`).
 - **Audits 12–14 (Language Completeness)**: Compile-time rejection of undefined variables, immutable `let` reassignment, implicit `f64 + i64`, unknown fields, `take` use-after-move, and non-exhaustive `match`; executes [`examples/complete_language.ichor`](examples/complete_language.ichor) (`f64`, `enum`, `match`, monomorphized `Option[T]`/`Result[T, E]`/`Pair[A, B]`/`fn[T]`), [`tests/mod_test/main.ichor`](tests/mod_test/main.ichor) (multi-file `use` modules + capturing closures), and verifies escape-aware RAII `@ichor_sb_free`/`@free` in emitted LLVM IR.
+- **Audits 15–21 (Hardened Soundness Regressions)**: Closed-world `ensures` checking (blocks binary/unproved/branch/fallthrough/`become` bypasses), overflow-safe Octagon DBM domain & wrapping-aware loop/`+=`/`p*p`/`udiv` bounds, alias-sound container `len`/`cap` invalidation (blocks `let b = a`, param aliasing, helper calls, reassignments), fixed-point transitive `with` capability checking (including `net.*`/`gui.*`/methods/indirect calls), full type + Octagon + capability verification on `--target wasm32`, RAII drops across `break`/`continue`/conditional & caller-side function returns (`1.5 GB` churn at `~2.2 MiB` peak RSS), and $O(1)$ bounds-checked 16-byte length-prefixed `str.byte_at`/`str.slice` (native + Wasm32).
 
 ---
 
@@ -131,18 +132,18 @@ clang -O3 -Wno-override-module build/stage0.ll -o build/ichor_stage0 -lm
 Verified bit-for-bit fixed point from the portable LLVM IR seed (`bootstrap/ichor_stage0.ll.gz`):
 
 ```text
-  stage1.ll sha256: e8f8cfccbceddf3244fb94e1a7902301e7ae2133cdbb6b8f24099e53c7164da2
-  stage2.ll sha256: e8f8cfccbceddf3244fb94e1a7902301e7ae2133cdbb6b8f24099e53c7164da2
+  stage1.ll sha256: f656f068ec6574b38b081775cc63e85c60cc7e643a5895902995c7213bf04866
+  stage2.ll sha256: f656f068ec6574b38b081775cc63e85c60cc7e643a5895902995c7213bf04866
 [ichor bootstrap] FIXED POINT VERIFIED: Stage-1 == Stage-2 (bit-for-bit identical!)
 ```
 
 ---
 
-## Verified Capabilities & Honest Scope (v0.1.0)
+## Verified Capabilities & Honest Scope (v0.1.1)
 
-| Dimension | Ichor 0.1.0 (100% Pure `.ichor` Repository) |
+| Dimension | Ichor 0.1.1 (100% Pure `.ichor` Repository) |
 |---|---|
-| **Language Purity** | Compiler, runtime, `std.ui` Wasm32 UI lib, bootstrapper, test runner, Wasm32 VM, 14/14 soundness audit, benchmark suites, and site generator — **0 `.go`, 0 `.c`, 0 `.h`, 0 `.rs`, 0 `.py`, 0 `.sh`, 0 `.js`, 0 `.html`, 0 `.css`** |
+| **Language Purity** | Compiler, runtime, `std.ui` Wasm32 UI lib, bootstrapper, test runner, Wasm32 VM, 21/21 soundness audit, benchmark suites, and site generator — **0 `.go`, 0 `.c`, 0 `.h`, 0 `.rs`, 0 `.py`, 0 `.sh`, 0 `.js`, 0 `.html`, 0 `.css`** |
 | **Type System & Diagnostics** | Strict static type, symbol, `let` immutability, and `take` use-after-move checker with `file:line:col` diagnostics; `i64`, IEEE-754 `f64`, `bool`, `str`, explicit `as` casts (`f64`/`i64`/`i32`/`u8`/`bool`), typed `Vec[T]` |
 | **ADTs, Generics & Closures** | Algebraic `enum` with payloads + compile-time exhaustive `match`; zero-cost monomorphized generics (`fn[T]`, `struct[A, B]` + `impl[A, B]`, `Option[T]`, `Result[T, E]`); first-class `fn(T)->R` & capturing closures |
 | **Multi-File Modules (LLVM & Wasm32)** | Cycle-safe `use a.b`, `use a.b as alias`, `use a.b.{sym}` with isolated module function namespaces on both LLVM native and Wasm32 targets |

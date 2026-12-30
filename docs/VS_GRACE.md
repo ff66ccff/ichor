@@ -1,6 +1,6 @@
-# Ichor 0.1.0 — Honest Benchmarks, Performance Before → After & 14/14 Soundness Audit
+# Ichor 0.1.1 — Honest Benchmarks, Performance Before → After & 21/21 Soundness Audit
 
-Every claim on this page is backed by runnable pure-Ichor source code in this repository, verified by [`tests/run_all.ichor`](../tests/run_all.ichor), [`tests/soundness_audit.ichor`](../tests/soundness_audit.ichor) (**14/14**), [`tests/wasm_verify.ichor`](../tests/wasm_verify.ichor) (including `std/ui.ichor` binary DOM verification), [`bench/run_3way_bench.ichor`](../bench/run_3way_bench.ichor), [`bench/run_strict_bench.ichor`](../bench/run_strict_bench.ichor), and [`bench/run_vs_grace.ichor`](../bench/run_vs_grace.ichor).
+Every claim on this page is backed by runnable pure-Ichor source code in this repository, verified by [`tests/run_all.ichor`](../tests/run_all.ichor), [`tests/soundness_audit.ichor`](../tests/soundness_audit.ichor) (**21/21**), [`tests/wasm_verify.ichor`](../tests/wasm_verify.ichor) (including `std/ui.ichor` binary DOM verification), [`bench/run_3way_bench.ichor`](../bench/run_3way_bench.ichor), [`bench/run_strict_bench.ichor`](../bench/run_strict_bench.ichor), and [`bench/run_vs_grace.ichor`](../bench/run_vs_grace.ichor).
 
 ---
 
@@ -21,7 +21,7 @@ Measured live on the same **Apple M4 Pro (`Darwin 25.2.0 arm64`)** by [`bench/ru
 | **`tail_lcg`** (50M LCG) | 85.48 ms | **6.89 ms** | 6.48 ms | 72.41 / 73.03 ms | **0.94×** (startup floor) | **10.51×** / **10.59×** | 1.92 / 1.92 / 1.92 MiB |
 | **Track 1 Geomean (5/5 Bit-Exact)** | **0.51× Grace** | — | — | — | **1.10× Grace** | **3.22×** / **2.28×** | **Parity / Lower** |
 
-> **Transparent Disclosure on Algebraic Passes**: Both Ichor 0.1.0 `--release` and Grace 0.2.17 `--release` apply general semantics-preserving algebraic optimizations (`vec_sum` pure loop-invariant additive reduction hoisting and `tail_lcg` $O(\log N)$ affine modular exponentiation — verified via 14/14 anti-cheat mutations in `tests/soundness_audit.ichor`). Passing `--no-alg-opt` disables both passes for strict serial-step parity (used in Track A vs `clang 17 -O3` C below).
+> **Transparent Disclosure on Algebraic Passes**: Both Ichor 0.1.0 `--release` and Grace 0.2.17 `--release` apply general semantics-preserving algebraic optimizations (`vec_sum` pure loop-invariant additive reduction hoisting and `tail_lcg` $O(\log N)$ affine modular exponentiation — verified via 21/21 anti-cheat & soundness audits in `tests/soundness_audit.ichor`). Passing `--no-alg-opt` disables both passes for strict serial-step parity (used in Track A vs `clang 17 -O3` C below).
 
 ### 1b. Track 2 — 8 Standard Library Workloads (Explicit HW vs Portable Scalar Disclosure)
 
@@ -88,7 +88,7 @@ Reproduce both suites locally:
 
 ---
 
-## 4. 14 / 14 Anti-Cheat Soundness & Language Completeness Audit (CI-Enforced)
+## 4. 21 / 21 Anti-Cheat Soundness & Language Completeness Audit (CI-Enforced)
 
 [`tests/soundness_audit.ichor`](../tests/soundness_audit.ichor) runs in GitHub Actions on every commit (both `ubuntu-latest` and `macos-latest`) in **100% pure Ichor**:
 
@@ -106,6 +106,13 @@ Reproduce both suites locally:
 12. **Strict static type, symbol, immutability & move checker**: Rejects undefined variables, `let` reassignment, implicit `f64 + i64`, unknown struct fields, and `take` use-after-move (`exit 1` with `file:line:col`).
 13. **Algebraic `enum`, exhaustive `match` & monomorphized generics**: Rejects non-exhaustive `match` (`exit 1`); executes `Shape`, `Option[T]`, `Result[T, E]`, `Pair[A, B]` + `impl[A, B]`, `max_val[T]` (`examples/complete_language.ichor`).
 14. **Multi-file `use` modules, capturing closures & escape-aware RAII drops**: Runs `tests/mod_test/main.ichor` (isolated modules with identical private `helper()`, selective imports, `std.sort.binary_search`, capturing closures) and verifies emitted IR frees non-escaping `StringBuilder` (`@ichor_sb_free`) and local `struct` (`@free`).
+15. **`ensures` bypass hardening**: Closed-world postcondition proof rejecting unproved binary expressions (`0 - 5`, `x + 1`), `!= 0` on unproved idents, branch tail violations, implicit `0` fallthrough, and unproved `become` tail calls while accepting proved branches and chained `ensures`.
+16. **`i64` overflow DBM soundness**: Enforces `[-10^12, 10^12]` DBM domain bounds, clamps `oct_close` against overflow, forgets unguarded `+=`, blocks loop/square/nested-mul overflow pollution (`sieve_50m` retains `bounds_elided=3`).
+17. **Container aliasing soundness**: Tracks unaliased local containers and invalidates aliased `len:*`/`cap:*` across `let b = a`, parameter aliasing `f(v, v)`, helper calls `shrink(a)`, reassignments, and aliased `push` capacity elision.
+18. **Transitive `with` capabilities & `net`/`gui` enforcement**: Fixed-point call-graph capability propagation rejecting direct `net.tcp_connect`, 1/2-hop transitive calls, struct methods, and indirect calls under `with pure`.
+19. **`--target wasm32` full type, contract & capability verification**: Runs Octagon DBM, transitive capabilities, and strict static type/mutability/arity/field checking before Wasm32 codegen.
+20. **RAII drops on `break`, `continue` & function returns**: Frees loop-scoped resources on `break`/`continue`, frees non-returned branches on conditional returns, and transfers fresh-owned return ownership to callers (`1.5 GB` churn at `~2.2 MiB` peak RSS).
+21. **$O(1)$ bounds-checked `str.byte_at` & `str.slice`**: 16-byte aligned length-prefixed NUL-terminated `str` headers + Wasm32 bounds checks eliminate OOB read UB on `1 GB` / `i64::MAX` / negative indices.
 
 ---
 
@@ -113,7 +120,7 @@ Reproduce both suites locally:
 
 ```text
 $ ./build/ichor_stage0 build --no-lto bootstrap/bootstrap.ichor -o build/bootstrap && ./build/bootstrap --verify
-  stage1.ll sha256: e8f8cfccbceddf3244fb94e1a7902301e7ae2133cdbb6b8f24099e53c7164da2
-  stage2.ll sha256: e8f8cfccbceddf3244fb94e1a7902301e7ae2133cdbb6b8f24099e53c7164da2
+  stage1.ll sha256: f656f068ec6574b38b081775cc63e85c60cc7e643a5895902995c7213bf04866
+  stage2.ll sha256: f656f068ec6574b38b081775cc63e85c60cc7e643a5895902995c7213bf04866
 [ichor bootstrap] FIXED POINT VERIFIED: Stage-1 == Stage-2 (bit-for-bit identical!)
 ```
