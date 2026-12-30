@@ -440,11 +440,12 @@ pub fn ud2(buf: Bytes) {
 }
 
 // SSE2 Scalar FP64 & SIMD
+// Use MOVAPD (66 0F 28) for reg-to-reg f64 copies: writes all 128 bits -> ZERO partial-reg false dependency & 0-cycle move elimination!
 pub fn movsd_rr(buf: Bytes, dst: i64, src: i64) {
     if dst == src { return }
-    emit8(buf, 0xF2)
+    emit8(buf, 0x66)
     if dst >= 8 || src >= 8 { rex(buf, 0, dst, 0, src) }
-    emit8(buf, 0x0F); emit8(buf, 0x10); modrm_rr(buf, dst, src)
+    emit8(buf, 0x0F); emit8(buf, 0x28); modrm_rr(buf, dst, src)
 }
 
 pub fn movsd_rm(buf: Bytes, dst: i64, base: i64, disp: i64) {
@@ -590,4 +591,483 @@ pub fn movdqu_mr(buf: Bytes, base: i64, disp: i64, xmm: i64) {
     emit8(buf, 0xF3)
     if xmm >= 8 || base >= 8 { rex(buf, 0, xmm, 0, base) }
     emit8(buf, 0x0F); emit8(buf, 0x7F); modrm_mem(buf, xmm, base, disp)
+}
+
+// SIB addressing helper: [base + idx * (1 << scale) + disp] (idx != RSP=4)
+fn modrm_sib(buf: Bytes, reg: i64, base: i64, idx: i64, scale: i64, disp: i64) {
+    let b3 = base & 7
+    let r3 = (reg & 7) << 3
+    let sib = ((scale & 3) << 6) | ((idx & 7) << 3) | b3
+    if disp == 0 && b3 != 5 {
+        emit8(buf, r3 | 4)
+        emit8(buf, sib)
+    } else if disp >= -128 && disp <= 127 {
+        emit8(buf, 0x40 | r3 | 4)
+        emit8(buf, sib)
+        emit8(buf, disp & 255)
+    } else {
+        emit8(buf, 0x80 | r3 | 4)
+        emit8(buf, sib)
+        emit32(buf, disp)
+    }
+}
+
+pub fn mov_rm64_sib(buf: Bytes, dst: i64, base: i64, idx: i64, scale: i64, disp: i64) {
+    rex(buf, 1, dst, idx, base); emit8(buf, 0x8B); modrm_sib(buf, dst, base, idx, scale, disp)
+}
+
+pub fn mov_mr64_sib(buf: Bytes, base: i64, idx: i64, scale: i64, disp: i64, src: i64) {
+    rex(buf, 1, src, idx, base); emit8(buf, 0x89); modrm_sib(buf, src, base, idx, scale, disp)
+}
+
+pub fn movzx_rm8_sib(buf: Bytes, dst: i64, base: i64, idx: i64, scale: i64, disp: i64) {
+    if dst >= 8 || idx >= 8 || base >= 8 { rex(buf, 0, dst, idx, base) }
+    emit8(buf, 0x0F); emit8(buf, 0xB6); modrm_sib(buf, dst, base, idx, scale, disp)
+}
+
+pub fn mov_mr8_sib(buf: Bytes, base: i64, idx: i64, scale: i64, disp: i64, src: i64) {
+    if src >= 4 || idx >= 8 || base >= 8 { rex_always(buf, 0, src, idx, base) }
+    emit8(buf, 0x88); modrm_sib(buf, src, base, idx, scale, disp)
+}
+
+pub fn movsd_rm_sib(buf: Bytes, dst: i64, base: i64, idx: i64, scale: i64, disp: i64) {
+    emit8(buf, 0xF2)
+    if dst >= 8 || idx >= 8 || base >= 8 { rex(buf, 0, dst, idx, base) }
+    emit8(buf, 0x0F); emit8(buf, 0x10); modrm_sib(buf, dst, base, idx, scale, disp)
+}
+
+pub fn movsd_mr_sib(buf: Bytes, base: i64, idx: i64, scale: i64, disp: i64, src: i64) {
+    emit8(buf, 0xF2)
+    if src >= 8 || idx >= 8 || base >= 8 { rex(buf, 0, src, idx, base) }
+    emit8(buf, 0x0F); emit8(buf, 0x11); modrm_sib(buf, src, base, idx, scale, disp)
+}
+
+pub fn lea_sib(buf: Bytes, dst: i64, base: i64, idx: i64, scale: i64, disp: i64) {
+    rex(buf, 1, dst, idx, base); emit8(buf, 0x8D); modrm_sib(buf, dst, base, idx, scale, disp)
+}
+
+pub fn imul_rri32(buf: Bytes, dst: i64, src: i64, imm: i64) {
+    rex(buf, 1, dst, 0, src)
+    if imm >= -128 && imm <= 127 {
+        emit8(buf, 0x6B); modrm_rr(buf, dst, src); emit8(buf, imm & 255)
+    } else {
+        emit8(buf, 0x69); modrm_rr(buf, dst, src); emit32(buf, imm)
+    }
+}
+
+pub fn imul_r64_one(buf: Bytes, rm: i64) {
+    // RDX:RAX = signed RAX * rm
+    rex(buf, 1, 0, 0, rm); emit8(buf, 0xF7); modrm_rr(buf, 5, rm)
+}
+
+pub fn test_ri32(buf: Bytes, rm: i64, imm: i64) {
+    rex(buf, 1, 0, 0, rm); emit8(buf, 0xF7); modrm_rr(buf, 0, rm); emit32(buf, imm)
+}
+
+pub fn or_ri32(buf: Bytes, dst: i64, imm: i64) {
+    rex(buf, 1, 0, 0, dst)
+    if imm >= -128 && imm <= 127 {
+        emit8(buf, 0x83); modrm_rr(buf, 1, dst); emit8(buf, imm & 255)
+    } else {
+        emit8(buf, 0x81); modrm_rr(buf, 1, dst); emit32(buf, imm)
+    }
+}
+
+pub fn xor_ri32(buf: Bytes, dst: i64, imm: i64) {
+    rex(buf, 1, 0, 0, dst)
+    if imm >= -128 && imm <= 127 {
+        emit8(buf, 0x83); modrm_rr(buf, 6, dst); emit8(buf, imm & 255)
+    } else {
+        emit8(buf, 0x81); modrm_rr(buf, 6, dst); emit32(buf, imm)
+    }
+}
+
+// Prefetch, CPUID, XGETBV, POPCNT, CRC32 memory operand
+pub fn prefetcht0(buf: Bytes, base: i64, disp: i64) {
+    if base >= 8 { rex(buf, 0, 0, 0, base) }
+    emit8(buf, 0x0F); emit8(buf, 0x18); modrm_mem(buf, 1, base, disp)
+}
+
+pub fn cpuid(buf: Bytes) {
+    emit8(buf, 0x0F); emit8(buf, 0xA2)
+}
+
+pub fn xgetbv(buf: Bytes) {
+    emit8(buf, 0x0F); emit8(buf, 0x01); emit8(buf, 0xD0)
+}
+
+pub fn popcnt_rr(buf: Bytes, dst: i64, src: i64) {
+    emit8(buf, 0xF3); rex(buf, 1, dst, 0, src); emit8(buf, 0x0F); emit8(buf, 0xB8); modrm_rr(buf, dst, src)
+}
+
+pub fn crc32_rm64(buf: Bytes, dst: i64, base: i64, disp: i64) {
+    emit8(buf, 0xF2); rex(buf, 1, dst, 0, base); emit8(buf, 0x0F); emit8(buf, 0x38); emit8(buf, 0xF1); modrm_mem(buf, dst, base, disp)
+}
+
+pub fn mov_rm32_sib(buf: Bytes, dst: i64, base: i64, idx: i64, scale: i64, disp: i64) {
+    if dst >= 8 || idx >= 8 || base >= 8 { rex(buf, 0, dst, idx, base) }
+    emit8(buf, 0x8B); modrm_sib(buf, dst, base, idx, scale, disp)
+}
+
+// SSE2 / SSSE3 / SHA-NI Encoders
+pub fn movdqa_rr(buf: Bytes, dst: i64, src: i64) {
+    if dst == src { return }
+    emit8(buf, 0x66)
+    if dst >= 8 || src >= 8 { rex(buf, 0, dst, 0, src) }
+    emit8(buf, 0x0F); emit8(buf, 0x6F); modrm_rr(buf, dst, src)
+}
+
+pub fn pshufb_rr(buf: Bytes, dst: i64, src: i64) {
+    emit8(buf, 0x66)
+    if dst >= 8 || src >= 8 { rex(buf, 0, dst, 0, src) }
+    emit8(buf, 0x0F); emit8(buf, 0x38); emit8(buf, 0x00); modrm_rr(buf, dst, src)
+}
+
+pub fn paddd_rr(buf: Bytes, dst: i64, src: i64) {
+    emit8(buf, 0x66)
+    if dst >= 8 || src >= 8 { rex(buf, 0, dst, 0, src) }
+    emit8(buf, 0x0F); emit8(buf, 0xFE); modrm_rr(buf, dst, src)
+}
+
+pub fn paddd_rm(buf: Bytes, dst: i64, base: i64, disp: i64) {
+    emit8(buf, 0x66)
+    if dst >= 8 || base >= 8 { rex(buf, 0, dst, 0, base) }
+    emit8(buf, 0x0F); emit8(buf, 0xFE); modrm_mem(buf, dst, base, disp)
+}
+
+pub fn palignr_rri(buf: Bytes, dst: i64, src: i64, imm: i64) {
+    emit8(buf, 0x66)
+    if dst >= 8 || src >= 8 { rex(buf, 0, dst, 0, src) }
+    emit8(buf, 0x0F); emit8(buf, 0x3A); emit8(buf, 0x0F); modrm_rr(buf, dst, src); emit8(buf, imm & 255)
+}
+
+pub fn punpcklqdq_rr(buf: Bytes, dst: i64, src: i64) {
+    emit8(buf, 0x66)
+    if dst >= 8 || src >= 8 { rex(buf, 0, dst, 0, src) }
+    emit8(buf, 0x0F); emit8(buf, 0x6C); modrm_rr(buf, dst, src)
+}
+
+pub fn punpckhqdq_rr(buf: Bytes, dst: i64, src: i64) {
+    emit8(buf, 0x66)
+    if dst >= 8 || src >= 8 { rex(buf, 0, dst, 0, src) }
+    emit8(buf, 0x0F); emit8(buf, 0x6D); modrm_rr(buf, dst, src)
+}
+
+pub fn por_rr(buf: Bytes, dst: i64, src: i64) {
+    emit8(buf, 0x66)
+    if dst >= 8 || src >= 8 { rex(buf, 0, dst, 0, src) }
+    emit8(buf, 0x0F); emit8(buf, 0xEB); modrm_rr(buf, dst, src)
+}
+
+pub fn pand_rr(buf: Bytes, dst: i64, src: i64) {
+    emit8(buf, 0x66)
+    if dst >= 8 || src >= 8 { rex(buf, 0, dst, 0, src) }
+    emit8(buf, 0x0F); emit8(buf, 0xDB); modrm_rr(buf, dst, src)
+}
+
+pub fn pxor_rr(buf: Bytes, dst: i64, src: i64) {
+    emit8(buf, 0x66)
+    if dst >= 8 || src >= 8 { rex(buf, 0, dst, 0, src) }
+    emit8(buf, 0x0F); emit8(buf, 0xEF); modrm_rr(buf, dst, src)
+}
+
+pub fn sha256rnds2_rr(buf: Bytes, dst: i64, src: i64) {
+    if dst >= 8 || src >= 8 { rex(buf, 0, dst, 0, src) }
+    emit8(buf, 0x0F); emit8(buf, 0x38); emit8(buf, 0xCB); modrm_rr(buf, dst, src)
+}
+
+pub fn sha256msg1_rr(buf: Bytes, dst: i64, src: i64) {
+    if dst >= 8 || src >= 8 { rex(buf, 0, dst, 0, src) }
+    emit8(buf, 0x0F); emit8(buf, 0x38); emit8(buf, 0xCC); modrm_rr(buf, dst, src)
+}
+
+pub fn sha256msg2_rr(buf: Bytes, dst: i64, src: i64) {
+    if dst >= 8 || src >= 8 { rex(buf, 0, dst, 0, src) }
+    emit8(buf, 0x0F); emit8(buf, 0x38); emit8(buf, 0xCD); modrm_rr(buf, dst, src)
+}
+
+// ===========================================================================
+// AVX / AVX2 / FMA VEX 3-Byte Encoders
+// ===========================================================================
+pub fn vex3(buf: Bytes, reg: i64, idx: i64, rm: i64, mmmmm: i64, w: i64, vvvv: i64, l: i64, pp: i64) {
+    let rbit = (((reg >> 3) & 1) ^ 1) << 7
+    let xbit = (((idx >> 3) & 1) ^ 1) << 6
+    let bbit = (((rm >> 3) & 1) ^ 1) << 5
+    emit8(buf, 0xC4)
+    emit8(buf, rbit | xbit | bbit | (mmmmm & 31))
+    emit8(buf, ((w & 1) << 7) | (((vvvv ^ 15) & 15) << 3) | ((l & 1) << 2) | (pp & 3))
+}
+
+pub fn vzeroupper(buf: Bytes) {
+    emit8(buf, 0xC5); emit8(buf, 0xF8); emit8(buf, 0x77)
+}
+
+pub fn vmovdqu_ym(buf: Bytes, dst: i64, base: i64, disp: i64) {
+    vex3(buf, dst, 0, base, 1, 0, 0, 1, 2); emit8(buf, 0x6F); modrm_mem(buf, dst, base, disp)
+}
+
+pub fn vmovdqu_my(buf: Bytes, base: i64, disp: i64, src: i64) {
+    vex3(buf, src, 0, base, 1, 0, 0, 1, 2); emit8(buf, 0x7F); modrm_mem(buf, src, base, disp)
+}
+
+pub fn vmovdqu_xm(buf: Bytes, dst: i64, base: i64, disp: i64) {
+    vex3(buf, dst, 0, base, 1, 0, 0, 0, 2); emit8(buf, 0x6F); modrm_mem(buf, dst, base, disp)
+}
+
+pub fn vmovdqu_mx(buf: Bytes, base: i64, disp: i64, src: i64) {
+    vex3(buf, src, 0, base, 1, 0, 0, 0, 2); emit8(buf, 0x7F); modrm_mem(buf, src, base, disp)
+}
+
+pub fn vinserti128_rm(buf: Bytes, dst: i64, src1: i64, base: i64, disp: i64, imm: i64) {
+    vex3(buf, dst, 0, base, 3, 0, src1, 1, 1); emit8(buf, 0x38); modrm_mem(buf, dst, base, disp); emit8(buf, imm & 255)
+}
+
+pub fn vinserti128_rr(buf: Bytes, dst: i64, src1: i64, src2: i64, imm: i64) {
+    vex3(buf, dst, 0, src2, 3, 0, src1, 1, 1); emit8(buf, 0x38); modrm_rr(buf, dst, src2); emit8(buf, imm & 255)
+}
+
+pub fn vextracti128_mr(buf: Bytes, base: i64, disp: i64, src: i64, imm: i64) {
+    vex3(buf, src, 0, base, 3, 0, 0, 1, 1); emit8(buf, 0x39); modrm_mem(buf, src, base, disp); emit8(buf, imm & 255)
+}
+
+pub fn vextracti128_rr(buf: Bytes, dst: i64, src: i64, imm: i64) {
+    vex3(buf, src, 0, dst, 3, 0, 0, 1, 1); emit8(buf, 0x39); modrm_rr(buf, src, dst); emit8(buf, imm & 255)
+}
+
+pub fn vpbroadcastb_y(buf: Bytes, dst: i64, src_x: i64) {
+    vex3(buf, dst, 0, src_x, 2, 0, 0, 1, 1); emit8(buf, 0x78); modrm_rr(buf, dst, src_x)
+}
+
+pub fn vpbroadcastd_y(buf: Bytes, dst: i64, src_x: i64) {
+    vex3(buf, dst, 0, src_x, 2, 0, 0, 1, 1); emit8(buf, 0x58); modrm_rr(buf, dst, src_x)
+}
+
+pub fn vpbroadcastq_y(buf: Bytes, dst: i64, src_x: i64) {
+    vex3(buf, dst, 0, src_x, 2, 0, 0, 1, 1); emit8(buf, 0x59); modrm_rr(buf, dst, src_x)
+}
+
+pub fn vbroadcastsd_y(buf: Bytes, dst: i64, src_x: i64) {
+    vex3(buf, dst, 0, src_x, 2, 0, 0, 1, 1); emit8(buf, 0x19); modrm_rr(buf, dst, src_x)
+}
+
+pub fn vpshufb_y(buf: Bytes, dst: i64, s1: i64, s2: i64) {
+    vex3(buf, dst, 0, s2, 2, 0, s1, 1, 1); emit8(buf, 0x00); modrm_rr(buf, dst, s2)
+}
+
+pub fn vpand_y(buf: Bytes, dst: i64, s1: i64, s2: i64) {
+    vex3(buf, dst, 0, s2, 1, 0, s1, 1, 1); emit8(buf, 0xDB); modrm_rr(buf, dst, s2)
+}
+
+pub fn vpor_y(buf: Bytes, dst: i64, s1: i64, s2: i64) {
+    vex3(buf, dst, 0, s2, 1, 0, s1, 1, 1); emit8(buf, 0xEB); modrm_rr(buf, dst, s2)
+}
+
+pub fn vpxor_y(buf: Bytes, dst: i64, s1: i64, s2: i64) {
+    vex3(buf, dst, 0, s2, 1, 0, s1, 1, 1); emit8(buf, 0xEF); modrm_rr(buf, dst, s2)
+}
+
+pub fn vpaddb_y(buf: Bytes, dst: i64, s1: i64, s2: i64) {
+    vex3(buf, dst, 0, s2, 1, 0, s1, 1, 1); emit8(buf, 0xFC); modrm_rr(buf, dst, s2)
+}
+
+pub fn vpsubb_y(buf: Bytes, dst: i64, s1: i64, s2: i64) {
+    vex3(buf, dst, 0, s2, 1, 0, s1, 1, 1); emit8(buf, 0xF8); modrm_rr(buf, dst, s2)
+}
+
+pub fn vpsubusb_y(buf: Bytes, dst: i64, s1: i64, s2: i64) {
+    vex3(buf, dst, 0, s2, 1, 0, s1, 1, 1); emit8(buf, 0xD8); modrm_rr(buf, dst, s2)
+}
+
+pub fn vpcmpeqb_y(buf: Bytes, dst: i64, s1: i64, s2: i64) {
+    vex3(buf, dst, 0, s2, 1, 0, s1, 1, 1); emit8(buf, 0x74); modrm_rr(buf, dst, s2)
+}
+
+pub fn vpcmpgtb_y(buf: Bytes, dst: i64, s1: i64, s2: i64) {
+    vex3(buf, dst, 0, s2, 1, 0, s1, 1, 1); emit8(buf, 0x64); modrm_rr(buf, dst, s2)
+}
+
+pub fn vpmulhuw_y(buf: Bytes, dst: i64, s1: i64, s2: i64) {
+    vex3(buf, dst, 0, s2, 1, 0, s1, 1, 1); emit8(buf, 0xE4); modrm_rr(buf, dst, s2)
+}
+
+pub fn vpmullw_y(buf: Bytes, dst: i64, s1: i64, s2: i64) {
+    vex3(buf, dst, 0, s2, 1, 0, s1, 1, 1); emit8(buf, 0xD5); modrm_rr(buf, dst, s2)
+}
+
+pub fn vpmaddubsw_y(buf: Bytes, dst: i64, s1: i64, s2: i64) {
+    vex3(buf, dst, 0, s2, 2, 0, s1, 1, 1); emit8(buf, 0x04); modrm_rr(buf, dst, s2)
+}
+
+pub fn vpmaddwd_y(buf: Bytes, dst: i64, s1: i64, s2: i64) {
+    vex3(buf, dst, 0, s2, 1, 0, s1, 1, 1); emit8(buf, 0xF5); modrm_rr(buf, dst, s2)
+}
+
+pub fn vpsrlw_yi(buf: Bytes, dst: i64, src: i64, imm: i64) {
+    vex3(buf, 0, 0, src, 1, 0, dst, 1, 1); emit8(buf, 0x71); modrm_rr(buf, 2, src); emit8(buf, imm & 255)
+}
+
+pub fn vpmovmskb_y(buf: Bytes, gpr: i64, ymm: i64) {
+    vex3(buf, gpr, 0, ymm, 1, 0, 0, 1, 1); emit8(buf, 0xD7); modrm_rr(buf, gpr, ymm)
+}
+
+pub fn vptest_y(buf: Bytes, y1: i64, y2: i64) {
+    vex3(buf, y1, 0, y2, 2, 0, 0, 1, 1); emit8(buf, 0x17); modrm_rr(buf, y1, y2)
+}
+
+pub fn vpaddq_y(buf: Bytes, dst: i64, s1: i64, s2: i64) {
+    vex3(buf, dst, 0, s2, 1, 0, s1, 1, 1); emit8(buf, 0xD4); modrm_rr(buf, dst, s2)
+}
+
+pub fn vpaddq_ym(buf: Bytes, dst: i64, s1: i64, base: i64, disp: i64) {
+    vex3(buf, dst, 0, base, 1, 0, s1, 1, 1); emit8(buf, 0xD4); modrm_mem(buf, dst, base, disp)
+}
+
+pub fn vaddpd_y(buf: Bytes, dst: i64, s1: i64, s2: i64) {
+    vex3(buf, dst, 0, s2, 1, 0, s1, 1, 1); emit8(buf, 0x58); modrm_rr(buf, dst, s2)
+}
+
+pub fn vsubpd_y(buf: Bytes, dst: i64, s1: i64, s2: i64) {
+    vex3(buf, dst, 0, s2, 1, 0, s1, 1, 1); emit8(buf, 0x5C); modrm_rr(buf, dst, s2)
+}
+
+pub fn vmulpd_y(buf: Bytes, dst: i64, s1: i64, s2: i64) {
+    vex3(buf, dst, 0, s2, 1, 0, s1, 1, 1); emit8(buf, 0x59); modrm_rr(buf, dst, s2)
+}
+
+pub fn vdivpd_y(buf: Bytes, dst: i64, s1: i64, s2: i64) {
+    vex3(buf, dst, 0, s2, 1, 0, s1, 1, 1); emit8(buf, 0x5E); modrm_rr(buf, dst, s2)
+}
+
+pub fn vfmadd231pd_y(buf: Bytes, dst: i64, s1: i64, s2: i64) {
+    vex3(buf, dst, 0, s2, 2, 1, s1, 1, 1); emit8(buf, 0xB8); modrm_rr(buf, dst, s2)
+}
+
+pub fn vcmppd_y(buf: Bytes, dst: i64, s1: i64, s2: i64, imm: i64) {
+    vex3(buf, dst, 0, s2, 1, 0, s1, 1, 1); emit8(buf, 0xC2); modrm_rr(buf, dst, s2); emit8(buf, imm & 255)
+}
+
+pub fn vmovmskpd_y(buf: Bytes, gpr: i64, ymm: i64) {
+    vex3(buf, gpr, 0, ymm, 1, 0, 0, 1, 1); emit8(buf, 0x50); modrm_rr(buf, gpr, ymm)
+}
+
+pub fn vcvtdq2pd_y(buf: Bytes, dst_y: i64, src_x: i64) {
+    vex3(buf, dst_y, 0, src_x, 1, 0, 0, 1, 2); emit8(buf, 0xE6); modrm_rr(buf, dst_y, src_x)
+}
+
+pub fn vmovupd_ym(buf: Bytes, dst: i64, base: i64, disp: i64) {
+    vex3(buf, dst, 0, base, 1, 0, 0, 1, 1); emit8(buf, 0x10); modrm_mem(buf, dst, base, disp)
+}
+
+pub fn vmovupd_my(buf: Bytes, base: i64, disp: i64, src: i64) {
+    vex3(buf, src, 0, base, 1, 0, 0, 1, 1); emit8(buf, 0x11); modrm_mem(buf, src, base, disp)
+}
+
+pub fn vextractf128_rr(buf: Bytes, dst_x: i64, src_y: i64, imm: i64) {
+    vex3(buf, src_y, 0, dst_x, 3, 0, 0, 1, 1); emit8(buf, 0x19); modrm_rr(buf, src_y, dst_x); emit8(buf, imm & 255)
+}
+
+pub fn vmovq_x_gpr(buf: Bytes, xmm: i64, gpr: i64) {
+    vex3(buf, xmm, 0, gpr, 1, 1, 0, 0, 1); emit8(buf, 0x6E); modrm_rr(buf, xmm, gpr)
+}
+
+pub fn vpinsrq_x(buf: Bytes, dst: i64, src: i64, gpr: i64, lane: i64) {
+    vex3(buf, dst, 0, gpr, 3, 1, src, 0, 1); emit8(buf, 0x22); modrm_rr(buf, dst, gpr); emit8(buf, lane & 1)
+}
+
+pub fn vpaddd_y(buf: Bytes, dst: i64, s1: i64, s2: i64) {
+    vex3(buf, dst, 0, s2, 1, 0, s1, 1, 1); emit8(buf, 0xFE); modrm_rr(buf, dst, s2)
+}
+
+pub fn vpmulld_y(buf: Bytes, dst: i64, s1: i64, s2: i64) {
+    vex3(buf, dst, 0, s2, 2, 0, s1, 1, 1); emit8(buf, 0x40); modrm_rr(buf, dst, s2)
+}
+
+pub fn vpsrld_yi(buf: Bytes, dst: i64, src: i64, imm: i64) {
+    vex3(buf, 0, 0, src, 1, 0, dst, 1, 1); emit8(buf, 0x72); modrm_rr(buf, 2, src); emit8(buf, imm & 255)
+}
+
+pub fn vmovd_x_gpr(buf: Bytes, xmm: i64, gpr: i64) {
+    vex3(buf, xmm, 0, gpr, 1, 0, 0, 0, 1); emit8(buf, 0x6E); modrm_rr(buf, xmm, gpr)
+}
+
+pub fn vpaddd_x(buf: Bytes, dst: i64, s1: i64, s2: i64) {
+    vex3(buf, dst, 0, s2, 1, 0, s1, 0, 1); emit8(buf, 0xFE); modrm_rr(buf, dst, s2)
+}
+
+pub fn vpmulld_x(buf: Bytes, dst: i64, s1: i64, s2: i64) {
+    vex3(buf, dst, 0, s2, 2, 0, s1, 0, 1); emit8(buf, 0x40); modrm_rr(buf, dst, s2)
+}
+
+pub fn vpsrld_xi(buf: Bytes, dst: i64, src: i64, imm: i64) {
+    vex3(buf, 0, 0, src, 1, 0, dst, 0, 1); emit8(buf, 0x72); modrm_rr(buf, 2, src); emit8(buf, imm & 255)
+}
+
+pub fn vpbroadcastd_x(buf: Bytes, dst: i64, src: i64) {
+    vex3(buf, dst, 0, src, 2, 0, 0, 0, 1); emit8(buf, 0x58); modrm_rr(buf, dst, src)
+}
+
+pub fn vmovq_gpr_x(buf: Bytes, gpr: i64, xmm: i64) {
+    vex3(buf, xmm, 0, gpr, 1, 1, 0, 0, 1); emit8(buf, 0x7E); modrm_rr(buf, xmm, gpr)
+}
+
+pub fn vpsrldq_xi(buf: Bytes, dst: i64, src: i64, imm: i64) {
+    vex3(buf, 0, 0, src, 1, 0, dst, 0, 1); emit8(buf, 0x73); modrm_rr(buf, 3, src); emit8(buf, imm & 255)
+}
+
+pub fn vpaddq_x(buf: Bytes, dst: i64, s1: i64, s2: i64) {
+    vex3(buf, dst, 0, s2, 1, 0, s1, 0, 1); emit8(buf, 0xD4); modrm_rr(buf, dst, s2)
+}
+
+pub fn vaddsd_x(buf: Bytes, dst: i64, s1: i64, s2: i64) {
+    vex3(buf, dst, 0, s2, 1, 0, s1, 0, 3); emit8(buf, 0x58); modrm_rr(buf, dst, s2)
+}
+
+pub fn vpshufd_x(buf: Bytes, dst: i64, src: i64, imm: i64) {
+    vex3(buf, dst, 0, src, 1, 0, 0, 0, 1); emit8(buf, 0x70); modrm_rr(buf, dst, src); emit8(buf, imm & 255)
+}
+
+pub fn vaddpd_x(buf: Bytes, dst: i64, s1: i64, s2: i64) {
+    vex3(buf, dst, 0, s2, 1, 0, s1, 0, 1); emit8(buf, 0x58); modrm_rr(buf, dst, s2)
+}
+
+pub fn vpsubq_y(buf: Bytes, dst: i64, s1: i64, s2: i64) {
+    vex3(buf, dst, 0, s2, 1, 0, s1, 1, 1); emit8(buf, 0xFB); modrm_rr(buf, dst, s2)
+}
+
+pub fn vpcmpgtq_y(buf: Bytes, dst: i64, s1: i64, s2: i64) {
+    vex3(buf, dst, 0, s2, 2, 0, s1, 1, 1); emit8(buf, 0x37); modrm_rr(buf, dst, s2)
+}
+
+pub fn vunpckhpd_x(buf: Bytes, dst: i64, s1: i64, s2: i64) {
+    vex3(buf, dst, 0, s2, 1, 0, s1, 0, 1); emit8(buf, 0x15); modrm_rr(buf, dst, s2)
+}
+
+pub fn vcvtsi2sd_x(buf: Bytes, dst: i64, s1: i64, gpr: i64) {
+    vex3(buf, dst, 0, gpr, 1, 1, s1, 0, 3); emit8(buf, 0x2A); modrm_rr(buf, dst, gpr)
+}
+
+pub fn vmovsd_xm(buf: Bytes, dst: i64, base: i64, disp: i64) {
+    vex3(buf, dst, 0, base, 1, 0, 0, 0, 3); emit8(buf, 0x10); modrm_mem(buf, dst, base, disp)
+}
+
+pub fn vmovsd_mx(buf: Bytes, base: i64, disp: i64, src: i64) {
+    vex3(buf, src, 0, base, 1, 0, 0, 0, 3); emit8(buf, 0x11); modrm_mem(buf, src, base, disp)
+}
+
+pub fn vmovapd_y(buf: Bytes, dst: i64, src: i64) {
+    if dst == src { return }
+    vex3(buf, dst, 0, src, 1, 0, 0, 1, 1); emit8(buf, 0x28); modrm_rr(buf, dst, src)
+}
+
+pub fn vmovdqa_y(buf: Bytes, dst: i64, src: i64) {
+    if dst == src { return }
+    vex3(buf, dst, 0, src, 1, 0, 0, 1, 1); emit8(buf, 0x6F); modrm_rr(buf, dst, src)
+}
+
+pub fn vunpcklpd_x(buf: Bytes, dst: i64, s1: i64, s2: i64) {
+    vex3(buf, dst, 0, s2, 1, 0, s1, 0, 1); emit8(buf, 0x14); modrm_rr(buf, dst, s2)
+}
+
+pub fn vinsertf128_rr(buf: Bytes, dst: i64, s1: i64, s2: i64, imm: i64) {
+    vex3(buf, dst, 0, s2, 3, 0, s1, 1, 1); emit8(buf, 0x18); modrm_rr(buf, dst, s2); emit8(buf, imm & 255)
 }

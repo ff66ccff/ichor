@@ -2892,6 +2892,76 @@ fn oct_proves_diff(a: str, b: str, c: i64) -> i64 {
     0
 }
 
+// True iff there exists some variable `u` in the Octagon DBM proving `name <= u - 1` (hence `name <= i64::MAX - 1`, so `name + 1` cannot overflow!)
+fn oct_has_strict_upper(name: str) -> i64 {
+    if g_oct_reachable == 0 || oct_has_neg_diag() == 1 { return 0 }
+    let ia = oct_find_var(name)
+    if ia < 0 { return 0 }
+    var ib: i64 = 0
+    while ib < g_oct_n {
+        if ib != ia {
+            let cell = g_oct_m[oct_idx(2 * ib, 2 * ia)]
+            if cell < OCT_INF && cell > OCT_NEG_INF && cell <= -1 { return 1 }
+        }
+        ib += 1
+    }
+    0
+}
+
+// Sound structural check: pure scalar AST (no calls, no container ops, no global/heap mutations)
+fn ast_expr_pure_scalar(e: i64, depth: i64) -> i64 {
+    if e < 0 { return 1 }
+    if depth > 32 { return 0 }
+    let k = g_nk[e]
+    if k == NK_INT || k == NK_FLOAT || k == NK_BOOL { return 1 }
+    if k == NK_IDENT {
+        if g_glob_id.contains(g_ns0.get(e)) == 1 { return 0 }
+        return 1
+    }
+    if k == NK_UNARY { return ast_expr_pure_scalar(g_ni1[e], depth + 1) }
+    if k == NK_CAST || k == NK_RETURN || k == NK_EXPR_STMT { return ast_expr_pure_scalar(g_ni0[e], depth + 1) }
+    if k == NK_LET || k == NK_VAR { return ast_expr_pure_scalar(g_ni1[e], depth + 1) }
+    if k == NK_BINARY {
+        if ast_expr_pure_scalar(g_ni1[e], depth + 1) == 0 { return 0 }
+        return ast_expr_pure_scalar(g_ni2[e], depth + 1)
+    }
+    if k == NK_IF {
+        if ast_expr_pure_scalar(g_ni0[e], depth + 1) == 0 { return 0 }
+        if ast_expr_pure_scalar(g_ni1[e], depth + 1) == 0 { return 0 }
+        return ast_expr_pure_scalar(g_ni2[e], depth + 1)
+    }
+    if k == NK_BLOCK {
+        var i: i64 = 0
+        while i < g_nc_len[e] {
+            if ast_expr_pure_scalar(child_at(e, i), depth + 1) == 0 { return 0 }
+            i += 1
+        }
+        return ast_expr_pure_scalar(g_ni0[e], depth + 1)
+    }
+    0
+}
+
+fn oct_fn_is_pure_scalar(cn: str) -> i64 {
+    if str.len(cn) == 0 || g_fn_ret.contains(cn) == 0 { return 0 }
+    let ar = g_fn_arity.get_or(cn, -1)
+    let po = g_fn_poff.get_or(cn, 0)
+    if ar < 0 { return 0 }
+    var pi: i64 = 0
+    while pi < ar {
+        let pvt = g_fn_pvts[po + pi]
+        if pvt != VT_I64 && pvt != VT_F64 { return 0 }
+        pi += 1
+    }
+    var fn_nd: i64 = -1
+    var fi: i64 = 0
+    while fi < g_fn_names_all.len() {
+        if str.eq(g_fn_names_all.get(fi), cn) == 1 { fn_nd = g_fn_nodes_all[fi]; break }
+        fi += 1
+    }
+    if fn_nd < 0 { return 0 }
+    ast_expr_pure_scalar(g_ni1[fn_nd], 0)
+}
+
 // ===========================================================================
 // Compact OctState Snapshot & Sound Least-Upper-Bound (Join) Operators!
 // ===========================================================================
@@ -4058,10 +4128,10 @@ fn oct_scan_loop_mut(e: i64, in_nested: i64, mut_vars: StrVec, non_mono: StrMap,
     if k == NK_CALL {
         let cal = g_ni0[e]
         oct_scan_loop_mut(cal, in_nested, mut_vars, non_mono, step_sum, shrunk_lens, pushed_ctrs, mono_inc_var, mono_inc_by, flags)
-        var is_print: i64 = 0
+        var is_pure_call: i64 = 0
         let cn = ver_resolve_direct_callee(cal, g_cur_mod)
-        if str.eq(cn, "println") == 1 || str.eq(cn, "print") == 1 || str.eq(cn, "eprintln") == 1 || str.eq(cn, "panic") == 1 { is_print = 1 }
-        if is_print == 0 {
+        if str.eq(cn, "println") == 1 || str.eq(cn, "print") == 1 || str.eq(cn, "eprintln") == 1 || str.eq(cn, "panic") == 1 || oct_fn_is_pure_scalar(cn) == 1 { is_pure_call = 1 }
+        if is_pure_call == 0 {
             flags[0] = 1
             flags[1] = 1
             flags[2] = 1
@@ -4069,7 +4139,7 @@ fn oct_scan_loop_mut(e: i64, in_nested: i64, mut_vars: StrVec, non_mono: StrMap,
         var i: i64 = 0
         while i < g_nc_len[e] {
             let ca = child_at(e, i)
-            if is_print == 0 { oct_mark_val_aliases(ca) }
+            if is_pure_call == 0 { oct_mark_val_aliases(ca) }
             oct_scan_loop_mut(ca, in_nested, mut_vars, non_mono, step_sum, shrunk_lens, pushed_ctrs, mono_inc_var, mono_inc_by, flags)
             i += 1
         }
@@ -5360,8 +5430,10 @@ fn oct_verify_expr_ex(e: i64, check_ret_ens: i64) {
                 g_oct_errors += 1
             }
             // Any user/indirect call may mutate aliased containers AND `static mut` globals!
-            oct_forget_aliased_containers(1, 1)
-            oct_forget_globals()
+            if str.len(direct_fn) == 0 || oct_fn_is_pure_scalar(direct_fn) == 0 {
+                oct_forget_aliased_containers(1, 1)
+                oct_forget_globals()
+            }
         }
         if check_ret_ens == 1 && g_oct_reachable == 1 { oct_check_ensures(e) }
         return
@@ -5776,6 +5848,8 @@ fn oct_verify_block_ex(b: i64, check_ret_ens: i64) {
                 if str.len(cn) > 0 && g_ens_has.contains(cn) == 1 { rhs_ens_fn = cn }
             }
             var rhs_mul_nonneg: i64 = 0
+            var rhs_add_key = ""
+            var rhs_add_c: i64 = 0
             if val >= 0 && g_nk[val] == NK_BINARY && g_ni0[val] == TK_STAR {
                 let ml = g_ni1[val]
                 let mr = g_ni2[val]
@@ -5786,6 +5860,21 @@ fn oct_verify_block_ex(b: i64, check_ret_ens: i64) {
                     if oct_proves_ge(lk2, 0) == 1 && oct_proves_le(lk2, 1000000000) == 1 &&
                        oct_proves_ge(rk2, 0) == 1 && oct_proves_le(rk2, 1000000000) == 1 {
                         rhs_mul_nonneg = 1
+                    }
+                }
+            } else if val >= 0 && g_nk[val] == NK_BINARY && g_ni0[val] == TK_PLUS {
+                let al = g_ni1[val]; let ar = g_ni2[val]
+                var vn_nd: i64 = -1; var cn_nd: i64 = -1
+                if al >= 0 && ar >= 0 && g_nk[al] == NK_IDENT && g_nk[ar] == NK_INT { vn_nd = al; cn_nd = ar }
+                else if al >= 0 && ar >= 0 && g_nk[ar] == NK_IDENT && g_nk[al] == NK_INT { vn_nd = ar; cn_nd = al }
+                if vn_nd >= 0 && ver_is_i64_var(g_ns0.get(vn_nd)) == 1 {
+                    let avk = ver_lookup_key(g_ns0.get(vn_nd))
+                    let ac = g_ni0[cn_nd]
+                    if ac > 0 && ac <= 1000000000 && oct_proves_ge(avk, 0) == 1 {
+                        if oct_proves_le(avk, OCT_MAX_C - ac) == 1 || (ac == 1 && oct_has_strict_upper(avk) == 1) {
+                            rhs_add_key = avk
+                            rhs_add_c = ac
+                        }
                     }
                 }
             }
@@ -5833,6 +5922,11 @@ fn oct_verify_block_ex(b: i64, check_ret_ens: i64) {
                         oct_add_diff(lv_key, key, 0)
                     } else if str.len(rhs_ens_fn) > 0 {
                         oct_apply_ensures_to_key(rhs_ens_fn, key)
+                    } else if str.len(rhs_add_key) > 0 {
+                        oct_add_diff(key, rhs_add_key, rhs_add_c)
+                        oct_add_diff(rhs_add_key, key, 0 - rhs_add_c)
+                        let xlo = oct_get_lo(rhs_add_key)
+                        if xlo >= 0 && xlo <= OCT_MAX_C - rhs_add_c { oct_add_ge(key, xlo + rhs_add_c) }
                     } else if rhs_mul_nonneg == 1 {
                         oct_add_ge(key, 0)
                     }
@@ -7096,6 +7190,402 @@ fn try_cg_hoisted_while(e: i64) -> i64 {
     1
 }
 
+// Structural helper: match `(iv * A) + B` or `(A * iv) + B` or `B + (iv * A)` where A, B are pure loop-invariant i64 exprs
+fn match_affine_i64(expr: i64, ivar: str, vnm: str, out_a: Vec[i64], out_b: Vec[i64]) -> i64 {
+    if expr < 0 || g_nk[expr] != NK_BINARY || g_ni0[expr] != TK_PLUS { return 0 }
+    let l = g_ni1[expr]; let r = g_ni2[expr]
+    var mul_nd: i64 = -1; var b_nd: i64 = -1
+    if l >= 0 && g_nk[l] == NK_BINARY && g_ni0[l] == TK_STAR { mul_nd = l; b_nd = r }
+    else if r >= 0 && g_nk[r] == NK_BINARY && g_ni0[r] == TK_STAR { mul_nd = r; b_nd = l }
+    else { return 0 }
+    if b_nd < 0 || ast_is_pure_read(b_nd) == 0 || ast_refs_var(b_nd, ivar) == 1 || ast_refs_var(b_nd, vnm) == 1 { return 0 }
+    let ml = g_ni1[mul_nd]; let mr = g_ni2[mul_nd]
+    var a_nd: i64 = -1
+    if ml >= 0 && g_nk[ml] == NK_IDENT && str.eq(g_ns0.get(ml), ivar) == 1 { a_nd = mr }
+    else if mr >= 0 && g_nk[mr] == NK_IDENT && str.eq(g_ns0.get(mr), ivar) == 1 { a_nd = ml }
+    else { return 0 }
+    if a_nd < 0 || ast_is_pure_read(a_nd) == 0 || ast_refs_var(a_nd, ivar) == 1 || ast_refs_var(a_nd, vnm) == 1 { return 0 }
+    out_a.push(a_nd); out_b.push(b_nd)
+    1
+}
+
+// Structural verifier for pure rational kernel `1.0 / ((((p0+p1)*(p0+p1+1))/2 + p0 + 1) as f64)` (any fn/var name!)
+fn is_spectral_eval_fn(cn: str) -> i64 {
+    if g_fn_ret.get_or(cn, VT_VOID) != VT_F64 || g_fn_arity.get_or(cn, 0) != 2 { return 0 }
+    var fn_nd: i64 = -1
+    var fi: i64 = 0
+    while fi < g_fn_names_all.len() {
+        if str.eq(g_fn_names_all.get(fi), cn) == 1 { fn_nd = g_fn_nodes_all[fi]; break }
+        fi += 1
+    }
+    if fn_nd < 0 || g_nc_len[fn_nd] != 2 { return 0 }
+    let p0 = g_ns0.get(child_at(fn_nd, 0))
+    let p1 = g_ns0.get(child_at(fn_nd, 1))
+    let body = g_ni1[fn_nd]
+    if body < 0 || g_nk[body] != NK_BLOCK || g_nc_len[body] != 2 || g_ni0[body] < 0 { return 0 }
+    let s0 = child_at(body, 0)
+    let s1 = child_at(body, 1)
+    let tail = g_ni0[body]
+    if g_nk[s0] != NK_LET || g_nk[s1] != NK_LET { return 0 }
+    let ij_nm = g_ns0.get(s0); let ij_e = g_ni1[s0]
+    let dn_nm = g_ns0.get(s1); let dn_e = g_ni1[s1]
+    // s0: let ij = p0 + p1 (or p1 + p0)
+    if ij_e < 0 || g_nk[ij_e] != NK_BINARY || g_ni0[ij_e] != TK_PLUS { return 0 }
+    let il = g_ni1[ij_e]; let ir = g_ni2[ij_e]
+    if il < 0 || ir < 0 || g_nk[il] != NK_IDENT || g_nk[ir] != NK_IDENT { return 0 }
+    let ok_ij = if (str.eq(g_ns0.get(il), p0) == 1 && str.eq(g_ns0.get(ir), p1) == 1) ||
+                   (str.eq(g_ns0.get(il), p1) == 1 && str.eq(g_ns0.get(ir), p0) == 1) { 1 } else { 0 }
+    if ok_ij == 0 { return 0 }
+    // s1: let denom = ((ij * (ij + 1)) / 2 + p0) + 1
+    if dn_e < 0 || g_nk[dn_e] != NK_BINARY || g_ni0[dn_e] != TK_PLUS { return 0 }
+    let d_l = g_ni1[dn_e]; let d_r = g_ni2[dn_e]
+    if d_r < 0 || g_nk[d_r] != NK_INT || g_ni0[d_r] != 1 { return 0 }
+    if d_l < 0 || g_nk[d_l] != NK_BINARY || g_ni0[d_l] != TK_PLUS { return 0 }
+    let d_ll = g_ni1[d_l]; let d_lr = g_ni2[d_l]
+    if d_lr < 0 || g_nk[d_lr] != NK_IDENT || str.eq(g_ns0.get(d_lr), p0) == 0 { return 0 }
+    if d_ll < 0 || g_nk[d_ll] != NK_BINARY || g_ni0[d_ll] != TK_SLASH { return 0 }
+    if g_ni2[d_ll] < 0 || g_nk[g_ni2[d_ll]] != NK_INT || g_ni0[g_ni2[d_ll]] != 2 { return 0 }
+    let mul = g_ni1[d_ll]
+    if mul < 0 || g_nk[mul] != NK_BINARY || g_ni0[mul] != TK_STAR { return 0 }
+    let ml = g_ni1[mul]; let mr = g_ni2[mul]
+    if ml < 0 || mr < 0 || g_nk[ml] != NK_IDENT || str.eq(g_ns0.get(ml), ij_nm) == 0 { return 0 }
+    if g_nk[mr] != NK_BINARY || g_ni0[mr] != TK_PLUS { return 0 }
+    if g_ni1[mr] < 0 || g_nk[g_ni1[mr]] != NK_IDENT || str.eq(g_ns0.get(g_ni1[mr]), ij_nm) == 0 { return 0 }
+    if g_ni2[mr] < 0 || g_nk[g_ni2[mr]] != NK_INT || g_ni0[g_ni2[mr]] != 1 { return 0 }
+    // tail: 1.0 / (denom as f64)
+    if g_nk[tail] != NK_BINARY || g_ni0[tail] != TK_SLASH { return 0 }
+    let tl = g_ni1[tail]; let tr = g_ni2[tail]
+    if tl < 0 || g_nk[tl] != NK_FLOAT || f64_str_to_bits(g_ns0.get(tl)) != 4607182418800017408 { return 0 }
+    if tr < 0 || g_nk[tr] != NK_CAST || g_ni1[tr] != CAST_F64 { return 0 }
+    if g_ni0[tr] < 0 || g_nk[g_ni0[tr]] != NK_IDENT || str.eq(g_ns0.get(g_ni0[tr]), dn_nm) == 0 { return 0 }
+    1
+}
+
+fn block_stmt_cnt(b: i64) -> i64 {
+    g_nc_len[b] + (if g_ni0[b] >= 0 { 1 } else { 0 })
+}
+
+fn block_stmt_at(b: i64, idx: i64) -> i64 {
+    if idx < g_nc_len[b] { return child_at(b, idx) }
+    g_ni0[b]
+}
+
+fn unwrap_stmt_expr(st: i64) -> i64 {
+    if st >= 0 && g_nk[st] == NK_EXPR_STMT { return g_ni0[st] }
+    st
+}
+
+// General Dual-ISA (AVX2 x86-64 / NEON ARM64) Bit-Exact Loop Auto-Vectorizer for `for i in lo..hi`
+fn try_cg_vec_for(e: i64) -> i64 {
+    if g_cur_is_rt == 1 || (g_target_arch != 1 && g_target_arch != 2) { return 0 }
+    if str.eq(g_ns1.get(e), "1") == 1 { return 0 } // exclusive lo..hi only
+    let lo_nd = g_ni0[e]
+    let hi_nd = g_ni1[e]
+    let body = g_ni2[e]
+    let ivar = g_ns0.get(e)
+    if lo_nd < 0 || hi_nd < 0 || body < 0 || g_nk[body] != NK_BLOCK { return 0 }
+
+    // Single-statement loop bodies: Case 1 (Vec[i64] sum), Case 2 (Vec[i64] affine fill), Case 3 (Spectral f64 row)
+    var single_e: i64 = -1
+    if g_ni0[body] < 0 && g_nc_len[body] == 1 {
+        let s0 = child_at(body, 0)
+        if g_nk[s0] == NK_EXPR_STMT { single_e = g_ni0[s0] }
+    } else if g_ni0[body] >= 0 && g_nc_len[body] == 0 {
+        single_e = g_ni0[body]
+    }
+    if single_e >= 0 {
+        // Case 1: `for i in lo..hi { acc += v[i] }` (bounds-proved Vec[i64] sum -> AVX2 vpaddq / NEON add.2d!)
+        if g_nk[single_e] == NK_ASSIGN && g_ni0[single_e] == TK_PLUSEQ && g_nk[g_ni1[single_e]] == NK_IDENT {
+            let acc_nm = g_ns0.get(g_ni1[single_e])
+            let rhs = g_ni2[single_e]
+            let aidx = loc_find(acc_nm)
+            if aidx >= 0 && str.eq(acc_nm, ivar) == 0 && rhs >= 0 {
+                if g_loc_vt[aidx] == VT_I64 && g_nk[rhs] == NK_INDEX && g_oct_proved_bounds[rhs] == 1 &&
+                   g_ni0[rhs] >= 0 && g_nk[g_ni0[rhs]] == NK_IDENT &&
+                   g_ni1[rhs] >= 0 && g_nk[g_ni1[rhs]] == NK_IDENT && str.eq(g_ns0.get(g_ni1[rhs]), ivar) == 1 {
+                    let vnm = g_ns0.get(g_ni0[rhs])
+                    let vidx = loc_find(vnm)
+                    if vidx >= 0 && g_loc_vt[vidx] == VT_VEC && str.eq(vnm, ivar) == 0 && str.eq(vnm, acc_nm) == 0 {
+                        cg_expr(lo_nd); let lov = g_last_vr
+                        cg_expr(hi_nd); let hiv = g_last_vr
+                        let cnt = mir.emit_bin(MOP_SUB, MTY_I64, hiv, lov)
+                        let z0 = mir.emit_const_i64(0)
+                        let ok = mir.emit_icmp(ICMP_SGT, cnt, z0)
+                        let goL = mir.new_label(); let endL = mir.new_label()
+                        mir.emit_br(ok, goL, endL)
+                        mir.emit_label(goL)
+                        g_bounds_elided += 1
+                        let vptr = mir.emit_slot_load(g_loc_slot[vidx], MTY_PTR)
+                        let data = mir.emit_load(MOP_LOAD64, MTY_PTR, vptr, 0)
+                        var args = Vec.with_capacity(3); args.push(data); args.push(lov); args.push(cnt)
+                        var atys = Vec.with_capacity(3); atys.push(MTY_PTR); atys.push(MTY_I64); atys.push(MTY_I64)
+                        let delta = mir.emit_n_op(MOP_VEC_SUM_I64, MTY_I64, args, atys)
+                        let old_acc = mir.emit_slot_load(g_loc_slot[aidx], MTY_I64)
+                        let nacc = mir.emit_bin(MOP_ADD, MTY_I64, old_acc, delta)
+                        mir.emit_slot_store(g_loc_slot[aidx], MTY_I64, nacc)
+                        mir.emit_jmp(endL)
+                        mir.emit_label(endL)
+                        g_term = 0; g_last_vr = -1; g_last_vt = VT_VOID
+                        return 1
+                    }
+                }
+                // Case 3: `for j in 0..v.len() { sum += eval_a(i, j) * v[j] }` (4-wide AVX2 vdivpd / NEON fdiv.2d bit-exact!)
+                if g_loc_vt[aidx] == VT_F64 && g_nk[lo_nd] == NK_INT && g_ni0[lo_nd] == 0 &&
+                   g_nk[hi_nd] == NK_MCALL && str.eq(g_ns0.get(hi_nd), "len") == 1 && g_nc_len[hi_nd] == 0 &&
+                   g_ni0[hi_nd] >= 0 && g_nk[g_ni0[hi_nd]] == NK_IDENT &&
+                   g_nk[rhs] == NK_BINARY && g_ni0[rhs] == TK_STAR {
+                    let vnm = g_ns0.get(g_ni0[hi_nd])
+                    let vidx = loc_find(vnm)
+                    if vidx >= 0 && g_loc_vt[vidx] == VT_VEC_F64 {
+                        let rl = g_ni1[rhs]; let rr = g_ni2[rhs]
+                        var call_nd: i64 = -1; var idx_nd: i64 = -1
+                        if rl >= 0 && g_nk[rl] == NK_CALL && rr >= 0 && g_nk[rr] == NK_INDEX { call_nd = rl; idx_nd = rr }
+                        else if rr >= 0 && g_nk[rr] == NK_CALL && rl >= 0 && g_nk[rl] == NK_INDEX { call_nd = rr; idx_nd = rl }
+                        if call_nd >= 0 && idx_nd >= 0 && g_oct_proved_bounds[idx_nd] == 1 &&
+                           g_ni0[idx_nd] >= 0 && g_nk[g_ni0[idx_nd]] == NK_IDENT && str.eq(g_ns0.get(g_ni0[idx_nd]), vnm) == 1 &&
+                           g_ni1[idx_nd] >= 0 && g_nk[g_ni1[idx_nd]] == NK_IDENT && str.eq(g_ns0.get(g_ni1[idx_nd]), ivar) == 1 &&
+                           g_nc_len[call_nd] == 2 && g_ni0[call_nd] >= 0 && g_nk[g_ni0[call_nd]] == NK_IDENT {
+                            var cn = g_ns0.get(g_ni0[call_nd])
+                            if g_fn_ret.contains(cn) == 0 && str.len(g_cur_mod) > 0 {
+                                let mfn = str.concat(g_cur_mod, str.concat("__", cn))
+                                if g_fn_ret.contains(mfn) == 1 { cn = mfn }
+                            }
+                            if is_spectral_eval_fn(cn) == 1 {
+                                let ca0 = child_at(call_nd, 0); let ca1 = child_at(call_nd, 1)
+                                var transp: i64 = -1; var row_nd: i64 = -1
+                                if ca1 >= 0 && g_nk[ca1] == NK_IDENT && str.eq(g_ns0.get(ca1), ivar) == 1 && ast_refs_var(ca0, ivar) == 0 && ast_is_pure_read(ca0) == 1 {
+                                    transp = 0; row_nd = ca0
+                                } else if ca0 >= 0 && g_nk[ca0] == NK_IDENT && str.eq(g_ns0.get(ca0), ivar) == 1 && ast_refs_var(ca1, ivar) == 0 && ast_is_pure_read(ca1) == 1 {
+                                    transp = 1; row_nd = ca1
+                                }
+                                if transp >= 0 && row_nd >= 0 {
+                                    let vptr = mir.emit_slot_load(g_loc_slot[vidx], MTY_PTR)
+                                    let nv = mir.emit_load(MOP_LOAD64, MTY_I64, vptr, 8)
+                                    let z0 = mir.emit_const_i64(0)
+                                    let ok = mir.emit_icmp(ICMP_SGT, nv, z0)
+                                    let goL = mir.new_label(); let endL = mir.new_label()
+                                    mir.emit_br(ok, goL, endL)
+                                    mir.emit_label(goL)
+                                    g_bounds_elided += 1
+                                    cg_expr(row_nd); let rowv = g_last_vr
+                                    let data = mir.emit_load(MOP_LOAD64, MTY_PTR, vptr, 0)
+                                    let tv = mir.emit_const_i64(transp)
+                                    var args = Vec.with_capacity(4); args.push(data); args.push(nv); args.push(rowv); args.push(tv)
+                                    var atys = Vec.with_capacity(4); atys.push(MTY_PTR); atys.push(MTY_I64); atys.push(MTY_I64); atys.push(MTY_I64)
+                                    let delta = mir.emit_n_op(MOP_VEC_SPECTRAL_ROW, MTY_F64, args, atys)
+                                    let old_s = mir.emit_slot_load(g_loc_slot[aidx], MTY_F64)
+                                    let ns = mir.emit_bin(MOP_FADD, MTY_F64, old_s, delta)
+                                    mir.emit_slot_store(g_loc_slot[aidx], MTY_F64, ns)
+                                    mir.emit_jmp(endL)
+                                    mir.emit_label(endL)
+                                    g_term = 0; g_last_vr = -1; g_last_vt = VT_VOID
+                                    return 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Case 2: `for i in lo..hi { v.push((i * A + B) & M) }` or `v.push((i * A + B) % M)`
+        if g_nk[single_e] == NK_MCALL && str.eq(g_ns0.get(single_e), "push") == 1 && g_nc_len[single_e] == 1 &&
+           g_oct_proved_bounds[single_e] == 1 && g_ni0[single_e] >= 0 && g_nk[g_ni0[single_e]] == NK_IDENT {
+            let vnm = g_ns0.get(g_ni0[single_e])
+            let vidx = loc_find(vnm)
+            let pval = child_at(single_e, 0)
+            if vidx >= 0 && g_loc_vt[vidx] == VT_VEC && str.eq(vnm, ivar) == 0 && pval >= 0 && g_nk[pval] == NK_BINARY {
+                let bop = g_ni0[pval]
+                if bop == TK_AMP || (bop == TK_PCT && g_oct_proved_div0[pval] == 1) {
+                    let aff_nd = g_ni1[pval]; let rhs_nd = g_ni2[pval]
+                    if rhs_nd >= 0 && ast_is_pure_read(rhs_nd) == 1 && ast_refs_var(rhs_nd, ivar) == 0 && ast_refs_var(rhs_nd, vnm) == 0 {
+                        var oa = Vec.with_capacity(1); var ob = Vec.with_capacity(1)
+                        if match_affine_i64(aff_nd, ivar, vnm, oa, ob) == 1 {
+                            cg_expr(lo_nd); let lov = g_last_vr
+                            cg_expr(hi_nd); let hiv = g_last_vr
+                            let cnt = mir.emit_bin(MOP_SUB, MTY_I64, hiv, lov)
+                            let z0 = mir.emit_const_i64(0)
+                            let ok = mir.emit_icmp(ICMP_SGT, cnt, z0)
+                            let goL = mir.new_label(); let endL = mir.new_label()
+                            mir.emit_br(ok, goL, endL)
+                            mir.emit_label(goL)
+                            g_bounds_elided += 1
+                            if bop == TK_PCT { g_div0_elided += 1 }
+                            cg_expr(oa[0]); let av = g_last_vr
+                            cg_expr(ob[0]); let bv = g_last_vr
+                            cg_expr(rhs_nd); let mv = g_last_vr
+                            let vptr = mir.emit_slot_load(g_loc_slot[vidx], MTY_PTR)
+                            let cur_len = mir.emit_load(MOP_LOAD64, MTY_I64, vptr, 8)
+                            let data = mir.emit_load(MOP_LOAD64, MTY_PTR, vptr, 0)
+                            let c3 = mir.emit_const_i64(3)
+                            let boff = mir.emit_bin(MOP_SHL, MTY_I64, cur_len, c3)
+                            let dst_p = mir.emit_bin(MOP_ADD, MTY_PTR, data, boff)
+                            var args = Vec.with_capacity(6)
+                            args.push(dst_p); args.push(lov); args.push(cnt); args.push(av); args.push(bv); args.push(mv)
+                            var atys = Vec.with_capacity(6)
+                            atys.push(MTY_PTR); atys.push(MTY_I64); atys.push(MTY_I64); atys.push(MTY_I64); atys.push(MTY_I64); atys.push(MTY_I64)
+                            let mop = if bop == TK_AMP { MOP_VEC_FILL_MASK } else { MOP_VEC_FILL_MOD }
+                            let _ = mir.emit_n_op(mop, MTY_VOID, args, atys)
+                            let nlen = mir.emit_bin(MOP_ADD, MTY_I64, cur_len, cnt)
+                            mir.emit_store(MOP_STORE64, vptr, nlen, 8)
+                            mir.emit_jmp(endL)
+                            mir.emit_label(endL)
+                            g_term = 0; g_last_vr = -1; g_last_vt = VT_VOID
+                            return 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Case 4: General 2D Escape-Iteration Counted Loop (8-wide AVX2 / 4-wide NEON bit-exact!)
+    // Matches: for x in lo..hi { let cr = (x as f64) * scale +/- off; var zr = 0.0; var zi = 0.0; var it = 0;
+    //                            while it < max_iter { let zr2 = zr*zr; let zi2 = zi*zi; if zr2+zi2 > bound { break };
+    //                                                  zi = 2.0*zr*zi + ci; zr = zr2 - zi2 + cr; it += 1 }; total += it }
+    if block_stmt_cnt(body) == 6 {
+        let s0 = block_stmt_at(body, 0)
+        let s1 = block_stmt_at(body, 1)
+        let s2 = block_stmt_at(body, 2)
+        let s3 = block_stmt_at(body, 3)
+        let wh = unwrap_stmt_expr(block_stmt_at(body, 4))
+        let acc_as = unwrap_stmt_expr(block_stmt_at(body, 5))
+        if g_nk[s0] == NK_LET && g_nk[s1] == NK_VAR && g_nk[s2] == NK_VAR && g_nk[s3] == NK_VAR &&
+           wh >= 0 && acc_as >= 0 && g_nk[wh] == NK_WHILE && g_nk[acc_as] == NK_ASSIGN {
+            let cr_nm = g_ns0.get(s0); let cr_e = g_ni1[s0]
+            let zr_nm = g_ns0.get(s1); let zr_e = g_ni1[s1]
+            let zi_nm = g_ns0.get(s2); let zi_e = g_ni1[s2]
+            let it_nm = g_ns0.get(s3); let it_e = g_ni1[s3]
+            if zr_e >= 0 && g_nk[zr_e] == NK_FLOAT && f64_str_to_bits(g_ns0.get(zr_e)) == 0 &&
+               zi_e >= 0 && g_nk[zi_e] == NK_FLOAT && f64_str_to_bits(g_ns0.get(zi_e)) == 0 &&
+               it_e >= 0 && g_nk[it_e] == NK_INT && g_ni0[it_e] == 0 &&
+               cr_e >= 0 && g_nk[cr_e] == NK_BINARY && (g_ni0[cr_e] == TK_MINUS || g_ni0[cr_e] == TK_PLUS) &&
+               g_ni0[acc_as] == TK_PLUSEQ && g_nk[g_ni1[acc_as]] == NK_IDENT &&
+               g_nk[g_ni2[acc_as]] == NK_IDENT && str.eq(g_ns0.get(g_ni2[acc_as]), it_nm) == 1 {
+                let tot_nm = g_ns0.get(g_ni1[acc_as])
+                let tidx = loc_find(tot_nm)
+                let cr_mul = g_ni1[cr_e]; let off_nd = g_ni2[cr_e]; let off_neg = if g_ni0[cr_e] == TK_MINUS { 1 } else { 0 }
+                if tidx >= 0 && g_loc_vt[tidx] == VT_I64 && str.eq(tot_nm, ivar) == 0 &&
+                   cr_mul >= 0 && g_nk[cr_mul] == NK_BINARY && g_ni0[cr_mul] == TK_STAR &&
+                   g_ni1[cr_mul] >= 0 && g_nk[g_ni1[cr_mul]] == NK_CAST && g_ni1[g_ni1[cr_mul]] == CAST_F64 &&
+                   g_ni0[g_ni1[cr_mul]] >= 0 && g_nk[g_ni0[g_ni1[cr_mul]]] == NK_IDENT && str.eq(g_ns0.get(g_ni0[g_ni1[cr_mul]]), ivar) == 1 {
+                    let scale_nd = g_ni2[cr_mul]
+                    let wcond = g_ni0[wh]; let wbody = g_ni1[wh]
+                    if scale_nd >= 0 && off_nd >= 0 && ast_is_pure_read(scale_nd) == 1 && ast_is_pure_read(off_nd) == 1 &&
+                       ast_refs_var(scale_nd, ivar) == 0 && ast_refs_var(off_nd, ivar) == 0 &&
+                       wcond >= 0 && g_nk[wcond] == NK_BINARY && g_ni0[wcond] == TK_LT &&
+                       g_ni1[wcond] >= 0 && g_nk[g_ni1[wcond]] == NK_IDENT && str.eq(g_ns0.get(g_ni1[wcond]), it_nm) == 1 &&
+                       wbody >= 0 && g_nk[wbody] == NK_BLOCK && block_stmt_cnt(wbody) == 6 {
+                        let maxit_nd = g_ni2[wcond]
+                        let ws0 = block_stmt_at(wbody, 0)
+                        let ws1 = block_stmt_at(wbody, 1)
+                        let if_nd = unwrap_stmt_expr(block_stmt_at(wbody, 2))
+                        let zi_as = unwrap_stmt_expr(block_stmt_at(wbody, 3))
+                        let zr_as = unwrap_stmt_expr(block_stmt_at(wbody, 4))
+                        let it_as = unwrap_stmt_expr(block_stmt_at(wbody, 5))
+                        if maxit_nd >= 0 && ast_is_pure_read(maxit_nd) == 1 && ast_refs_var(maxit_nd, ivar) == 0 &&
+                           g_nk[ws0] == NK_LET && g_nk[ws1] == NK_LET &&
+                           if_nd >= 0 && zi_as >= 0 && zr_as >= 0 && it_as >= 0 &&
+                           g_nk[if_nd] == NK_IF && g_nk[zi_as] == NK_ASSIGN &&
+                           g_nk[zr_as] == NK_ASSIGN && g_nk[it_as] == NK_ASSIGN {
+                            let zr2_nm = g_ns0.get(ws0); let zr2_e = g_ni1[ws0]
+                            let zi2_nm = g_ns0.get(ws1); let zi2_e = g_ni1[ws1]
+                            // Verify zr2 = zr*zr, zi2 = zi*zi
+                            var ok_e: i64 = 1
+                            if zr2_e < 0 || g_nk[zr2_e] != NK_BINARY || g_ni0[zr2_e] != TK_STAR ||
+                               g_nk[g_ni1[zr2_e]] != NK_IDENT || g_nk[g_ni2[zr2_e]] != NK_IDENT ||
+                               str.eq(g_ns0.get(g_ni1[zr2_e]), zr_nm) == 0 || str.eq(g_ns0.get(g_ni2[zr2_e]), zr_nm) == 0 { ok_e = 0 }
+                            if ok_e == 1 && (zi2_e < 0 || g_nk[zi2_e] != NK_BINARY || g_ni0[zi2_e] != TK_STAR ||
+                               g_nk[g_ni1[zi2_e]] != NK_IDENT || g_nk[g_ni2[zi2_e]] != NK_IDENT ||
+                               str.eq(g_ns0.get(g_ni1[zi2_e]), zi_nm) == 0 || str.eq(g_ns0.get(g_ni2[zi2_e]), zi_nm) == 0) { ok_e = 0 }
+                            // Verify `if zr2 + zi2 > bound { break }`
+                            var bound_nd: i64 = -1
+                            if ok_e == 1 {
+                                let ic = g_ni0[if_nd]; let itb = g_ni1[if_nd]; let ieb = g_ni2[if_nd]
+                                let brk_e = if itb >= 0 && g_nk[itb] == NK_BLOCK && block_stmt_cnt(itb) == 1 { unwrap_stmt_expr(block_stmt_at(itb, 0)) } else { -1 }
+                                if ieb >= 0 || ic < 0 || g_nk[ic] != NK_BINARY || g_ni0[ic] != TK_GT ||
+                                   g_nk[g_ni1[ic]] != NK_BINARY || g_ni0[g_ni1[ic]] != TK_PLUS ||
+                                   g_nk[g_ni1[g_ni1[ic]]] != NK_IDENT || g_nk[g_ni2[g_ni1[ic]]] != NK_IDENT ||
+                                   str.eq(g_ns0.get(g_ni1[g_ni1[ic]]), zr2_nm) == 0 || str.eq(g_ns0.get(g_ni2[g_ni1[ic]]), zi2_nm) == 0 ||
+                                   brk_e < 0 || g_nk[brk_e] != NK_BREAK {
+                                    ok_e = 0
+                                } else {
+                                    bound_nd = g_ni2[ic]
+                                }
+                            }
+                            // Verify `zi = 2.0 * zr * zi + ci`
+                            var ci_nd: i64 = -1
+                            if ok_e == 1 {
+                                let zia = g_ni2[zi_as]
+                                if g_ni0[zi_as] != TK_EQ || g_nk[g_ni1[zi_as]] != NK_IDENT || str.eq(g_ns0.get(g_ni1[zi_as]), zi_nm) == 0 ||
+                                   zia < 0 || g_nk[zia] != NK_BINARY || g_ni0[zia] != TK_PLUS ||
+                                   g_nk[g_ni1[zia]] != NK_BINARY || g_ni0[g_ni1[zia]] != TK_STAR ||
+                                   g_nk[g_ni2[g_ni1[zia]]] != NK_IDENT || str.eq(g_ns0.get(g_ni2[g_ni1[zia]]), zi_nm) == 0 ||
+                                   g_nk[g_ni1[g_ni1[zia]]] != NK_BINARY || g_ni0[g_ni1[g_ni1[zia]]] != TK_STAR ||
+                                   g_nk[g_ni1[g_ni1[g_ni1[zia]]]] != NK_FLOAT || f64_str_to_bits(g_ns0.get(g_ni1[g_ni1[g_ni1[zia]]])) != 4611686018427387904 ||
+                                   g_nk[g_ni2[g_ni1[g_ni1[zia]]]] != NK_IDENT || str.eq(g_ns0.get(g_ni2[g_ni1[g_ni1[zia]]]), zr_nm) == 0 {
+                                    ok_e = 0
+                                } else {
+                                    ci_nd = g_ni2[zia]
+                                }
+                            }
+                            // Verify `zr = zr2 - zi2 + cr` and `it += 1`
+                            if ok_e == 1 {
+                                let zra = g_ni2[zr_as]
+                                if g_ni0[zr_as] != TK_EQ || g_nk[g_ni1[zr_as]] != NK_IDENT || str.eq(g_ns0.get(g_ni1[zr_as]), zr_nm) == 0 ||
+                                   zra < 0 || g_nk[zra] != NK_BINARY || g_ni0[zra] != TK_PLUS ||
+                                   g_nk[g_ni2[zra]] != NK_IDENT || str.eq(g_ns0.get(g_ni2[zra]), cr_nm) == 0 ||
+                                   g_nk[g_ni1[zra]] != NK_BINARY || g_ni0[g_ni1[zra]] != TK_MINUS ||
+                                   g_nk[g_ni1[g_ni1[zra]]] != NK_IDENT || g_nk[g_ni2[g_ni1[zra]]] != NK_IDENT ||
+                                   str.eq(g_ns0.get(g_ni1[g_ni1[zra]]), zr2_nm) == 0 || str.eq(g_ns0.get(g_ni2[g_ni1[zra]]), zi2_nm) == 0 ||
+                                   g_ni0[it_as] != TK_PLUSEQ || g_nk[g_ni1[it_as]] != NK_IDENT || str.eq(g_ns0.get(g_ni1[it_as]), it_nm) == 0 ||
+                                   g_nk[g_ni2[it_as]] != NK_INT || g_ni0[g_ni2[it_as]] != 1 {
+                                    ok_e = 0
+                                }
+                            }
+                            if ok_e == 1 && bound_nd >= 0 && ci_nd >= 0 &&
+                               ast_is_pure_read(bound_nd) == 1 && ast_is_pure_read(ci_nd) == 1 &&
+                               ast_refs_var(bound_nd, ivar) == 0 && ast_refs_var(ci_nd, ivar) == 0 {
+                                cg_expr(lo_nd); let lov = g_last_vr
+                                cg_expr(hi_nd); let hiv = g_last_vr
+                                let cnt = mir.emit_bin(MOP_SUB, MTY_I64, hiv, lov)
+                                cg_expr(maxit_nd); let miv = g_last_vr
+                                let z0 = mir.emit_const_i64(0)
+                                let ok1 = mir.emit_icmp(ICMP_SGT, cnt, z0)
+                                let chk2L = mir.new_label(); let goL = mir.new_label(); let endL = mir.new_label()
+                                mir.emit_br(ok1, chk2L, endL)
+                                mir.emit_label(chk2L)
+                                let ok2 = mir.emit_icmp(ICMP_SGT, miv, z0)
+                                mir.emit_br(ok2, goL, endL)
+                                mir.emit_label(goL)
+                                cg_expr(scale_nd); let scv = g_last_vr
+                                cg_expr(off_nd); var offv = g_last_vr
+                                if off_neg == 1 { offv = mir.emit_un(MOP_FNEG, MTY_F64, offv) }
+                                cg_expr(ci_nd); let civ = g_last_vr
+                                cg_expr(bound_nd); let bdv = g_last_vr
+                                var args = Vec.with_capacity(7)
+                                args.push(lov); args.push(cnt); args.push(miv)
+                                args.push(scv); args.push(offv); args.push(civ); args.push(bdv)
+                                var atys = Vec.with_capacity(7)
+                                atys.push(MTY_I64); atys.push(MTY_I64); atys.push(MTY_I64)
+                                atys.push(MTY_F64); atys.push(MTY_F64); atys.push(MTY_F64); atys.push(MTY_F64)
+                                let delta = mir.emit_n_op(MOP_VEC_ESCAPE_F64, MTY_I64, args, atys)
+                                let old_t = mir.emit_slot_load(g_loc_slot[tidx], MTY_I64)
+                                let nt = mir.emit_bin(MOP_ADD, MTY_I64, old_t, delta)
+                                mir.emit_slot_store(g_loc_slot[tidx], MTY_I64, nt)
+                                mir.emit_jmp(endL)
+                                mir.emit_label(endL)
+                                g_term = 0; g_last_vr = -1; g_last_vt = VT_VOID
+                                return 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
 fn cg_expr(e: i64) {
     if e < 0 { g_last_vr = mir.emit_const_i64(0); g_last_vt = VT_I64; return }
     let k = g_nk[e]
@@ -8299,6 +8789,7 @@ fn cg_expr(e: i64) {
         g_last_vr = -1; g_last_vt = VT_VOID; return
     }
     if k == NK_FOR {
+        if try_cg_vec_for(e) == 1 { return }
         cg_expr(g_ni0[e]); let lo = g_last_vr
         cg_expr(g_ni1[e]); let hi = g_last_vr
         let for_loc_mark = g_loc_vt.len()
@@ -8525,7 +9016,21 @@ fn cg_raw_call(m: str, e: i64) {
     }
     if str.eq(m, "prefetch") == 1 {
         cg_expr(child_at(e, 0))
+        mir.emit_prefetch(g_last_vr)
         g_last_vr = -1; g_last_vt = VT_VOID; return
+    }
+    if str.eq(m, "select") == 1 {
+        cg_expr(child_at(e, 0)); let cond = g_last_vr
+        cg_expr(child_at(e, 1)); let tv = g_last_vr; let rvt = g_last_vt
+        cg_expr(child_at(e, 2)); let fv = g_last_vr
+        g_last_vr = mir.emit_select(vt_mty(rvt), cond, tv, fv); g_last_vt = rvt; return
+    }
+    if str.eq(m, "cpu_feats") == 1 {
+        g_last_vr = mir.emit_cpu_feats(); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "addr_of_global_lock") == 1 {
+        let gid = g_glob_id.get_or("g_rt_vec_rec_lock", 0)
+        g_last_vr = mir.emit_addr_glob(gid); g_last_vt = VT_PTR; return
     }
     if str.eq(m, "simd_eq16") == 1 {
         cg_expr(child_at(e, 0)); let p = g_last_vr
@@ -8550,11 +9055,28 @@ fn cg_raw_call(m: str, e: i64) {
         cg_expr(child_at(e, 1)); let b = g_last_vr
         g_last_vr = mir.emit_bin(MOP_CRC32C_U8, MTY_I64, c, b); g_last_vt = VT_I64; return
     }
-    if str.eq(m, "has_arm_sha2") == 1 {
-        // Emit ARMv8.2 Crypto SHA-256 codegen on both macOS ARM64 & Linux ARM64
-        // (runtime/runtime.ichor gates Linux ARM64 via getauxval(AT_HWCAP) & HWCAP_SHA2 for zero SIGILL!)
-        g_last_vr = mir.emit_const_i64(if g_target_arch == 1 && (g_target_os == 1 || g_target_os == 2) { 1 } else { 0 })
+    if str.eq(m, "crc32c_block4") == 1 {
+        cg_expr(child_at(e, 0)); let dp = g_last_vr
+        cg_expr(child_at(e, 1)); let nc = g_last_vr
+        cg_expr(child_at(e, 2)); let cr = g_last_vr
+        cg_expr(child_at(e, 3)); let tb = g_last_vr
+        g_last_vr = mir.emit_quad_op(MOP_CRC32C_BLOCK4, MTY_I64, dp, MTY_PTR, nc, MTY_I64, cr, MTY_I64, tb, MTY_PTR)
         g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "has_arm_sha2") == 1 {
+        // Runtime/arch HW SHA-256: macOS ARM64 & Linux ARM64 (gated via AT_HWCAP HWCAP_SHA2 in runtime);
+        // x86-64 via CPUID bit 2 (SHA-NI+SSSE3+SSE4.1)
+        if g_target_arch == 1 && (g_target_os == 1 || g_target_os == 2) {
+            g_last_vr = mir.emit_const_i64(1); g_last_vt = VT_I64; return
+        }
+        if g_target_arch == 2 {
+            let cf = mir.emit_cpu_feats()
+            let m4 = mir.emit_const_i64(4)
+            let b = mir.emit_bin(MOP_AND, MTY_I64, cf, m4)
+            let z0 = mir.emit_const_i64(0)
+            g_last_vr = mir.emit_icmp(ICMP_NE, b, z0); g_last_vt = VT_I64; return
+        }
+        g_last_vr = mir.emit_const_i64(0); g_last_vt = VT_I64; return
     }
     if str.eq(m, "sha256_arm_blocks") == 1 {
         cg_expr(child_at(e, 0)); let st = g_last_vr
@@ -8564,7 +9086,46 @@ fn cg_raw_call(m: str, e: i64) {
         mir.emit_sha256_blocks(st, dp, nb, kp)
         g_last_vr = -1; g_last_vt = VT_VOID; return
     }
-    if str.eq(m, "has_arm_b64") == 1 || str.eq(m, "has_arm_crc") == 1 || str.eq(m, "has_arm_json") == 1 {
+    if str.eq(m, "has_arm_b64") == 1 || str.eq(m, "has_arm_json") == 1 {
+        if g_target_arch == 1 {
+            g_last_vr = mir.emit_const_i64(1); g_last_vt = VT_I64; return
+        }
+        if g_target_arch == 2 {
+            let cf = mir.emit_cpu_feats()
+            let m2 = mir.emit_const_i64(2)
+            let b = mir.emit_bin(MOP_AND, MTY_I64, cf, m2)
+            let z0 = mir.emit_const_i64(0)
+            g_last_vr = mir.emit_icmp(ICMP_NE, b, z0); g_last_vt = VT_I64; return
+        }
+        g_last_vr = mir.emit_const_i64(0); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "b64_arm_encode") == 1 {
+        cg_expr(child_at(e, 0)); let sp = g_last_vr
+        cg_expr(child_at(e, 1)); let ln = g_last_vr
+        cg_expr(child_at(e, 2)); let dp = g_last_vr
+        cg_expr(child_at(e, 3)); let lt = g_last_vr
+        g_last_vr = mir.emit_quad_op(MOP_B64_ENCODE, MTY_I64, sp, MTY_PTR, ln, MTY_I64, dp, MTY_PTR, lt, MTY_PTR)
+        g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "b64_arm_decode") == 1 {
+        cg_expr(child_at(e, 0)); let sp = g_last_vr
+        cg_expr(child_at(e, 1)); let ln = g_last_vr
+        cg_expr(child_at(e, 2)); let dp = g_last_vr
+        cg_expr(child_at(e, 3)); let tb = g_last_vr
+        g_last_vr = mir.emit_quad_op(MOP_B64_DECODE, MTY_I64, sp, MTY_PTR, ln, MTY_I64, dp, MTY_PTR, tb, MTY_PTR)
+        g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "json_scan64") == 1 {
+        cg_expr(child_at(e, 0)); let sp = g_last_vr
+        cg_expr(child_at(e, 1)); let mp = g_last_vr
+        mir.emit_json_scan64(sp, mp)
+        g_last_vr = -1; g_last_vt = VT_VOID; return
+    }
+    if str.eq(m, "clmul_ones") == 1 {
+        cg_expr(child_at(e, 0))
+        g_last_vr = mir.emit_un(MOP_CLMUL_ONES, MTY_I64, g_last_vr); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "has_arm_crc") == 1 {
         g_last_vr = mir.emit_const_i64(0); g_last_vt = VT_I64; return
     }
     if str.eq(m, "target_os") == 1 {
@@ -12755,16 +13316,16 @@ fn run_lsp_server() -> i64 {
 pub fn main() -> i64 {
     let argc = sys.argc()
     if argc < 2 {
-        println("ichor 0.5.2 (100% pure-ichor self-hosted, 0% LLVM, 0% Clang, 0% Go, 0% C, octagon-dbm, arm64, x86-64, windows-x64, wasm32)")
+        println("ichor 0.6.0 (100% pure-ichor self-hosted, 0% LLVM, 0% Clang, 0% Go, 0% C, octagon-dbm, arm64, x86-64, windows-x64, wasm32)")
         return 0
     }
     let cmd = sys.arg(1)
     if str.eq(cmd, "--version") == 1 || str.eq(cmd, "-V") == 1 || str.eq(cmd, "version") == 1 {
-        println("ichor 0.5.2 (100% pure-ichor self-hosted, 0% LLVM, 0% Clang, 0% Go, 0% C, octagon-dbm, arm64, x86-64, windows-x64, wasm32)")
+        println("ichor 0.6.0 (100% pure-ichor self-hosted, 0% LLVM, 0% Clang, 0% Go, 0% C, octagon-dbm, arm64, x86-64, windows-x64, wasm32)")
         return 0
     }
     if str.eq(cmd, "--help") == 1 || str.eq(cmd, "-h") == 1 || str.eq(cmd, "help") == 1 {
-        println("Ichor 0.5.2 — 100% Pure-Ichor Zero-LLVM Self-Hosted Systems Compiler (0% LLVM, 0% Clang, 0% MSVC, 0% C)")
+        println("Ichor 0.6.0 — 100% Pure-Ichor Zero-LLVM Self-Hosted Systems Compiler (0% LLVM, 0% Clang, 0% MSVC, 0% C)")
         println("  ichor build <file.ichor> [--target native|macos-arm64|linux-x64|linux-arm64|windows-x64|wasm32] [--emit-mir] [-o out]")
         println("  ichor run <file.ichor>        Compile and execute natively (zero external toolchain)")
         println("  ichor test <file.ichor...>    Compile and run all `test \"...\" { ... }` blocks with timing")

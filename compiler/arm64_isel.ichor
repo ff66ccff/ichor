@@ -12,6 +12,115 @@ use compiler.mir as mir
 use compiler.arm64_enc as a64
 use compiler.native_obj as obj
 
+fn compute_sdiv_magic_a64(d: i64, want_sh: i64) -> i64 {
+    let max63: i64 = 9223372036854775807
+    let qm = max63 / d
+    let rm = max63 % d
+    var q2 = qm
+    var r2 = rm + 1
+    if r2 == d { q2 += 1; r2 = 0 }
+    let anc = max63 - r2
+    var q1: i64 = 1
+    var r1 = (max63 - anc) + 1
+    var p: i64 = 63
+    loop {
+        p += 1
+        q1 = q1 << 1
+        if __raw.uge(r1, anc - r1) == 1 { q1 += 1; r1 = r1 - (anc - r1) }
+        else { r1 = r1 << 1 }
+        q2 = q2 << 1
+        if __raw.uge(r2, d - r2) == 1 { q2 += 1; r2 = r2 - (d - r2) }
+        else { r2 = r2 << 1 }
+        let delta = d - r2
+        if __raw.ult(q1, delta) == 1 || (q1 == delta && r1 == 0) { continue }
+        break
+    }
+    if want_sh == 1 { return p - 64 }
+    q2 + 1
+}
+
+fn compute_udiv_magic_a64(d: i64, want: i64) -> i64 {
+    let max63: i64 = 9223372036854775807
+    let qm = max63 / d
+    let rm = max63 % d
+    var r_h = rm + 1
+    if r_h == d { r_h = 0 }
+    var r64 = r_h + r_h
+    if r64 >= d { r64 -= d }
+    let nc = (-1) - r64
+    var q1: i64 = 0
+    var r1: i64 = 1 << 63
+    var q2: i64 = qm
+    var r2: i64 = rm
+    var add_ind: i64 = 0
+    var p: i64 = 63
+    loop {
+        p += 1
+        if __raw.uge(r1, nc - r1) == 1 { q1 = (q1 << 1) + 1; r1 = r1 - (nc - r1) }
+        else { q1 = q1 << 1; r1 = r1 << 1 }
+        if __raw.uge(r2 + 1, d - r2) == 1 {
+            if __raw.uge(q2, max63) == 1 { add_ind = 1 }
+            q2 = (q2 << 1) + 1
+            r2 = (r2 + 1) - (d - r2)
+        } else {
+            if __raw.uge(q2, 1 << 63) == 1 { add_ind = 1 }
+            q2 = q2 << 1
+            r2 = (r2 << 1) + 1
+        }
+        let delta = d - 1 - r2
+        if p < 128 && (__raw.ult(q1, delta) == 1 || (q1 == delta && r1 == 0)) { continue }
+        break
+    }
+    if want == 1 { return p - 64 }
+    if want == 2 { return add_ind }
+    q2 + 1
+}
+
+fn low_bitmask_nbits(v: i64) -> i64 {
+    if v <= 0 || v > 2147483647 { return 0 }
+    let p = v + 1
+    if (p & (p - 1)) != 0 { return 0 }
+    var nb: i64 = 0
+    var x = v
+    while x > 0 { x = x >> 1; nb += 1 }
+    nb
+}
+
+fn is_bulk_arg_op_a64(op: i64) -> i64 {
+    if op == MOP_SHA256_BLOCK || op == MOP_B64_ENCODE || op == MOP_B64_DECODE || op == MOP_CRC32C_BLOCK4 ||
+       (op >= MOP_VEC_SUM_I64 && op <= MOP_VEC_ESCAPE_F64) {
+        return 1
+    }
+    0
+}
+
+fn a64_patch_cbz(code: Bytes, off: i64, reg: i64, tgt: i64) {
+    a64.patch32(code, off, 0xB4000000 | ((((tgt - off) >> 2) & 0x7FFFF) << 5) | (reg & 31))
+}
+
+fn a64_patch_cbnz(code: Bytes, off: i64, reg: i64, tgt: i64) {
+    a64.patch32(code, off, 0xB5000000 | ((((tgt - off) >> 2) & 0x7FFFF) << 5) | (reg & 31))
+}
+
+fn a64_load_v_const128(code: Bytes, vd: i64, lo64: i64, hi64: i64) {
+    a64.mov_imm64(code, A64_X10, lo64)
+    a64.ins_d_x(code, vd, 0, A64_X10)
+    a64.mov_imm64(code, A64_X10, hi64)
+    a64.ins_d_x(code, vd, 1, A64_X10)
+}
+
+fn a64_neon_movemask64(code: Bytes, dst_gpr: i64, va: i64, vb: i64, vc: i64, vd: i64, vmask: i64) {
+    a64.and_16b(code, va, va, vmask)
+    a64.and_16b(code, vb, vb, vmask)
+    a64.and_16b(code, vc, vc, vmask)
+    a64.and_16b(code, vd, vd, vmask)
+    a64.addp_16b(code, va, va, vb)
+    a64.addp_16b(code, vc, vc, vd)
+    a64.addp_16b(code, va, va, vc)
+    a64.addp_16b(code, va, va, va)
+    a64.fmov_x_d(code, dst_gpr, va)
+}
+
 fn is_noreturn_sym(sym: str) -> i64 {
     if str.eq(sym, "ichor_bounds_trap") == 1 || str.eq(sym, "ichor_div0_trap") == 1 ||
        str.eq(sym, "ichor_panic") == 1 || str.eq(sym, "abort") == 1 || str.eq(sym, "_exit") == 1 {
@@ -198,7 +307,7 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
         let c = mir.inst_c(idx)
         if a >= 0 && a < nv && op != MOP_JMP && op != MOP_PARAM { if k > last_use[a] { last_use[a] = k } }
         if b >= 0 && b < nv && op != MOP_BR && op != MOP_JMP && op != MOP_PARAM { if k > last_use[b] { last_use[b] = k } }
-        if c >= 0 && c < nv && op != MOP_BR && op != MOP_BR_CMP { if k > last_use[c] { last_use[c] = k } }
+        if c >= 0 && c < nv && op != MOP_BR && op != MOP_BR_CMP && op != MOP_BR_FCMP { if k > last_use[c] { last_use[c] = k } }
 
         if op == MOP_CALL || op == MOP_TAILCALL || op == MOP_CALL_IND || op == MOP_CALL_VARARG {
             let aoff = mir.inst_aoff(idx)
@@ -230,15 +339,18 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
                     call_positions.push(k)
                 }
             }
-        } else if op == MOP_SHA256_BLOCK {
+        } else if is_bulk_arg_op_a64(op) == 1 {
             let aoff = mir.inst_aoff(idx)
             let alen = mir.inst_alen(idx)
+            if alen > max_call_args { max_call_args = alen }
             var ai: i64 = 0
             while ai < alen {
                 let av = mir.arg_vreg(aoff + ai)
                 if av >= 0 && av < nv && k > last_use[av] { last_use[av] = k }
                 ai += 1
             }
+            call_positions.push(k)
+        } else if op == MOP_JSON_SCAN64 {
             call_positions.push(k)
         } else if op == MOP_MEMCPY || op == MOP_MEMMOVE || op == MOP_MEMSET {
             call_positions.push(k)
@@ -260,7 +372,7 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
             var t1: i64 = -1
             if op == MOP_JMP { t0 = mir.inst_imm(idx) }
             else if op == MOP_BR { t0 = mir.inst_b(idx); t1 = mir.inst_c(idx) }
-            else if op == MOP_BR_CMP { t0 = mir.inst_aoff(idx); t1 = mir.inst_alen(idx) }
+            else if op == MOP_BR_CMP || op == MOP_BR_FCMP { t0 = mir.inst_aoff(idx); t1 = mir.inst_alen(idx) }
             var ti: i64 = 0
             while ti < 2 {
                 let lid = if ti == 0 { t0 } else { t1 }
@@ -357,7 +469,7 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
         var t1: i64 = -1
         if op == MOP_JMP { t0 = mir.inst_imm(idx) }
         else if op == MOP_BR { t0 = mir.inst_b(idx); t1 = mir.inst_c(idx) }
-        else if op == MOP_BR_CMP { t0 = mir.inst_aoff(idx); t1 = mir.inst_alen(idx) }
+        else if op == MOP_BR_CMP || op == MOP_BR_FCMP { t0 = mir.inst_aoff(idx); t1 = mir.inst_alen(idx) }
         if t0 >= 0 && t0 < nlbls && lbl_pos[t0] < k {
             let lp = lbl_pos[t0]
             loop_diff[lp] = loop_diff[lp] + 1
@@ -432,7 +544,7 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
             var t0: i64 = -1; var t1: i64 = -1
             if op == MOP_JMP { t0 = mir.inst_imm(idx) }
             else if op == MOP_BR { t0 = mir.inst_b(idx); t1 = mir.inst_c(idx) }
-            else if op == MOP_BR_CMP { t0 = mir.inst_aoff(idx); t1 = mir.inst_alen(idx) }
+            else if op == MOP_BR_CMP || op == MOP_BR_FCMP { t0 = mir.inst_aoff(idx); t1 = mir.inst_alen(idx) }
             var ti: i64 = 0
             while ti < 2 {
                 let lid = if ti == 0 { t0 } else { t1 }
@@ -551,17 +663,38 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
         k += 1
     }
 
-    // Allocate in instruction order (vregs are created monotonically in def order!)
+    // Sort active vregs strictly by def_pos[v] so hoisted/if-converted vregs never spuriously spill!
+    var pos_head = Vec.with_capacity(ilen + 2)
+    k = 0
+    while k <= ilen { pos_head.push(-1); k += 1 }
+    var v_next = Vec.with_capacity(nv + 2)
     v = 0
-    while v < nv {
+    while v < nv { v_next.push(-1); v += 1 }
+    v = nv - 1
+    while v >= 0 {
+        let dp = def_pos[v]
+        if dp >= 0 && dp < ilen && last_use[v] >= 0 {
+            v_next[v] = pos_head[dp]
+            pos_head[dp] = v
+        }
+        v -= 1
+    }
+    var v_order = Vec.with_capacity(nv + 2)
+    k = 0
+    while k < ilen {
+        var cur_v = pos_head[k]
+        while cur_v >= 0 {
+            v_order.push(cur_v)
+            cur_v = v_next[cur_v]
+        }
+        k += 1
+    }
+
+    var oi: i64 = 0
+    while oi < v_order.len() {
+        v = v_order[oi]
         let dp = def_pos[v]
         let lu = last_use[v]
-        if dp >= 1000000000 || lu < 0 {
-            vloc[v] = -1 - n_spills
-            n_spills += 1
-            v += 1
-            continue
-        }
         let vty = mir.fn_vreg_ty(fid, v)
         let cc = cross_call[v]
         let is_p = is_param_vreg[v]
@@ -617,7 +750,7 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
                 n_spills += 1
             }
         }
-        v += 1
+        oi += 1
     }
 
     // Collect callee-saved regs actually used
@@ -709,6 +842,7 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
         pi2 += 1
     }
     // Move incoming params into their vreg homes (guaranteed non-overlapping with X0..X7 / D0..D7!)
+    let fn_after_prologue = code.len()
     pi2 = 0
     while pi2 < param_vregs.len() {
         let pidx = param_idxs[pi2]
@@ -907,6 +1041,25 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
                 if op == MOP_SHL { a64.lsl_i(code, dr, ra, imm & 63) }
                 else if op == MOP_ASHR { a64.asr_i(code, dr, ra, imm & 63) }
                 else { a64.lsr_i(code, dr, ra, imm & 63) }
+            } else if b < 0 {
+                if op == MOP_ADD {
+                    if imm >= 0 && imm <= 4095 { a64.add_i(code, dr, ra, imm) }
+                    else if imm < 0 && imm >= -4095 { a64.sub_i(code, dr, ra, 0 - imm) }
+                    else { a64.mov_imm64(code, A64_X10, imm); a64.add_r(code, dr, ra, A64_X10) }
+                } else if op == MOP_MUL {
+                    if imm == 3 { a64.add_lsl(code, dr, ra, ra, 1) }
+                    else if imm == 5 { a64.add_lsl(code, dr, ra, ra, 2) }
+                    else if imm == 9 { a64.add_lsl(code, dr, ra, ra, 3) }
+                    else { a64.mov_imm64(code, A64_X10, imm); a64.mul(code, dr, ra, A64_X10) }
+                } else if op == MOP_AND {
+                    let nb = low_bitmask_nbits(imm)
+                    if nb > 0 { a64.and_mask_low(code, dr, ra, nb) }
+                    else { a64.mov_imm64(code, A64_X10, imm); a64.and_r(code, dr, ra, A64_X10) }
+                } else if op == MOP_OR {
+                    a64.mov_imm64(code, A64_X10, imm); a64.orr_r(code, dr, ra, A64_X10)
+                } else if op == MOP_XOR {
+                    a64.mov_imm64(code, A64_X10, imm); a64.eor_r(code, dr, ra, A64_X10)
+                }
             } else {
                 let rb = load_gpr(code, A64_X10, b, vloc, spills_off)
                 if op == MOP_ADD { a64.add_r(code, dr, ra, rb) }
@@ -1042,6 +1195,715 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
             a64.shrn_8b_4(code, 16, 17)
             a64.fmov_x_d(code, dr, 16)
             finish_gpr(code, dr, dst, vloc, spills_off)
+        } else if op == MOP_PREFETCH {
+            let rp = load_gpr(code, A64_X9, a, vloc, spills_off)
+            a64.prfm_pldl1keep(code, rp, 0)
+        } else if op == MOP_CPU_FEATS {
+            let dr = dst_gpr(dst, vloc, A64_X9)
+            a64.mov_imm64(code, dr, if target_os == 1 { 15 } else { 3 })
+            finish_gpr(code, dr, dst, vloc, spills_off)
+        } else if op == MOP_CLMUL_ONES {
+            let ra = load_gpr(code, A64_X9, a, vloc, spills_off)
+            let dr = dst_gpr(dst, vloc, A64_X11)
+            a64.mov_r(code, dr, ra)
+            var sh: i64 = 1
+            while sh <= 32 {
+                a64.lsl_i(code, A64_X10, dr, sh)
+                a64.eor_r(code, dr, dr, A64_X10)
+                sh = sh << 1
+            }
+            finish_gpr(code, dr, dst, vloc, spills_off)
+        } else if op == MOP_CRC32C_BLOCK4 {
+            // 4-way 4x-unrolled ARMv8 CRC32CX + 4-byte GF(2) table combine!
+            let aoff = mir.inst_aoff(idx)
+            load_gpr_into(code, A64_X9, mir.arg_vreg(aoff + 0), vloc, spills_off)
+            load_gpr_into(code, A64_X10, mir.arg_vreg(aoff + 1), vloc, spills_off)
+            load_gpr_into(code, A64_X11, mir.arg_vreg(aoff + 2), vloc, spills_off)
+            load_gpr_into(code, A64_X12, mir.arg_vreg(aoff + 3), vloc, spills_off)
+            a64.mov_r(code, A64_X0, A64_X9)
+            a64.mov_r(code, A64_X8, A64_X10)
+            a64.uxtw(code, A64_X4, A64_X11)
+            a64.mov_r(code, A64_X13, A64_X12)
+            let cbz_done = code.len()
+            a64.cbz(code, A64_X8, 0)
+            a64.add_i(code, A64_X1, A64_X0, 1024)
+            a64.add_i(code, A64_X2, A64_X0, 2048)
+            a64.add_i(code, A64_X3, A64_X0, 3072)
+            let outer_top = code.len()
+            a64.movz(code, A64_X5, 0, 0)
+            a64.movz(code, A64_X6, 0, 0)
+            a64.movz(code, A64_X7, 0, 0)
+            a64.movz(code, A64_X10, 32, 0)
+            let inner_top = code.len()
+            var u: i64 = 0
+            while u < 32 {
+                a64.ldr_u(code, A64_X14, A64_X0, u); a64.crc32cx(code, A64_X4, A64_X4, A64_X14)
+                a64.ldr_u(code, A64_X14, A64_X1, u); a64.crc32cx(code, A64_X5, A64_X5, A64_X14)
+                a64.ldr_u(code, A64_X14, A64_X2, u); a64.crc32cx(code, A64_X6, A64_X6, A64_X14)
+                a64.ldr_u(code, A64_X14, A64_X3, u); a64.crc32cx(code, A64_X7, A64_X7, A64_X14)
+                u += 8
+            }
+            a64.add_i(code, A64_X0, A64_X0, 32)
+            a64.add_i(code, A64_X1, A64_X1, 32)
+            a64.add_i(code, A64_X2, A64_X2, 32)
+            a64.add_i(code, A64_X3, A64_X3, 32)
+            a64.sub_i(code, A64_X10, A64_X10, 1)
+            let bi_off = code.len()
+            a64.cbnz(code, A64_X10, (inner_top - bi_off) >> 2)
+            // Combine X4 (tab0), X5 (tab1), X6 (tab2) into X7 via 3 x 4096B tables at X13
+            var si2: i64 = 0
+            while si2 < 3 {
+                let sreg = if si2 == 0 { A64_X4 } else if si2 == 1 { A64_X5 } else { A64_X6 }
+                if si2 == 0 { a64.mov_r(code, A64_X11, A64_X13) }
+                else { a64.add_i_sh12(code, A64_X11, A64_X13, si2) }
+                var bp: i64 = 0
+                while bp < 4 {
+                    if bp == 0 {
+                        a64.uxtb(code, A64_X14, sreg)
+                    } else {
+                        a64.lsr_i(code, A64_X14, sreg, bp * 8)
+                        a64.uxtb(code, A64_X14, A64_X14)
+                    }
+                    a64.ldrw_r_lsl2(code, A64_X15, A64_X11, A64_X14)
+                    a64.eor_r(code, A64_X7, A64_X7, A64_X15)
+                    if bp < 3 { a64.add_i(code, A64_X11, A64_X11, 1024) }
+                    bp += 1
+                }
+                si2 += 1
+            }
+            a64.uxtw(code, A64_X4, A64_X7)
+            a64.add_i(code, A64_X0, A64_X0, 3072)
+            a64.add_i(code, A64_X1, A64_X1, 3072)
+            a64.add_i(code, A64_X2, A64_X2, 3072)
+            a64.add_i(code, A64_X3, A64_X3, 3072)
+            a64.sub_i(code, A64_X8, A64_X8, 1)
+            let bo_off = code.len()
+            a64.cbnz(code, A64_X8, (outer_top - bo_off) >> 2)
+            let done_pos = code.len()
+            a64.patch32(code, cbz_done, 0xB4000000 | ((((done_pos - cbz_done) >> 2) & 0x7FFFF) << 5) | (A64_X8 & 31))
+            store_gpr(code, A64_X4, dst, vloc, spills_off)
+        } else if op == MOP_B64_ENCODE {
+            // ARM64 NEON 48B -> 64B Base64 Encoder (LD3 + 4x TBL4 + ST4, zero V8..V15 touched!)
+            let aoff = mir.inst_aoff(idx)
+            load_gpr_into(code, A64_X9, mir.arg_vreg(aoff + 0), vloc, spills_off)
+            load_gpr_into(code, A64_X10, mir.arg_vreg(aoff + 1), vloc, spills_off)
+            load_gpr_into(code, A64_X11, mir.arg_vreg(aoff + 2), vloc, spills_off)
+            load_gpr_into(code, A64_X12, mir.arg_vreg(aoff + 3), vloc, spills_off)
+            a64.mov_r(code, A64_X0, A64_X9)
+            a64.mov_r(code, A64_X1, A64_X10)
+            a64.mov_r(code, A64_X2, A64_X11)
+            a64.mov_r(code, A64_X3, A64_X12)
+            a64.movz(code, A64_X4, 0, 0)
+            a64.cmp_i(code, A64_X1, 48)
+            let j_done = code.len()
+            a64.b_cond(code, A64_CC_LT, 0)
+            a64.sub_i(code, A64_X1, A64_X1, 48)
+            a64.ldr_q_off(code, 16, A64_X3, 0)
+            a64.ldr_q_off(code, 17, A64_X3, 16)
+            a64.ldr_q_off(code, 18, A64_X3, 32)
+            a64.ldr_q_off(code, 19, A64_X3, 48)
+            a64.movz(code, A64_X10, 63, 0)
+            a64.dup_16b_w(code, 20, A64_X10)
+            let loop_top = code.len()
+            a64.ld3_16b_post48(code, 0, A64_X0)
+            a64.ushr_16b(code, 4, 0, 2)
+            a64.ushr_16b(code, 5, 1, 4); a64.sli_16b(code, 5, 0, 4); a64.and_16b(code, 5, 5, 20)
+            a64.ushr_16b(code, 6, 2, 6); a64.sli_16b(code, 6, 1, 2); a64.and_16b(code, 6, 6, 20)
+            a64.and_16b(code, 7, 2, 20)
+            a64.tbl4_16b(code, 4, 16, 4)
+            a64.tbl4_16b(code, 5, 16, 5)
+            a64.tbl4_16b(code, 6, 16, 6)
+            a64.tbl4_16b(code, 7, 16, 7)
+            a64.st4_16b_post64(code, 4, A64_X2)
+            a64.add_i(code, A64_X4, A64_X4, 48)
+            a64.cmp_r(code, A64_X4, A64_X1)
+            let jb_off = code.len()
+            a64.b_cond(code, A64_CC_LE, (loop_top - jb_off) >> 2)
+            a64.patch_b_cond(code, j_done, A64_CC_LT, (code.len() - j_done) >> 2)
+            store_gpr(code, A64_X4, dst, vloc, spills_off)
+        } else if op == MOP_B64_DECODE {
+            // ARM64 NEON 64B -> 48B Base64 Decoder (LD4 + exact Mula-Lemire validation + ST3)
+            let aoff = mir.inst_aoff(idx)
+            load_gpr_into(code, A64_X9, mir.arg_vreg(aoff + 0), vloc, spills_off)
+            load_gpr_into(code, A64_X10, mir.arg_vreg(aoff + 1), vloc, spills_off)
+            load_gpr_into(code, A64_X11, mir.arg_vreg(aoff + 2), vloc, spills_off)
+            a64.mov_r(code, A64_X0, A64_X9)
+            a64.mov_r(code, A64_X1, A64_X10)
+            a64.mov_r(code, A64_X2, A64_X11)
+            a64.movz(code, A64_X4, 0, 0)
+            a64.cmp_i(code, A64_X1, 64)
+            let j_done = code.len()
+            a64.b_cond(code, A64_CC_LT, 0)
+            a64.sub_i(code, A64_X1, A64_X1, 64)
+            a64.movz(code, A64_X10, 0x0F, 0); a64.dup_16b_w(code, 16, A64_X10)
+            a64_load_v_const128(code, 17, 0x1111111111111115, 0x1A1B1B1B1A131111)
+            a64_load_v_const128(code, 18, 0x0804080402011010, 0x1010101010101010)
+            a64.movz(code, A64_X10, 0x2F, 0); a64.dup_16b_w(code, 19, A64_X10)
+            a64_load_v_const128(code, 20, 0xB9B9BFBF04131000, 0)
+            let loop_top = code.len()
+            a64.ld4_16b_post64(code, 0, A64_X0)
+            var lk: i64 = 0
+            while lk < 4 {
+                a64.and_16b(code, 23, lk, 16)
+                a64.ushr_16b(code, 24, lk, 4)
+                a64.tbl1_16b(code, 25, 17, 23)
+                a64.tbl1_16b(code, 26, 18, 24)
+                a64.and_16b(code, 25, 25, 26)
+                if lk == 0 { a64.mov_16b(code, 22, 25) }
+                else { a64.orr_16b(code, 22, 22, 25) }
+                a64.cmeq_16b(code, 26, lk, 19)
+                a64.add_16b(code, 24, 24, 26)
+                a64.tbl1_16b(code, 24, 20, 24)
+                a64.add_16b(code, lk, lk, 24)
+                lk += 1
+            }
+            a64.umaxv_16b(code, 22, 22)
+            a64.umov_w_b0(code, A64_X10, 22)
+            let j_bad = code.len()
+            a64.cbnz_w(code, A64_X10, 0)
+            a64.shl_16b(code, 4, 0, 2); a64.ushr_16b(code, 23, 1, 4); a64.orr_16b(code, 4, 4, 23)
+            a64.shl_16b(code, 5, 1, 4); a64.ushr_16b(code, 23, 2, 2); a64.orr_16b(code, 5, 5, 23)
+            a64.shl_16b(code, 6, 2, 6); a64.orr_16b(code, 6, 6, 3)
+            a64.st3_16b_post48(code, 4, A64_X2)
+            a64.add_i(code, A64_X4, A64_X4, 64)
+            a64.cmp_r(code, A64_X4, A64_X1)
+            let jb_off = code.len()
+            a64.b_cond(code, A64_CC_LE, (loop_top - jb_off) >> 2)
+            let done_pos = code.len()
+            a64.patch_b_cond(code, j_done, A64_CC_LT, (done_pos - j_done) >> 2)
+            a64.patch32(code, j_bad, 0x35000000 | ((((done_pos - j_bad) >> 2) & 0x7FFFF) << 5) | (A64_X10 & 31))
+            store_gpr(code, A64_X4, dst, vloc, spills_off)
+        } else if op == MOP_JSON_SCAN64 {
+            // ARM64 NEON 64-byte SIMDJSON structural classifier (zero V8..V15 touched!)
+            load_gpr_into(code, A64_X9, a, vloc, spills_off)
+            load_gpr_into(code, A64_X10, b, vloc, spills_off)
+            a64.mov_r(code, A64_X0, A64_X9)
+            a64.mov_r(code, A64_X1, A64_X10)
+            a64.ldr_q_off(code, 0, A64_X0, 0)
+            a64.ldr_q_off(code, 1, A64_X0, 16)
+            a64.ldr_q_off(code, 2, A64_X0, 32)
+            a64.ldr_q_off(code, 3, A64_X0, 48)
+            a64_load_v_const128(code, 20, 0x8040201008040201, 0x8040201008040201)
+            // 1. quotes (34)
+            a64.movz(code, A64_X10, 34, 0); a64.dup_16b_w(code, 21, A64_X10)
+            var qk: i64 = 0
+            while qk < 4 { a64.cmeq_16b(code, 4 + qk, qk, 21); qk += 1 }
+            a64_neon_movemask64(code, A64_X11, 4, 5, 6, 7, 20)
+            a64.str_u(code, A64_X11, A64_X1, 0)
+            // 2. backslash (92)
+            a64.movz(code, A64_X10, 92, 0); a64.dup_16b_w(code, 21, A64_X10)
+            qk = 0
+            while qk < 4 { a64.cmeq_16b(code, 4 + qk, qk, 21); qk += 1 }
+            a64_neon_movemask64(code, A64_X11, 4, 5, 6, 7, 20)
+            a64.str_u(code, A64_X11, A64_X1, 8)
+            // 3. nuls (0) & ctrl ((b & 0xE0) == 0)
+            a64.movz(code, A64_X10, 0, 0); a64.dup_16b_w(code, 22, A64_X10)
+            qk = 0
+            while qk < 4 { a64.cmeq_16b(code, 4 + qk, qk, 22); qk += 1 }
+            a64_neon_movemask64(code, A64_X11, 4, 5, 6, 7, 20)
+            a64.str_u(code, A64_X11, A64_X1, 40)
+            a64.movz(code, A64_X10, 0xE0, 0); a64.dup_16b_w(code, 21, A64_X10)
+            qk = 0
+            while qk < 4 { a64.and_16b(code, 4 + qk, qk, 21); a64.cmeq_16b(code, 4 + qk, 4 + qk, 22); qk += 1 }
+            a64_neon_movemask64(code, A64_X11, 4, 5, 6, 7, 20)
+            a64.str_u(code, A64_X11, A64_X1, 16)
+            // 4. ws_m (' ', '\t', '\n', '\r') via 16B nibble LUT
+            a64.movz(code, A64_X10, 0x0F, 0); a64.dup_16b_w(code, 21, A64_X10)
+            a64_load_v_const128(code, 22, 0x0000000000000020, 0x00000D00000A0900)
+            qk = 0
+            while qk < 4 { a64.and_16b(code, 4 + qk, qk, 21); a64.tbl1_16b(code, 4 + qk, 22, 4 + qk); a64.cmeq_16b(code, 4 + qk, qk, 4 + qk); qk += 1 }
+            a64_neon_movemask64(code, A64_X11, 4, 5, 6, 7, 20)
+            a64.str_u(code, A64_X11, A64_X1, 32)
+            // 5. op_m ({ } [ ] : ,)
+            a64.movz(code, A64_X10, 0x20, 0); a64.dup_16b_w(code, 21, A64_X10)
+            a64.movz(code, A64_X10, 0x7B, 0); a64.dup_16b_w(code, 22, A64_X10)
+            a64.movz(code, A64_X10, 0x7D, 0); a64.dup_16b_w(code, 23, A64_X10)
+            a64.movz(code, A64_X10, 0x3A, 0); a64.dup_16b_w(code, 24, A64_X10)
+            a64.movz(code, A64_X10, 0x2C, 0); a64.dup_16b_w(code, 25, A64_X10)
+            qk = 0
+            while qk < 4 {
+                a64.orr_16b(code, 26, qk, 21)
+                a64.cmeq_16b(code, 4 + qk, 26, 22)
+                a64.cmeq_16b(code, 27, 26, 23); a64.orr_16b(code, 4 + qk, 4 + qk, 27)
+                a64.cmeq_16b(code, 27, qk, 24); a64.orr_16b(code, 4 + qk, 4 + qk, 27)
+                a64.cmeq_16b(code, 27, qk, 25); a64.orr_16b(code, 4 + qk, 4 + qk, 27)
+                qk += 1
+            }
+            a64_neon_movemask64(code, A64_X11, 4, 5, 6, 7, 20)
+            a64.str_u(code, A64_X11, A64_X1, 24)
+        } else if op == MOP_VEC_SUM_I64 {
+            // ARM64 NEON 4x-unrolled i64 sum (8 elems = 64B/iter, zero V8..V15 touched!)
+            let aoff = mir.inst_aoff(idx)
+            var ai: i64 = 0
+            while ai < 3 {
+                let gr = load_gpr(code, A64_X9, mir.arg_vreg(aoff + ai), vloc, spills_off)
+                a64.str_any(code, gr, A64_SP, stage_off + ai * 8)
+                ai += 1
+            }
+            a64.ldr_any(code, A64_X0, A64_SP, stage_off + 0)
+            a64.ldr_any(code, A64_X1, A64_SP, stage_off + 8)
+            a64.ldr_any(code, A64_X2, A64_SP, stage_off + 16)
+            a64.add_lsl(code, A64_X0, A64_X0, A64_X1, 3)
+            a64.movz(code, A64_X3, 0, 0)
+            a64.cmp_i(code, A64_X2, 0)
+            let j_done0 = code.len(); a64.b_cond(code, A64_CC_LE, 0)
+            a64.cmp_i(code, A64_X2, 8)
+            let j_small = code.len(); a64.b_cond(code, A64_CC_LT, 0)
+            a64.dup_2d_x(code, 0, A64_XZR)
+            a64.dup_2d_x(code, 1, A64_XZR)
+            a64.dup_2d_x(code, 2, A64_XZR)
+            a64.dup_2d_x(code, 3, A64_XZR)
+            let loop8 = code.len()
+            a64.ldr_q_off(code, 4, A64_X0, 0)
+            a64.ldr_q_off(code, 5, A64_X0, 16)
+            a64.ldr_q_off(code, 6, A64_X0, 32)
+            a64.ldr_q_off(code, 7, A64_X0, 48)
+            a64.add_2d(code, 0, 0, 4)
+            a64.add_2d(code, 1, 1, 5)
+            a64.add_2d(code, 2, 2, 6)
+            a64.add_2d(code, 3, 3, 7)
+            a64.add_i(code, A64_X0, A64_X0, 64)
+            a64.sub_i(code, A64_X2, A64_X2, 8)
+            a64.cmp_i(code, A64_X2, 8)
+            let jb8 = code.len(); a64.b_cond(code, A64_CC_GE, (loop8 - jb8) >> 2)
+            a64.add_2d(code, 0, 0, 1)
+            a64.add_2d(code, 2, 2, 3)
+            a64.add_2d(code, 0, 0, 2)
+            a64.addp_d(code, 0, 0)
+            a64.fmov_x_d(code, A64_X3, 0)
+            let lbl_scalar = code.len()
+            a64.patch_b_cond(code, j_small, A64_CC_LT, (lbl_scalar - j_small) >> 2)
+            let j_done1 = code.len(); a64.cbz(code, A64_X2, 0)
+            let sloop = code.len()
+            a64.ldr_u(code, A64_X9, A64_X0, 0)
+            a64.add_r(code, A64_X3, A64_X3, A64_X9)
+            a64.add_i(code, A64_X0, A64_X0, 8)
+            a64.sub_i(code, A64_X2, A64_X2, 1)
+            let jbs = code.len(); a64.cbnz(code, A64_X2, (sloop - jbs) >> 2)
+            let done_pos = code.len()
+            a64.patch_b_cond(code, j_done0, A64_CC_LE, (done_pos - j_done0) >> 2)
+            a64_patch_cbz(code, j_done1, A64_X2, done_pos)
+            store_gpr(code, A64_X3, dst, vloc, spills_off)
+        } else if op == MOP_VEC_FILL_MASK {
+            // ARM64 NEON 4x-unrolled affine masked fill (8 i64 = 64B/iter, zero multiplies!)
+            let aoff = mir.inst_aoff(idx)
+            var ai: i64 = 0
+            while ai < 6 {
+                let gr = load_gpr(code, A64_X9, mir.arg_vreg(aoff + ai), vloc, spills_off)
+                a64.str_any(code, gr, A64_SP, stage_off + ai * 8)
+                ai += 1
+            }
+            a64.ldr_any(code, A64_X0, A64_SP, stage_off + 0)
+            a64.ldr_any(code, A64_X1, A64_SP, stage_off + 8)
+            a64.ldr_any(code, A64_X2, A64_SP, stage_off + 16)
+            a64.ldr_any(code, A64_X3, A64_SP, stage_off + 24)
+            a64.ldr_any(code, A64_X4, A64_SP, stage_off + 32)
+            a64.ldr_any(code, A64_X5, A64_SP, stage_off + 40)
+            a64.cmp_i(code, A64_X2, 0)
+            let j_done0 = code.len(); a64.b_cond(code, A64_CC_LE, 0)
+            a64.mul(code, A64_X1, A64_X1, A64_X3)
+            a64.add_r(code, A64_X1, A64_X1, A64_X4)
+            a64.cmp_i(code, A64_X2, 8)
+            let j_small = code.len(); a64.b_cond(code, A64_CC_LT, 0)
+            a64.dup_2d_x(code, 16, A64_X5)
+            a64.lsl_i(code, A64_X9, A64_X3, 3)
+            a64.dup_2d_x(code, 17, A64_X9)
+            a64.mov_r(code, A64_X9, A64_X1)
+            var lk: i64 = 0
+            while lk < 8 {
+                a64.ins_d_x(code, lk >> 1, lk & 1, A64_X9)
+                if lk < 7 { a64.add_r(code, A64_X9, A64_X9, A64_X3) }
+                lk += 1
+            }
+            let loop8 = code.len()
+            a64.and_16b(code, 4, 0, 16)
+            a64.and_16b(code, 5, 1, 16)
+            a64.and_16b(code, 6, 2, 16)
+            a64.and_16b(code, 7, 3, 16)
+            a64.str_q_off(code, 4, A64_X0, 0)
+            a64.str_q_off(code, 5, A64_X0, 16)
+            a64.str_q_off(code, 6, A64_X0, 32)
+            a64.str_q_off(code, 7, A64_X0, 48)
+            a64.add_2d(code, 0, 0, 17)
+            a64.add_2d(code, 1, 1, 17)
+            a64.add_2d(code, 2, 2, 17)
+            a64.add_2d(code, 3, 3, 17)
+            a64.add_i(code, A64_X0, A64_X0, 64)
+            a64.sub_i(code, A64_X2, A64_X2, 8)
+            a64.cmp_i(code, A64_X2, 8)
+            let jb8 = code.len(); a64.b_cond(code, A64_CC_GE, (loop8 - jb8) >> 2)
+            a64.fmov_x_d(code, A64_X1, 0)
+            let lbl_scalar = code.len()
+            a64.patch_b_cond(code, j_small, A64_CC_LT, (lbl_scalar - j_small) >> 2)
+            let j_done1 = code.len(); a64.cbz(code, A64_X2, 0)
+            let sloop = code.len()
+            a64.and_r(code, A64_X9, A64_X1, A64_X5)
+            a64.str_u(code, A64_X9, A64_X0, 0)
+            a64.add_r(code, A64_X1, A64_X1, A64_X3)
+            a64.add_i(code, A64_X0, A64_X0, 8)
+            a64.sub_i(code, A64_X2, A64_X2, 1)
+            let jbs = code.len(); a64.cbnz(code, A64_X2, (sloop - jbs) >> 2)
+            let done_pos = code.len()
+            a64.patch_b_cond(code, j_done0, A64_CC_LE, (done_pos - j_done0) >> 2)
+            a64_patch_cbz(code, j_done1, A64_X2, done_pos)
+        } else if op == MOP_VEC_FILL_MOD {
+            // ARM64 NEON 4x-unrolled additive-modular affine fill (8 i64 = 64B/iter) + exact signed sdiv fallback
+            let aoff = mir.inst_aoff(idx)
+            var ai: i64 = 0
+            while ai < 6 {
+                let gr = load_gpr(code, A64_X9, mir.arg_vreg(aoff + ai), vloc, spills_off)
+                a64.str_any(code, gr, A64_SP, stage_off + ai * 8)
+                ai += 1
+            }
+            a64.ldr_any(code, A64_X0, A64_SP, stage_off + 0)
+            a64.ldr_any(code, A64_X1, A64_SP, stage_off + 8)
+            a64.ldr_any(code, A64_X2, A64_SP, stage_off + 16)
+            a64.ldr_any(code, A64_X3, A64_SP, stage_off + 24)
+            a64.ldr_any(code, A64_X4, A64_SP, stage_off + 32)
+            a64.ldr_any(code, A64_X5, A64_SP, stage_off + 40)
+            a64.cmp_i(code, A64_X2, 0)
+            let j_done0 = code.len(); a64.b_cond(code, A64_CC_LE, 0)
+            // Runtime overflow/sign safety guard
+            a64.cmp_i(code, A64_X2, 8)
+            let jf0 = code.len(); a64.b_cond(code, A64_CC_LT, 0)
+            a64.mov_imm64(code, A64_X9, 1073741824)
+            a64.cmp_r(code, A64_X2, A64_X9)
+            let jf1 = code.len(); a64.b_cond(code, A64_CC_GT, 0)
+            a64.cmp_i(code, A64_X1, 0)
+            let jf2 = code.len(); a64.b_cond(code, A64_CC_LT, 0)
+            a64.cmp_r(code, A64_X1, A64_X9)
+            let jf3 = code.len(); a64.b_cond(code, A64_CC_GT, 0)
+            a64.cmp_i(code, A64_X4, 0)
+            let jf4 = code.len(); a64.b_cond(code, A64_CC_LT, 0)
+            a64.cmp_r(code, A64_X4, A64_X9)
+            let jf5 = code.len(); a64.b_cond(code, A64_CC_GT, 0)
+            a64.cmp_i(code, A64_X3, 0)
+            let jf6 = code.len(); a64.b_cond(code, A64_CC_LT, 0)
+            a64.mov_imm64(code, A64_X9, 1048576)
+            a64.cmp_r(code, A64_X3, A64_X9)
+            let jf7 = code.len(); a64.b_cond(code, A64_CC_GT, 0)
+            a64.cmp_i(code, A64_X5, 1)
+            let jf8 = code.len(); a64.b_cond(code, A64_CC_LT, 0)
+            a64.mov_imm64(code, A64_X9, 2147483647)
+            a64.cmp_r(code, A64_X5, A64_X9)
+            let jf9 = code.len(); a64.b_cond(code, A64_CC_GT, 0)
+            // Fast NEON modular recurrence: X6=a_mod, X7=r0, X11=step8
+            a64.udiv(code, A64_X9, A64_X3, A64_X5); a64.msub(code, A64_X6, A64_X9, A64_X5, A64_X3)
+            a64.mul(code, A64_X9, A64_X1, A64_X3); a64.add_r(code, A64_X9, A64_X9, A64_X4)
+            a64.udiv(code, A64_X10, A64_X9, A64_X5); a64.msub(code, A64_X7, A64_X10, A64_X5, A64_X9)
+            a64.lsl_i(code, A64_X9, A64_X6, 3)
+            a64.udiv(code, A64_X10, A64_X9, A64_X5); a64.msub(code, A64_X11, A64_X10, A64_X5, A64_X9)
+            a64.dup_2d_x(code, 16, A64_X5)
+            a64.dup_2d_x(code, 17, A64_X11)
+            a64.sub_i(code, A64_X9, A64_X5, 1)
+            a64.dup_2d_x(code, 18, A64_X9)
+            var lk: i64 = 0
+            while lk < 8 {
+                a64.ins_d_x(code, lk >> 1, lk & 1, A64_X7)
+                if lk < 7 {
+                    a64.add_r(code, A64_X7, A64_X7, A64_X6)
+                    a64.sub_r(code, A64_X9, A64_X7, A64_X5)
+                    a64.cmp_r(code, A64_X7, A64_X5)
+                    a64.csel(code, A64_X7, A64_X9, A64_X7, A64_CC_GE)
+                }
+                lk += 1
+            }
+            let loop8 = code.len()
+            a64.str_q_off(code, 0, A64_X0, 0)
+            a64.str_q_off(code, 1, A64_X0, 16)
+            a64.str_q_off(code, 2, A64_X0, 32)
+            a64.str_q_off(code, 3, A64_X0, 48)
+            a64.add_2d(code, 0, 0, 17)
+            a64.add_2d(code, 1, 1, 17)
+            a64.add_2d(code, 2, 2, 17)
+            a64.add_2d(code, 3, 3, 17)
+            a64.cmgt_2d(code, 4, 0, 18)
+            a64.cmgt_2d(code, 5, 1, 18)
+            a64.cmgt_2d(code, 6, 2, 18)
+            a64.cmgt_2d(code, 7, 3, 18)
+            a64.and_16b(code, 4, 4, 16)
+            a64.and_16b(code, 5, 5, 16)
+            a64.and_16b(code, 6, 6, 16)
+            a64.and_16b(code, 7, 7, 16)
+            a64.sub_2d(code, 0, 0, 4)
+            a64.sub_2d(code, 1, 1, 5)
+            a64.sub_2d(code, 2, 2, 6)
+            a64.sub_2d(code, 3, 3, 7)
+            a64.add_i(code, A64_X0, A64_X0, 64)
+            a64.sub_i(code, A64_X2, A64_X2, 8)
+            a64.cmp_i(code, A64_X2, 8)
+            let jb8 = code.len(); a64.b_cond(code, A64_CC_GE, (loop8 - jb8) >> 2)
+            a64.fmov_x_d(code, A64_X7, 0)
+            let j_done1 = code.len(); a64.cbz(code, A64_X2, 0)
+            let ftail = code.len()
+            a64.str_u(code, A64_X7, A64_X0, 0)
+            a64.add_r(code, A64_X7, A64_X7, A64_X6)
+            a64.sub_r(code, A64_X9, A64_X7, A64_X5)
+            a64.cmp_r(code, A64_X7, A64_X5)
+            a64.csel(code, A64_X7, A64_X9, A64_X7, A64_CC_GE)
+            a64.add_i(code, A64_X0, A64_X0, 8)
+            a64.sub_i(code, A64_X2, A64_X2, 1)
+            let jft = code.len(); a64.cbnz(code, A64_X2, (ftail - jft) >> 2)
+            let j_done2 = code.len(); a64.b_off(code, 0)
+            let lbl_exact = code.len()
+            a64.patch_b_cond(code, jf0, A64_CC_LT, (lbl_exact - jf0) >> 2)
+            a64.patch_b_cond(code, jf1, A64_CC_GT, (lbl_exact - jf1) >> 2)
+            a64.patch_b_cond(code, jf2, A64_CC_LT, (lbl_exact - jf2) >> 2)
+            a64.patch_b_cond(code, jf3, A64_CC_GT, (lbl_exact - jf3) >> 2)
+            a64.patch_b_cond(code, jf4, A64_CC_LT, (lbl_exact - jf4) >> 2)
+            a64.patch_b_cond(code, jf5, A64_CC_GT, (lbl_exact - jf5) >> 2)
+            a64.patch_b_cond(code, jf6, A64_CC_LT, (lbl_exact - jf6) >> 2)
+            a64.patch_b_cond(code, jf7, A64_CC_GT, (lbl_exact - jf7) >> 2)
+            a64.patch_b_cond(code, jf8, A64_CC_LT, (lbl_exact - jf8) >> 2)
+            a64.patch_b_cond(code, jf9, A64_CC_GT, (lbl_exact - jf9) >> 2)
+            a64.mul(code, A64_X1, A64_X1, A64_X3)
+            a64.add_r(code, A64_X1, A64_X1, A64_X4)
+            let eloop = code.len()
+            a64.sdiv(code, A64_X9, A64_X1, A64_X5)
+            a64.msub(code, A64_X10, A64_X9, A64_X5, A64_X1)
+            a64.str_u(code, A64_X10, A64_X0, 0)
+            a64.add_r(code, A64_X1, A64_X1, A64_X3)
+            a64.add_i(code, A64_X0, A64_X0, 8)
+            a64.sub_i(code, A64_X2, A64_X2, 1)
+            let jbe = code.len(); a64.cbnz(code, A64_X2, (eloop - jbe) >> 2)
+            let done_pos = code.len()
+            a64.patch_b_cond(code, j_done0, A64_CC_LE, (done_pos - j_done0) >> 2)
+            a64_patch_cbz(code, j_done1, A64_X2, done_pos)
+            a64.patch_b(code, j_done2, (done_pos - j_done2) >> 2)
+        } else if op == MOP_VEC_SPECTRAL_ROW {
+            // ARM64 NEON 2x-unrolled f64x2 spectral row with STRICT sequential lane 0->1->2->3 accumulation (100% IEEE-754 bit-exact!)
+            let aoff = mir.inst_aoff(idx)
+            var ai: i64 = 0
+            while ai < 4 {
+                let gr = load_gpr(code, A64_X9, mir.arg_vreg(aoff + ai), vloc, spills_off)
+                a64.str_any(code, gr, A64_SP, stage_off + ai * 8)
+                ai += 1
+            }
+            a64.ldr_any(code, A64_X0, A64_SP, stage_off + 0)
+            a64.ldr_any(code, A64_X1, A64_SP, stage_off + 8)
+            a64.ldr_any(code, A64_X2, A64_SP, stage_off + 16)
+            a64.ldr_any(code, A64_X3, A64_SP, stage_off + 24)
+            a64.fmov_d_x(code, 0, A64_XZR)
+            a64.movz(code, A64_X4, 0, 0)
+            a64.cmp_i(code, A64_X1, 0)
+            let j_done0 = code.len(); a64.b_cond(code, A64_CC_LE, 0)
+            a64.cmp_i(code, A64_X1, 4)
+            let jf0 = code.len(); a64.b_cond(code, A64_CC_LT, 0)
+            a64.cmp_i(code, A64_X2, 0)
+            let jf1 = code.len(); a64.b_cond(code, A64_CC_LT, 0)
+            a64.add_r(code, A64_X9, A64_X2, A64_X1)
+            a64.mov_imm64(code, A64_X10, 1000000000)
+            a64.cmp_r(code, A64_X9, A64_X10)
+            let jf2 = code.len(); a64.b_cond(code, A64_CC_GE, 0)
+            a64.mov_imm64(code, A64_X9, 4607182418800017408)
+            a64.dup_2d_x(code, 16, A64_X9)
+            a64.movz(code, A64_X9, 16, 0)
+            a64.dup_2d_x(code, 17, A64_X9)
+            // Build V2=[d0,d1], V3=[d2,d3], V4=[s0,s1], V5=[s2,s3]
+            a64.add_i(code, A64_X9, A64_X2, 1)
+            a64.mul(code, A64_X9, A64_X2, A64_X9)
+            a64.asr_i(code, A64_X9, A64_X9, 1)
+            a64.add_i(code, A64_X9, A64_X9, 1)
+            a64.add_r(code, A64_X10, A64_X9, A64_X2)
+            a64.cmp_i(code, A64_X3, 0)
+            a64.csel(code, A64_X9, A64_X10, A64_X9, A64_CC_EQ)
+            a64.add_r(code, A64_X10, A64_X2, A64_X3); a64.add_i(code, A64_X10, A64_X10, 1)
+            a64.ins_d_x(code, 2, 0, A64_X9); a64.add_r(code, A64_X9, A64_X9, A64_X10); a64.add_i(code, A64_X10, A64_X10, 1)
+            a64.ins_d_x(code, 2, 1, A64_X9); a64.add_r(code, A64_X9, A64_X9, A64_X10); a64.add_i(code, A64_X10, A64_X10, 1)
+            a64.ins_d_x(code, 3, 0, A64_X9); a64.add_r(code, A64_X9, A64_X9, A64_X10)
+            a64.ins_d_x(code, 3, 1, A64_X9)
+            a64.add_r(code, A64_X9, A64_X2, A64_X3)
+            a64.lsl_i(code, A64_X9, A64_X9, 2)
+            a64.add_i(code, A64_X9, A64_X9, 10)
+            a64.ins_d_x(code, 4, 0, A64_X9); a64.add_i(code, A64_X9, A64_X9, 4)
+            a64.ins_d_x(code, 4, 1, A64_X9); a64.add_i(code, A64_X9, A64_X9, 4)
+            a64.ins_d_x(code, 5, 0, A64_X9); a64.add_i(code, A64_X9, A64_X9, 4)
+            a64.ins_d_x(code, 5, 1, A64_X9)
+            let loop4 = code.len()
+            a64.scvtf_2d(code, 6, 2)
+            a64.scvtf_2d(code, 7, 3)
+            a64.fdiv_2d(code, 6, 16, 6)
+            a64.fdiv_2d(code, 7, 16, 7)
+            a64.ldr_q_off(code, 18, A64_X0, 0)
+            a64.ldr_q_off(code, 19, A64_X0, 16)
+            a64.fmul_2d(code, 6, 6, 18)
+            a64.fmul_2d(code, 7, 7, 19)
+            a64.add_2d(code, 2, 2, 4)
+            a64.add_2d(code, 3, 3, 5)
+            a64.add_2d(code, 4, 4, 17)
+            a64.add_2d(code, 5, 5, 17)
+            a64.fadd_d(code, 0, 0, 6)
+            a64.dup_d_d1(code, 20, 6)
+            a64.fadd_d(code, 0, 0, 20)
+            a64.fadd_d(code, 0, 0, 7)
+            a64.dup_d_d1(code, 20, 7)
+            a64.fadd_d(code, 0, 0, 20)
+            a64.add_i(code, A64_X0, A64_X0, 32)
+            a64.add_i(code, A64_X4, A64_X4, 4)
+            a64.sub_i(code, A64_X1, A64_X1, 4)
+            a64.cmp_i(code, A64_X1, 4)
+            let jb4 = code.len(); a64.b_cond(code, A64_CC_GE, (loop4 - jb4) >> 2)
+            let lbl_scalar = code.len()
+            a64.patch_b_cond(code, jf0, A64_CC_LT, (lbl_scalar - jf0) >> 2)
+            a64.patch_b_cond(code, jf1, A64_CC_LT, (lbl_scalar - jf1) >> 2)
+            a64.patch_b_cond(code, jf2, A64_CC_GE, (lbl_scalar - jf2) >> 2)
+            let j_done1 = code.len(); a64.cbz(code, A64_X1, 0)
+            a64.mov_imm64(code, A64_X9, 4607182418800017408)
+            a64.fmov_d_x(code, 16, A64_X9)
+            let sloop = code.len()
+            a64.add_r(code, A64_X9, A64_X2, A64_X4)
+            a64.add_i(code, A64_X10, A64_X9, 1)
+            a64.mul(code, A64_X9, A64_X9, A64_X10)
+            a64.asr_i(code, A64_X9, A64_X9, 1)
+            a64.cmp_i(code, A64_X3, 0)
+            a64.csel(code, A64_X10, A64_X2, A64_X4, A64_CC_EQ)
+            a64.add_r(code, A64_X9, A64_X9, A64_X10)
+            a64.add_i(code, A64_X9, A64_X9, 1)
+            a64.scvtf_d_x(code, 17, A64_X9)
+            a64.fdiv_d(code, 17, 16, 17)
+            a64.ldr_d(code, 18, A64_X0, 0)
+            a64.fmul_d(code, 17, 17, 18)
+            a64.fadd_d(code, 0, 0, 17)
+            a64.add_i(code, A64_X0, A64_X0, 8)
+            a64.add_i(code, A64_X4, A64_X4, 1)
+            a64.sub_i(code, A64_X1, A64_X1, 1)
+            let jbs = code.len(); a64.cbnz(code, A64_X1, (sloop - jbs) >> 2)
+            let done_pos = code.len()
+            a64.patch_b_cond(code, j_done0, A64_CC_LE, (done_pos - j_done0) >> 2)
+            a64_patch_cbz(code, j_done1, A64_X1, done_pos)
+            store_fpr(code, 0, dst, vloc, spills_off)
+        } else if op == MOP_VEC_ESCAPE_F64 {
+            // ARM64 NEON 8-wide (4 x f64x2) escape-iteration loop saturating all 4 NEON FP pipes + HW CNT popcount (zero V8..V15 touched, 100% IEEE-754 bit-exact!)
+            let aoff = mir.inst_aoff(idx)
+            var ai: i64 = 0
+            while ai < 7 {
+                let av = mir.arg_vreg(aoff + ai)
+                if mir.arg_ty(aoff + ai) == MTY_F64 {
+                    let fr = load_fpr(code, 16, av, vloc, spills_off)
+                    a64.str_d_any(code, fr, A64_SP, stage_off + ai * 8)
+                } else {
+                    let gr = load_gpr(code, A64_X9, av, vloc, spills_off)
+                    a64.str_any(code, gr, A64_SP, stage_off + ai * 8)
+                }
+                ai += 1
+            }
+            a64.ldr_any(code, A64_X0, A64_SP, stage_off + 0)
+            a64.ldr_any(code, A64_X1, A64_SP, stage_off + 8)
+            a64.ldr_any(code, A64_X2, A64_SP, stage_off + 16)
+            a64.movz(code, A64_X3, 0, 0)
+            a64.cmp_i(code, A64_X1, 0)
+            let j_done0 = code.len(); a64.b_cond(code, A64_CC_LE, 0)
+            a64.cmp_i(code, A64_X2, 0)
+            let j_done1 = code.len(); a64.b_cond(code, A64_CC_LE, 0)
+            a64.cmp_i(code, A64_X1, 8)
+            let j_small = code.len(); a64.b_cond(code, A64_CC_LT, 0)
+            a64.ldr_d_any(code, 20, A64_SP, stage_off + 40); a64.dup_2d_d0(code, 20, 20)
+            a64.ldr_d_any(code, 21, A64_SP, stage_off + 48); a64.dup_2d_d0(code, 21, 21)
+            a64.movz(code, A64_X9, 1, 0); a64.ins_d_x(code, 22, 0, A64_X9)
+            a64.movz(code, A64_X9, 2, 0); a64.ins_d_x(code, 22, 1, A64_X9)
+            a64.movz(code, A64_X9, 4, 0); a64.ins_d_x(code, 23, 0, A64_X9)
+            a64.movz(code, A64_X9, 8, 0); a64.ins_d_x(code, 23, 1, A64_X9)
+            let outer8 = code.len()
+            // Build cr0..cr3 in V16..V19 using V24=scale, V25=off_r (reloaded once per 8 pixels)
+            a64.ldr_d_any(code, 24, A64_SP, stage_off + 24); a64.dup_2d_d0(code, 24, 24)
+            a64.ldr_d_any(code, 25, A64_SP, stage_off + 32); a64.dup_2d_d0(code, 25, 25)
+            a64.mov_r(code, A64_X9, A64_X0)
+            var ck: i64 = 0
+            while ck < 4 {
+                a64.ins_d_x(code, 16 + ck, 0, A64_X9); a64.add_i(code, A64_X9, A64_X9, 1)
+                a64.ins_d_x(code, 16 + ck, 1, A64_X9)
+                if ck < 3 { a64.add_i(code, A64_X9, A64_X9, 1) }
+                a64.scvtf_2d(code, 16 + ck, 16 + ck)
+                a64.fmul_2d(code, 16 + ck, 16 + ck, 24)
+                a64.fadd_2d(code, 16 + ck, 16 + ck, 25)
+                ck += 1
+            }
+            a64.dup_2d_x(code, 0, A64_XZR); a64.dup_2d_x(code, 1, A64_XZR)
+            a64.dup_2d_x(code, 2, A64_XZR); a64.dup_2d_x(code, 3, A64_XZR)
+            a64.dup_2d_x(code, 4, A64_XZR); a64.dup_2d_x(code, 5, A64_XZR)
+            a64.dup_2d_x(code, 6, A64_XZR); a64.dup_2d_x(code, 7, A64_XZR)
+            a64.mov_r(code, A64_X4, A64_X2)
+            a64.movz(code, A64_X5, 255, 0)
+            let inner8 = code.len()
+            // 1. zr2 (V24..27) and zi2 (V28..31)
+            a64.fmul_2d(code, 24, 0, 0); a64.fmul_2d(code, 25, 1, 1)
+            a64.fmul_2d(code, 26, 2, 2); a64.fmul_2d(code, 27, 3, 3)
+            a64.fmul_2d(code, 28, 4, 4); a64.fmul_2d(code, 29, 5, 5)
+            a64.fmul_2d(code, 30, 6, 6); a64.fmul_2d(code, 31, 7, 7)
+            // 2. zi_new = (zr + zr) * zi + ci into V4..V7 (frees V0..V3 for mag & escaped check!)
+            a64.fadd_2d(code, 0, 0, 0); a64.fadd_2d(code, 1, 1, 1)
+            a64.fadd_2d(code, 2, 2, 2); a64.fadd_2d(code, 3, 3, 3)
+            a64.fmul_2d(code, 4, 0, 4); a64.fmul_2d(code, 5, 1, 5)
+            a64.fmul_2d(code, 6, 2, 6); a64.fmul_2d(code, 7, 3, 7)
+            a64.fadd_2d(code, 4, 4, 20); a64.fadd_2d(code, 5, 5, 20)
+            a64.fadd_2d(code, 6, 6, 20); a64.fadd_2d(code, 7, 7, 20)
+            // 3. mag = zr2 + zi2 in V0..V3; escaped = mag > bound (FALSE on NaN -> IEEE-754 exact!)
+            a64.fadd_2d(code, 0, 24, 28); a64.fadd_2d(code, 1, 25, 29)
+            a64.fadd_2d(code, 2, 26, 30); a64.fadd_2d(code, 3, 27, 31)
+            a64.fcmgt_2d(code, 0, 0, 21); a64.fcmgt_2d(code, 1, 1, 21)
+            a64.fcmgt_2d(code, 2, 2, 21); a64.fcmgt_2d(code, 3, 3, 21)
+            a64.and_16b(code, 0, 0, 22); a64.and_16b(code, 1, 1, 23)
+            a64.and_16b(code, 2, 2, 22); a64.and_16b(code, 3, 3, 23)
+            a64.orr_16b(code, 0, 0, 1); a64.orr_16b(code, 2, 2, 3)
+            a64.addp_d(code, 0, 0); a64.addp_d(code, 2, 2)
+            a64.fmov_x_d(code, A64_X9, 0); a64.fmov_x_d(code, A64_X10, 2)
+            a64.lsl_i(code, A64_X10, A64_X10, 4); a64.orr_r(code, A64_X9, A64_X9, A64_X10)
+            a64.mvn_r(code, A64_X9, A64_X9); a64.and_r(code, A64_X5, A64_X5, A64_X9)
+            let j_gdone = code.len(); a64.cbz(code, A64_X5, 0)
+            // 4. Hardware NEON CNT popcount of 8-bit active mask in X5 -> total += popcnt(X5)
+            a64.fmov_d_x(code, 0, A64_X5)
+            a64.cnt_8b(code, 0, 0)
+            a64.fmov_x_d(code, A64_X9, 0)
+            a64.add_r(code, A64_X3, A64_X3, A64_X9)
+            // 5. zr_new = (zr2 - zi2) + cr into V0..V3
+            a64.fsub_2d(code, 0, 24, 28); a64.fsub_2d(code, 1, 25, 29)
+            a64.fsub_2d(code, 2, 26, 30); a64.fsub_2d(code, 3, 27, 31)
+            a64.fadd_2d(code, 0, 0, 16); a64.fadd_2d(code, 1, 1, 17)
+            a64.fadd_2d(code, 2, 2, 18); a64.fadd_2d(code, 3, 3, 19)
+            a64.sub_i(code, A64_X4, A64_X4, 1)
+            let ji8 = code.len(); a64.cbnz(code, A64_X4, (inner8 - ji8) >> 2)
+            a64_patch_cbz(code, j_gdone, A64_X5, code.len())
+            a64.add_i(code, A64_X0, A64_X0, 8)
+            a64.sub_i(code, A64_X1, A64_X1, 8)
+            a64.cmp_i(code, A64_X1, 8)
+            let jo8 = code.len(); a64.b_cond(code, A64_CC_GE, (outer8 - jo8) >> 2)
+            let lbl_scalar = code.len()
+            a64.patch_b_cond(code, j_small, A64_CC_LT, (lbl_scalar - j_small) >> 2)
+            let j_done2 = code.len(); a64.cbz(code, A64_X1, 0)
+            a64.ldr_d_any(code, 16, A64_SP, stage_off + 24)
+            a64.ldr_d_any(code, 17, A64_SP, stage_off + 32)
+            a64.ldr_d_any(code, 18, A64_SP, stage_off + 40)
+            a64.ldr_d_any(code, 19, A64_SP, stage_off + 48)
+            let outer_s = code.len()
+            a64.scvtf_d_x(code, 0, A64_X0)
+            a64.fmul_d(code, 0, 0, 16)
+            a64.fadd_d(code, 0, 0, 17)
+            a64.fmov_d_x(code, 1, A64_XZR)
+            a64.fmov_d_x(code, 2, A64_XZR)
+            a64.mov_r(code, A64_X4, A64_X2)
+            let inner_s = code.len()
+            a64.fmul_d(code, 3, 1, 1)
+            a64.fmul_d(code, 4, 2, 2)
+            a64.fadd_d(code, 5, 3, 4)
+            a64.fcmp_d(code, 5, 19)
+            let j_brk = code.len(); a64.b_cond(code, A64_CC_GT, 0)
+            a64.fadd_d(code, 1, 1, 1)
+            a64.fmul_d(code, 2, 1, 2)
+            a64.fadd_d(code, 2, 2, 18)
+            a64.fsub_d(code, 1, 3, 4)
+            a64.fadd_d(code, 1, 1, 0)
+            a64.add_i(code, A64_X3, A64_X3, 1)
+            a64.sub_i(code, A64_X4, A64_X4, 1)
+            let jis = code.len(); a64.cbnz(code, A64_X4, (inner_s - jis) >> 2)
+            a64.patch_b_cond(code, j_brk, A64_CC_GT, (code.len() - j_brk) >> 2)
+            a64.add_i(code, A64_X0, A64_X0, 1)
+            a64.sub_i(code, A64_X1, A64_X1, 1)
+            let jos = code.len(); a64.cbnz(code, A64_X1, (outer_s - jos) >> 2)
+            let done_pos = code.len()
+            a64.patch_b_cond(code, j_done0, A64_CC_LE, (done_pos - j_done0) >> 2)
+            a64.patch_b_cond(code, j_done1, A64_CC_LE, (done_pos - j_done1) >> 2)
+            a64_patch_cbz(code, j_done2, A64_X1, done_pos)
+            store_gpr(code, A64_X3, dst, vloc, spills_off)
         } else if op == MOP_ATOMIC_LOAD {
             let rp = load_gpr(code, A64_X10, a, vloc, spills_off)
             let dr = dst_gpr(dst, vloc, A64_X9)
@@ -1106,18 +1968,136 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
             }
         } else if op == MOP_BR_CMP {
             let ra = load_gpr(code, A64_X9, a, vloc, spills_off)
-            let rb = load_gpr(code, A64_X10, b, vloc, spills_off)
             let t_lbl = mir.inst_aoff(idx)
             let f_lbl = mir.inst_alen(idx)
-            a64.cmp_r(code, ra, rb)
+            var fall_f: i64 = 0
+            var fall_t: i64 = 0
+            if k + 1 < ilen && mir.inst_op(ioff + k + 1) == MOP_LABEL {
+                let nl = mir.inst_imm(ioff + k + 1)
+                if nl == f_lbl { fall_f = 1 }
+                else if nl == t_lbl { fall_t = 1 }
+            }
+            if b < 0 && imm == 0 && (c == ICMP_EQ || c == ICMP_NE) {
+                if fall_t == 1 {
+                    let fkind = if c == ICMP_EQ { 2 } else { 3 }
+                    fix_off.push(code.len()); fix_kind.push(fkind); fix_cc.push(ra); fix_lbl.push(f_lbl)
+                    if fkind == 2 { a64.cbnz(code, ra, 0) } else { a64.cbz(code, ra, 0) }
+                } else {
+                    let tkind = if c == ICMP_EQ { 3 } else { 2 }
+                    fix_off.push(code.len()); fix_kind.push(tkind); fix_cc.push(ra); fix_lbl.push(t_lbl)
+                    if tkind == 2 { a64.cbnz(code, ra, 0) } else { a64.cbz(code, ra, 0) }
+                    if fall_f == 0 {
+                        fix_off.push(code.len()); fix_kind.push(0); fix_cc.push(0); fix_lbl.push(f_lbl)
+                        a64.b_off(code, 0)
+                    }
+                }
+            } else {
+                if b < 0 {
+                    if imm >= 0 && imm <= 4095 { a64.cmp_i(code, ra, imm) }
+                    else if imm < 0 && imm >= -4095 { a64.cmn_i(code, ra, 0 - imm) }
+                    else { a64.mov_imm64(code, A64_X10, imm); a64.cmp_r(code, ra, A64_X10) }
+                } else {
+                    let rb = load_gpr(code, A64_X10, b, vloc, spills_off)
+                    a64.cmp_r(code, ra, rb)
+                }
+                let cc = icmp_to_a64_cc(c)
+                if fall_t == 1 {
+                    fix_off.push(code.len()); fix_kind.push(1); fix_cc.push(cc ^ 1); fix_lbl.push(f_lbl)
+                    a64.b_cond(code, cc ^ 1, 0)
+                } else {
+                    fix_off.push(code.len()); fix_kind.push(1); fix_cc.push(cc); fix_lbl.push(t_lbl)
+                    a64.b_cond(code, cc, 0)
+                    if fall_f == 0 {
+                        fix_off.push(code.len()); fix_kind.push(0); fix_cc.push(0); fix_lbl.push(f_lbl)
+                        a64.b_off(code, 0)
+                    }
+                }
+            }
+        } else if op == MOP_BR_FCMP {
+            let fa = load_fpr(code, 16, a, vloc, spills_off)
+            let fb = load_fpr(code, 17, b, vloc, spills_off)
+            let t_lbl = mir.inst_aoff(idx)
+            let f_lbl = mir.inst_alen(idx)
+            a64.fcmp_d(code, fa, fb)
+            let cc = if c == FCMP_OEQ { A64_CC_EQ }
+                     else if c == FCMP_OLT { A64_CC_MI }
+                     else if c == FCMP_OLE { A64_CC_LS }
+                     else if c == FCMP_OGT { A64_CC_GT }
+                     else if c == FCMP_OGE { A64_CC_GE }
+                     else { A64_CC_NE }
             var fall_f: i64 = 0
             if k + 1 < ilen && mir.inst_op(ioff + k + 1) == MOP_LABEL && mir.inst_imm(ioff + k + 1) == f_lbl { fall_f = 1 }
-            fix_off.push(code.len()); fix_kind.push(1); fix_cc.push(icmp_to_a64_cc(c)); fix_lbl.push(t_lbl)
-            a64.b_cond(code, icmp_to_a64_cc(c), 0)
+            fix_off.push(code.len()); fix_kind.push(1); fix_cc.push(cc); fix_lbl.push(t_lbl)
+            a64.b_cond(code, cc, 0)
             if fall_f == 0 {
                 fix_off.push(code.len()); fix_kind.push(0); fix_cc.push(0); fix_lbl.push(f_lbl)
                 a64.b_off(code, 0)
             }
+        } else if op == MOP_LOAD64_IDX || op == MOP_LOAD_F64_IDX || op == MOP_LOAD8_IDX {
+            let base = load_gpr(code, A64_X9, a, vloc, spills_off)
+            let iv = load_gpr(code, A64_X10, b, vloc, spills_off)
+            if op == MOP_LOAD_F64_IDX {
+                let dr = dst_fpr(dst, vloc, 16)
+                a64.ldr_d_lsl3(code, dr, base, iv)
+                finish_fpr(code, dr, dst, vloc, spills_off)
+            } else {
+                let dr = dst_gpr(dst, vloc, A64_X11)
+                if op == MOP_LOAD64_IDX { a64.ldr_r_lsl3(code, dr, base, iv) }
+                else { a64.ldrb_r(code, dr, base, iv) }
+                finish_gpr(code, dr, dst, vloc, spills_off)
+            }
+        } else if op == MOP_STORE64_IDX || op == MOP_STORE_F64_IDX || op == MOP_STORE8_IDX {
+            let base = load_gpr(code, A64_X9, a, vloc, spills_off)
+            let iv = load_gpr(code, A64_X10, b, vloc, spills_off)
+            if op == MOP_STORE_F64_IDX {
+                let vr = load_fpr(code, 16, c, vloc, spills_off)
+                a64.str_d_lsl3(code, vr, base, iv)
+            } else {
+                let vr = load_gpr(code, A64_X11, c, vloc, spills_off)
+                if op == MOP_STORE64_IDX { a64.str_r_lsl3(code, vr, base, iv) }
+                else { a64.strb_r(code, vr, base, iv) }
+            }
+        } else if op == MOP_UDIV_CONST || op == MOP_UREM_CONST {
+            let ra = load_gpr(code, A64_X9, a, vloc, spills_off)
+            let dr = dst_gpr(dst, vloc, A64_X11)
+            let mag = compute_udiv_magic_a64(imm, 0)
+            let sh = compute_udiv_magic_a64(imm, 1)
+            let add_ind = compute_udiv_magic_a64(imm, 2)
+            a64.mov_imm64(code, A64_X10, mag)
+            a64.umulh(code, A64_X12, ra, A64_X10)
+            if add_ind == 1 {
+                a64.sub_r(code, A64_X10, ra, A64_X12)
+                a64.lsr_i(code, A64_X10, A64_X10, 1)
+                a64.add_r(code, A64_X12, A64_X12, A64_X10)
+                if sh > 1 { a64.lsr_i(code, A64_X12, A64_X12, sh - 1) }
+            } else if sh > 0 {
+                a64.lsr_i(code, A64_X12, A64_X12, sh)
+            }
+            if op == MOP_UDIV_CONST {
+                a64.mov_r(code, dr, A64_X12)
+            } else {
+                a64.mov_imm64(code, A64_X10, imm)
+                a64.msub(code, dr, A64_X12, A64_X10, ra)
+            }
+            finish_gpr(code, dr, dst, vloc, spills_off)
+        } else if op == MOP_SDIV_CONST || op == MOP_SREM_CONST {
+            let ra = load_gpr(code, A64_X9, a, vloc, spills_off)
+            let dr = dst_gpr(dst, vloc, A64_X11)
+            let mag = compute_sdiv_magic_a64(imm, 0)
+            let sh = compute_sdiv_magic_a64(imm, 1)
+            a64.mov_imm64(code, A64_X10, mag)
+            a64.smulh(code, A64_X12, ra, A64_X10)
+            if mag < 0 { a64.add_r(code, A64_X12, A64_X12, ra) }
+            a64.lsr_i(code, A64_X10, A64_X12, 63)
+            if sh > 0 { a64.asr_i(code, A64_X12, A64_X12, sh) }
+            if op == MOP_SDIV_CONST {
+                a64.add_r(code, dr, A64_X12, A64_X10)
+            } else {
+                a64.add_r(code, A64_X12, A64_X12, A64_X10)
+                a64.mov_imm64(code, A64_X10, imm)
+                a64.msub(code, dr, A64_X12, A64_X10, ra)
+            }
+            finish_gpr(code, dr, dst, vloc, spills_off)
         } else if op == MOP_CALL || op == MOP_CALL_IND || op == MOP_CALL_VARARG || op == MOP_TAILCALL {
             let aoff = mir.inst_aoff(idx)
             let alen = mir.inst_alen(idx)
@@ -1208,10 +2188,8 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
             if op == MOP_TAILCALL {
                 let tsym = mir.sym_name(mir.inst_sym(idx))
                 if is_self_tc == 1 {
-                    // O(1) stack self-tailcall (even for >8 args; stack args already updated in [X29+16+...])
-                    emit_epilogue_and_ret(code, frame_size, saved_gpr_off, used_cgprs, saved_fpr_off, used_cfprs, 1)
                     let boff = code.len()
-                    a64.b_off(code, (fn_start - boff) >> 2)
+                    a64.b_off(code, (fn_after_prologue - boff) >> 2)
                 } else if nstk == 0 {
                     emit_epilogue_and_ret(code, frame_size, saved_gpr_off, used_cgprs, saved_fpr_off, used_cfprs, 1)
                     let boff = code.len()
@@ -1355,26 +2333,38 @@ fn compile_fn_arm64(fid: i64, target_os: i64) {
 
 pub fn compile_module_arm64(target_os: i64) {
     obj.reset()
-    // 1. Populate rodata with all MIR string literals
+    // 1. Populate rodata with live MIR string literals
     var si: i64 = 0
     while si < mir.str_count() {
-        let _ = obj.add_rodata_str(mir.str_data(si), mir.str_has_hdr(si))
+        if mir.str_is_live(si) == 1 {
+            let _ = obj.add_rodata_str(mir.str_data(si), mir.str_has_hdr(si))
+        } else {
+            obj.add_dead_str()
+        }
         si += 1
     }
-    // 2. Populate data with all MIR globals
+    // 2. Populate data with live MIR globals
     var gi: i64 = 0
     while gi < mir.glob_count() {
-        let _ = obj.add_global_slot(mir.glob_init(gi))
+        if mir.glob_is_live(gi) == 1 {
+            let _ = obj.add_global_slot(mir.glob_init(gi))
+        } else {
+            obj.add_dead_glob()
+        }
         gi += 1
     }
-    // 3. Compile every function
+    // 3. Compile every live function
     var fi: i64 = 0
     while fi < mir.fn_count() {
-        if mir.fn_is_entry(fi) == 1 {
-            obj.set_entry(mir.fn_name(fi))
+        if mir.fn_is_live(fi) == 1 {
+            if mir.fn_is_entry(fi) == 1 {
+                obj.set_entry(mir.fn_name(fi))
+            }
+            compile_fn_arm64(fi, target_os)
         }
-        compile_fn_arm64(fi, target_os)
         fi += 1
     }
-    obj.finalize_symtab()
+    if mir.needs_symtab() == 1 {
+        obj.finalize_symtab()
+    }
 }

@@ -133,6 +133,29 @@ pub const MOP_FRAME_PTR: i64 = 97    // dst = current hardware frame pointer (X2
 pub const MOP_SYMTAB_ADDR: i64 = 98  // dst = &__ICHOR_SYMTAB__ in .rodata
 pub const MOP_SDIV_POW2: i64 = 99    // dst = a / (2^imm), signed exact
 pub const MOP_SREM_POW2: i64 = 100   // dst = a % (2^imm), signed exact
+pub const MOP_PREFETCH: i64 = 101    // prefetch [a]
+pub const MOP_CPU_FEATS: i64 = 102   // dst = runtime CPU feature bitmask (1=SSE4.2, 2=AVX2+FMA, 4=SHA-NI, 8=PCLMUL)
+pub const MOP_B64_ENCODE: i64 = 103  // dst = hw_b64_encode(args=[src, len, dst, lut]) -> consumed input bytes
+pub const MOP_B64_DECODE: i64 = 104  // dst = hw_b64_decode(args=[src, len, dst, tab]) -> consumed input bytes
+pub const MOP_CRC32C_BLOCK4: i64 = 105 // dst = hw_crc32c_block4(args=[data, n4kb, crc, tabs]) -> updated crc32c
+pub const MOP_JSON_SCAN64: i64 = 106 // hw_json_scan64(a=src64, b=masks_out)
+pub const MOP_CLMUL_ONES: i64 = 107  // dst = prefix_xor(a)
+pub const MOP_BR_FCMP: i64 = 108     // fused fcmp(pred=c, a, b) -> if true goto imm_t (aoff) else imm_f (alen)
+pub const MOP_SDIV_CONST: i64 = 109  // dst = a / imm (signed constant d > 1, magic multiplier)
+pub const MOP_SREM_CONST: i64 = 110  // dst = a % imm (signed constant d > 1, magic multiplier)
+pub const MOP_LOAD64_IDX: i64 = 111  // dst = load i64 [a + b*8]
+pub const MOP_STORE64_IDX: i64 = 112 // store i64 [a + b*8] = c
+pub const MOP_LOAD_F64_IDX: i64 = 113 // dst = load f64 [a + b*8]
+pub const MOP_STORE_F64_IDX: i64 = 114 // store f64 [a + b*8] = c
+pub const MOP_LOAD8_IDX: i64 = 115   // dst = zext u8 [a + b]
+pub const MOP_STORE8_IDX: i64 = 116  // store u8 [a + b] = c
+pub const MOP_UDIV_CONST: i64 = 117  // dst = udiv(a, imm) (unsigned constant d > 1, magic multiplier)
+pub const MOP_UREM_CONST: i64 = 118  // dst = urem(a, imm) (unsigned constant d > 1, magic multiplier)
+pub const MOP_VEC_SUM_I64: i64 = 119      // dst = sum_{k=0..cnt-1} data[lo+k] (AVX2/NEON)
+pub const MOP_VEC_FILL_MASK: i64 = 120    // dst[k] = ((lo+k)*a + b) & mask (AVX2/NEON)
+pub const MOP_VEC_FILL_MOD: i64 = 121     // dst[k] = ((lo+k)*a + b) % m (AVX2/NEON + scalar fallback)
+pub const MOP_VEC_SPECTRAL_ROW: i64 = 122 // dst = sum_{j=0..n-1} (1.0/A(i,j)) * v[j] (AVX2/NEON bit-exact)
+pub const MOP_VEC_ESCAPE_F64: i64 = 123   // dst = sum_{x=lo..lo+cnt-1} escape_iters(x) (AVX2 8-wide / NEON 4-wide)
 
 // Global MIR Module Tables
 static mut g_mf_name: StrVec = 0
@@ -151,6 +174,7 @@ static mut g_mf_vreg_off: Vec = 0
 static mut g_mf_vreg_tys: Vec = 0
 static mut g_mf_nlabels: Vec = 0
 static mut g_mf_is_entry: Vec = 0
+static mut g_mf_live: Vec = 0
 static mut g_mf_loc: StrVec = 0
 static mut g_mf_map: StrMap = 0
 
@@ -175,6 +199,7 @@ static mut g_msym_map: StrMap = 0
 static mut g_mg_name: StrVec = 0
 static mut g_mg_ty: Vec = 0
 static mut g_mg_init: Vec = 0
+static mut g_mg_live: Vec = 0
 static mut g_mg_map: StrMap = 0
 
 // String literals in .rodata / __TEXT,__const
@@ -182,8 +207,10 @@ static mut g_mg_map: StrMap = 0
 // and MOP_ADDR_STR resolves to payload (+16). == 0 means raw NUL-terminated C string (+0).
 static mut g_mstr_data: StrVec = 0
 static mut g_mstr_hdr: Vec = 0
+static mut g_mstr_live: Vec = 0
 static mut g_mstr_map: StrMap = 0
 static mut g_mraw_map: StrMap = 0
+static mut g_m_needs_symtab: i64 = 1
 
 // Current function builder state
 static mut g_mcur_fn: i64 = -1
@@ -205,6 +232,7 @@ pub fn reset() {
     g_mf_vreg_tys = Vec.with_capacity(16384)
     g_mf_nlabels = Vec.with_capacity(256)
     g_mf_is_entry = Vec.with_capacity(256)
+    g_mf_live = Vec.with_capacity(256)
     g_mf_loc = StrVec.with_capacity(256)
     g_mf_map = StrMap.with_capacity(512)
 
@@ -228,12 +256,15 @@ pub fn reset() {
     g_mg_name = StrVec.with_capacity(256)
     g_mg_ty = Vec.with_capacity(256)
     g_mg_init = Vec.with_capacity(256)
+    g_mg_live = Vec.with_capacity(256)
     g_mg_map = StrMap.with_capacity(512)
 
     g_mstr_data = StrVec.with_capacity(1024)
     g_mstr_hdr = Vec.with_capacity(1024)
+    g_mstr_live = Vec.with_capacity(1024)
     g_mstr_map = StrMap.with_capacity(2048)
     g_mraw_map = StrMap.with_capacity(256)
+    g_m_needs_symtab = 1
 
     g_mcur_fn = -1
 }
@@ -260,6 +291,7 @@ pub fn add_global(name: str, ty: i64, init: i64) -> i64 {
     g_mg_name.push(name)
     g_mg_ty.push(ty)
     g_mg_init.push(init)
+    g_mg_live.push(1)
     g_mg_map.insert(name, id)
     id
 }
@@ -271,6 +303,7 @@ pub fn intern_str(s: str) -> i64 {
     let id = g_mstr_data.len()
     g_mstr_data.push(s)
     g_mstr_hdr.push(1)
+    g_mstr_live.push(1)
     g_mstr_map.insert(s, id)
     id
 }
@@ -282,6 +315,7 @@ pub fn intern_raw_cstr(s: str) -> i64 {
     let id = g_mstr_data.len()
     g_mstr_data.push(s)
     g_mstr_hdr.push(0)
+    g_mstr_live.push(1)
     g_mraw_map.insert(s, id)
     id
 }
@@ -305,6 +339,7 @@ pub fn begin_fn(name: str, ret_ty: i64, param_tys: Vec[i64], is_entry: i64) -> i
     g_mf_vreg_off.push(g_mf_vreg_tys.len())
     g_mf_nlabels.push(0)
     g_mf_is_entry.push(is_entry)
+    g_mf_live.push(1)
     g_mf_loc.push("")
     g_mf_map.insert(name, fid)
     g_mcur_fn = fid
@@ -515,6 +550,48 @@ pub fn emit_sha256_blocks(state_p: i64, data_p: i64, nblocks: i64, k_p: i64) {
     g_mi_alen[idx] = 4
 }
 
+pub fn emit_prefetch(ptr_v: i64) {
+    let _ = emit(MOP_PREFETCH, MTY_VOID, -1, ptr_v, -1, -1, 0, -1)
+}
+
+pub fn emit_cpu_feats() -> i64 {
+    let dst = new_vreg(MTY_I64)
+    let _ = emit(MOP_CPU_FEATS, MTY_I64, dst, -1, -1, -1, 0, -1)
+    dst
+}
+
+pub fn emit_quad_op(op: i64, ret_ty: i64, a0: i64, t0: i64, a1: i64, t1: i64, a2: i64, t2: i64, a3: i64, t3: i64) -> i64 {
+    let dst = if ret_ty != MTY_VOID { new_vreg(ret_ty) } else { -1 }
+    let aoff = g_margs.len()
+    g_margs.push(a0); g_marg_tys.push(t0)
+    g_margs.push(a1); g_marg_tys.push(t1)
+    g_margs.push(a2); g_marg_tys.push(t2)
+    g_margs.push(a3); g_marg_tys.push(t3)
+    let idx = emit(op, ret_ty, dst, -1, -1, -1, 0, -1)
+    g_mi_aoff[idx] = aoff
+    g_mi_alen[idx] = 4
+    dst
+}
+
+pub fn emit_n_op(op: i64, ret_ty: i64, args: Vec[i64], arg_tys: Vec[i64]) -> i64 {
+    let aoff = g_margs.len()
+    var i: i64 = 0
+    while i < args.len() {
+        g_margs.push(args[i])
+        g_marg_tys.push(arg_tys[i])
+        i += 1
+    }
+    let dst = if ret_ty == MTY_VOID { -1 } else { new_vreg(ret_ty) }
+    let idx = emit(op, ret_ty, dst, -1, -1, -1, 0, -1)
+    g_mi_aoff[idx] = aoff
+    g_mi_alen[idx] = args.len()
+    dst
+}
+
+pub fn emit_json_scan64(src_p: i64, masks_p: i64) {
+    let _ = emit(MOP_JSON_SCAN64, MTY_VOID, -1, src_p, masks_p, -1, 0, -1)
+}
+
 pub fn emit_frame_ptr() -> i64 {
     let dst = new_vreg(MTY_I64)
     let _ = emit(MOP_FRAME_PTR, MTY_I64, dst, -1, -1, -1, 0, -1)
@@ -615,6 +692,8 @@ pub fn fn_nvregs(fid: i64) -> i64 { g_mf_nvregs[fid] }
 pub fn fn_vreg_ty(fid: i64, vr: i64) -> i64 { g_mf_vreg_tys[g_mf_vreg_off[fid] + vr] }
 pub fn fn_nlabels(fid: i64) -> i64 { g_mf_nlabels[fid] }
 pub fn fn_is_entry(fid: i64) -> i64 { g_mf_is_entry[fid] }
+pub fn fn_is_live(fid: i64) -> i64 { g_mf_live[fid] }
+pub fn set_fn_live(fid: i64, v: i64) { g_mf_live[fid] = v }
 pub fn fn_lookup(name: str) -> i64 { g_mf_map.get_or(name, -1) }
 
 pub fn inst_op(idx: i64) -> i64 { g_mi_op[idx] }
@@ -676,10 +755,16 @@ pub fn glob_count() -> i64 { g_mg_name.len() }
 pub fn glob_name(gid: i64) -> str { g_mg_name.get(gid) }
 pub fn glob_ty(gid: i64) -> i64 { g_mg_ty[gid] }
 pub fn glob_init(gid: i64) -> i64 { g_mg_init[gid] }
+pub fn glob_is_live(gid: i64) -> i64 { g_mg_live[gid] }
+pub fn set_glob_live(gid: i64, v: i64) { g_mg_live[gid] = v }
 
 pub fn str_count() -> i64 { g_mstr_data.len() }
 pub fn str_data(sid: i64) -> str { g_mstr_data.get(sid) }
 pub fn str_has_hdr(sid: i64) -> i64 { g_mstr_hdr[sid] }
+pub fn str_is_live(sid: i64) -> i64 { g_mstr_live[sid] }
+pub fn set_str_live(sid: i64, v: i64) { g_mstr_live[sid] = v }
+pub fn needs_symtab() -> i64 { g_m_needs_symtab }
+pub fn set_needs_symtab(v: i64) { g_m_needs_symtab = v }
 
 // ===========================================================================
 // Human-Readable MIR Printer (--emit-mir)
@@ -739,6 +824,7 @@ pub fn dump() -> str {
     }
     var fi: i64 = 0
     while fi < g_mf_name.len() {
+        if g_mf_live[fi] == 0 { fi += 1; continue }
         sb.push_str("\nfn @")
         sb.push_str(g_mf_name.get(fi))
         sb.push_str("(")
