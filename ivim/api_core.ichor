@@ -7,12 +7,12 @@
 //   - Statusline / Tabline / Winbar / Rulerformat evaluator (with v0.13.0 %= / %< group semantics)
 
 use std.os as pos
-use nvim.val as V
-use nvim.utf8 as U
-use nvim.mpack as MP
-use nvim.regex as RX
-use nvim.options as OPT
-use nvim.state as ST
+use ivim.val as V
+use ivim.utf8 as U
+use ivim.mpack as MP
+use ivim.regex as RX
+use ivim.options as OPT
+use ivim.state as ST
 
 const VK_NIL: i64     = 0
 const VK_VIM_NIL: i64 = 1
@@ -573,6 +573,10 @@ pub fn dispatch_core_api(method: str, args: i64, chan_id: i64, out: Vec[i64]) ->
     if str.eq(method, "nvim_set_hl") == 1 { ST.hl_set(V.as_int(a1), V.as_str(a2), opt_dict(args, 3)); out[0] = VID_NIL; return 1 }
     if str.eq(method, "nvim_get_hl") == 1 { out[0] = ST.hl_get(V.as_int(a1), opt_dict(args, 2)); return 1 }
     if str.eq(method, "nvim_get_hl_id_by_name") == 1 { out[0] = V.mk_int(ST.hl_id_by_name(V.as_str(a1))); return 1 }
+    if str.eq(method, "nvim_get_hl_by_name") == 1 {
+        let opts = V.mk_empty_dict(); V.tbl_set_s(opts, "name", a1)
+        out[0] = ST.hl_get(0, opts); return 1
+    }
     if str.eq(method, "nvim_get_hl_ns") == 1 { out[0] = V.mk_int(ST.active_hl_ns()); return 1 }
     if str.eq(method, "nvim_set_hl_ns") == 1 || str.eq(method, "nvim_set_hl_ns_fast") == 1 {
         ST.set_active_hl_ns(V.as_int(a1)); out[0] = VID_NIL; return 1
@@ -698,7 +702,52 @@ pub fn dispatch_core_api(method: str, args: i64, chan_id: i64, out: Vec[i64]) ->
         out[0] = split_str_by_byte(rtp, 44); return 1
     }
     if str.eq(method, "nvim_get_runtime_file") == 1 {
-        out[0] = V.mk_list(); return 1
+        let pat = V.as_str(a1)
+        let want_all = V.as_bool_i64(a2)
+        let out_l = V.mk_list()
+        let rtp = V.as_str(ST.get_option_val("runtimepath", 0, 0))
+        let dirs = split_str_by_byte(rtp, 44)
+        // Split pat into (subdir, fileglob) at last '/'
+        var last_sl: i64 = -1
+        var pi: i64 = 0
+        while pi < str.len(pat) { if str.byte_at(pat, pi) == 47 { last_sl = pi }; pi += 1 }
+        let has_wild = if str.contains(pat, "*") == 1 || str.contains(pat, "?") == 1 { 1 } else { 0 }
+        let subdir = if last_sl >= 0 { str.slice(pat, 0, last_sl) } else { "" }
+        let fglob = if last_sl >= 0 { str.slice(pat, last_sl + 1, str.len(pat)) } else { pat }
+        var di: i64 = 1
+        while di <= V.tbl_len(dirs) {
+            let d = V.as_str(V.tbl_get_i(dirs, di))
+            if str.len(d) > 0 {
+                if str.len(pat) == 0 {
+                    if pos.stat_kind(d) == 2 {
+                        V.tbl_push(out_l, V.mk_str(d))
+                        if want_all == 0 { out[0] = out_l; return 1 }
+                    }
+                } else if has_wild == 0 {
+                    let cand = str.concat(d, str.concat("/", pat))
+                    if pos.stat_kind(cand) == 1 || pos.stat_kind(cand) == 2 {
+                        V.tbl_push(out_l, V.mk_str(cand))
+                        if want_all == 0 { out[0] = out_l; return 1 }
+                    }
+                } else {
+                    let tdir = if str.len(subdir) > 0 { str.concat(d, str.concat("/", subdir)) } else { d }
+                    if pos.stat_kind(tdir) == 2 {
+                        let ents = pos.listdir(tdir)
+                        var ei: i64 = 0
+                        while ei < ents.len() {
+                            let en = ents.get(ei)
+                            if RX.glob_match(fglob, en) == 1 {
+                                V.tbl_push(out_l, V.mk_str(str.concat(tdir, str.concat("/", en))))
+                                if want_all == 0 { out[0] = out_l; return 1 }
+                            }
+                            ei += 1
+                        }
+                    }
+                }
+            }
+            di += 1
+        }
+        out[0] = out_l; return 1
     }
     if str.eq(method, "nvim_get_proc") == 1 {
         let d = V.mk_empty_dict()
@@ -1226,6 +1275,37 @@ pub fn call_builtin_fn(name: str, args: i64) -> i64 {
     if str.eq(name, "bufname") == 1 { return V.mk_str(ST.buf_get_name(if n == 0 { 0 } else { V.as_int(a1) })) }
     if str.eq(name, "bufexists") == 1 { return V.mk_int(ST.buf_is_valid(V.as_int(a1))) }
     if str.eq(name, "bufloaded") == 1 { return V.mk_int(ST.buf_is_loaded(V.as_int(a1))) }
+    if str.eq(name, "bufadd") == 1 {
+        let nm = V.as_str(a1)
+        let ex = ST.buf_find_by_name(nm)
+        if ex > 0 { return V.mk_int(ex) }
+        let nb = ST.buf_create(1, 0)
+        if str.len(nm) > 0 { ST.buf_set_name(nb, nm) }
+        return V.mk_int(nb)
+    }
+    if str.eq(name, "bufload") == 1 { return V.mk_int(0) }
+    if str.eq(name, "getscriptinfo") == 1 { return V.mk_list() }
+    if str.eq(name, "getcompletion") == 1 { return V.mk_list() }
+    if str.eq(name, "winsaveview") == 1 {
+        let w = ST.cur_win()
+        let d = V.mk_empty_dict()
+        V.tbl_set_s(d, "lnum", V.mk_int(ST.win_get_crow(w)))
+        V.tbl_set_s(d, "col", V.mk_int(ST.win_get_ccol(w)))
+        V.tbl_set_s(d, "topline", V.mk_int(ST.win_get_top(w)))
+        V.tbl_set_s(d, "leftcol", V.mk_int(0))
+        return d
+    }
+    if str.eq(name, "winrestview") == 1 {
+        if V.kind(a1) == VK_TABLE {
+            let w = ST.cur_win()
+            let r = if V.tbl_has_s(a1, "lnum") == 1 { V.as_int(V.tbl_get_s(a1, "lnum")) } else { ST.win_get_crow(w) }
+            let c = if V.tbl_has_s(a1, "col") == 1 { V.as_int(V.tbl_get_s(a1, "col")) } else { ST.win_get_ccol(w) }
+            let _ = ST.win_set_cursor(w, r, c)
+            if V.tbl_has_s(a1, "topline") == 1 { ST.win_set_top(w, V.as_int(V.tbl_get_s(a1, "topline"))) }
+        }
+        return V.mk_int(0)
+    }
+    if str.eq(name, "termopen") == 1 { return V.mk_int(1) }
     if str.eq(name, "winnr") == 1 {
         if n >= 1 && str.eq(V.as_str(a1), "$") == 1 {
             var c: i64 = 0; var i: i64 = 0

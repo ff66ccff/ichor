@@ -1,14 +1,14 @@
 // nvim/test_suite.ichor — Unit & Conformance Test Suite for 100% Pure-Ichor Neovim v0.13.0
-use nvim.val as V
-use nvim.utf8 as U
-use nvim.mpack as MP
-use nvim.regex as RX
-use nvim.options as OPT
-use nvim.state as ST
-use nvim.lua_vm as LUA
-use nvim.engine as ENG
-use nvim.ui as UI
-use nvim.rpc as RPC
+use ivim.val as V
+use ivim.utf8 as U
+use ivim.mpack as MP
+use ivim.regex as RX
+use ivim.options as OPT
+use ivim.state as ST
+use ivim.lua_vm as LUA
+use ivim.engine as ENG
+use ivim.ui as UI
+use ivim.rpc as RPC
 
 fn dummy_host(id: i64, args: i64) -> i64 { 0 }
 
@@ -307,6 +307,106 @@ pub fn main() -> i64 {
     ST.clear_err()
 
     println("PASS Layer 6 (UI Compositor, redraw Events, <leader> Keymaps, v0.13.0 Trust & Resize)")
-    println("ALL NEOVIM v0.13.0 PURE-ICHOR CONFORMANCE LAYERS PASSED")
+
+    // 12. Layer 7: LuaJIT/FFI Compatibility Layer & lazy.nvim Runtime Parity
+    let er7 = ENG.run_lua("
+      -- 1. require('ffi') + jit.* + ffi.abi
+      local ok_ffi, ffi = pcall(require, 'ffi')
+      assert(ok_ffi and type(ffi) == 'table')
+      assert(jit and jit.version and jit.status() == true)
+      assert(ffi.os == jit.os and ffi.arch == jit.arch)
+      assert(ffi.abi('64bit') == true and ffi.abi('le') == true and ffi.abi('32bit') == false)
+
+      -- 2. ffi.cdef structs, typedefs, enums, function pointers, VLA & ffi.C.clock_gettime (lazy.stats!)
+      ffi.cdef([[
+        typedef long time_t;
+        typedef int clockid_t;
+        typedef struct timespec {
+          time_t tv_sec;
+          long tv_nsec;
+        } nanotime;
+        typedef struct point2d {
+          int x;
+          int y;
+        } point2d_t;
+        enum sample_enum { EV_ZERO = 0, EV_TEN = 10, EV_ELEVEN };
+        int clock_gettime(clockid_t clk_id, struct timespec *tp);
+        int getpid(void);
+      ]])
+      assert(ffi.sizeof('nanotime') == 16 and ffi.sizeof('struct timespec') == 16)
+      assert(ffi.offsetof('struct timespec', 'tv_sec') == 0 and ffi.offsetof('struct timespec', 'tv_nsec') == 8)
+      assert(ffi.alignof('nanotime') == 8)
+      assert(ffi.C.EV_ZERO == 0 and ffi.C.EV_TEN == 10 and ffi.C.EV_ELEVEN == 11)
+      assert(ffi.typeof('int (*)(void*,int,char**,char**)') ~= nil)
+
+      local pnano = assert(ffi.new('nanotime[?]', 1))
+      assert(type(pnano) == 'cdata' and ffi.sizeof(pnano) == 16)
+      assert(ffi.istype('nanotime', pnano) == false and ffi.istype('nanotime', pnano[0]) == true)
+      assert(ffi.C.clock_gettime(12, pnano) == 0)
+      local cputime = tonumber(pnano[0].tv_sec) * 1e3 + tonumber(pnano[0].tv_nsec) / 1e6
+      assert(cputime > 0)
+      assert(ffi.C.getpid() == vim.uv.os_getpid())
+
+      -- 3. Struct initialization, pointer/array indexing, ffi.copy/fill/string
+      local pt = ffi.new('point2d_t', { x = 11, y = 29 })
+      assert(pt.x == 11 and pt.y == 29)
+      pt.x = 42
+      assert(pt.x == 42)
+      local buf = ffi.new('char[16]')
+      ffi.fill(buf, 16, 0)
+      ffi.copy(buf, 'ivim-ffi')
+      assert(ffi.string(buf) == 'ivim-ffi' and ffi.string(buf, 4) == 'ivim')
+      assert(ffi.C.strlen(buf) == 8 and ffi.C.strcmp(buf, 'ivim-ffi') == 0)
+
+      -- 4. debug.getinfo source tracking & custom package.loaders dispatch in require()
+      local di = debug.getinfo(1, 'S')
+      assert(type(di) == 'table' and type(di.source) == 'string')
+      local loader_hit = 0
+      table.insert(package.loaders, 3, function(mod)
+        if mod == 'ivim_custom_loader_mod' then
+          loader_hit = loader_hit + 1
+          return function() return { magic = 99 } end
+        end
+      end)
+      local cm = require('ivim_custom_loader_mod')
+      assert(loader_hit == 1 and cm.magic == 99)
+      table.remove(package.loaders, 3)
+
+      -- 5. vim.uv fs_scandir/fs_open/fs_read/fs_write/fs_close/fs_fstat/os_uname + luv + vim.loader.find
+      assert(require('luv') == vim.uv)
+      assert(type(vim.uv.os_uname().version) == 'string')
+      local tf = vim.fn.tempname()
+      local fd = assert(vim.uv.fs_open(tf, 'w', 438))
+      assert(vim.uv.fs_write(fd, 'hello ivim') == 10)
+      assert(vim.uv.fs_close(fd) == true)
+      local rfd = assert(vim.uv.fs_open(tf, 'r', 438))
+      local st = assert(vim.uv.fs_fstat(rfd))
+      assert(st.size == 10 and vim.uv.fs_read(rfd, 10, 0) == 'hello ivim')
+      assert(vim.uv.fs_close(rfd) == true)
+      vim.uv.fs_unlink(tf)
+
+      -- 6. vim.validate shorthand types, vim.filetype, vim.health, coroutine.running, autocmd! scoping
+      vim.validate({ a = { {}, 't' }, b = { 'hi', 's' }, c = { 5, 'n' } })
+      vim.filetype.add({ extension = { ivimtest = 'ivimft' } })
+      assert(vim.filetype.match({ filename = 'foo.ivimtest' }) == 'ivimft')
+      assert(coroutine.running() == nil)
+      local inside_co = false
+      local co = coroutine.create(function() inside_co = (coroutine.running() ~= nil) end)
+      coroutine.resume(co)
+      assert(inside_co == true)
+      local au_fired = 0
+      vim.api.nvim_create_autocmd('User', { pattern = 'IvimKeepMe', callback = function() au_fired = au_fired + 1 end })
+      vim.cmd('augroup IvimTmpGrp')
+      vim.cmd('autocmd!')
+      vim.cmd('augroup END')
+      vim.api.nvim_exec_autocmds('User', { pattern = 'IvimKeepMe' })
+      assert(au_fired == 1)
+      return 1
+    ", 0)
+    if LUA.has_err() == 1 { eprintln(str.concat("L12 ERR: ", LUA.err_str())) }
+    assert LUA.has_err() == 0 && V.as_int(er7) == 1
+
+    println("PASS Layer 7 (LuaJIT/FFI cdef/cdata/clock_gettime, debug.getinfo, package.loaders, vim.uv, lazy.nvim Runtime)")
+    println("ALL IVIM (NEOVIM v0.13.0 + LUAJIT/FFI) PURE-ICHOR CONFORMANCE LAYERS PASSED")
     0
 }

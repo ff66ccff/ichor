@@ -11,11 +11,11 @@
 //   - Acyclic native host bridge (builtin_id >= 1000 dispatched to host_fn)
 
 use std.os as pos
-use nvim.val as V
-use nvim.utf8 as U
-use nvim.regex as RX
-use nvim.state as ST
-use nvim.lua_parse as LP
+use ivim.val as V
+use ivim.utf8 as U
+use ivim.regex as RX
+use ivim.state as ST
+use ivim.lua_parse as LP
 
 const VK_NIL: i64     = 0
 const VK_VIM_NIL: i64 = 1
@@ -200,10 +200,19 @@ const BI_CO_WRAP: i64     = 234
 const BI_CO_RUN: i64      = 235
 const BI_CO_WRAP_CALL: i64 = 236
 
-// debug.* 240..249
+// debug.* 240..259 & package/jit helpers
 const BI_DBG_GETMT: i64   = 240
 const BI_DBG_SETMT: i64   = 241
 const BI_DBG_TB: i64      = 242
+const BI_DBG_GETINFO: i64 = 243
+const BI_DBG_GETUPV: i64  = 244
+const BI_DBG_NOOP: i64    = 245
+const BI_PKG_LOAD_PRE: i64 = 250
+const BI_PKG_LOAD_LUA: i64 = 251
+const BI_PKG_LOADLIB: i64  = 252
+const BI_JIT_STATUS: i64   = 253
+const BI_JIT_NOOP: i64     = 254
+const BI_STR_DUMP: i64     = 114
 
 // ===========================================================================
 // VM State
@@ -224,6 +233,13 @@ static mut g_env_va: Vec[i64] = 0   // varargs list vid
 // Lua Closures (fid = -(index + 1) for user closures, >= 1 for builtins!)
 static mut g_cl_ast: Vec[i64] = 0
 static mut g_cl_env: Vec[i64] = 0
+static mut g_cl_src: StrVec = 0
+
+// Call stack source tracking (for debug.getinfo(level, what))
+static mut g_stack_src: StrVec = 0
+static mut g_stack_fn: Vec[i64] = 0
+static mut g_err_stack: StrVec = 0
+static mut g_cur_co: i64 = -1
 
 // Coroutines
 static mut g_co_fn: Vec[i64] = 0
@@ -263,11 +279,21 @@ pub fn mret_len() -> i64 { g_mret.len() }
 pub fn mret_get(i: i64) -> i64 { if i < 0 || i >= g_mret.len() { return VID_NIL }; g_mret[i] }
 pub fn has_err() -> i64 { g_err_flag }
 pub fn err_str() -> str { if g_err_flag == 0 { return "" }; V.as_str(g_err_val) }
-pub fn raise_err(msg: str) { g_err_flag = 1; g_err_val = V.mk_str(msg) }
-pub fn raise_err_val(v: i64) { g_err_flag = 1; g_err_val = v }
+fn snap_err_stack() {
+    g_err_stack.clear()
+    var i = g_stack_src.len() - 1
+    var cnt: i64 = 0
+    while i >= 0 && cnt < 20 {
+        g_err_stack.push(g_stack_src.get(i))
+        i -= 1; cnt += 1
+    }
+}
+pub fn raise_err(msg: str) { g_err_flag = 1; g_err_val = V.mk_str(msg); snap_err_stack() }
+pub fn raise_err_val(v: i64) { g_err_flag = 1; g_err_val = v; snap_err_stack() }
 pub fn clear_err() { g_err_flag = 0; g_err_val = VID_NIL }
 pub fn globals() -> i64 { init(); g_G }
 pub fn pkg_loaded() -> i64 { init(); g_pkg_loaded }
+pub fn pkg_preload() -> i64 { init(); g_pkg_preload }
 
 // ===========================================================================
 // Environment Helpers
@@ -330,6 +356,11 @@ pub fn init() {
     g_env_va = Vec.with_capacity(256)
     g_cl_ast = Vec.with_capacity(256)
     g_cl_env = Vec.with_capacity(256)
+    g_cl_src = StrVec.with_capacity(256)
+    g_stack_src = StrVec.with_capacity(64)
+    g_stack_fn = Vec.with_capacity(64)
+    g_err_stack = StrVec.with_capacity(32)
+    g_cur_co = -1
     g_co_fn = Vec.with_capacity(32)
     g_co_status = Vec.with_capacity(32)
     g_mret = Vec.with_capacity(16)
@@ -393,6 +424,7 @@ pub fn init() {
     reg_bi(stbl, "gmatch", BI_STR_GMATCH)
     reg_bi(stbl, "gsub", BI_STR_GSUB)
     reg_bi(stbl, "format", BI_STR_FMT)
+    reg_bi(stbl, "dump", BI_STR_DUMP)
     V.tbl_set_s(g_G, "string", stbl)
     g_str_mt = V.mk_table()
     V.tbl_set_s(g_str_mt, "__index", stbl)
@@ -470,6 +502,11 @@ pub fn init() {
     let dtbl = V.mk_table()
     reg_bi(dtbl, "getmetatable", BI_DBG_GETMT); reg_bi(dtbl, "setmetatable", BI_DBG_SETMT)
     reg_bi(dtbl, "traceback", BI_DBG_TB)
+    reg_bi(dtbl, "getinfo", BI_DBG_GETINFO)
+    reg_bi(dtbl, "getupvalue", BI_DBG_GETUPV)
+    reg_bi(dtbl, "setupvalue", BI_DBG_NOOP)
+    reg_bi(dtbl, "getlocal", BI_DBG_NOOP)
+    reg_bi(dtbl, "sethook", BI_DBG_NOOP)
     V.tbl_set_s(g_G, "debug", dtbl)
 
     // package
@@ -484,21 +521,37 @@ pub fn init() {
     V.tbl_set_s(g_pkg_loaded, "io", itbl)
     V.tbl_set_s(g_pkg_loaded, "coroutine", ctbl)
     V.tbl_set_s(g_pkg_loaded, "debug", dtbl)
+    V.tbl_set_s(g_pkg_loaded, "package", g_pkg_tbl)
     V.tbl_set_s(g_pkg_tbl, "loaded", g_pkg_loaded)
     V.tbl_set_s(g_pkg_tbl, "preload", g_pkg_preload)
     let loaders = V.mk_list()
+    V.tbl_set_i(loaders, 1, V.mk_func(BI_PKG_LOAD_PRE, "package.loaders[1]"))
+    V.tbl_set_i(loaders, 2, V.mk_func(BI_PKG_LOAD_LUA, "package.loaders[2]"))
     V.tbl_set_s(g_pkg_tbl, "loaders", loaders)
     V.tbl_set_s(g_pkg_tbl, "searchers", loaders)
     V.tbl_set_s(g_pkg_tbl, "path", V.mk_str("./?.lua;./?/init.lua"))
     V.tbl_set_s(g_pkg_tbl, "cpath", V.mk_str("./?.so"))
+    V.tbl_set_s(g_pkg_tbl, "config", V.mk_str("/\n;\n?\n!\n-\n"))
+    reg_bi(g_pkg_tbl, "loadlib", BI_PKG_LOADLIB)
     V.tbl_set_s(g_G, "package", g_pkg_tbl)
 
-    // jit (LuaJIT compat metadata matching Neovim v0.13.0)
+    // jit (LuaJIT 2.1 compat metadata matching Neovim v0.13.0)
     let jtbl = V.mk_table()
+    let is_mac = if pos.stat_kind("/System/Library") == 2 { 1 } else { 0 }
+    let arch_s = if is_mac == 1 { "arm64" }
+                 else if pos.stat_kind("/lib64/ld-linux-x86-64.so.2") == 1 || pos.stat_kind("/usr/lib/x86_64-linux-gnu") == 2 { "x64" }
+                 else { "arm64" }
     V.tbl_set_s(jtbl, "version", V.mk_str("LuaJIT 2.1.1795877850"))
     V.tbl_set_s(jtbl, "version_num", V.mk_int(20100))
-    V.tbl_set_s(jtbl, "os", V.mk_str("OSX"))
-    V.tbl_set_s(jtbl, "arch", V.mk_str("arm64"))
+    V.tbl_set_s(jtbl, "os", V.mk_str(if is_mac == 1 { "OSX" } else { "Linux" }))
+    V.tbl_set_s(jtbl, "arch", V.mk_str(arch_s))
+    reg_bi(jtbl, "status", BI_JIT_STATUS)
+    reg_bi(jtbl, "on", BI_JIT_NOOP)
+    reg_bi(jtbl, "off", BI_JIT_NOOP)
+    reg_bi(jtbl, "flush", BI_JIT_NOOP)
+    let jopt = V.mk_table()
+    reg_bi(jopt, "start", BI_JIT_NOOP)
+    V.tbl_set_s(jtbl, "opt", jopt)
     V.tbl_set_s(g_G, "jit", jtbl)
     V.tbl_set_s(g_pkg_loaded, "jit", jtbl)
     V.tbl_set_s(g_pkg_loaded, "table.new", V.mk_func(BI_TBL_NEW, "table.new"))
@@ -583,7 +636,7 @@ fn lua_tostring(vid: i64, host: fn(i64, i64) -> i64) -> str {
 
 fn try_num(vid: i64) -> i64 {
     let k = V.kind(vid)
-    if k == VK_INT || k == VK_FLOAT { return 1 }
+    if k == VK_INT || k == VK_FLOAT || k == VK_EXT { return 1 }
     if k == VK_STR {
         let s = trim_ascii(V.raw_str(vid))
         if str.len(s) == 0 { return 0 }
@@ -596,6 +649,7 @@ fn try_num(vid: i64) -> i64 {
 fn to_num_val(vid: i64) -> i64 {
     let k = V.kind(vid)
     if k == VK_INT || k == VK_FLOAT { return vid }
+    if k == VK_EXT { return V.mk_int(V.ext_handle(vid)) }
     if k == VK_STR {
         let s = trim_ascii(V.raw_str(vid))
         if str.len(s) == 0 { return VID_NIL }
@@ -656,12 +710,12 @@ fn call_bin_mm(mm_name: str, a: i64, b: i64, host: fn(i64, i64) -> i64) -> i64 {
 fn eval_binop(op: i64, a: i64, b: i64, host: fn(i64, i64) -> i64) -> i64 {
     if op == LOP_CONCAT {
         let ka = V.kind(a); let kb = V.kind(b)
-        if (ka == VK_STR || ka == VK_INT || ka == VK_FLOAT) && (kb == VK_STR || kb == VK_INT || kb == VK_FLOAT) {
+        if (ka == VK_STR || ka == VK_INT || ka == VK_FLOAT || ka == VK_EXT) && (kb == VK_STR || kb == VK_INT || kb == VK_FLOAT || kb == VK_EXT) {
             return V.mk_str(str.concat(V.as_str(a), V.as_str(b)))
         }
         let mr = call_bin_mm("__concat", a, b, host)
         if mr >= 0 { return mr }
-        raise_err("attempt to concatenate unsupported value")
+        raise_err(str.concat("attempt to concatenate a ", str.concat(V.lua_type_name(a), str.concat(" with a ", str.concat(V.lua_type_name(b), " value")))))
         return VID_NIL
     }
     if op == LOP_EQ || op == LOP_NEQ {
@@ -677,8 +731,8 @@ fn eval_binop(op: i64, a: i64, b: i64, host: fn(i64, i64) -> i64) -> i64 {
     }
     if op == LOP_LT || op == LOP_LE || op == LOP_GT || op == LOP_GE {
         let ka = V.kind(a); let kb = V.kind(b)
-        if (ka == VK_INT || ka == VK_FLOAT) && (kb == VK_INT || kb == VK_FLOAT) {
-            let fa = V.as_float(a); let fb = V.as_float(b)
+        if (ka == VK_INT || ka == VK_FLOAT || ka == VK_EXT) && (kb == VK_INT || kb == VK_FLOAT || kb == VK_EXT) {
+            let fa = V.as_float(to_num_val(a)); let fb = V.as_float(to_num_val(b))
             if op == LOP_LT { return V.mk_bool(if fa < fb { 1 } else { 0 }) }
             if op == LOP_LE { return V.mk_bool(if fa <= fb { 1 } else { 0 }) }
             if op == LOP_GT { return V.mk_bool(if fa > fb { 1 } else { 0 }) }
@@ -817,6 +871,8 @@ fn eval_expr(nid: i64, eid: i64, host: fn(i64, i64) -> i64) -> i64 {
         let cid = g_cl_ast.len()
         g_cl_ast.push(nid)
         g_cl_env.push(eid)
+        let cur_s = if g_stack_src.len() > 0 { g_stack_src.get(g_stack_src.len() - 1) } else { "=[string]" }
+        g_cl_src.push(cur_s)
         let fv = V.mk_func(0 - (cid + 1), str.concat("0x", str.from_i64(cid + 1)))
         set_mret1(fv)
         return fv
@@ -1204,8 +1260,12 @@ pub fn call_val(fn_vid: i64, args_vid: i64, host: fn(i64, i64) -> i64) -> i64 {
         let saved_brk = g_brk_flag
         g_ret_flag = 0; g_brk_flag = 0
         g_mret.clear()
+        g_stack_src.push(g_cl_src.get(cid))
+        g_stack_fn.push(fn_vid)
         let body_blk = if is_chunk == 1 { ast } else { LP.na(ast) }
         eval_block(body_blk, penv, fe, host)
+        let _ = g_stack_src.pop()
+        let _ = g_stack_fn.pop()
         if g_ret_flag == 1 && g_mret.len() > 0 { res = g_mret[0] }
         else if g_ret_flag == 0 { g_mret.clear(); res = VID_NIL }
         g_ret_flag = saved_ret
@@ -1233,9 +1293,20 @@ fn call_stdlib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
     let a3 = V.tbl_get_i(args, 3)
 
     if fid == BI_TYPE {
+        if V.kind(a1) == VK_TABLE && (V.tbl_has_s(a1, "__cd_id") == 1 || V.tbl_has_s(a1, "__ctype_id") == 1) {
+            let r = V.mk_str("cdata"); set_mret1(r); return r
+        }
         let r = V.mk_str(V.lua_type_name(a1)); set_mret1(r); return r
     }
     if fid == BI_TONUMBER {
+        if V.kind(a1) == VK_TABLE {
+            let mm = get_mm(a1, "__tonumber")
+            if V.kind(mm) == VK_FUNC {
+                let ca = V.mk_list(); V.tbl_set_i(ca, 1, a1); V.tbl_set_s(ca, "$n", V.mk_int(1))
+                let r = call_val(mm, ca, host)
+                set_mret1(r); return r
+            }
+        }
         let r = if n >= 2 && V.kind(a2) != VK_NIL { parse_radix_int(V.as_str(a1), V.as_int(a2)) } else { to_num_val(a1) }
         set_mret1(r); return r
     }
@@ -1369,11 +1440,26 @@ fn call_stdlib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
         return VID_TRUE
     }
     if fid == BI_LOAD {
-        let code = V.as_str(a1)
+        var code = ""
+        if V.kind(a1) == VK_FUNC {
+            var sb = StringBuilder.with_capacity(256)
+            var guard: i64 = 0
+            while guard < 10000 {
+                let piece = call_val(a1, V.mk_list(), host)
+                if g_err_flag == 1 || V.kind(piece) == VK_NIL { break }
+                let ps = V.as_str(piece)
+                if str.len(ps) == 0 { break }
+                sb.push_str(ps); guard += 1
+            }
+            code = sb.finish()
+        } else {
+            code = V.as_str(a1)
+        }
+        let cname = if n >= 2 && V.kind(a2) == VK_STR { V.raw_str(a2) } else { "=(load)" }
         let blk = LP.parse_chunk(code)
         g_mret.clear()
         if blk < 0 { g_mret.push(VID_NIL); g_mret.push(V.mk_str(LP.parse_err())); return VID_NIL }
-        let fn_n = make_chunk_closure(blk)
+        let fn_n = make_chunk_closure_named(blk, cname)
         g_mret.push(fn_n); return fn_n
     }
     if fid == BI_LOADFILE || fid == BI_DOFILE {
@@ -1388,41 +1474,87 @@ fn call_stdlib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
             if fid == BI_DOFILE { raise_err(LP.parse_err()); return VID_NIL }
             g_mret.clear(); g_mret.push(VID_NIL); g_mret.push(V.mk_str(LP.parse_err())); return VID_NIL
         }
-        let cl = make_chunk_closure(blk)
+        let cl = make_chunk_closure_named(blk, str.concat("@", p))
         if fid == BI_DOFILE { return call_val(cl, V.mk_list(), host) }
         set_mret1(cl); return cl
     }
-    if fid == BI_REQUIRE {
+    if fid == BI_PKG_LOAD_PRE {
         let mod = V.as_str(a1)
-        let cached = V.tbl_get_s(g_pkg_loaded, mod)
-        if V.kind(cached) != VK_NIL { set_mret1(cached); return cached }
         let pre = V.tbl_get_s(g_pkg_preload, mod)
-        if V.kind(pre) == VK_FUNC {
-            let ca = V.mk_list(); V.tbl_set_i(ca, 1, a1)
-            let r = call_val(pre, ca, host)
-            let fin = if V.kind(r) == VK_NIL { VID_TRUE } else { r }
-            V.tbl_set_s(g_pkg_loaded, mod, fin)
-            set_mret1(fin); return fin
-        }
-        // Search package.path + runtimepath/lua/
-        let rel = replace_char(mod, 46, 47) // '.' -> '/'
+        if V.kind(pre) == VK_FUNC { set_mret1(pre); return pre }
+        let msg = V.mk_str(str.concat("\n\tno field package.preload['", str.concat(mod, "']")))
+        set_mret1(msg); return msg
+    }
+    if fid == BI_PKG_LOAD_LUA {
+        let mod = V.as_str(a1)
+        let rel = replace_char(mod, 46, 47)
         let ppath = V.as_str(V.tbl_get_s(g_pkg_tbl, "path"))
         let found = search_lua_module(rel, ppath)
         if str.len(found) > 0 {
             let code = fs.read_text(found)
             let blk = LP.parse_chunk(code)
-            if blk < 0 { raise_err(LP.parse_err()); return VID_NIL }
-            let cl = make_chunk_closure(blk)
-            let ca = V.mk_list(); V.tbl_set_i(ca, 1, a1)
-            let r = call_val(cl, ca, host)
-            if g_err_flag == 1 { return VID_NIL }
-            let fin = if V.kind(r) == VK_NIL { VID_TRUE } else { r }
-            V.tbl_set_s(g_pkg_loaded, mod, fin)
-            set_mret1(fin); return fin
+            if blk < 0 { raise_err(str.concat(found, str.concat(": ", LP.parse_err()))); return VID_NIL }
+            let cl = make_chunk_closure_named(blk, str.concat("@", found))
+            g_mret.clear(); g_mret.push(cl); g_mret.push(V.mk_str(found))
+            return cl
         }
-        raise_err(str.concat("module '", str.concat(mod, "' not found")))
+        let msg = V.mk_str(str.concat("\n\tno file '", str.concat(rel, ".lua'")))
+        set_mret1(msg); return msg
+    }
+    if fid == BI_PKG_LOADLIB {
+        g_mret.clear(); g_mret.push(VID_NIL); g_mret.push(V.mk_str("dynamic C libraries not supported in pure-Ichor VM")); g_mret.push(V.mk_str("absent"))
         return VID_NIL
     }
+    if fid == BI_REQUIRE {
+        let mod = V.as_str(a1)
+        let cached = V.tbl_get_s(g_pkg_loaded, mod)
+        if V.kind(cached) != VK_NIL && V.is_truthy_lua(cached) == 1 { set_mret1(cached); return cached }
+        let loaders = V.tbl_get_s(g_pkg_tbl, "loaders")
+        let nload = V.tbl_len(loaders)
+        var err_sb = StringBuilder.with_capacity(128)
+        err_sb.push_str(str.concat("module '", str.concat(mod, "' not found:")))
+        var found_fn = VID_NIL
+        var found_extra = VID_NIL
+        var li: i64 = 1
+        while li <= nload {
+            let ldr = V.tbl_get_i(loaders, li)
+            if V.kind(ldr) == VK_FUNC || (V.kind(ldr) == VK_TABLE && V.kind(get_mm(ldr, "__call")) == VK_FUNC) {
+                let ca = V.mk_list(); V.tbl_set_i(ca, 1, a1); V.tbl_set_s(ca, "$n", V.mk_int(1))
+                let r = call_val(ldr, ca, host)
+                if g_err_flag == 1 { return VID_NIL }
+                if V.kind(r) == VK_FUNC || (V.kind(r) == VK_TABLE && V.kind(get_mm(r, "__call")) == VK_FUNC) {
+                    found_fn = r
+                    if g_mret.len() >= 2 { found_extra = g_mret[1] }
+                    break
+                } else if V.kind(r) == VK_STR {
+                    err_sb.push_str(V.raw_str(r))
+                }
+            }
+            li += 1
+        }
+        if V.kind(found_fn) != VK_NIL {
+            let ca = V.mk_list()
+            V.tbl_set_i(ca, 1, a1)
+            if V.kind(found_extra) != VK_NIL {
+                V.tbl_set_i(ca, 2, found_extra); V.tbl_set_s(ca, "$n", V.mk_int(2))
+            } else {
+                V.tbl_set_s(ca, "$n", V.mk_int(1))
+            }
+            let r = call_val(found_fn, ca, host)
+            if g_err_flag == 1 { return VID_NIL }
+            if V.kind(r) != VK_NIL {
+                V.tbl_set_s(g_pkg_loaded, mod, r)
+            } else if V.kind(V.tbl_get_s(g_pkg_loaded, mod)) == VK_NIL {
+                V.tbl_set_s(g_pkg_loaded, mod, VID_TRUE)
+            }
+            let fin = V.tbl_get_s(g_pkg_loaded, mod)
+            set_mret1(fin); return fin
+        }
+        raise_err(err_sb.finish())
+        return VID_NIL
+    }
+    if fid == BI_JIT_STATUS { set_mret1(VID_TRUE); return VID_TRUE }
+    if fid == BI_JIT_NOOP { set_mret1(VID_NIL); return VID_NIL }
     if fid == BI_GETFENV { set_mret1(g_G); return g_G }
     if fid == BI_SETFENV { set_mret1(a1); return a1 }
     if fid == BI_COLLECT { set_mret1(V.mk_int(0)); return V.mk_int(0) }
@@ -1441,8 +1573,77 @@ fn call_stdlib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
     if fid >= 210 && fid <= 225 { return call_io_lib(fid, args) }
     // coroutine.*
     if fid >= 230 && fid <= 239 { return call_co_lib(fid, args, host) }
+    if fid == BI_DBG_GETINFO {
+        let info = V.mk_table()
+        if V.kind(a1) == VK_FUNC {
+            let fn_id = V.func_id(a1)
+            if fn_id < 0 {
+                let cid = (0 - fn_id) - 1
+                let src = g_cl_src.get(cid)
+                V.tbl_set_s(info, "source", V.mk_str(src))
+                V.tbl_set_s(info, "short_src", V.mk_str(src))
+                V.tbl_set_s(info, "what", V.mk_str("Lua"))
+                V.tbl_set_s(info, "linedefined", V.mk_int(1))
+                V.tbl_set_s(info, "lastlinedefined", V.mk_int(1))
+                V.tbl_set_s(info, "currentline", V.mk_int(1))
+                V.tbl_set_s(info, "nups", V.mk_int(0))
+                V.tbl_set_s(info, "func", a1)
+            } else {
+                V.tbl_set_s(info, "source", V.mk_str("=[C]"))
+                V.tbl_set_s(info, "short_src", V.mk_str("[C]"))
+                V.tbl_set_s(info, "what", V.mk_str("C"))
+                V.tbl_set_s(info, "linedefined", V.mk_int(-1))
+                V.tbl_set_s(info, "lastlinedefined", V.mk_int(-1))
+                V.tbl_set_s(info, "currentline", V.mk_int(-1))
+                V.tbl_set_s(info, "nups", V.mk_int(0))
+                V.tbl_set_s(info, "func", a1)
+            }
+            set_mret1(info); return info
+        }
+        let lv = V.as_int(a1)
+        if lv == 0 {
+            V.tbl_set_s(info, "source", V.mk_str("=[C]"))
+            V.tbl_set_s(info, "short_src", V.mk_str("[C]"))
+            V.tbl_set_s(info, "what", V.mk_str("C"))
+            V.tbl_set_s(info, "name", V.mk_str("getinfo"))
+            V.tbl_set_s(info, "linedefined", V.mk_int(-1))
+            V.tbl_set_s(info, "lastlinedefined", V.mk_int(-1))
+            V.tbl_set_s(info, "currentline", V.mk_int(-1))
+            set_mret1(info); return info
+        }
+        let idx = g_stack_src.len() - lv
+        if idx < 0 || idx >= g_stack_src.len() { set_mret1(VID_NIL); return VID_NIL }
+        let src = g_stack_src.get(idx)
+        V.tbl_set_s(info, "source", V.mk_str(src))
+        V.tbl_set_s(info, "short_src", V.mk_str(src))
+        V.tbl_set_s(info, "what", V.mk_str("Lua"))
+        V.tbl_set_s(info, "linedefined", V.mk_int(1))
+        V.tbl_set_s(info, "lastlinedefined", V.mk_int(1))
+        V.tbl_set_s(info, "currentline", V.mk_int(1))
+        V.tbl_set_s(info, "nups", V.mk_int(0))
+        if V.kind(g_stack_fn[idx]) == VK_FUNC { V.tbl_set_s(info, "func", g_stack_fn[idx]) }
+        set_mret1(info); return info
+    }
+    if fid == BI_DBG_GETUPV || fid == BI_DBG_NOOP { set_mret1(VID_NIL); return VID_NIL }
     if fid == BI_DBG_TB {
-        let r = if n >= 1 { V.mk_str(V.as_str(a1)) } else { V.mk_str("stack traceback:") }
+        var sb = StringBuilder.with_capacity(128)
+        if n >= 1 && V.kind(a1) != VK_NIL { sb.push_str(V.as_str(a1)); sb.push_byte(10) }
+        sb.push_str("stack traceback:")
+        if g_err_stack.len() > 0 {
+            var ei: i64 = 0
+            while ei < g_err_stack.len() {
+                sb.push_str("\n\t"); sb.push_str(g_err_stack.get(ei))
+                ei += 1
+            }
+        } else {
+            var si = g_stack_src.len() - 1
+            var cnt: i64 = 0
+            while si >= 0 && cnt < 16 {
+                sb.push_str("\n\t"); sb.push_str(g_stack_src.get(si))
+                si -= 1; cnt += 1
+            }
+        }
+        let r = V.mk_str(sb.finish())
         set_mret1(r); return r
     }
     set_mret1(VID_NIL)
@@ -1450,10 +1651,15 @@ fn call_stdlib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
 }
 
 fn make_chunk_closure(blk: i64) -> i64 {
+    make_chunk_closure_named(blk, "=[string]")
+}
+
+fn make_chunk_closure_named(blk: i64, src_name: str) -> i64 {
     let cid = g_cl_ast.len()
     g_cl_ast.push(blk)
     g_cl_env.push(g_root_env)
-    V.mk_func(0 - (cid + 1), "chunk")
+    g_cl_src.push(src_name)
+    V.mk_func(0 - (cid + 1), src_name)
 }
 
 fn replace_char(s: str, from_c: i64, to_c: i64) -> str {
@@ -1704,6 +1910,10 @@ fn call_str_lib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
     if fid == BI_STR_FMT {
         let out_s = V.mk_str(lua_str_format(s, args, 2, host))
         set_mret1(out_s); return out_s
+    }
+    if fid == BI_STR_DUMP {
+        raise_err("unable to dump given function")
+        return VID_NIL
     }
     VID_NIL
 }
@@ -2150,10 +2360,13 @@ fn call_co_lib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
             return VID_FALSE
         }
         g_co_status[cid] = 1
+        let prev_co = g_cur_co
+        g_cur_co = a1
         let ca = V.mk_list()
         var i: i64 = 2
         while i <= V.tbl_len(args) { V.tbl_set_i(ca, i - 1, V.tbl_get_i(args, i)); i += 1 }
         let _ = call_val(g_co_fn[cid], ca, host)
+        g_cur_co = prev_co
         g_co_status[cid] = 2
         if g_err_flag == 1 {
             let ev = g_err_val; clear_err()
@@ -2166,14 +2379,23 @@ fn call_co_lib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
         i = 0; while i < sv.len() { g_mret.push(sv[i]); i += 1 }
         return VID_TRUE
     }
+    if fid == BI_CO_RUN {
+        g_mret.clear()
+        if g_cur_co >= 0 { g_mret.push(g_cur_co); g_mret.push(VID_FALSE); return g_cur_co }
+        g_mret.push(VID_NIL); g_mret.push(VID_TRUE); return VID_NIL
+    }
     if fid == BI_CO_WRAP { set_mret1(a1); return a1 }
     set_mret1(VID_NIL); VID_NIL
 }
 
 // ===========================================================================
-// Public Entry Points: run_code / eval_expr_code
+// Public Entry Points: run_code / run_code_named / eval_expr_code
 // ===========================================================================
 pub fn run_code(code: str, args_vid: i64, host: fn(i64, i64) -> i64) -> i64 {
+    run_code_named(code, "=[string]", args_vid, host)
+}
+
+pub fn run_code_named(code: str, src_name: str, args_vid: i64, host: fn(i64, i64) -> i64) -> i64 {
     init()
     clear_err()
     let blk = LP.parse_chunk(code)
@@ -2187,7 +2409,11 @@ pub fn run_code(code: str, args_vid: i64, host: fn(i64, i64) -> i64) -> i64 {
     let saved_brk = g_brk_flag
     g_ret_flag = 0; g_brk_flag = 0
     g_mret.clear()
+    g_stack_src.push(src_name)
+    g_stack_fn.push(VID_NIL)
     eval_block(blk, g_root_env, fe, host)
+    let _ = g_stack_src.pop()
+    let _ = g_stack_fn.pop()
     let out = if g_ret_flag == 1 && g_mret.len() > 0 { g_mret[0] } else { VID_NIL }
     g_ret_flag = saved_ret; g_brk_flag = saved_brk
     out

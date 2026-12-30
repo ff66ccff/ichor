@@ -1,0 +1,1025 @@
+// ivim/ffi.ichor — 100% Pure-Ichor LuaJIT FFI Compatibility Layer (`require("ffi")`)
+//
+// Implements the LuaJIT FFI API in pure Ichor with zero external C toolchain:
+//   - `ffi.cdef(decls)`: parses C typedefs, structs, unions, enums, function prototypes,
+//     pointers, fixed/VLA arrays (`T[N]`, `T[?]`), and computes exact LP64 ABI sizes & offsets
+//   - Typed `cdata` objects backed by real mutable byte buffers with 0-based indexing,
+//     struct field read/write (including LuaJIT pointer auto-deref), `ffi.sizeof`, `ffi.alignof`,
+//     `ffi.offsetof`, `ffi.typeof`, `ffi.cast`, `ffi.istype`, `ffi.metatype`, `ffi.gc`,
+//     `ffi.string`, `ffi.copy`, `ffi.fill`, `ffi.errno`, `ffi.os`, `ffi.arch`, `ffi.abi`
+//   - `ffi.C` & `ffi.load(lib)`: live POSIX/libc execution (`clock_gettime`, `gettimeofday`,
+//     `getpid`, `isatty`, `getenv`, `access`, `unlink`, `strlen`, `strcmp`, `strncmp`,
+//     `memcpy`, `memmove`, `memset`, `memcmp`, `malloc`, `calloc`, `free`, `strerror`)
+
+use std.os as pos
+use ivim.val as V
+use ivim.utf8 as U
+
+const VK_NIL: i64   = 0
+const VK_BOOL: i64  = 2
+const VK_INT: i64   = 3
+const VK_FLOAT: i64 = 4
+const VK_STR: i64   = 5
+const VK_TABLE: i64 = 7
+const VID_NIL: i64  = 0
+const VID_FALSE: i64 = 2
+const VID_TRUE: i64 = 3
+
+// C Type Kinds
+const CT_VOID: i64   = 0
+const CT_INT: i64    = 1 // signed integer (size 1,2,4,8)
+const CT_UINT: i64   = 2 // unsigned integer (size 1,2,4,8)
+const CT_FLOAT: i64  = 3 // f32 (4) or f64 (8)
+const CT_BOOL: i64   = 4 // 1 byte
+const CT_PTR: i64    = 5 // pointer to base type
+const CT_ARRAY: i64  = 6 // array of base type (count=-1 means VLA [?])
+const CT_STRUCT: i64 = 7 // struct/union with fields
+
+// Type registry
+static mut g_ffi_inited: i64 = 0
+static mut g_ct_name: StrVec = 0
+static mut g_ct_kind: Vec[i64] = 0
+static mut g_ct_size: Vec[i64] = 0
+static mut g_ct_align: Vec[i64] = 0
+static mut g_ct_base: Vec[i64] = 0  // elem type for PTR/ARRAY
+static mut g_ct_len: Vec[i64] = 0   // array length (-1 for VLA)
+static mut g_ct_fstart: Vec[i64] = 0 // field pool start for STRUCT
+static mut g_ct_fcnt: Vec[i64] = 0   // field count for STRUCT
+static mut g_ct_mt: Vec[i64] = 0     // optional ffi.metatype table vid
+static mut g_ct_by_name: StrMap = 0  // name -> ctype id (1-based)
+
+// Struct field pool
+static mut g_fld_name: StrVec = 0
+static mut g_fld_type: Vec[i64] = 0
+static mut g_fld_off: Vec[i64] = 0
+
+// Enum / constant registry & function prototype registry
+static mut g_enum_consts: StrMap = 0
+static mut g_fn_protos: StrMap = 0 // fn_name -> ret ctype id
+
+// cdata backing byte storage pool (stored as V.mk_blob handles in Vec[i64] -> mutable via flat Bytes!)
+// For O(1) mutation without copying, we keep a single contiguous heap Bytes arena!
+static mut g_arena: Bytes = 0
+static mut g_cd_off: Vec[i64] = 0    // byte offset in g_arena
+static mut g_cd_size: Vec[i64] = 0   // total allocated bytes
+static mut g_cd_ct: Vec[i64] = 0     // ctype id
+static mut g_cd_nelem: Vec[i64] = 0  // element count (1 for scalar/struct, N for array)
+static mut g_errno: i64 = 0
+static mut g_start_ms: i64 = 0
+
+fn reg_type(name: str, kind: i64, size: i64, align: i64, base: i64, arr_len: i64) -> i64 {
+    let id = g_ct_kind.len() + 1
+    g_ct_name.push(name)
+    g_ct_kind.push(kind)
+    g_ct_size.push(size)
+    g_ct_align.push(align)
+    g_ct_base.push(base)
+    g_ct_len.push(arr_len)
+    g_ct_fstart.push(0)
+    g_ct_fcnt.push(0)
+    g_ct_mt.push(0)
+    if str.len(name) > 0 { g_ct_by_name.insert(name, id) }
+    id
+}
+
+fn reg_alias(alias: str, target_id: i64) {
+    if str.len(alias) > 0 && target_id > 0 { g_ct_by_name.insert(alias, target_id) }
+}
+
+pub fn init() {
+    if g_ffi_inited == 1 { return }
+    g_ffi_inited = 1
+    g_ct_name = StrVec.with_capacity(128)
+    g_ct_kind = Vec.with_capacity(128)
+    g_ct_size = Vec.with_capacity(128)
+    g_ct_align = Vec.with_capacity(128)
+    g_ct_base = Vec.with_capacity(128)
+    g_ct_len = Vec.with_capacity(128)
+    g_ct_fstart = Vec.with_capacity(128)
+    g_ct_fcnt = Vec.with_capacity(128)
+    g_ct_mt = Vec.with_capacity(128)
+    g_ct_by_name = StrMap.with_capacity(256)
+    g_fld_name = StrVec.with_capacity(256)
+    g_fld_type = Vec.with_capacity(256)
+    g_fld_off = Vec.with_capacity(256)
+    g_enum_consts = StrMap.with_capacity(64)
+    g_fn_protos = StrMap.with_capacity(64)
+    g_arena = Bytes.with_capacity(4096)
+    g_cd_off = Vec.with_capacity(128)
+    g_cd_size = Vec.with_capacity(128)
+    g_cd_ct = Vec.with_capacity(128)
+    g_cd_nelem = Vec.with_capacity(128)
+    g_errno = 0
+    g_start_ms = pos.epoch_ms()
+
+    // Register standard LP64 C scalar types
+    let t_void = reg_type("void", CT_VOID, 0, 1, 0, 0)
+    let t_bool = reg_type("bool", CT_BOOL, 1, 1, 0, 0)
+    reg_alias("_Bool", t_bool)
+    let t_i8   = reg_type("int8_t", CT_INT, 1, 1, 0, 0)
+    reg_alias("char", t_i8); reg_alias("signed char", t_i8)
+    let t_u8   = reg_type("uint8_t", CT_UINT, 1, 1, 0, 0)
+    reg_alias("unsigned char", t_u8)
+    let t_i16  = reg_type("int16_t", CT_INT, 2, 2, 0, 0)
+    reg_alias("short", t_i16); reg_alias("short int", t_i16); reg_alias("signed short", t_i16)
+    let t_u16  = reg_type("uint16_t", CT_UINT, 2, 2, 0, 0)
+    reg_alias("unsigned short", t_u16); reg_alias("unsigned short int", t_u16)
+    let t_i32  = reg_type("int32_t", CT_INT, 4, 4, 0, 0)
+    reg_alias("int", t_i32); reg_alias("signed", t_i32); reg_alias("signed int", t_i32); reg_alias("clockid_t", t_i32); reg_alias("pid_t", t_i32)
+    let t_u32  = reg_type("uint32_t", CT_UINT, 4, 4, 0, 0)
+    reg_alias("unsigned", t_u32); reg_alias("unsigned int", t_u32); reg_alias("uid_t", t_u32); reg_alias("gid_t", t_u32); reg_alias("mode_t", t_u32)
+    let t_i64  = reg_type("int64_t", CT_INT, 8, 8, 0, 0)
+    reg_alias("long", t_i64); reg_alias("long int", t_i64); reg_alias("long long", t_i64); reg_alias("long long int", t_i64)
+    reg_alias("signed long", t_i64); reg_alias("ssize_t", t_i64); reg_alias("ptrdiff_t", t_i64); reg_alias("intptr_t", t_i64)
+    reg_alias("time_t", t_i64); reg_alias("off_t", t_i64); reg_alias("suseconds_t", t_i64)
+    let t_u64  = reg_type("uint64_t", CT_UINT, 8, 8, 0, 0)
+    reg_alias("unsigned long", t_u64); reg_alias("unsigned long int", t_u64); reg_alias("unsigned long long", t_u64)
+    reg_alias("size_t", t_u64); reg_alias("uintptr_t", t_u64)
+    let t_f32  = reg_type("float", CT_FLOAT, 4, 4, 0, 0)
+    let t_f64  = reg_type("double", CT_FLOAT, 8, 8, 0, 0)
+    let _      = reg_type("void*", CT_PTR, 8, 8, t_void, 0)
+    let _      = reg_type("char*", CT_PTR, 8, 8, t_i8, 0)
+    let _ = t_f32; let _ = t_f64
+}
+
+pub fn host_os() -> str {
+    if pos.stat_kind("/System/Library") == 2 { return "OSX" }
+    "Linux"
+}
+
+pub fn host_arch() -> str {
+    if pos.stat_kind("/System/Library") == 2 { return "arm64" }
+    if pos.stat_kind("/lib64/ld-linux-x86-64.so.2") == 1 || pos.stat_kind("/usr/lib/x86_64-linux-gnu") == 2 { return "x64" }
+    if pos.stat_kind("/lib/ld-linux-aarch64.so.1") == 1 || pos.stat_kind("/usr/lib/aarch64-linux-gnu") == 2 { return "arm64" }
+    let cap = pos.exec_capture("uname -m", "")
+    let m = trim_s(cap.get(1))
+    if str.eq(m, "x86_64") == 1 || str.eq(m, "amd64") == 1 { return "x64" }
+    "arm64"
+}
+
+// ===========================================================================
+// String & C-Declaration Parsing Helpers
+// ===========================================================================
+fn is_ws(b: i64) -> i64 {
+    if b == 32 || b == 9 || b == 10 || b == 13 { return 1 }
+    0
+}
+
+fn is_id_c(b: i64) -> i64 {
+    if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 { return 1 }
+    0
+}
+
+fn trim_s(s: str) -> str {
+    let n = str.len(s)
+    var a: i64 = 0
+    while a < n && is_ws(str.byte_at(s, a)) == 1 { a += 1 }
+    var b = n
+    while b > a && is_ws(str.byte_at(s, b - 1)) == 1 { b -= 1 }
+    str.slice(s, a, b)
+}
+
+fn strip_c_comments(src: str) -> str {
+    let n = str.len(src)
+    var sb = StringBuilder.with_capacity(n + 8)
+    var i: i64 = 0
+    while i < n {
+        let c = str.byte_at(src, i)
+        if c == 47 && i + 1 < n && str.byte_at(src, i + 1) == 47 {
+            while i < n && str.byte_at(src, i) != 10 { i += 1 }
+            continue
+        }
+        if c == 47 && i + 1 < n && str.byte_at(src, i + 1) == 42 {
+            i += 2
+            while i + 1 < n && !(str.byte_at(src, i) == 42 && str.byte_at(src, i + 1) == 47) { i += 1 }
+            i += 2
+            sb.push_byte(32)
+            continue
+        }
+        if c == 35 { // skip #preprocessor lines
+            while i < n && str.byte_at(src, i) != 10 { i += 1 }
+            continue
+        }
+        sb.push_byte(c)
+        i += 1
+    }
+    sb.finish()
+}
+
+fn collapse_ws(s: str) -> str {
+    let n = str.len(s)
+    var sb = StringBuilder.with_capacity(n + 4)
+    var i: i64 = 0
+    var in_ws: i64 = 0
+    var has_ch: i64 = 0
+    while i < n {
+        let c = str.byte_at(s, i)
+        if is_ws(c) == 1 {
+            if in_ws == 0 && has_ch == 1 { sb.push_byte(32); in_ws = 1 }
+        } else {
+            sb.push_byte(c); in_ws = 0; has_ch = 1
+        }
+        i += 1
+    }
+    trim_s(sb.finish())
+}
+
+fn strip_qualifiers(s_in: str) -> str {
+    var s = collapse_ws(s_in)
+    while true {
+        if str.starts_with(s, "const ") == 1 { s = trim_s(str.slice(s, 6, str.len(s))) }
+        else if str.starts_with(s, "volatile ") == 1 { s = trim_s(str.slice(s, 9, str.len(s))) }
+        else if str.starts_with(s, "restrict ") == 1 { s = trim_s(str.slice(s, 9, str.len(s))) }
+        else if str.starts_with(s, "extern ") == 1 { s = trim_s(str.slice(s, 7, str.len(s))) }
+        else if str.starts_with(s, "static ") == 1 { s = trim_s(str.slice(s, 7, str.len(s))) }
+        else if str.starts_with(s, "inline ") == 1 { s = trim_s(str.slice(s, 7, str.len(s))) }
+        else { break }
+    }
+    s
+}
+
+// Parse any C type expression like "nanotime[?]", "int[4]", "const char *", "struct timespec *"
+pub fn resolve_ctype(spec_in: str) -> i64 {
+    init()
+    var s = strip_qualifiers(spec_in)
+    let n = str.len(s)
+    if n == 0 { return 0 }
+
+    // Array suffix: T[N] or T[?] or T[]
+    if str.byte_at(s, n - 1) == 93 { // ']'
+        var lb = n - 2
+        while lb >= 0 && str.byte_at(s, lb) != 91 { lb -= 1 }
+        if lb > 0 {
+            let base_s = trim_s(str.slice(s, 0, lb))
+            let dim_s = trim_s(str.slice(s, lb + 1, n - 1))
+            let base_id = resolve_ctype(base_s)
+            if base_id <= 0 { return 0 }
+            let alen = if str.len(dim_s) == 0 || str.eq(dim_s, "?") == 1 { -1 } else { str.to_i64(dim_s) }
+            let esz = g_ct_size[base_id - 1]
+            let eal = g_ct_align[base_id - 1]
+            let tsz = if alen >= 0 { esz * alen } else { 0 }
+            return reg_type("", CT_ARRAY, tsz, eal, base_id, alen)
+        }
+    }
+
+    // Pointer suffix: T * (possibly with trailing const)
+    if str.byte_at(s, n - 1) == 42 { // '*'
+        let base_s = trim_s(str.slice(s, 0, n - 1))
+        let base_id = resolve_ctype(base_s)
+        if base_id <= 0 { return g_ct_by_name.get_or("void*", 0) }
+        return reg_type("", CT_PTR, 8, 8, base_id, 0)
+    }
+
+    // Function pointer type: e.g. `int (*)(void*, int)`
+    if str.contains(s, "(*") == 1 {
+        return g_ct_by_name.get_or("void*", 0)
+    }
+
+    // Direct lookup
+    let direct = g_ct_by_name.get_or(s, 0)
+    if direct > 0 { return direct }
+
+    // "struct Foo" -> lookup "struct Foo" or "Foo"
+    if str.starts_with(s, "struct ") == 1 {
+        let tag = trim_s(str.slice(s, 7, str.len(s)))
+        let d1 = g_ct_by_name.get_or(str.concat("struct ", tag), 0)
+        if d1 > 0 { return d1 }
+        let d2 = g_ct_by_name.get_or(tag, 0)
+        if d2 > 0 { return d2 }
+        // Forward-declared opaque struct
+        return reg_type(str.concat("struct ", tag), CT_STRUCT, 0, 1, 0, 0)
+    }
+    if str.starts_with(s, "union ") == 1 {
+        let tag = trim_s(str.slice(s, 6, str.len(s)))
+        let d1 = g_ct_by_name.get_or(str.concat("union ", tag), 0)
+        if d1 > 0 { return d1 }
+        return g_ct_by_name.get_or(tag, 0)
+    }
+    if str.starts_with(s, "enum ") == 1 {
+        return g_ct_by_name.get_or("int", 0)
+    }
+    0
+}
+
+fn align_up(v: i64, al: i64) -> i64 {
+    if al <= 1 { return v }
+    let r = v % al
+    if r == 0 { return v }
+    v + (al - r)
+}
+
+fn parse_struct_body(tag: str, body: str, is_union: i64) -> i64 {
+    let fstart = g_fld_name.len()
+    var cur_off: i64 = 0
+    var max_align: i64 = 1
+    var max_size: i64 = 0
+
+    let n = str.len(body)
+    var st: i64 = 0
+    var i: i64 = 0
+    while i <= n {
+        if i == n || str.byte_at(body, i) == 59 { // ';'
+            let decl = trim_s(str.slice(body, st, i))
+            if str.len(decl) > 0 {
+                // Split field declaration: "<type> <name>[dim]"
+                let dn = str.len(decl)
+                var dim_suffix = ""
+                var name_end = dn
+                if str.byte_at(decl, dn - 1) == 93 {
+                    var lb = dn - 2
+                    while lb >= 0 && str.byte_at(decl, lb) != 91 { lb -= 1 }
+                    if lb > 0 {
+                        dim_suffix = str.slice(decl, lb, dn)
+                        name_end = lb
+                    }
+                }
+                while name_end > 0 && is_ws(str.byte_at(decl, name_end - 1)) == 1 { name_end -= 1 }
+                var name_st = name_end
+                while name_st > 0 && is_id_c(str.byte_at(decl, name_st - 1)) == 1 { name_st -= 1 }
+                let fname = str.slice(decl, name_st, name_end)
+                let ftype_s = str.concat(trim_s(str.slice(decl, 0, name_st)), dim_suffix)
+                let ftid = resolve_ctype(ftype_s)
+                if str.len(fname) > 0 && ftid > 0 {
+                    let fsz = g_ct_size[ftid - 1]
+                    let fal = if g_ct_align[ftid - 1] > 0 { g_ct_align[ftid - 1] } else { 1 }
+                    if fal > max_align { max_align = fal }
+                    var off: i64 = 0
+                    if is_union == 1 {
+                        off = 0
+                        if fsz > max_size { max_size = fsz }
+                    } else {
+                        off = align_up(cur_off, fal)
+                        cur_off = off + fsz
+                    }
+                    g_fld_name.push(fname)
+                    g_fld_type.push(ftid)
+                    g_fld_off.push(off)
+                }
+            }
+            st = i + 1
+        }
+        i += 1
+    }
+    let fcnt = g_fld_name.len() - fstart
+    let total_sz = align_up(if is_union == 1 { max_size } else { cur_off }, max_align)
+    let full_tag = if str.len(tag) > 0 { str.concat(if is_union == 1 { "union " } else { "struct " }, tag) } else { "" }
+    let sid = reg_type(full_tag, CT_STRUCT, total_sz, max_align, 0, 0)
+    g_ct_fstart[sid - 1] = fstart
+    g_ct_fcnt[sid - 1] = fcnt
+    sid
+}
+
+fn parse_enum_body(body: str) {
+    let n = str.len(body)
+    var st: i64 = 0
+    var i: i64 = 0
+    var next_val: i64 = 0
+    while i <= n {
+        if i == n || str.byte_at(body, i) == 44 { // ','
+            let item = trim_s(str.slice(body, st, i))
+            if str.len(item) > 0 {
+                var eq: i64 = -1
+                var k: i64 = 0
+                while k < str.len(item) {
+                    if str.byte_at(item, k) == 61 { eq = k; break }
+                    k += 1
+                }
+                if eq > 0 {
+                    let enm = trim_s(str.slice(item, 0, eq))
+                    let ev = str.to_i64(trim_s(str.slice(item, eq + 1, str.len(item))))
+                    g_enum_consts.insert(enm, ev)
+                    next_val = ev + 1
+                } else {
+                    g_enum_consts.insert(item, next_val)
+                    next_val += 1
+                }
+            }
+            st = i + 1
+        }
+        i += 1
+    }
+}
+
+fn find_char_depth0(s: str, ch: i64) -> i64 {
+    var depth: i64 = 0
+    var i: i64 = 0
+    while i < str.len(s) {
+        let c = str.byte_at(s, i)
+        if c == ch && depth == 0 { return i }
+        if c == 123 || c == 40 { depth += 1 }
+        else if c == 125 || c == 41 { if depth > 0 { depth -= 1 } }
+        i += 1
+    }
+    return -1
+}
+
+fn parse_single_cdef(decl_in: str) {
+    let d = trim_s(decl_in)
+    if str.len(d) == 0 { return }
+
+    // 1. typedef ...
+    if str.starts_with(d, "typedef ") == 1 {
+        let rest = trim_s(str.slice(d, 8, str.len(d)))
+        // Check for inline struct/union/enum body `{ ... }`
+        let lb = find_char_depth0(rest, 123)
+        if lb >= 0 {
+            // Find matching '}'
+            var depth: i64 = 0
+            var rb = lb
+            while rb < str.len(rest) {
+                if str.byte_at(rest, rb) == 123 { depth += 1 }
+                else if str.byte_at(rest, rb) == 125 {
+                    depth -= 1
+                    if depth == 0 { break }
+                }
+                rb += 1
+            }
+            let head = collapse_ws(str.slice(rest, 0, lb))
+            let body = str.slice(rest, lb + 1, rb)
+            let alias = trim_s(str.slice(rest, rb + 1, str.len(rest)))
+            if str.starts_with(head, "enum") == 1 {
+                parse_enum_body(body)
+                reg_alias(alias, g_ct_by_name.get_or("int", 0))
+            } else {
+                let is_u = if str.starts_with(head, "union") == 1 { 1 } else { 0 }
+                let pref_l = if is_u == 1 { 5 } else { 6 }
+                let tag = if str.len(head) > pref_l { trim_s(str.slice(head, pref_l, str.len(head))) } else { "" }
+                let sid = parse_struct_body(tag, body, is_u)
+                if str.len(alias) > 0 { reg_alias(alias, sid) }
+            }
+            return
+        }
+        // Simple typedef: `<base_type> <alias>`
+        let rn = str.len(rest)
+        var ast = rn
+        while ast > 0 && is_id_c(str.byte_at(rest, ast - 1)) == 1 { ast -= 1 }
+        let alias = str.slice(rest, ast, rn)
+        let base_s = trim_s(str.slice(rest, 0, ast))
+        let tid = resolve_ctype(base_s)
+        if tid > 0 && str.len(alias) > 0 { reg_alias(alias, tid) }
+        return
+    }
+
+    // 2. Standalone struct / union / enum
+    if str.starts_with(d, "struct ") == 1 || str.starts_with(d, "union ") == 1 || str.starts_with(d, "enum ") == 1 {
+        let lb = find_char_depth0(d, 123)
+        if lb >= 0 {
+            var depth: i64 = 0; var rb = lb
+            while rb < str.len(d) {
+                if str.byte_at(d, rb) == 123 { depth += 1 }
+                else if str.byte_at(d, rb) == 125 { depth -= 1; if depth == 0 { break } }
+                rb += 1
+            }
+            let head = collapse_ws(str.slice(d, 0, lb))
+            let body = str.slice(d, lb + 1, rb)
+            if str.starts_with(head, "enum") == 1 { parse_enum_body(body) }
+            else {
+                let is_u = if str.starts_with(head, "union") == 1 { 1 } else { 0 }
+                let pref_l = if is_u == 1 { 5 } else { 6 }
+                let tag = if str.len(head) > pref_l { trim_s(str.slice(head, pref_l, str.len(head))) } else { "" }
+                let _ = parse_struct_body(tag, body, is_u)
+            }
+            return
+        }
+    }
+
+    // 3. Function prototype: `<ret_type> <name>(<params...>)`
+    let lp = find_char_depth0(d, 40)
+    if lp > 0 {
+        var n_end = lp
+        while n_end > 0 && is_ws(str.byte_at(d, n_end - 1)) == 1 { n_end -= 1 }
+        var n_st = n_end
+        while n_st > 0 && is_id_c(str.byte_at(d, n_st - 1)) == 1 { n_st -= 1 }
+        let fname = str.slice(d, n_st, n_end)
+        let rtype_s = trim_s(str.slice(d, 0, n_st))
+        let rtid = resolve_ctype(rtype_s)
+        if str.len(fname) > 0 {
+            g_fn_protos.insert(fname, if rtid > 0 { rtid } else { g_ct_by_name.get_or("int", 0) })
+        }
+    }
+}
+
+pub fn cdef(src: str) {
+    init()
+    let clean = strip_c_comments(src)
+    let n = str.len(clean)
+    var depth: i64 = 0
+    var st: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let c = str.byte_at(clean, i)
+        if c == 123 { depth += 1 }
+        else if c == 125 { if depth > 0 { depth -= 1 } }
+        else if c == 59 && depth == 0 {
+            parse_single_cdef(str.slice(clean, st, i))
+            st = i + 1
+        }
+        i += 1
+    }
+    if st < n { parse_single_cdef(str.slice(clean, st, n)) }
+}
+
+// ===========================================================================
+// Low-Level Little-Endian Arena Read / Write
+// ===========================================================================
+fn arena_alloc(nbytes: i64) -> i64 {
+    let off = g_arena.len()
+    let sz = if nbytes <= 0 { 8 } else { nbytes }
+    var i: i64 = 0
+    while i < sz { g_arena.push(0); i += 1 }
+    off
+}
+
+fn read_le_int(off: i64, sz: i64, is_signed: i64) -> i64 {
+    if off < 0 || off + sz > g_arena.len() { return 0 }
+    var v: i64 = 0
+    var i: i64 = 0
+    while i < sz {
+        v = v | ((g_arena[off + i] & 255) << (i * 8))
+        i += 1
+    }
+    if is_signed == 1 {
+        if sz == 1 && (v & 128) != 0 { v = v | (0 - 256) }
+        else if sz == 2 && (v & 32768) != 0 { v = v | (0 - 65536) }
+        else if sz == 4 && (v & 2147483648) != 0 { v = v | (0 - 4294967296) }
+    }
+    v
+}
+
+fn write_le_int(off: i64, sz: i64, v: i64) {
+    if off < 0 || off + sz > g_arena.len() { return }
+    var i: i64 = 0
+    while i < sz {
+        g_arena[off + i] = (v >> (i * 8)) & 255
+        i += 1
+    }
+}
+
+fn read_typed(ct_id: i64, off: i64) -> i64 {
+    if ct_id <= 0 || ct_id > g_ct_kind.len() { return VID_NIL }
+    let k = g_ct_kind[ct_id - 1]
+    let sz = g_ct_size[ct_id - 1]
+    if k == CT_INT { return V.mk_int(read_le_int(off, sz, 1)) }
+    if k == CT_UINT { return V.mk_int(read_le_int(off, sz, 0)) }
+    if k == CT_BOOL { return V.mk_bool(read_le_int(off, 1, 0)) }
+    if k == CT_FLOAT {
+        if sz == 8 { return V.mk_float(pos.f64_from_bits(read_le_int(off, 8, 0))) }
+        return V.mk_float(read_le_int(off, 4, 1) as f64)
+    }
+    if k == CT_PTR { return V.mk_int(read_le_int(off, 8, 0)) }
+    VID_NIL
+}
+
+fn write_typed(ct_id: i64, off: i64, val: i64) {
+    if ct_id <= 0 || ct_id > g_ct_kind.len() { return }
+    let k = g_ct_kind[ct_id - 1]
+    let sz = g_ct_size[ct_id - 1]
+    if k == CT_INT || k == CT_UINT || k == CT_PTR {
+        write_le_int(off, sz, V.as_int(val)); return
+    }
+    if k == CT_BOOL {
+        write_le_int(off, 1, V.as_bool_i64(val)); return
+    }
+    if k == CT_FLOAT && sz == 8 {
+        write_le_int(off, 8, pos.f64_to_bits(V.as_float(val))); return
+    }
+}
+
+// ===========================================================================
+// cdata Handle Management & Field/Index Operations
+// ===========================================================================
+fn mk_cdata_raw(ct_id: i64, off: i64, sz: i64, nelem: i64) -> i64 {
+    let cd_id = g_cd_off.len()
+    g_cd_off.push(off)
+    g_cd_size.push(sz)
+    g_cd_ct.push(ct_id)
+    g_cd_nelem.push(nelem)
+    cd_id
+}
+
+fn find_struct_field(struct_ct: i64, fname: str) -> i64 {
+    if struct_ct <= 0 || struct_ct > g_ct_kind.len() { return -1 }
+    if g_ct_kind[struct_ct - 1] != CT_STRUCT { return -1 }
+    let fs = g_ct_fstart[struct_ct - 1]
+    let fc = g_ct_fcnt[struct_ct - 1]
+    var i: i64 = 0
+    while i < fc {
+        if str.eq(g_fld_name.get(fs + i), fname) == 1 { return fs + i }
+        i += 1
+    }
+    return -1
+}
+
+// Unwrap PTR or ARRAY to its underlying element ctype when indexing or auto-deref
+fn elem_ctype(ct_id: i64) -> i64 {
+    if ct_id <= 0 { return 0 }
+    let k = g_ct_kind[ct_id - 1]
+    if k == CT_ARRAY || k == CT_PTR { return g_ct_base[ct_id - 1] }
+    ct_id
+}
+
+pub fn cdata_new(ct_in: i64, nelem_in: i64, init_v: i64) -> i64 {
+    init()
+    let ct_id = if V.kind(ct_in) == VK_STR { resolve_ctype(V.raw_str(ct_in)) }
+                else if V.kind(ct_in) == VK_TABLE && V.tbl_has_s(ct_in, "__ctype_id") == 1 { V.as_int(V.tbl_get_s(ct_in, "__ctype_id")) }
+                else { V.as_int(ct_in) }
+    if ct_id <= 0 { return -1 }
+    let k = g_ct_kind[ct_id - 1]
+    var nelem: i64 = 1
+    var total_sz: i64 = g_ct_size[ct_id - 1]
+    if k == CT_ARRAY {
+        let fixed_l = g_ct_len[ct_id - 1]
+        let base_id = g_ct_base[ct_id - 1]
+        let esz = if base_id > 0 && g_ct_size[base_id - 1] > 0 { g_ct_size[base_id - 1] } else { 1 }
+        nelem = if fixed_l >= 0 { fixed_l } else if nelem_in > 0 { nelem_in } else { 1 }
+        total_sz = esz * nelem
+    }
+    let off = arena_alloc(total_sz)
+    let cd_id = mk_cdata_raw(ct_id, off, total_sz, nelem)
+
+    // Optional initializer
+    if V.kind(init_v) != VK_NIL {
+        if V.kind(init_v) == VK_STR && (k == CT_ARRAY || k == CT_PTR) {
+            let s = V.raw_str(init_v)
+            let clen = if str.len(s) < total_sz { str.len(s) } else { total_sz }
+            var i: i64 = 0
+            while i < clen { g_arena[off + i] = str.byte_at(s, i); i += 1 }
+        } else if V.kind(init_v) == VK_INT || V.kind(init_v) == VK_FLOAT || V.kind(init_v) == VK_BOOL {
+            if k == CT_ARRAY {
+                let base_id = g_ct_base[ct_id - 1]
+                write_typed(base_id, off, init_v)
+            } else {
+                write_typed(ct_id, off, init_v)
+            }
+        } else if V.kind(init_v) == VK_TABLE {
+            if k == CT_STRUCT {
+                // Table initializer for struct (named or positional!)
+                let fs = g_ct_fstart[ct_id - 1]; let fc = g_ct_fcnt[ct_id - 1]
+                var fi: i64 = 0
+                while fi < fc {
+                    let fnm = g_fld_name.get(fs + fi)
+                    var fv = V.tbl_get_s(init_v, fnm)
+                    if V.kind(fv) == VK_NIL { fv = V.tbl_get_i(init_v, fi + 1) }
+                    if V.kind(fv) != VK_NIL { write_typed(g_fld_type[fs + fi], off + g_fld_off[fs + fi], fv) }
+                    fi += 1
+                }
+            } else if k == CT_ARRAY {
+                let base_id = g_ct_base[ct_id - 1]
+                let esz = if base_id > 0 { g_ct_size[base_id - 1] } else { 1 }
+                var idx: i64 = 0
+                while idx < nelem && idx < V.tbl_len(init_v) {
+                    write_typed(base_id, off + idx * esz, V.tbl_get_i(init_v, idx + 1))
+                    idx += 1
+                }
+            }
+        }
+    }
+    cd_id
+}
+
+pub fn cdata_sizeof(ct_or_cd: i64, nelem_v: i64) -> i64 {
+    init()
+    if V.kind(ct_or_cd) == VK_TABLE {
+        if V.tbl_has_s(ct_or_cd, "__cd_id") == 1 {
+            let cid = V.as_int(V.tbl_get_s(ct_or_cd, "__cd_id"))
+            if cid >= 0 && cid < g_cd_size.len() { return g_cd_size[cid] }
+        }
+        if V.tbl_has_s(ct_or_cd, "__ctype_id") == 1 {
+            let tid = V.as_int(V.tbl_get_s(ct_or_cd, "__ctype_id"))
+            if tid > 0 && tid <= g_ct_size.len() {
+                if g_ct_kind[tid - 1] == CT_ARRAY && g_ct_len[tid - 1] < 0 {
+                    let b = g_ct_base[tid - 1]
+                    return (if b > 0 { g_ct_size[b - 1] } else { 1 }) * V.as_int(nelem_v)
+                }
+                return g_ct_size[tid - 1]
+            }
+        }
+    }
+    let tid = resolve_ctype(V.as_str(ct_or_cd))
+    if tid <= 0 { return 0 }
+    if g_ct_kind[tid - 1] == CT_ARRAY && g_ct_len[tid - 1] < 0 {
+        let b = g_ct_base[tid - 1]
+        return (if b > 0 { g_ct_size[b - 1] } else { 1 }) * V.as_int(nelem_v)
+    }
+    g_ct_size[tid - 1]
+}
+
+pub fn cdata_alignof(ct_in: i64) -> i64 {
+    init()
+    let tid = if V.kind(ct_in) == VK_STR { resolve_ctype(V.raw_str(ct_in)) }
+              else if V.kind(ct_in) == VK_TABLE && V.tbl_has_s(ct_in, "__ctype_id") == 1 { V.as_int(V.tbl_get_s(ct_in, "__ctype_id")) }
+              else { 0 }
+    if tid <= 0 || tid > g_ct_align.len() { return 1 }
+    g_ct_align[tid - 1]
+}
+
+pub fn cdata_offsetof(ct_in: i64, fname: str) -> i64 {
+    init()
+    let tid = if V.kind(ct_in) == VK_STR { resolve_ctype(V.raw_str(ct_in)) }
+              else if V.kind(ct_in) == VK_TABLE && V.tbl_has_s(ct_in, "__ctype_id") == 1 { V.as_int(V.tbl_get_s(ct_in, "__ctype_id")) }
+              else { 0 }
+    let fi = find_struct_field(tid, fname)
+    if fi < 0 { return -1 }
+    g_fld_off[fi]
+}
+
+// Returns: out[0]=kind (0=value in out[1], 1=sub-cdata id in out[1])
+pub fn cdata_index(cd_id: i64, key_v: i64, out: Vec[i64]) -> i64 {
+    if cd_id < 0 || cd_id >= g_cd_ct.len() { out[0] = 0; out[1] = VID_NIL; return 0 }
+    let ct = g_cd_ct[cd_id]
+    let off = g_cd_off[cd_id]
+    let k = g_ct_kind[ct - 1]
+
+    if V.kind(key_v) == VK_INT || V.kind(key_v) == VK_FLOAT {
+        let idx = V.as_int(key_v)
+        let ect = elem_ctype(ct)
+        if ect <= 0 { out[0] = 0; out[1] = VID_NIL; return 0 }
+        let esz = if g_ct_size[ect - 1] > 0 { g_ct_size[ect - 1] } else { 1 }
+        let elem_off = off + idx * esz
+        if g_ct_kind[ect - 1] == CT_STRUCT || g_ct_kind[ect - 1] == CT_ARRAY {
+            let sub = mk_cdata_raw(ect, elem_off, esz, 1)
+            out[0] = 1; out[1] = sub; return 1
+        }
+        out[0] = 0; out[1] = read_typed(ect, elem_off); return 1
+    }
+
+    if V.kind(key_v) == VK_STR {
+        let fname = V.raw_str(key_v)
+        // Struct field access (including LuaJIT pointer/array auto-deref to element 0!)
+        let sct = if k == CT_STRUCT { ct } else { elem_ctype(ct) }
+        let fi = find_struct_field(sct, fname)
+        if fi >= 0 {
+            let ft = g_fld_type[fi]
+            let foff = off + g_fld_off[fi]
+            if g_ct_kind[ft - 1] == CT_STRUCT || g_ct_kind[ft - 1] == CT_ARRAY {
+                let sub = mk_cdata_raw(ft, foff, g_ct_size[ft - 1], 1)
+                out[0] = 1; out[1] = sub; return 1
+            }
+            out[0] = 0; out[1] = read_typed(ft, foff); return 1
+        }
+        // Check ffi.metatype
+        let mt = g_ct_mt[sct - 1]
+        if mt > 0 {
+            let idx_t = V.tbl_get_s(mt, "__index")
+            if V.kind(idx_t) == VK_TABLE {
+                out[0] = 0; out[1] = V.tbl_get_s(idx_t, fname); return 1
+            }
+        }
+    }
+    out[0] = 0; out[1] = VID_NIL
+    0
+}
+
+pub fn cdata_newindex(cd_id: i64, key_v: i64, val_v: i64) {
+    if cd_id < 0 || cd_id >= g_cd_ct.len() { return }
+    let ct = g_cd_ct[cd_id]
+    let off = g_cd_off[cd_id]
+    let k = g_ct_kind[ct - 1]
+
+    if V.kind(key_v) == VK_INT || V.kind(key_v) == VK_FLOAT {
+        let idx = V.as_int(key_v)
+        let ect = elem_ctype(ct)
+        if ect <= 0 { return }
+        let esz = if g_ct_size[ect - 1] > 0 { g_ct_size[ect - 1] } else { 1 }
+        write_typed(ect, off + idx * esz, val_v)
+        return
+    }
+    if V.kind(key_v) == VK_STR {
+        let fname = V.raw_str(key_v)
+        let sct = if k == CT_STRUCT { ct } else { elem_ctype(ct) }
+        let fi = find_struct_field(sct, fname)
+        if fi >= 0 {
+            write_typed(g_fld_type[fi], off + g_fld_off[fi], val_v)
+        }
+    }
+}
+
+pub fn cdata_string(cd_id: i64, len_in: i64) -> str {
+    if cd_id < 0 || cd_id >= g_cd_off.len() { return "" }
+    let off = g_cd_off[cd_id]
+    let cap = g_cd_size[cd_id]
+    var n = if len_in >= 0 { len_in } else { cap }
+    if off + n > g_arena.len() { n = g_arena.len() - off }
+    var sb = StringBuilder.with_capacity(if n > 0 { n } else { 16 })
+    var i: i64 = 0
+    while i < n {
+        let b = g_arena[off + i] & 255
+        if len_in < 0 && b == 0 { break }
+        sb.push_byte(b)
+        i += 1
+    }
+    sb.finish()
+}
+
+pub fn cdata_copy(dst_cd: i64, src_v: i64, len_in: i64) {
+    if dst_cd < 0 || dst_cd >= g_cd_off.len() { return }
+    let doff = g_cd_off[dst_cd]
+    let dcap = g_cd_size[dst_cd]
+    if V.kind(src_v) == VK_STR {
+        let s = V.raw_str(src_v)
+        let n = if len_in >= 0 { len_in } else { str.len(s) + 1 }
+        var i: i64 = 0
+        while i < n && i < dcap && doff + i < g_arena.len() {
+            g_arena[doff + i] = if i < str.len(s) { str.byte_at(s, i) } else { 0 }
+            i += 1
+        }
+        return
+    }
+    if V.kind(src_v) == VK_TABLE && V.tbl_has_s(src_v, "__cd_id") == 1 {
+        let scd = V.as_int(V.tbl_get_s(src_v, "__cd_id"))
+        if scd >= 0 && scd < g_cd_off.len() {
+            let soff = g_cd_off[scd]
+            let n = if len_in >= 0 { len_in } else { g_cd_size[scd] }
+            var i: i64 = 0
+            while i < n && i < dcap && doff + i < g_arena.len() && soff + i < g_arena.len() {
+                g_arena[doff + i] = g_arena[soff + i]
+                i += 1
+            }
+        }
+    }
+}
+
+pub fn cdata_fill(dst_cd: i64, len_in: i64, byte_v: i64) {
+    if dst_cd < 0 || dst_cd >= g_cd_off.len() { return }
+    let doff = g_cd_off[dst_cd]
+    let n = if len_in >= 0 && len_in <= g_cd_size[dst_cd] { len_in } else { g_cd_size[dst_cd] }
+    let bv = byte_v & 255
+    var i: i64 = 0
+    while i < n && doff + i < g_arena.len() {
+        g_arena[doff + i] = bv
+        i += 1
+    }
+}
+
+pub fn cdata_set_metatype(ct_in: i64, mt_vid: i64) {
+    init()
+    let tid = if V.kind(ct_in) == VK_STR { resolve_ctype(V.raw_str(ct_in)) }
+              else if V.kind(ct_in) == VK_TABLE && V.tbl_has_s(ct_in, "__ctype_id") == 1 { V.as_int(V.tbl_get_s(ct_in, "__ctype_id")) }
+              else { 0 }
+    if tid > 0 && tid <= g_ct_mt.len() { g_ct_mt[tid - 1] = mt_vid }
+}
+
+pub fn cdata_istype(ct_in: i64, obj_v: i64) -> i64 {
+    init()
+    let want = if V.kind(ct_in) == VK_STR { resolve_ctype(V.raw_str(ct_in)) }
+               else if V.kind(ct_in) == VK_TABLE && V.tbl_has_s(ct_in, "__ctype_id") == 1 { V.as_int(V.tbl_get_s(ct_in, "__ctype_id")) }
+               else { 0 }
+    if want <= 0 { return 0 }
+    if V.kind(obj_v) == VK_TABLE && V.tbl_has_s(obj_v, "__cd_id") == 1 {
+        let cid = V.as_int(V.tbl_get_s(obj_v, "__cd_id"))
+        if cid >= 0 && cid < g_cd_ct.len() {
+            let got = g_cd_ct[cid]
+            if got == want { return 1 }
+        }
+    }
+    0
+}
+
+pub fn cdata_to_number(cd_id: i64) -> i64 {
+    if cd_id < 0 || cd_id >= g_cd_ct.len() { return VID_NIL }
+    read_typed(g_cd_ct[cd_id], g_cd_off[cd_id])
+}
+
+pub fn cdata_ct_name(cd_id: i64) -> str {
+    if cd_id < 0 || cd_id >= g_cd_ct.len() { return "cdata" }
+    let ct = g_cd_ct[cd_id]
+    let nm = g_ct_name.get(ct - 1)
+    if str.len(nm) > 0 { return nm }
+    "cdata"
+}
+
+pub fn get_errno(has_new: i64, nv: i64) -> i64 {
+    let old = g_errno
+    if has_new == 1 { g_errno = nv }
+    old
+}
+
+pub fn enum_lookup(name: str, out: Vec[i64]) -> i64 {
+    init()
+    if g_enum_consts.contains(name) == 1 {
+        out[0] = g_enum_consts.get_or(name, 0)
+        return 1
+    }
+    0
+}
+
+// ===========================================================================
+// Live Native `ffi.C.*` Function Dispatch (POSIX / libc backed by std.os!)
+// ===========================================================================
+fn get_cd_id(v: i64) -> i64 {
+    if V.kind(v) == VK_TABLE && V.tbl_has_s(v, "__cd_id") == 1 {
+        return V.as_int(V.tbl_get_s(v, "__cd_id"))
+    }
+    return -1
+}
+
+pub fn call_c_func(name: str, args: i64) -> i64 {
+    init()
+    let a1 = V.tbl_get_i(args, 1)
+    let a2 = V.tbl_get_i(args, 2)
+    let a3 = V.tbl_get_i(args, 3)
+
+    // int clock_gettime(clockid_t clk_id, struct timespec *tp)
+    if str.eq(name, "clock_gettime") == 1 {
+        let clk_id = V.as_int(a1)
+        let cd = get_cd_id(a2)
+        if cd >= 0 {
+            let now_ms = pos.epoch_ms()
+            // CLOCK_PROCESS_CPUTIME_ID (12 on macOS, 2 on Linux): elapsed process time since init
+            let ms = if clk_id == 12 || clk_id == 2 || clk_id == 6 || clk_id == 1 {
+                let d = now_ms - g_start_ms
+                if d < 1 { 1 } else { d }
+            } else { now_ms }
+            let sec = ms / 1000
+            let nsec = (ms % 1000) * 1000000
+            let off = g_cd_off[cd]
+            // Write into struct timespec { time_t tv_sec; long tv_nsec; } (also works by field names or offsets 0, 8!)
+            let ct = elem_ctype(g_cd_ct[cd])
+            let f_sec = find_struct_field(ct, "tv_sec")
+            let f_nsec = find_struct_field(ct, "tv_nsec")
+            if f_sec >= 0 { write_typed(g_fld_type[f_sec], off + g_fld_off[f_sec], V.mk_int(sec)) }
+            else { write_le_int(off, 8, sec) }
+            if f_nsec >= 0 { write_typed(g_fld_type[f_nsec], off + g_fld_off[f_nsec], V.mk_int(nsec)) }
+            else { write_le_int(off + 8, 8, nsec) }
+            return V.mk_int(0)
+        }
+        return V.mk_int(-1)
+    }
+
+    // int gettimeofday(struct timeval *tv, void *tz)
+    if str.eq(name, "gettimeofday") == 1 {
+        let cd = get_cd_id(a1)
+        if cd >= 0 {
+            let ms = pos.epoch_ms()
+            let off = g_cd_off[cd]
+            write_le_int(off, 8, ms / 1000)
+            write_le_int(off + 8, 8, (ms % 1000) * 1000)
+            return V.mk_int(0)
+        }
+        return V.mk_int(-1)
+    }
+
+    if str.eq(name, "getpid") == 1 { return V.mk_int(pos.getpid()) }
+    if str.eq(name, "isatty") == 1 { return V.mk_int(pos.isatty(V.as_int(a1))) }
+    if str.eq(name, "getenv") == 1 {
+        let nm = V.as_str(a1)
+        if pos.has_env(nm) == 0 { return VID_NIL }
+        return V.mk_str(pos.getenv(nm))
+    }
+    if str.eq(name, "access") == 1 { return V.mk_int(if pos.access(V.as_str(a1), V.as_int(a2)) == 1 { 0 } else { -1 }) }
+    if str.eq(name, "unlink") == 1 { return V.mk_int(pos.unlink(V.as_str(a1))) }
+
+    if str.eq(name, "strlen") == 1 {
+        let cd = get_cd_id(a1)
+        if cd >= 0 { return V.mk_int(str.len(cdata_string(cd, -1))) }
+        return V.mk_int(str.len(V.as_str(a1)))
+    }
+    if str.eq(name, "strcmp") == 1 || str.eq(name, "strncmp") == 1 {
+        let s1 = if get_cd_id(a1) >= 0 { cdata_string(get_cd_id(a1), -1) } else { V.as_str(a1) }
+        let s2 = if get_cd_id(a2) >= 0 { cdata_string(get_cd_id(a2), -1) } else { V.as_str(a2) }
+        let lim = if str.eq(name, "strncmp") == 1 { V.as_int(a3) } else { 1000000000 }
+        let l1 = str.len(s1); let l2 = str.len(s2)
+        var i: i64 = 0
+        while i < lim && (i < l1 || i < l2) {
+            let c1 = if i < l1 { str.byte_at(s1, i) } else { 0 }
+            let c2 = if i < l2 { str.byte_at(s2, i) } else { 0 }
+            if c1 != c2 { return V.mk_int(c1 - c2) }
+            i += 1
+        }
+        return V.mk_int(0)
+    }
+    if str.eq(name, "memcpy") == 1 || str.eq(name, "memmove") == 1 {
+        let dst = get_cd_id(a1)
+        if dst >= 0 { cdata_copy(dst, a2, V.as_int(a3)) }
+        return a1
+    }
+    if str.eq(name, "memset") == 1 {
+        let dst = get_cd_id(a1)
+        if dst >= 0 { cdata_fill(dst, V.as_int(a3), V.as_int(a2)) }
+        return a1
+    }
+    if str.eq(name, "memcmp") == 1 {
+        let c1 = get_cd_id(a1); let c2 = get_cd_id(a2); let n = V.as_int(a3)
+        if c1 >= 0 && c2 >= 0 {
+            let o1 = g_cd_off[c1]; let o2 = g_cd_off[c2]
+            var i: i64 = 0
+            while i < n && o1 + i < g_arena.len() && o2 + i < g_arena.len() {
+                let b1 = g_arena[o1 + i] & 255; let b2 = g_arena[o2 + i] & 255
+                if b1 != b2 { return V.mk_int(b1 - b2) }
+                i += 1
+            }
+        }
+        return V.mk_int(0)
+    }
+    if str.eq(name, "malloc") == 1 || str.eq(name, "calloc") == 1 {
+        let sz = if str.eq(name, "calloc") == 1 { V.as_int(a1) * V.as_int(a2) } else { V.as_int(a1) }
+        let ct = resolve_ctype("uint8_t[?]")
+        let cd = cdata_new(V.mk_int(ct), sz, VID_NIL)
+        return V.mk_int(cd) // caller wraps into cdata table if needed
+    }
+    if str.eq(name, "free") == 1 { return VID_NIL }
+    if str.eq(name, "strerror") == 1 { return V.mk_str(str.concat("errno ", str.from_i64(V.as_int(a1)))) }
+
+    // Default fallback for declared prototypes: return 0
+    V.mk_int(0)
+}

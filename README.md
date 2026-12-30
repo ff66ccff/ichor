@@ -12,7 +12,7 @@
   <a href="https://ichorlang.org">Website</a> ·
   <a href="docs/SPEC.md">Language Spec</a> ·
   <a href="docs/VS_GRACE.md">Benchmarks &amp; Audit</a> ·
-  <a href="docs/NEOVIM.md">Neovim v0.13.0</a> ·
+  <a href="docs/IVIM.md">ivim (Neovim + FFI)</a> ·
   <a href="docs/BROWSER.md">Browser Engine</a> ·
   <a href="CHANGELOG.md">Changelog</a>
 </p>
@@ -87,7 +87,7 @@ See [`docs/SPEC.md`](docs/SPEC.md) for the full language specification and [`exa
 | **Tooling &amp; Stack Traces** | [`compiler/lsp.ichor`](compiler/lsp.ichor), [`compiler/fmt.ichor`](compiler/fmt.ichor) | Built-in JSON-RPC 2.0 `ichor lsp` (diagnostics, hover, definition, documentSymbol, completion), idempotent `ichor fmt`, timed multi-file `ichor test`, and zero-DWARF source-mapped runtime stack traces via `panic(msg)` on macOS/Linux/Windows. |
 | **Wasm32 UI & Website** | [`std/ui.ichor`](std/ui.ichor), [`site/app.ichor`](site/app.ichor) | Declarative binary-DOM Wasm32 UI library powering [ichorlang.org](https://ichorlang.org). |
 | **POSIX OS &amp; Terminal** | [`std/os.ichor`](std/os.ichor) | Capability-gated POSIX terminal raw mode &amp; `TIOCGWINSZ`, `poll`, filesystem (`stat`/`lstat`/`realpath`/`readlink`/`listdir`), pipes, `spawn_argv`, Unix domain sockets (`macos-arm64`, `linux-x64`, `linux-arm64`). |
-| **Neovim v0.13.0** | [`nvim/`](nvim/), [`docs/NEOVIM.md`](docs/NEOVIM.md) | 100% pure-Ichor Neovim v0.13.0 (API Level 15, `17,783` LOC): pure-Ichor Lua 5.1/LuaJIT VM, `vim.*` stdlib, Vimscript, **379/379 options**, **169 API functions**, **69/69 UI events**, modal editing + v0.13.0 Multiple Cursors, 24-bit TrueColor TUI, and two-way Msgpack-RPC (`--embed`, `--listen`, `--server --remote*`) verified **61/61 differentially against official Neovim v0.13.0**. |
+| **`ivim` Editor** | [`ivim/`](ivim/), [`docs/IVIM.md`](docs/IVIM.md) | 100% pure-Ichor modal editor (`20,214` LOC) with **Neovim v0.13.0 (API Level 15)** parity + **LuaJIT/FFI compatibility layer (`require("ffi")`)**: pure-Ichor Lua 5.1/LuaJIT VM, `ffi.cdef`/`cdata`/`ffi.C.*`, `vim.*` stdlib, Vimscript, **379/379 options**, **169 API functions**, **69/69 UI events**, modal editing + v0.13.0 Multiple Cursors, 24-bit TrueColor TUI, and two-way Msgpack-RPC (`--embed`, `--listen`, `--server --remote*`). Verified **62/62 differentially against official Neovim v0.13.0** and runs real unmodified **`lazy.nvim`** (including `:Lazy` Home & Profile UI). |
 | **Web Browser Engine** | [`browser/`](browser/), [`docs/BROWSER.md`](docs/BROWSER.md) | Pure-Ichor browser engine (TLS 1.3, HTML5, CSS4/Flex/Grid/Tables, JS/Wasm32 VM, TrueType CJK, macOS AppKit GUI). |
 
 <p align="center">
@@ -103,7 +103,7 @@ See [`docs/SPEC.md`](docs/SPEC.md) for the full language specification and [`exa
 Every commit runs on `ubuntu-latest`, `macos-latest`, and `windows-latest` with zero Clang, LLVM, or MSVC installed:
 
 - **35/35 Soundness & Fuzzing Suite** ([`tests/soundness_audit.ichor`](tests/soundness_audit.ichor)): Anti-cheat mutation tests, strict parser/type/move/capability checks, Wasm32 `f64`/cast VM execution & validation, **211** crash-fuzz cases ([`tests/compiler_fuzz.ichor`](tests/compiler_fuzz.ichor)), **256** differential codegen kernels ([`tests/diff_fuzz.ichor`](tests/diff_fuzz.ichor)), **machine-checkable randomized verifier soundness oracle** ([`tests/verifier_fuzz.ichor`](tests/verifier_fuzz.ichor): 46 crafted exploits + 256 random programs, `0` unsound accepts), live DB/HTTP/HTTPS TLS 1.3 suites, 8-thread HW atomics/Mutex/RwLock/Channel stress tests, declarative `extern` FFI + capability rejection, `ichor lsp`/`fmt`/`test` + source-mapped `panic()` stack traces, and zero-MSVC Windows PE32+ verification.
-- **Neovim v0.13.0 Conformance & POSIX OS Suite** ([`nvim/test_suite.ichor`](nvim/test_suite.ichor), [`tests/os_runtime_test.ichor`](tests/os_runtime_test.ichor)): 6-layer pure-Ichor Neovim v0.13.0 CI suite + **61/61 differential oracle parity** against official upstream `NVIM v0.13.0` (379/379 options, 169 APIs, 69/69 UI events, 3-direction live Msgpack-RPC cross-interop, interactive PTY TUI).
+- **`ivim` (Neovim v0.13.0 + LuaJIT/FFI) & POSIX OS Suite** ([`ivim/test_suite.ichor`](ivim/test_suite.ichor), [`tests/os_runtime_test.ichor`](tests/os_runtime_test.ichor)): 7-layer pure-Ichor CI suite + **62/62 differential oracle parity** against official upstream `NVIM v0.13.0` (379/379 options, 169 APIs, 69/69 UI events, LuaJIT FFI parity, 3-direction live Msgpack-RPC cross-interop, interactive PTY TUI, and live upstream **`lazy.nvim`** verification).
 - **18/18 Bit-Exact Benchmarks & Measured ABBA Optimizations**: `v0.5.0` adds MIR inlining, loop-invariant `f64` hoisting, per-slot call-crossing register promotion, signed pow2 division strength reduction, and ARMv8.2 Crypto HW SHA-256 (**20.47×** on Apple Silicon: `592.4 → 28.9 ms` for 64 MB; **1.50×** `quicksort`; **1.35×/1.26×** `spectral_norm`; **1.32×** `nbody`; **1.23×** x86-64 `mandelbrot`; full ABBA tables & honest tradeoffs in [`CHANGELOG.md`](CHANGELOG.md) and [`docs/VS_GRACE.md`](docs/VS_GRACE.md)).
 - **4-Platform Cross-Arch Bit-Identical Seeds**: All four `v0.5.0` compiler binaries match bit-for-bit across native macOS ARM64, Linux x86-64, and (for `windows-x64`) native Windows 11 self-hosting:
 

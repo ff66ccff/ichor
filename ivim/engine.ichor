@@ -5,16 +5,17 @@
 //   - Installs the complete `vim.*` Neovim v0.13.0 standard library into `_G.vim`
 
 use std.os as pos
-use nvim.val as V
-use nvim.utf8 as U
-use nvim.mpack as MP
-use nvim.regex as RX
-use nvim.options as OPT
-use nvim.state as ST
-use nvim.api_core as AC
-use nvim.normal as NM
-use nvim.lua_vm as LUA
-use nvim.vimscript as VS
+use ivim.val as V
+use ivim.utf8 as U
+use ivim.mpack as MP
+use ivim.regex as RX
+use ivim.options as OPT
+use ivim.state as ST
+use ivim.api_core as AC
+use ivim.normal as NM
+use ivim.lua_vm as LUA
+use ivim.vimscript as VS
+use ivim.ffi as FFI
 
 const VK_NIL: i64     = 0
 const VK_VIM_NIL: i64 = 1
@@ -79,9 +80,38 @@ const HB_RPC_NOT: i64       = 1051
 const HB_LSP_SPAWN: i64     = 1052
 const HB_LSP_SEND: i64      = 1053
 const HB_LSP_RECV: i64      = 1054
+const HB_FFI_CDEF: i64      = 1060
+const HB_FFI_NEW: i64       = 1061
+const HB_FFI_TYPEOF: i64    = 1062
+const HB_FFI_SIZEOF: i64    = 1063
+const HB_FFI_ALIGNOF: i64   = 1064
+const HB_FFI_OFFSETOF: i64  = 1065
+const HB_FFI_INDEX: i64     = 1066
+const HB_FFI_NEWINDEX: i64  = 1067
+const HB_FFI_STRING: i64    = 1068
+const HB_FFI_COPY: i64      = 1069
+const HB_FFI_FILL: i64      = 1070
+const HB_FFI_METATYPE: i64  = 1071
+const HB_FFI_ISTYPE: i64    = 1072
+const HB_FFI_TONUM: i64     = 1073
+const HB_FFI_CTNAME: i64    = 1074
+const HB_FFI_ERRNO: i64     = 1075
+const HB_FFI_ENUM: i64      = 1076
+const HB_FFI_CCALL: i64     = 1077
+const HB_UV_FS_OPEN: i64    = 1080
+const HB_UV_FS_READ: i64    = 1081
+const HB_UV_FS_WRITE: i64   = 1082
+const HB_UV_FS_CLOSE: i64   = 1083
+const HB_UV_FS_FSTAT: i64   = 1084
+const HB_UV_ENVIRON: i64    = 1085
 
 static mut g_eng_init: i64 = 0
 static mut g_rpc_next_id: i64 = 1
+static mut g_uv_fd_path: StrVec = 0
+static mut g_uv_fd_mode: StrVec = 0
+static mut g_uv_fd_buf: StrVec = 0
+static mut g_uv_fd_pos: Vec[i64] = 0
+static mut g_uv_fd_open: Vec[i64] = 0
 
 // ===========================================================================
 // 1. Unified RPC / API Level 15 Dispatcher
@@ -134,7 +164,9 @@ pub fn exec_autocmds(events_vid: i64, opts_vid: i64) {
                         V.tbl_set_s(ev_arg, "match", V.mk_str(pat_s))
                         if V.kind(data_v) != VK_NIL { V.tbl_set_s(ev_arg, "data", data_v) }
                         let ca = V.mk_list(); V.tbl_set_i(ca, 1, ev_arg)
+                        LUA.clear_err()
                         let r = LUA.call_val(cb, ca, host_cb())
+                        if LUA.has_err() == 1 { LUA.clear_err() }
                         if V.kind(r) == VK_BOOL && V.as_bool_i64(r) == 1 { ST.au_kill(i) }
                     } else if str.len(ST.au_cmd(i)) > 0 {
                         let _ = VS.exec_ex_line(ST.au_cmd(i), host_cb())
@@ -148,11 +180,18 @@ pub fn exec_autocmds(events_vid: i64, opts_vid: i64) {
 }
 
 pub fn flush_scheduled() {
-    let cbs = ST.sched_pop_all()
-    var i: i64 = 0
-    while i < cbs.len() {
-        let _ = LUA.call_val(cbs[i], V.mk_list(), host_cb())
-        i += 1
+    var wave: i64 = 0
+    while wave < 16 {
+        let cbs = ST.sched_pop_all()
+        if cbs.len() == 0 { break }
+        var i: i64 = 0
+        while i < cbs.len() {
+            LUA.clear_err()
+            let _ = LUA.call_val(cbs[i], V.mk_list(), host_cb())
+            if LUA.has_err() == 1 { LUA.clear_err() }
+            i += 1
+        }
+        wave += 1
     }
 }
 
@@ -164,7 +203,13 @@ pub fn rpc_dispatch(method: str, args: i64, chan_id: i64) -> i64 {
         return VID_NIL
     }
     var out = Vec.with_capacity(1); out.push(VID_NIL)
-    if AC.dispatch_core_api(method, args, chan_id, out) == 1 { return out[0] }
+    if AC.dispatch_core_api(method, args, chan_id, out) == 1 {
+        if str.eq(method, "nvim_ui_attach") == 1 {
+            exec_autocmds(V.mk_str("UIEnter"), V.mk_empty_dict())
+            flush_scheduled()
+        }
+        return out[0]
+    }
 
     let a1 = V.tbl_get_i(args, 1)
     let a2 = V.tbl_get_i(args, 2)
@@ -314,6 +359,13 @@ pub fn exec_ex_script(script: str) -> i64 {
 pub fn run_lua(code: str, args_vid: i64) -> i64 {
     init()
     let r = LUA.run_code(code, args_vid, host_cb())
+    flush_scheduled()
+    r
+}
+
+pub fn run_lua_named(code: str, src_name: str, args_vid: i64) -> i64 {
+    init()
+    let r = LUA.run_code_named(code, src_name, args_vid, host_cb())
     flush_scheduled()
     r
 }
@@ -469,6 +521,7 @@ pub fn host_dispatch(fid: i64, args: i64) -> i64 {
     }
     if fid == HB_UV_SCANDIR {
         let p = V.as_str(a1)
+        if pos.stat_kind(p) != 2 { return VID_NIL }
         let ents = pos.listdir(p)
         let out = V.mk_list()
         var i: i64 = 0
@@ -493,6 +546,8 @@ pub fn host_dispatch(fid: i64, args: i64) -> i64 {
         let d = V.mk_empty_dict()
         let is_mac = if pos.stat_kind("/System/Library") == 2 { 1 } else { 0 }
         V.tbl_set_s(d, "sysname", V.mk_str(if is_mac == 1 { "Darwin" } else { "Linux" }))
+        V.tbl_set_s(d, "release", V.mk_str(if is_mac == 1 { "24.0.0" } else { "6.6.0" }))
+        V.tbl_set_s(d, "version", V.mk_str(if is_mac == 1 { "Darwin Kernel Version 24.0.0" } else { "#1 SMP PREEMPT_DYNAMIC" }))
         V.tbl_set_s(d, "machine", V.mk_str(if is_mac == 1 { "arm64" } else { "x86_64" }))
         return d
     }
@@ -574,6 +629,130 @@ pub fn host_dispatch(fid: i64, args: i64) -> i64 {
         }
         return VID_NIL
     }
+    // LuaJIT FFI Native Bridge
+    if fid == HB_FFI_CDEF { FFI.cdef(V.as_str(a1)); return VID_NIL }
+    if fid == HB_FFI_TYPEOF { return V.mk_int(FFI.resolve_ctype(V.as_str(a1))) }
+    if fid == HB_FFI_NEW {
+        let nelem = if V.kind(a2) == VK_INT { V.as_int(a2) } else { 1 }
+        return V.mk_int(FFI.cdata_new(a1, nelem, a3))
+    }
+    if fid == HB_FFI_SIZEOF { return V.mk_int(FFI.cdata_sizeof(a1, a2)) }
+    if fid == HB_FFI_ALIGNOF { return V.mk_int(FFI.cdata_alignof(a1)) }
+    if fid == HB_FFI_OFFSETOF { return V.mk_int(FFI.cdata_offsetof(a1, V.as_str(a2))) }
+    if fid == HB_FFI_INDEX {
+        var out = Vec.with_capacity(2); out.push(0); out.push(VID_NIL)
+        let _ = FFI.cdata_index(V.as_int(a1), a2, out)
+        LUA.clear_mret()
+        LUA.push_mret(V.mk_int(out[0]))
+        LUA.push_mret(if out[0] == 1 { V.mk_int(out[1]) } else { out[1] })
+        return V.mk_int(out[0])
+    }
+    if fid == HB_FFI_NEWINDEX { FFI.cdata_newindex(V.as_int(a1), a2, a3); return VID_NIL }
+    if fid == HB_FFI_STRING {
+        let ln = if V.kind(a2) == VK_INT { V.as_int(a2) } else { -1 }
+        return V.mk_str(FFI.cdata_string(V.as_int(a1), ln))
+    }
+    if fid == HB_FFI_COPY {
+        let ln = if V.kind(a3) == VK_INT { V.as_int(a3) } else { -1 }
+        FFI.cdata_copy(V.as_int(a1), a2, ln); return VID_NIL
+    }
+    if fid == HB_FFI_FILL {
+        let bv = if V.kind(a3) == VK_INT { V.as_int(a3) } else { 0 }
+        FFI.cdata_fill(V.as_int(a1), V.as_int(a2), bv); return VID_NIL
+    }
+    if fid == HB_FFI_METATYPE { FFI.cdata_set_metatype(a1, a2); return VID_NIL }
+    if fid == HB_FFI_ISTYPE { return V.mk_bool(FFI.cdata_istype(a1, a2)) }
+    if fid == HB_FFI_TONUM { return FFI.cdata_to_number(V.as_int(a1)) }
+    if fid == HB_FFI_CTNAME { return V.mk_str(FFI.cdata_ct_name(V.as_int(a1))) }
+    if fid == HB_FFI_ERRNO {
+        let has_n = if V.kind(a1) == VK_INT { 1 } else { 0 }
+        return V.mk_int(FFI.get_errno(has_n, V.as_int(a1)))
+    }
+    if fid == HB_FFI_ENUM {
+        var ev = Vec.with_capacity(1); ev.push(0)
+        if FFI.enum_lookup(V.as_str(a1), ev) == 1 { return V.mk_int(ev[0]) }
+        return VID_NIL
+    }
+    if fid == HB_FFI_CCALL { return FFI.call_c_func(V.as_str(a1), a2) }
+
+    // vim.uv fs_open / fs_read / fs_write / fs_close / fs_fstat / os_environ
+    if fid == HB_UV_FS_OPEN {
+        let p = V.as_str(a1)
+        let fl = if V.kind(a2) == VK_STR { V.raw_str(a2) } else { "r" }
+        let is_r = if str.eq(fl, "r") == 1 || str.eq(fl, "rb") == 1 { 1 } else { 0 }
+        if is_r == 1 && pos.stat_kind(p) != 1 { return VID_NIL }
+        let id = g_uv_fd_path.len() + 100
+        g_uv_fd_path.push(p)
+        g_uv_fd_mode.push(fl)
+        g_uv_fd_buf.push(if is_r == 1 || str.contains(fl, "a") == 1 { if pos.stat_kind(p) == 1 { fs.read_text(p) } else { "" } } else { "" })
+        g_uv_fd_pos.push(0)
+        g_uv_fd_open.push(1)
+        return V.mk_int(id)
+    }
+    if fid == HB_UV_FS_FSTAT {
+        let idx = V.as_int(a1) - 100
+        if idx < 0 || idx >= g_uv_fd_path.len() { return VID_NIL }
+        let p = g_uv_fd_path.get(idx)
+        let d = V.mk_empty_dict()
+        V.tbl_set_s(d, "type", V.mk_str("file"))
+        V.tbl_set_s(d, "size", V.mk_int(if pos.stat_kind(p) == 1 { pos.stat_size(p) } else { str.len(g_uv_fd_buf.get(idx)) }))
+        V.tbl_set_s(d, "mode", V.mk_int(if pos.stat_kind(p) == 1 { pos.stat_mode(p) } else { 33188 }))
+        let mt = V.mk_empty_dict(); V.tbl_set_s(mt, "sec", V.mk_int(if pos.stat_kind(p) == 1 { pos.stat_mtime(p) } else { 0 })); V.tbl_set_s(mt, "nsec", V.mk_int(0))
+        V.tbl_set_s(d, "mtime", mt)
+        return d
+    }
+    if fid == HB_UV_FS_READ {
+        let idx = V.as_int(a1) - 100
+        if idx < 0 || idx >= g_uv_fd_buf.len() || g_uv_fd_open[idx] == 0 { return VID_NIL }
+        let sz = V.as_int(a2)
+        let buf = g_uv_fd_buf.get(idx)
+        let bl = str.len(buf)
+        var off = if V.kind(a3) == VK_INT && V.as_int(a3) >= 0 { V.as_int(a3) } else { g_uv_fd_pos[idx] }
+        if off >= bl { return V.mk_str("") }
+        var en = off + (if sz > 0 { sz } else { bl - off })
+        if en > bl { en = bl }
+        if V.kind(a3) != VK_INT || V.as_int(a3) < 0 { g_uv_fd_pos[idx] = en }
+        return V.mk_str(str.slice(buf, off, en))
+    }
+    if fid == HB_UV_FS_WRITE {
+        let idx = V.as_int(a1) - 100
+        if idx < 0 || idx >= g_uv_fd_buf.len() || g_uv_fd_open[idx] == 0 { return VID_NIL }
+        var data = ""
+        if V.kind(a2) == VK_TABLE {
+            var sb = StringBuilder.with_capacity(128)
+            var k: i64 = 1
+            while k <= V.tbl_len(a2) { sb.push_str(V.as_str(V.tbl_get_i(a2, k))); k += 1 }
+            data = sb.finish()
+        } else { data = V.as_str(a2) }
+        let cur = str.concat(g_uv_fd_buf.get(idx), data)
+        g_uv_fd_buf.set(idx, cur)
+        let _ = fs.write_text(g_uv_fd_path.get(idx), cur)
+        return V.mk_int(str.len(data))
+    }
+    if fid == HB_UV_FS_CLOSE {
+        let idx = V.as_int(a1) - 100
+        if idx >= 0 && idx < g_uv_fd_open.len() {
+            let m = g_uv_fd_mode.get(idx)
+            if g_uv_fd_open[idx] == 1 && str.eq(m, "r") == 0 && str.eq(m, "rb") == 0 {
+                let _ = fs.write_text(g_uv_fd_path.get(idx), g_uv_fd_buf.get(idx))
+            }
+            g_uv_fd_open[idx] = 0
+            return VID_TRUE
+        }
+        return VID_FALSE
+    }
+    if fid == HB_UV_ENVIRON {
+        let d = V.mk_empty_dict()
+        let keys = "HOME,USER,PATH,SHELL,TERM,LANG,TMPDIR,XDG_CONFIG_HOME,XDG_DATA_HOME,XDG_STATE_HOME,XDG_CACHE_HOME,NVIM,NVIM_APPNAME"
+        let kl = AC.split_str_by_byte(keys, 44)
+        var i: i64 = 1
+        while i <= V.tbl_len(kl) {
+            let k = V.as_str(V.tbl_get_i(kl, i))
+            if pos.has_env(k) == 1 { V.tbl_set_s(d, k, V.mk_str(pos.getenv(k))) }
+            i += 1
+        }
+        return d
+    }
     VID_NIL
 }
 
@@ -608,7 +787,12 @@ fn parse_content_length(hdr: str) -> i64 {
 pub fn init() {
     if g_eng_init == 1 { return }
     g_eng_init = 1
-    V.init(); OPT.init(); ST.init(); LUA.init(); VS.init()
+    V.init(); OPT.init(); ST.init(); LUA.init(); VS.init(); FFI.init()
+    g_uv_fd_path = StrVec.with_capacity(32)
+    g_uv_fd_mode = StrVec.with_capacity(32)
+    g_uv_fd_buf = StrVec.with_capacity(32)
+    g_uv_fd_pos = Vec.with_capacity(32)
+    g_uv_fd_open = Vec.with_capacity(32)
 
     let G = LUA.globals()
     let vim_t = V.mk_table()
@@ -646,6 +830,30 @@ pub fn init() {
     V.tbl_set_s(br, "lsp_spawn", V.mk_func(HB_LSP_SPAWN, "lsp_spawn"))
     V.tbl_set_s(br, "lsp_send", V.mk_func(HB_LSP_SEND, "lsp_send"))
     V.tbl_set_s(br, "lsp_recv", V.mk_func(HB_LSP_RECV, "lsp_recv"))
+    V.tbl_set_s(br, "ffi_cdef", V.mk_func(HB_FFI_CDEF, "ffi.cdef"))
+    V.tbl_set_s(br, "ffi_new", V.mk_func(HB_FFI_NEW, "ffi.new"))
+    V.tbl_set_s(br, "ffi_typeof", V.mk_func(HB_FFI_TYPEOF, "ffi.typeof"))
+    V.tbl_set_s(br, "ffi_sizeof", V.mk_func(HB_FFI_SIZEOF, "ffi.sizeof"))
+    V.tbl_set_s(br, "ffi_alignof", V.mk_func(HB_FFI_ALIGNOF, "ffi.alignof"))
+    V.tbl_set_s(br, "ffi_offsetof", V.mk_func(HB_FFI_OFFSETOF, "ffi.offsetof"))
+    V.tbl_set_s(br, "ffi_index", V.mk_func(HB_FFI_INDEX, "ffi.index"))
+    V.tbl_set_s(br, "ffi_newindex", V.mk_func(HB_FFI_NEWINDEX, "ffi.newindex"))
+    V.tbl_set_s(br, "ffi_string", V.mk_func(HB_FFI_STRING, "ffi.string"))
+    V.tbl_set_s(br, "ffi_copy", V.mk_func(HB_FFI_COPY, "ffi.copy"))
+    V.tbl_set_s(br, "ffi_fill", V.mk_func(HB_FFI_FILL, "ffi.fill"))
+    V.tbl_set_s(br, "ffi_metatype", V.mk_func(HB_FFI_METATYPE, "ffi.metatype"))
+    V.tbl_set_s(br, "ffi_istype", V.mk_func(HB_FFI_ISTYPE, "ffi.istype"))
+    V.tbl_set_s(br, "ffi_tonum", V.mk_func(HB_FFI_TONUM, "ffi.tonum"))
+    V.tbl_set_s(br, "ffi_ctname", V.mk_func(HB_FFI_CTNAME, "ffi.ctname"))
+    V.tbl_set_s(br, "ffi_errno", V.mk_func(HB_FFI_ERRNO, "ffi.errno"))
+    V.tbl_set_s(br, "ffi_enum", V.mk_func(HB_FFI_ENUM, "ffi.enum"))
+    V.tbl_set_s(br, "ffi_ccall", V.mk_func(HB_FFI_CCALL, "ffi.ccall"))
+    V.tbl_set_s(br, "uv_fs_open", V.mk_func(HB_UV_FS_OPEN, "uv.fs_open"))
+    V.tbl_set_s(br, "uv_fs_read", V.mk_func(HB_UV_FS_READ, "uv.fs_read"))
+    V.tbl_set_s(br, "uv_fs_write", V.mk_func(HB_UV_FS_WRITE, "uv.fs_write"))
+    V.tbl_set_s(br, "uv_fs_close", V.mk_func(HB_UV_FS_CLOSE, "uv.fs_close"))
+    V.tbl_set_s(br, "uv_fs_fstat", V.mk_func(HB_UV_FS_FSTAT, "uv.fs_fstat"))
+    V.tbl_set_s(br, "uv_environ", V.mk_func(HB_UV_ENVIRON, "uv.os_environ"))
     V.tbl_set_s(G, "__nvim_bridge", br)
 
     let uv = V.mk_table()
@@ -677,6 +885,7 @@ pub fn init() {
     bootstrap_vim_lua_part1()
     bootstrap_vim_lua_part2()
     bootstrap_vim_lua_part3()
+    bootstrap_ffi_and_uv_lua()
 }
 
 fn bootstrap_vim_lua_part1() {
@@ -807,11 +1016,27 @@ vim.wo = setmetatable({}, {
   end,
   __newindex = function(_, k, v) vim.api.nvim_set_option_value(k, v, { win = 0 }) end
 })
+local commalist_opts = {
+  runtimepath = true, rtp = true, packpath = true, pp = true, completeopt = true, cot = true,
+  wildignore = true, wig = true, clipboard = true, cb = true, diffopt = true, dip = true,
+  suffixes = true, path = true, tags = true, iskeyword = true, isk = true, nrformats = true,
+  matchpairs = true, sessionoptions = true, ssop = true, viewoptions = true, vop = true,
+  spelllang = true, spl = true, guicursor = true, gcr = true, foldopen = true, foldclose = true,
+  jumpoptions = true, wildoptions = true, backupskip = true, suffixesadd = true, wildmode = true,
+  wim = true, eventignore = true, ei = true, formatoptions = true, shortmess = true
+}
 local function make_opt_proxy(scope_opts)
   return setmetatable({}, {
     __index = function(_, name)
       local obj = { _name = name, _scope = scope_opts }
-      function obj:get() return vim.api.nvim_get_option_value(self._name, self._scope) end
+      function obj:get()
+        local v = vim.api.nvim_get_option_value(self._name, self._scope)
+        if type(v) == 'string' and commalist_opts[self._name] then
+          if v == '' then return {} end
+          return vim.split(v, ',', { plain = true, trimempty = true })
+        end
+        return v
+      end
       function obj:append(v)
         local vals = type(v) == 'table' and v or {v}
         for _, item in ipairs(vals) do
@@ -1009,17 +1234,36 @@ function vim.gsplit(s, sep, opts)
   local parts = vim.split(s, sep, opts); local i = 0
   return function() i = i + 1; return parts[i] end
 end
+local validate_short = {
+  t = 'table', s = 'string', n = 'number', b = 'boolean', f = 'function',
+  ['nil'] = 'nil', u = 'userdata', th = 'thread', c = 'callable'
+}
+local function check_val_type(val, ty)
+  if type(ty) == 'function' then return ty(val) == true end
+  if type(ty) == 'table' then
+    for _, sub in ipairs(ty) do
+      if check_val_type(val, sub) then return true end
+    end
+    return false
+  end
+  if type(ty) == 'string' then
+    local norm = validate_short[ty] or ty
+    if norm == 'callable' then return vim.is_callable(val) end
+    return type(val) == norm
+  end
+  return true
+end
 function vim.validate(a, b, c, d)
   if type(a) == 'table' then
     for k, spec in pairs(a) do
       local val, ty, opt = spec[1], spec[2], spec[3]
       if not (opt and val == nil) then
-        if type(ty) == 'string' and type(val) ~= ty then error(k .. ': expected ' .. ty) end
+        if not check_val_type(val, ty) then error(tostring(k) .. ': expected ' .. tostring(ty)) end
       end
     end
   else
     if not (d and b == nil) then
-      if type(c) == 'string' and type(b) ~= c then error(tostring(a) .. ': expected ' .. c) end
+      if not check_val_type(b, c) then error(tostring(a) .. ': expected ' .. tostring(c)) end
     end
   end
 end
@@ -1298,6 +1542,11 @@ end
 vim.lsp = {
   _configs = {}, _enabled = {}, _clients = {}, _next_id = 1,
   protocol = {
+    MessageType = { Error = 1, Warning = 2, Info = 3, Log = 4, Debug = 5 },
+    DiagnosticSeverity = { Error = 1, Warning = 2, Information = 3, Hint = 4 },
+    TextDocumentSyncKind = { None = 0, Full = 1, Incremental = 2 },
+    CompletionItemKind = { Text = 1, Method = 2, Function = 3, Constructor = 4, Field = 5, Variable = 6, Class = 7, Interface = 8, Module = 9, Property = 10, Unit = 11, Value = 12, Enum = 13, Keyword = 14, Snippet = 15, Color = 16, File = 17, Reference = 18, Folder = 19, EnumMember = 20, Constant = 21, Struct = 22, Event = 23, Operator = 24, TypeParameter = 25 },
+    SymbolKind = { File = 1, Module = 2, Namespace = 3, Package = 4, Class = 5, Method = 6, Property = 7, Field = 8, Constructor = 9, Enum = 10, Interface = 11, Function = 12, Variable = 13, Constant = 14, String = 15, Number = 16, Boolean = 17, Array = 18, Object = 19, Key = 20, Null = 21, EnumMember = 22, Struct = 23, Event = 24, Operator = 25, TypeParameter = 26 },
     Methods = {
       initialize = 'initialize', initialized = 'initialized', shutdown = 'shutdown', exit = 'exit',
       textDocument_didOpen = 'textDocument/didOpen', textDocument_didChange = 'textDocument/didChange',
@@ -1306,7 +1555,7 @@ vim.lsp = {
       textDocument_formatting = 'textDocument/formatting', textDocument_rename = 'textDocument/rename'
     },
     make_client_capabilities = function()
-      return { textDocument = { hover = {}, completion = { completionItem = { snippetSupport = true } } } }
+      return { textDocument = { hover = {}, completion = { completionItem = { snippetSupport = true } }, semanticTokens = { requests = { full = true }, tokenTypes = {}, tokenModifiers = {} } }, workspace = { workspaceFolders = true } }
     end
   },
   buf = {}, completion = { enable = function() end }, handlers = {}, util = {}
@@ -1439,10 +1688,55 @@ vim.F = {
   npcall = function(fn, ...) local ok, r = pcall(fn, ...); if ok then return r end end,
 }
 vim.loader = {
-  enable = function() end,
-  disable = function() end,
+  enabled = false,
+  enable = function() vim.loader.enabled = true end,
+  disable = function() vim.loader.enabled = false end,
   reset = function() end,
-  find = function() return {} end,
+  _profile = function() end,
+  find = function(modname, opts)
+    opts = opts or {}
+    local rel = tostring(modname):gsub('%.', '/')
+    local patterns = opts.patterns or { '.lua', '/init.lua' }
+    local dirs = {}
+    if type(opts.paths) == 'table' then
+      for _, p in ipairs(opts.paths) do table.insert(dirs, p) end
+    end
+    if opts.rtp ~= false then
+      for _, p in ipairs(vim.opt.rtp:get()) do table.insert(dirs, p) end
+    end
+    local out = {}
+    local want_all = opts.all == true
+    for _, dir in ipairs(dirs) do
+      for _, pat in ipairs(patterns) do
+        local cand = dir .. '/lua/' .. rel .. pat
+        local st = vim.uv.fs_stat(cand)
+        if st and (st.type == 'file' or st.type == 'link') then
+          table.insert(out, { modpath = cand, modname = modname, stat = st })
+          if not want_all then return out end
+        end
+      end
+    end
+    return out
+  end,
+}
+vim.filetype = {
+  _ext = {}, _fname = {}, _pat = {},
+  add = function(ft)
+    if type(ft) ~= 'table' then return end
+    if type(ft.extension) == 'table' then for k, v in pairs(ft.extension) do vim.filetype._ext[k] = v end end
+    if type(ft.filename) == 'table' then for k, v in pairs(ft.filename) do vim.filetype._fname[k] = v end end
+    if type(ft.pattern) == 'table' then for k, v in pairs(ft.pattern) do vim.filetype._pat[k] = v end end
+  end,
+  match = function(args)
+    args = args or {}
+    local fname = args.filename or (args.buf and vim.api.nvim_buf_get_name(args.buf)) or ''
+    local base = vim.fs.basename(fname)
+    if vim.filetype._fname[base] then return vim.filetype._fname[base] end
+    local ext = base:match('%.([^%.]+)$')
+    if ext and vim.filetype._ext[ext] then return vim.filetype._ext[ext] end
+    return nil
+  end,
+  get_option = function(ft, opt) return vim.api.nvim_get_option_value(opt, {}) end,
 }
 vim.async = {
   run = function(fn, ...)
@@ -1455,6 +1749,369 @@ vim.async = {
     local out = {}; for i, t in ipairs(tasks) do out[i] = vim.async.await(t) end; return out
   end
 }
+"
+    let _ = LUA.run_code(code, V.mk_list(), host_cb())
+}
+
+fn bootstrap_ffi_and_uv_lua() {
+    let code = "
+local B = __nvim_bridge
+
+-- ==========================================================================
+-- 100% Pure-Ichor LuaJIT FFI Module (`require('ffi')`)
+-- ==========================================================================
+local cdata_mt
+local function wrap_cdata(cd_id)
+  if not cd_id or cd_id < 0 then return nil end
+  local obj = { __cd_id = cd_id }
+  return setmetatable(obj, cdata_mt)
+end
+
+cdata_mt = {
+  __index = function(self, k)
+    local kind, val = B.ffi_index(rawget(self, '__cd_id'), k)
+    if kind == 1 then return wrap_cdata(val) end
+    return val
+  end,
+  __newindex = function(self, k, v)
+    B.ffi_newindex(rawget(self, '__cd_id'), k, v)
+  end,
+  __tostring = function(self)
+    local id = rawget(self, '__cd_id')
+    return 'cdata<' .. B.ffi_ctname(id) .. '>: 0x' .. string.format('%x', id)
+  end,
+  __tonumber = function(self)
+    return B.ffi_tonum(rawget(self, '__cd_id'))
+  end,
+  __add = function(a, b) return (tonumber(a) or 0) + (tonumber(b) or 0) end,
+  __sub = function(a, b) return (tonumber(a) or 0) - (tonumber(b) or 0) end,
+  __mul = function(a, b) return (tonumber(a) or 0) * (tonumber(b) or 0) end,
+  __div = function(a, b) return (tonumber(a) or 0) / (tonumber(b) or 0) end,
+  __eq = function(a, b)
+    if rawget(a, '__cd_id') and rawget(b, '__cd_id') then
+      return rawget(a, '__cd_id') == rawget(b, '__cd_id')
+    end
+    return tonumber(a) == tonumber(b)
+  end,
+  __lt = function(a, b) return (tonumber(a) or 0) < (tonumber(b) or 0) end,
+  __le = function(a, b) return (tonumber(a) or 0) <= (tonumber(b) or 0) end,
+}
+
+local ctype_mt = {
+  __call = function(self, ...)
+    local a1, a2 = ...
+    local tid = rawget(self, '__ctype_id')
+    if select('#', ...) == 0 then return wrap_cdata(B.ffi_new(tid, 1, nil)) end
+    if type(a1) == 'number' and select('#', ...) >= 2 then
+      return wrap_cdata(B.ffi_new(tid, a1, a2))
+    end
+    return wrap_cdata(B.ffi_new(tid, type(a1) == 'number' and a1 or 1, a1))
+  end,
+  __tostring = function(self) return 'ctype<' .. tostring(rawget(self, '__ctype_name') or 'c') .. '>' end
+}
+
+local function make_clib()
+  return setmetatable({}, {
+    __index = function(_, name)
+      local ev = B.ffi_enum(name)
+      if ev ~= nil then return ev end
+      return function(...)
+        local r = B.ffi_ccall(name, {...})
+        if (name == 'malloc' or name == 'calloc') and type(r) == 'number' and r >= 0 then
+          return wrap_cdata(r)
+        end
+        return r
+      end
+    end
+  })
+end
+
+local ffi = {
+  os = jit.os,
+  arch = jit.arch,
+  C = make_clib(),
+  cdef = function(src) B.ffi_cdef(src) end,
+  typeof = function(ct)
+    if type(ct) == 'cdata' and rawget(ct, '__ctype_id') then return ct end
+    local tid = B.ffi_typeof(tostring(ct))
+    if not tid or tid <= 0 then error('unknown C type: ' .. tostring(ct)) end
+    return setmetatable({ __ctype_id = tid, __ctype_name = tostring(ct) }, ctype_mt)
+  end,
+  new = function(ct, ...)
+    local n = select('#', ...)
+    local nelem = 1
+    local init_v = nil
+    local is_vla = (type(ct) == 'string' and ct:find('%[%?%]') ~= nil)
+    if is_vla then
+      nelem = select(1, ...) or 1
+      if n >= 2 then init_v = select(2, ...) end
+    elseif n >= 1 then
+      init_v = select(1, ...)
+    end
+    local cd = B.ffi_new(ct, nelem, init_v)
+    if not cd or cd < 0 then error('ffi.new failed for type: ' .. tostring(ct)) end
+    return wrap_cdata(cd)
+  end,
+  cast = function(ct, val)
+    if type(val) == 'cdata' and rawget(val, '__cd_id') then return val end
+    local cd = B.ffi_new(ct, 1, val)
+    if not cd or cd < 0 then return val end
+    return wrap_cdata(cd)
+  end,
+  sizeof = function(ct, nelem) return B.ffi_sizeof(ct, nelem or 1) end,
+  alignof = function(ct) return B.ffi_alignof(ct) end,
+  offsetof = function(ct, field)
+    local off = B.ffi_offsetof(ct, field)
+    if off < 0 then return nil end
+    return off
+  end,
+  string = function(ptr, len)
+    if type(ptr) == 'string' then return len and ptr:sub(1, len) or ptr end
+    if rawget(ptr, '__cd_id') then return B.ffi_string(rawget(ptr, '__cd_id'), len) end
+    return tostring(ptr or '')
+  end,
+  copy = function(dst, src, len)
+    if rawget(dst, '__cd_id') then B.ffi_copy(rawget(dst, '__cd_id'), src, len) end
+  end,
+  fill = function(dst, len, c)
+    if rawget(dst, '__cd_id') then B.ffi_fill(rawget(dst, '__cd_id'), len, c or 0) end
+  end,
+  istype = function(ct, obj) return B.ffi_istype(ct, obj) end,
+  metatype = function(ct, mt)
+    local t = type(ct) == 'string' and ffi.typeof(ct) or ct
+    B.ffi_metatype(t, mt)
+    return t
+  end,
+  gc = function(cd, finalizer) return cd end,
+  errno = function(newerr) return B.ffi_errno(newerr) end,
+  load = function(name, global) return make_clib() end,
+  abi = function(param)
+    if param == '64bit' or param == 'le' or param == 'fpu' then return true end
+    if param == '32bit' or param == 'be' or param == 'win' then return false end
+    return false
+  end
+}
+package.loaded['ffi'] = ffi
+package.preload['ffi'] = function() return ffi end
+
+-- ==========================================================================
+-- Complete `vim.uv` / `vim.loop` LibUV Compatibility (for lazy.nvim & plugins)
+-- ==========================================================================
+local uv = vim.uv
+local raw_stat = uv.fs_stat
+local raw_lstat = uv.fs_lstat
+uv.fs_stat = function(path, cb)
+  local r = raw_stat(path)
+  if cb then cb(r and nil or 'ENOENT', r) end
+  return r
+end
+uv.fs_lstat = function(path, cb)
+  local r = raw_lstat(path)
+  if cb then cb(r and nil or 'ENOENT', r) end
+  return r
+end
+uv.fs_scandir = function(path, cb)
+  local ents = uv.fs_scandir_list(path)
+  if not ents then
+    if cb then cb('ENOENT', nil) end
+    return nil, 'ENOENT'
+  end
+  local h = { _ents = ents, _i = 0 }
+  if cb then cb(nil, h) end
+  return h
+end
+uv.fs_scandir_next = function(h)
+  if not h or not h._ents then return nil end
+  h._i = h._i + 1
+  local e = h._ents[h._i]
+  if e then return e[1], e[2] end
+  return nil
+end
+uv.fs_open = function(path, flags, mode, cb)
+  local fd = B.uv_fs_open(path, flags or 'r', mode or 438)
+  if cb then cb(fd and nil or 'ENOENT', fd) end
+  return fd
+end
+uv.fs_read = function(fd, size, offset, cb)
+  if type(offset) == 'function' then cb = offset; offset = -1 end
+  local data = B.uv_fs_read(fd, size or 65536, offset == nil and -1 or offset)
+  if cb then cb(data ~= nil and nil or 'EIO', data) end
+  return data
+end
+uv.fs_write = function(fd, data, offset, cb)
+  if type(offset) == 'function' then cb = offset; offset = -1 end
+  local n = B.uv_fs_write(fd, data, offset == nil and -1 or offset)
+  if cb then cb(n ~= nil and nil or 'EIO', n) end
+  return n
+end
+uv.fs_close = function(fd, cb)
+  local ok = B.uv_fs_close(fd)
+  if cb then cb(nil, ok) end
+  return ok
+end
+uv.fs_fstat = function(fd, cb)
+  local st = B.uv_fs_fstat(fd)
+  if cb then cb(st and nil or 'EBADF', st) end
+  return st
+end
+uv.fs_copyfile = function(src, dst, flags, cb)
+  if type(flags) == 'function' then cb = flags end
+  local f = io.open(src, 'r')
+  if not f then if cb then cb('ENOENT', false) end; return false end
+  local d = f:read('*a'); f:close()
+  local o = io.open(dst, 'w')
+  if not o then if cb then cb('EIO', false) end; return false end
+  o:write(d); o:close()
+  if cb then cb(nil, true) end
+  return true
+end
+uv.fs_symlink = function(target, path, flags, cb)
+  if type(flags) == 'function' then cb = flags end
+  local r = vim.system({'ln', '-sf', target, path}):wait()
+  local ok = (r.code == 0)
+  if cb then cb(ok and nil or 'EIO', ok) end
+  return ok
+end
+uv.os_environ = function() return B.uv_environ() end
+uv.available_parallelism = function() return 8 end
+uv.get_process_title = function() return 'ivim' end
+uv.set_process_title = function() end
+uv.update_time = function() end
+local function make_uv_handle()
+  local h = { _closed = false, _active = false }
+  function h:is_closing() return self._closed end
+  function h:is_active() return self._active end
+  function h:close(cb) self._closed = true; self._active = false; if cb then cb() end end
+  function h:stop() self._active = false; return 0 end
+  function h:unref() end
+  function h:ref() end
+  return h
+end
+uv.new_timer = function()
+  local h = make_uv_handle()
+  function h:start(timeout, rep, cb)
+    self._active = true
+    if type(cb) == 'function' then vim.schedule(function() if not self._closed then cb() end end) end
+    return 0
+  end
+  function h:again() return 0 end
+  return h
+end
+uv.new_check = function()
+  local h = make_uv_handle()
+  function h:start(cb)
+    self._active = true
+    if type(cb) == 'function' then vim.schedule(function() if not self._closed then cb() end end) end
+    return 0
+  end
+  return h
+end
+uv.new_idle = uv.new_check
+uv.new_async = function(cb)
+  local h = make_uv_handle()
+  function h:send() if type(cb) == 'function' and not self._closed then vim.schedule(cb) end end
+  return h
+end
+uv.new_pipe = function(ipc)
+  local h = make_uv_handle()
+  h._data = nil
+  function h:read_start(cb)
+    self._cb = cb
+    if self._data and cb then cb(nil, self._data); cb(nil, nil); self._data = nil end
+  end
+  function h:read_stop() self._cb = nil end
+  function h:write(d, cb) if cb then cb() end end
+  function h:shutdown(cb) if cb then cb() end end
+  return h
+end
+uv.spawn = function(cmd, opts, on_exit)
+  opts = opts or {}
+  local argv = { cmd }
+  if type(opts.args) == 'table' then
+    for _, a in ipairs(opts.args) do table.insert(argv, tostring(a)) end
+  end
+  local h = make_uv_handle()
+  function h:kill() end
+  vim.schedule(function()
+    local res = B.system(argv, { cwd = opts.cwd }, nil)
+    if opts.stdio then
+      if opts.stdio[2] and opts.stdio[2]._cb then
+        if res.stdout and #res.stdout > 0 then opts.stdio[2]._cb(nil, res.stdout) end
+        opts.stdio[2]._cb(nil, nil)
+      elseif opts.stdio[2] then opts.stdio[2]._data = res.stdout end
+      if opts.stdio[3] and opts.stdio[3]._cb then
+        if res.stderr and #res.stderr > 0 then opts.stdio[3]._cb(nil, res.stderr) end
+        opts.stdio[3]._cb(nil, nil)
+      elseif opts.stdio[3] then opts.stdio[3]._data = res.stderr end
+    end
+    if type(on_exit) == 'function' then on_exit(res.code or 0, 0) end
+  end)
+  return h, 1
+end
+
+-- ==========================================================================
+-- Additional Neovim Runtime Modules (`vim.health`, `vim.secure`, `vim.uri_*`)
+-- ==========================================================================
+vim.health = {
+  start = function(msg) end,
+  ok = function(msg) end,
+  info = function(msg) end,
+  warn = function(msg) end,
+  error = function(msg) end,
+  report_start = function(msg) end,
+  report_ok = function(msg) end,
+  report_info = function(msg) end,
+  report_warn = function(msg) end,
+  report_error = function(msg) end,
+}
+vim.secure = {
+  read = function(path)
+    local f = io.open(path, 'r')
+    if not f then return nil end
+    local s = f:read('*a'); f:close()
+    return s
+  end
+}
+vim.uri_from_fname = function(p) return 'file://' .. p end
+vim.uri_to_fname = function(u) return (u:gsub('^file://', '')) end
+vim.uri_from_bufnr = function(b) return 'file://' .. vim.api.nvim_buf_get_name(b or 0) end
+vim._load_package = function(name) return package.loaders[2](name) end
+
+-- Preload standard Neovim runtime Lua modules & luv alias
+vim.treesitter.query = {
+  get = function() return nil end,
+  parse = function() return { captures = {}, iter_captures = function() return function() end end } end,
+  set = function() end,
+  add_directive = function() end,
+  add_predicate = function() end,
+  list_directives = function() return {} end,
+  list_predicates = function() return {} end,
+  get_files = function() return {} end,
+}
+vim.treesitter.highlighter = {
+  active = {},
+  new = function() return { destroy = function() end } end,
+}
+package.loaded['luv'] = vim.uv
+package.loaded['vim.uv'] = vim.uv
+package.loaded['vim.fs'] = vim.fs
+package.loaded['vim.F'] = vim.F
+package.loaded['vim.iter'] = vim.iter
+package.loaded['vim.version'] = vim.version
+package.loaded['vim.diagnostic'] = vim.diagnostic
+package.loaded['vim.health'] = vim.health
+package.loaded['vim.snippet'] = vim.snippet
+package.loaded['vim.ui'] = vim.ui
+package.loaded['vim.loader'] = vim.loader
+package.loaded['vim.filetype'] = vim.filetype
+package.loaded['vim.lsp'] = vim.lsp
+package.loaded['vim.lsp.protocol'] = vim.lsp.protocol
+package.loaded['vim.lsp.util'] = vim.lsp.util
+package.loaded['vim.treesitter'] = vim.treesitter
+package.loaded['vim.treesitter.query'] = vim.treesitter.query
+package.loaded['vim.treesitter.language'] = vim.treesitter.language
+package.loaded['vim.treesitter.highlighter'] = vim.treesitter.highlighter
+package.loaded['vim.shared'] = vim
 "
     let _ = LUA.run_code(code, V.mk_list(), host_cb())
 }

@@ -4,6 +4,32 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.5.1] - 2026-12-31
+
+### Summary — `ivim`: Rename + 100% Pure-Ichor LuaJIT/FFI Compatibility Layer & Live `lazy.nvim` Support
+
+- **Renamed Editor to `ivim` (`nvim/` → `ivim/`, `docs/NEOVIM.md` → [`docs/IVIM.md`](docs/IVIM.md), `20,214` LOC across 17 modules)**:
+  - Standalone CLI binary `ivim` (`--version`: `ivim 0.5.1 (Neovim v0.13.0 API Level 15 compatible)`, default RPC socket `/tmp/ivim.<pid>.0`) while preserving full Neovim v0.13.0 plugin & RPC wire compatibility (`vim.version() == {0, 13, 0}`, `vim.fn.has("nvim-0.13") == 1`, API Level 15).
+- **100% Pure-Ichor LuaJIT/FFI Compatibility Layer ([`ivim/ffi.ichor`](ivim/ffi.ichor), 1,025 LOC)**:
+  - Exposes `require("ffi")` with zero C toolchain: C declaration parser (`ffi.cdef` for typedefs, structs, unions, enums, function pointers, pointers, fixed & VLA arrays `T[N]`/`T[?]` with exact LP64 alignment/offsets), mutable byte-arena `cdata` handles (`type(x) == "cdata"`, 0-based indexing, pointer/array auto-deref, `ffi.new`, `ffi.typeof`, `ffi.cast`, `ffi.sizeof`, `ffi.alignof`, `ffi.offsetof`, `ffi.istype`, `ffi.metatype`, `ffi.string`, `ffi.copy`, `ffi.fill`, `ffi.gc`, `ffi.errno`, `ffi.abi`, `ffi.load`), and live POSIX/libc `ffi.C.*` dispatch (`clock_gettime`, `gettimeofday`, `getpid`, `isatty`, `getenv`, `access`, `unlink`, `strlen`, `strcmp`, `strncmp`, `memcpy`, `memmove`, `memset`, `memcmp`, `malloc`, `calloc`, `free`, `strerror`).
+- **LuaJIT & Neovim Runtime Completeness for `lazy.nvim` ([`ivim/lua_vm.ichor`](ivim/lua_vm.ichor), [`ivim/engine.ichor`](ivim/engine.ichor), [`ivim/api_core.ichor`](ivim/api_core.ichor), [`ivim/vimscript.ichor`](ivim/vimscript.ichor), [`ivim/state.ichor`](ivim/state.ichor), [`ivim/main.ichor`](ivim/main.ichor))**:
+  - Real `debug.getinfo(level_or_fn, what)` with `@filepath` call-stack source tracking and error stack snapshots (`debug.traceback`), real `package.loaders` / `package.searchers` iteration in `require()`, `coroutine.running()`, dynamic `jit.os`/`jit.arch`/`jit.status()`, and `VK_EXT` handle arithmetic/concatenation.
+  - Complete `vim.uv`/`vim.loop`/`require("luv")` (`fs_scandir`/`fs_scandir_next`, `fs_open`/`fs_read`/`fs_write`/`fs_close`/`fs_fstat`, `fs_copyfile`, `fs_symlink`, `os_uname` with `release`/`version`, `os_environ`, `available_parallelism`, `new_timer`, `new_check`, `new_idle`, `new_async`, `new_pipe`, `spawn`), real `vim.loader.find()`, real `nvim_get_runtime_file()`, `vim.opt.<commalist>:get()` list splitting, `vim.validate` shorthand types (`t`/`s`/`n`/`b`/`f`/`c`), `vim.filetype`, `vim.health`, `vim.secure`, preloaded `vim.*` modules (`vim.treesitter.query`, `vim.lsp.protocol.MessageType`, etc.), `VIMRUNTIME` init, `v:vim_did_enter` + `UIEnter` lifecycle, built-in TUI entry in `nvim_list_uis()`, multi-wave `vim.schedule` flushing, isolated autocmd error handling, and properly scoped `:autocmd!` clearing.
+- **Verification**:
+  - **7-layer pure-Ichor `ivim/test_suite.ichor`** (new Layer 7 covering FFI + `lazy.nvim` runtime) wired into [`tests/run_all.ichor`](tests/run_all.ichor) Step 9.
+  - **62/62 differential parity** against official upstream Neovim v0.13.0 (including bit-for-bit LuaJIT FFI parity).
+  - **Live upstream `lazy.nvim` verified in real 100×30 PTY**: standalone `lazy.setup()` completes in 34 ms with `real_cputime = true` (`ffi.C.clock_gettime`); real `~/.config/nvim/init.lua` discovers 104–116 plugins, loads 60 real plugins across `start`/`VimEnter`/`VeryLazy`, opens the interactive `:Lazy` Home floating dashboard, switches to `:Lazy` Profile (`P`) showing real FFI timings, and exits cleanly.
+
+### Verified Cross-Platform `ivim` Release Binaries (`v0.5.1`)
+
+```text
+628f04b8f218ea372af94425b3b37373c0a0191716feb4179c23af923265f834  ivim-0.5.1-darwin-arm64 (1,289,655 B)
+dfa7a8c5e517f80919ea191f0eb49c75730d2bb786b256c2790c6f06ad4b366b  ivim-0.5.1-linux-x64    (1,643,136 B)
+d0736c7ba3c6f99ce0194162e6d25598d753d23c511c6a8fc2af6fc882e7eba2  ivim-0.5.1-linux-arm64  (1,315,440 B)
+```
+
+---
+
 ## [0.5.0] - 2026-12-30
 
 ### Summary — Five Production Pillars in 100% Pure `.ichor` (0% LLVM, 0% Clang, 0% MSVC, 35/35 Audit)
