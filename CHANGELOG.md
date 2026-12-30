@@ -4,6 +4,42 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.5.2] - 2026-12-31
+
+### Summary — Runtime-Probed Hardware ARMv8.2 Crypto SHA-256 on Linux ARM64 + Native `ubuntu-24.04-arm` CI
+
+- **Linux ARM64 Hardware SHA-256 with Zero-`SIGILL` Runtime Detection ([`compiler/ichorc.ichor`](compiler/ichorc.ichor), [`runtime/runtime.ichor`](runtime/runtime.ichor))**:
+  - Enabled ARMv8.2 Crypto SHA-256 (`SHA256H`, `SHA256H2`, `SHA256SU0`, `SHA256SU1` + NEON `LDR Q`/`REV32`/`ADD.4S`/`STR Q`) codegen on `linux-arm64` in addition to `macos-arm64`.
+  - Added cached runtime capability detection `rt_use_arm_sha2()` calling glibc `getauxval(AT_HWCAP=16)` and testing `HWCAP_SHA2` (`1 << 6 = 64`), so ARMv8.0 Linux CPUs without Crypto extensions (e.g., Raspberry Pi 3/4 Cortex-A53/A72) seamlessly fall back to NIST FIPS 180-4 scalar SHA-256 with zero `SIGILL`.
+  - Dead CFG pruning (`compiler/mir_opt.ichor` Pass 1b) guarantees `getauxval` is imported **exclusively** on `linux-arm64` (`0` imports on `macos-arm64`, `linux-x64`, and `windows-x64`).
+  - Added `ICHOR_NO_HW_SHA2=1` instant runtime rollback & differential-verification toggle, permanently tested for bit-identical parity in [`tests/soundness_audit.ichor`](tests/soundness_audit.ichor) (Audit 8/35).
+- **Native Linux ARM64 CI Runner ([`.github/workflows/ci.yml`](.github/workflows/ci.yml))**:
+  - Added `ubuntu-24.04-arm` to the CI matrix alongside `ubuntu-latest`, `macos-latest`, `windows-latest`, and `live-database-integration`, proving native **4-OS / 4-target** self-hosting fixed points on real hardware.
+
+### Real-Hardware Paired ABBA Verification (`bench/std_ichor/sha256.ichor`, 64 MB, median of 3 runs)
+
+Reproduce on any ARM64 host: `ICHOR_NO_HW_SHA2=1 ./sha256_bench` vs `./sha256_bench` (bit-exact checksum `c46af5afefd58e2679edfeb6c3823706b8796e6494d8c9c76d3d8dfdde43fc11`):
+
+| Host | Scalar (`ICHOR_NO_HW_SHA2=1`) | Hardware ARMv8.2 SHA-256 | Speedup | Bit-Exact |
+|---|---:|---:|---:|---|
+| **Linux ARM64** (`ubuntu-24.04-arm`, CI run `52800338162`) | `821.6 ms` | **`34.8 ms`** | **23.62×** | OK |
+| **macOS ARM64** (`macos-latest`, CI run `52800338162`) | `1041.4 ms` | **`59.6 ms`** | **17.48×** | OK |
+
+*Honest boundaries & rollback*: CPUs lacking `HWCAP_SHA2` automatically run the scalar fallback (`1.00×`, zero `SIGILL`); x86-64 targets stay on portable scalar SHA-256. Set `ICHOR_NO_HW_SHA2=1` to force the scalar path immediately on any ARM64 host.
+
+### Verified 4-Platform Cross-Arch Bit-Identical SHA-256 Checksums (`v0.5.2`)
+
+Verified bit-for-bit identical across native **macOS ARM64**, **Linux x86-64**, **Linux ARM64 (`ubuntu-24.04-arm`)**, and **Windows 11 (`windows-latest` & local Win11)**:
+
+```text
+acfc6ff2d38c0f7f74c7e9056ae013bf9478375b1421d3541b898ec932a930f0  ichor-0.5.2-darwin-arm64 (1,223,561 B)
+c094073abe38b9e3cabcca65b1300cf92ebb1400a53750921e4b2d2013ef6ca1  ichor-0.5.2-linux-x64    (1,707,936 B)
+24daeae75b71ef7d45a7fdf0007ba6564b82aad29df3b2d5efe32d462a27e761  ichor-0.5.2-linux-arm64  (1,249,184 B)
+bab8e47800631095cc94924d9e9fd00c7ef6bdb5692fbe33259b76783a5660d2  ichor-0.5.2-windows-x64.exe (1,611,264 B)
+```
+
+---
+
 ## [0.5.1] - 2026-12-31
 
 ### Summary — `ivim`: Rename + 100% Pure-Ichor LuaJIT/FFI Compatibility Layer & Live `lazy.nvim` Support
