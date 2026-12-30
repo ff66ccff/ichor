@@ -4,6 +4,8 @@
 
 use browser.url
 use browser.dom
+use browser.entities
+use browser.html_tree
 
 fn push_utf8(sb: StringBuilder, cp: i64) {
     if cp <= 0 { return }
@@ -342,43 +344,15 @@ pub fn parse_into(root: i64, src: str) {
 }
 
 pub fn parse_document(src: str) -> i64 {
-    dom.reset()
-    let doc = dom.new_doc()
-    parse_into(doc, src)
-    // Ensure document has <html> and <body> if raw fragment was served (e.g. CERN / minimal HTML / WPT)
-    let html_el = dom.find_first_tag(doc, "html")
-    if html_el < 0 {
-        let h = dom.new_elem("html")
-        let has_body = dom.find_first_tag(doc, "body")
-        if has_body >= 0 {
-            var ch = dom.first_child(doc)
-            while ch >= 0 {
-                let nx = dom.next_sib(ch)
-                if dom.kind(ch) != NODE_DOCTYPE { dom.append(h, ch) }
-                ch = nx
-            }
-        } else {
-            let b = dom.new_elem("body")
-            var ch = dom.first_child(doc)
-            while ch >= 0 {
-                let nx = dom.next_sib(ch)
-                if dom.kind(ch) != NODE_DOCTYPE { dom.append(b, ch) }
-                ch = nx
-            }
-            dom.append(h, b)
-        }
-        dom.append(doc, h)
-    } else if dom.find_first_tag(html_el, "body") < 0 {
-        let b = dom.new_elem("body")
-        var ch = dom.first_child(html_el)
-        while ch >= 0 {
-            let nx = dom.next_sib(ch)
-            if str.eq(dom.tag(ch), "head") == 0 { dom.append(b, ch) }
-            ch = nx
-        }
-        dom.append(html_el, b)
-    }
-    doc
+    html_tree.parse_html5_doc(src, 0)
+}
+
+pub fn parse_document_with_scripting(src: str, scripting: i64) -> i64 {
+    html_tree.parse_html5_doc(src, scripting)
+}
+
+pub fn parse_fragment(src: str, ctx_spec: str, scripting: i64) -> i64 {
+    html_tree.parse_html5_fragment(src, ctx_spec, scripting)
 }
 
 // ===========================================================================
@@ -495,276 +469,1115 @@ fn decode_html5_charrefs(s: str, in_attr: i64) -> str {
     sb.finish()
 }
 
-pub fn tokenize_html5lib(src_in: str) -> str {
-    let n0 = str.len(src_in)
-    var nsb = StringBuilder.with_capacity(n0 + 4)
-    var ni: i64 = 0
-    while ni < n0 {
-        let ch = str.byte_at(src_in, ni)
-        if ch == 13 {
-            nsb.push_byte(10)
-            if ni + 1 < n0 && str.byte_at(src_in, ni + 1) == 10 { ni += 1 }
-        } else { nsb.push_byte(ch) }
-        ni += 1
+// ===========================================================================
+// Complete WHATWG HTML5 §13.2.5 Tokenizer State Machine (Code-Point Vec, Zero NUL Loss)
+// ===========================================================================
+const HTS_DATA: i64 = 0
+const HTS_RCDATA: i64 = 1
+const HTS_RAWTEXT: i64 = 2
+const HTS_SCRIPT: i64 = 3
+const HTS_PLAINTEXT: i64 = 4
+const HTS_CDATA: i64 = 5
+const HTS_CDATA_BR: i64 = 6
+const HTS_CDATA_END: i64 = 7
+const HTS_TAG_OPEN: i64 = 8
+const HTS_END_TAG_OPEN: i64 = 9
+const HTS_TAG_NAME: i64 = 10
+const HTS_RCDATA_LT: i64 = 11
+const HTS_RCDATA_ET_OPEN: i64 = 12
+const HTS_RCDATA_ET_NAME: i64 = 13
+const HTS_RAWTEXT_LT: i64 = 14
+const HTS_RAWTEXT_ET_OPEN: i64 = 15
+const HTS_RAWTEXT_ET_NAME: i64 = 16
+const HTS_SCRIPT_LT: i64 = 17
+const HTS_SCRIPT_ET_OPEN: i64 = 18
+const HTS_SCRIPT_ET_NAME: i64 = 19
+const HTS_SCRIPT_ESC_START: i64 = 20
+const HTS_SCRIPT_ESC_START_DASH: i64 = 21
+const HTS_SCRIPT_ESC: i64 = 22
+const HTS_SCRIPT_ESC_DASH: i64 = 23
+const HTS_SCRIPT_ESC_DD: i64 = 24
+const HTS_SCRIPT_ESC_LT: i64 = 25
+const HTS_SCRIPT_ESC_ET_OPEN: i64 = 26
+const HTS_SCRIPT_ESC_ET_NAME: i64 = 27
+const HTS_SCRIPT_DESC_START: i64 = 28
+const HTS_SCRIPT_DESC: i64 = 29
+const HTS_SCRIPT_DESC_DASH: i64 = 30
+const HTS_SCRIPT_DESC_DD: i64 = 31
+const HTS_SCRIPT_DESC_LT: i64 = 32
+const HTS_SCRIPT_DESC_END: i64 = 33
+const HTS_BEFORE_ATTR_NAME: i64 = 34
+const HTS_ATTR_NAME: i64 = 35
+const HTS_AFTER_ATTR_NAME: i64 = 36
+const HTS_BEFORE_ATTR_VAL: i64 = 37
+const HTS_ATTR_VAL_DQ: i64 = 38
+const HTS_ATTR_VAL_SQ: i64 = 39
+const HTS_ATTR_VAL_UQ: i64 = 40
+const HTS_AFTER_ATTR_VAL_Q: i64 = 41
+const HTS_SELF_CLOSING: i64 = 42
+const HTS_BOGUS_COMMENT: i64 = 43
+const HTS_MARKUP_DECL: i64 = 44
+const HTS_COMMENT_START: i64 = 45
+const HTS_COMMENT_START_DASH: i64 = 46
+const HTS_COMMENT: i64 = 47
+const HTS_COMMENT_LT: i64 = 48
+const HTS_COMMENT_LT_BANG: i64 = 49
+const HTS_COMMENT_LT_BD: i64 = 50
+const HTS_COMMENT_LT_BDD: i64 = 51
+const HTS_COMMENT_END_DASH: i64 = 52
+const HTS_COMMENT_END: i64 = 53
+const HTS_COMMENT_END_BANG: i64 = 54
+const HTS_DOCTYPE: i64 = 55
+const HTS_BEFORE_DT_NAME: i64 = 56
+const HTS_DT_NAME: i64 = 57
+const HTS_AFTER_DT_NAME: i64 = 58
+const HTS_AFTER_DT_PUB_KW: i64 = 59
+const HTS_BEFORE_DT_PUB: i64 = 60
+const HTS_DT_PUB_DQ: i64 = 61
+const HTS_DT_PUB_SQ: i64 = 62
+const HTS_AFTER_DT_PUB: i64 = 63
+const HTS_BETWEEN_DT_PS: i64 = 64
+const HTS_AFTER_DT_SYS_KW: i64 = 65
+const HTS_BEFORE_DT_SYS: i64 = 66
+const HTS_DT_SYS_DQ: i64 = 67
+const HTS_DT_SYS_SQ: i64 = 68
+const HTS_AFTER_DT_SYS: i64 = 69
+const HTS_BOGUS_DT: i64 = 70
+
+fn is_ascii_upper(c: i64) -> i64 { if c >= 65 && c <= 90 { return 1 }; 0 }
+fn is_ascii_lower(c: i64) -> i64 { if c >= 97 && c <= 122 { return 1 }; 0 }
+fn is_ascii_alpha(c: i64) -> i64 { if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { return 1 }; 0 }
+fn is_ascii_digit(c: i64) -> i64 { if c >= 48 && c <= 57 { return 1 }; 0 }
+fn is_ascii_alnum(c: i64) -> i64 { if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) { return 1 }; 0 }
+fn is_html_ws(c: i64) -> i64 { if c == 9 || c == 10 || c == 12 || c == 32 { return 1 }; 0 }
+
+fn push_canon_cps(sb: StringBuilder, cps: Vec) {
+    let h = "0123456789abcdef"
+    sb.push_byte(34)
+    var i: i64 = 0
+    while i < cps.len() {
+        let cp = cps[i]
+        if cp == 34 { sb.push_str("\\\"") }
+        else if cp == 92 { sb.push_str("\\\\") }
+        else if cp == 10 { sb.push_str("\\n") }
+        else if cp == 13 { sb.push_str("\\r") }
+        else if cp == 9 { sb.push_str("\\t") }
+        else if cp >= 32 && cp < 127 { sb.push_byte(cp) }
+        else if cp >= 0 && cp <= 0xffff {
+            sb.push_str("\\u")
+            sb.push_byte(str.byte_at(h, (cp >> 12) & 15))
+            sb.push_byte(str.byte_at(h, (cp >> 8) & 15))
+            sb.push_byte(str.byte_at(h, (cp >> 4) & 15))
+            sb.push_byte(str.byte_at(h, cp & 15))
+        } else {
+            let u = cp - 0x10000
+            let hi = 0xd800 + ((u >> 10) & 0x3ff)
+            let lo = 0xdc00 + (u & 0x3ff)
+            sb.push_str("\\u")
+            sb.push_byte(str.byte_at(h, (hi >> 12) & 15))
+            sb.push_byte(str.byte_at(h, (hi >> 8) & 15))
+            sb.push_byte(str.byte_at(h, (hi >> 4) & 15))
+            sb.push_byte(str.byte_at(h, hi & 15))
+            sb.push_str("\\u")
+            sb.push_byte(str.byte_at(h, (lo >> 12) & 15))
+            sb.push_byte(str.byte_at(h, (lo >> 8) & 15))
+            sb.push_byte(str.byte_at(h, (lo >> 4) & 15))
+            sb.push_byte(str.byte_at(h, lo & 15))
+        }
+        i += 1
     }
-    let src = nsb.finish()
-    let n = str.len(src)
+    sb.push_byte(34)
+}
+
+fn cps_to_canon_str(cps: Vec) -> str {
+    var sb = StringBuilder.with_capacity(cps.len() * 2 + 8)
+    push_canon_cps(sb, cps)
+    sb.finish()
+}
+
+fn cps_eq_ascii(cps: Vec, s: str) -> i64 {
+    let sl = str.len(s)
+    if cps.len() != sl { return 0 }
+    var i: i64 = 0
+    while i < sl {
+        if cps[i] != str.byte_at(s, i) { return 0 }
+        i += 1
+    }
+    1
+}
+
+fn match_ci_at(src: Vec, pos: i64, word: str) -> i64 {
+    let wl = str.len(word)
+    if pos + wl > src.len() { return 0 }
+    var i: i64 = 0
+    while i < wl {
+        var c = src[pos + i]
+        if c >= 65 && c <= 90 { c += 32 }
+        var w = str.byte_at(word, i)
+        if w >= 65 && w <= 90 { w += 32 }
+        if c != w { return 0 }
+        i += 1
+    }
+    1
+}
+
+fn match_exact_at(src: Vec, pos: i64, word: str) -> i64 {
+    let wl = str.len(word)
+    if pos + wl > src.len() { return 0 }
+    var i: i64 = 0
+    while i < wl {
+        if src[pos + i] != str.byte_at(word, i) { return 0 }
+        i += 1
+    }
+    1
+}
+
+fn str_gt_html(a: str, b: str) -> i64 {
+    let na = str.len(a); let nb = str.len(b)
+    let m = if na < nb { na } else { nb }
+    var i: i64 = 0
+    while i < m {
+        let ca = str.byte_at(a, i); let cb = str.byte_at(b, i)
+        if ca != cb { return if ca > cb { 1 } else { 0 } }
+        i += 1
+    }
+    if na > nb { 1 } else { 0 }
+}
+
+// Consumes a WHATWG HTML5 character reference starting AFTER `&` (at `pos_ref[0]`).
+// Appends resolved code point(s) (or raw `&` + unconsumed fallback) to `dst`.
+fn consume_charref(src: Vec, pos_ref: Vec, in_attr: i64, dst: Vec) {
+    let n = src.len()
+    let p0 = pos_ref[0]
+    if p0 >= n { dst.push(38); return }
+    let c0 = src[p0]
+    if c0 == 35 { // `#` numeric charref
+        var p = p0 + 1
+        var is_hex: i64 = 0
+        if p < n && (src[p] == 120 || src[p] == 88) { is_hex = 1; p += 1 }
+        let ds = p
+        var cp: i64 = 0
+        while p < n {
+            let ch = src[p]
+            var d: i64 = -1
+            if ch >= 48 && ch <= 57 { d = ch - 48 }
+            else if is_hex == 1 && ch >= 65 && ch <= 70 { d = ch - 55 }
+            else if is_hex == 1 && ch >= 97 && ch <= 102 { d = ch - 87 }
+            if d < 0 { break }
+            if cp <= 0x110000 { cp = cp * (if is_hex == 1 { 16 } else { 10 }) + d }
+            p += 1
+        }
+        if p == ds {
+            // Absence of digits: emit `&#` (or `&#x`/`&#X`) literally!
+            dst.push(38); dst.push(35)
+            if is_hex == 1 { dst.push(src[p0 + 1]) }
+            pos_ref[0] = p
+            return
+        }
+        if p < n && src[p] == 59 { p += 1 }
+        if cp == 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) { cp = 0xfffd }
+        else if cp >= 0x80 && cp <= 0x9f { cp = win1252_cp(cp) }
+        dst.push(cp)
+        pos_ref[0] = p
+        return
+    }
+    if is_ascii_alnum(c0) == 1 {
+        // Scan up to 32 ASCII alnum chars (+ optional `;`) and find longest match in official 2,231 WHATWG table!
+        var max_e = p0
+        while max_e < n && max_e - p0 < 32 && is_ascii_alnum(src[max_e]) == 1 { max_e += 1 }
+        if max_e < n && src[max_e] == 59 { max_e += 1 }
+        let span = max_e - p0
+        var sb = StringBuilder.with_capacity(span + 2)
+        var k: i64 = 0
+        while k < span { sb.push_byte(src[p0 + k]); k += 1 }
+        let full_cand = sb.finish()
+        var matched_len: i64 = 0
+        var matched_val: i64 = 0
+        var try_len = span
+        while try_len >= 2 {
+            let sub = str.slice(full_cand, 0, try_len)
+            let v = entities.lookup(sub)
+            if v != 0 {
+                matched_len = try_len
+                matched_val = v
+                break
+            }
+            try_len -= 1
+        }
+        if matched_len > 0 {
+            let ends_semi = if str.byte_at(full_cand, matched_len - 1) == 59 { 1 } else { 0 }
+            let next_pos = p0 + matched_len
+            let next_c = if next_pos < n { src[next_pos] } else { -1 }
+            let attr_block = if in_attr == 1 && ends_semi == 0 && (next_c == 61 || is_ascii_alnum(next_c) == 1) { 1 } else { 0 }
+            if attr_block == 0 {
+                let cp1 = matched_val & 0xffffff
+                let cp2 = (matched_val >> 24) & 0xffffff
+                dst.push(cp1)
+                if cp2 > 0 { dst.push(cp2) }
+                pos_ref[0] = next_pos
+                return
+            }
+            // Blocked in attribute: consume matched chars literally!
+            dst.push(38)
+            k = 0
+            while k < matched_len { dst.push(src[p0 + k]); k += 1 }
+            pos_ref[0] = next_pos
+            return
+        }
+    }
+    dst.push(38)
+}
+
+fn xml_coerce_cp(cp: i64) -> i64 {
+    if cp == 0x0c { return 32 }
+    if cp == 0xfffe || cp == 0xffff || (cp >= 0xfdd0 && cp <= 0xfdef) { return 0xfffd }
+    if (cp >= 0 && cp <= 8) || cp == 11 || (cp >= 14 && cp <= 31) { return 0xfffd }
+    cp
+}
+
+fn state_from_name(name: str) -> i64 {
+    if str.eq(name, "RCDATA state") == 1 { return HTS_RCDATA }
+    if str.eq(name, "RAWTEXT state") == 1 { return HTS_RAWTEXT }
+    if str.eq(name, "Script data state") == 1 { return HTS_SCRIPT }
+    if str.eq(name, "PLAINTEXT state") == 1 { return HTS_PLAINTEXT }
+    if str.eq(name, "CDATA section state") == 1 { return HTS_CDATA }
+    HTS_DATA
+}
+
+fn flush_chars_json(out: StringBuilder, char_cps: Vec, tok_cnt_ref: Vec) {
+    if char_cps.len() == 0 { return }
+    if tok_cnt_ref[0] > 0 { out.push_byte(44) }
+    out.push_str("[\"Character\",")
+    push_canon_cps(out, char_cps)
+    out.push_byte(93)
+    tok_cnt_ref[0] = tok_cnt_ref[0] + 1
+    char_cps.clear()
+}
+
+fn emit_comment_json(out: StringBuilder, char_cps: Vec, tok_cnt_ref: Vec, cm_cps: Vec, xml_coerce: i64) {
+    flush_chars_json(out, char_cps, tok_cnt_ref)
+    if tok_cnt_ref[0] > 0 { out.push_byte(44) }
+    out.push_str("[\"Comment\",")
+    if xml_coerce == 1 {
+        var fixed = Vec.with_capacity(cm_cps.len() + 4)
+        var i: i64 = 0
+        while i < cm_cps.len() {
+            if cm_cps[i] == 45 && i + 1 < cm_cps.len() && cm_cps[i + 1] == 45 {
+                fixed.push(45); fixed.push(32); i += 1
+            } else {
+                fixed.push(xml_coerce_cp(cm_cps[i])); i += 1
+            }
+        }
+        push_canon_cps(out, fixed)
+    } else {
+        push_canon_cps(out, cm_cps)
+    }
+    out.push_byte(93)
+    tok_cnt_ref[0] = tok_cnt_ref[0] + 1
+}
+
+fn emit_tag_json(out: StringBuilder, char_cps: Vec, tok_cnt_ref: Vec, is_end: i64, tag_cps: Vec, akeys: StrVec, avals: StrVec, self_close: i64, last_st_ref: StrVec) {
+    flush_chars_json(out, char_cps, tok_cnt_ref)
+    if tok_cnt_ref[0] > 0 { out.push_byte(44) }
+    if is_end == 1 {
+        out.push_str("[\"EndTag\",")
+        push_canon_cps(out, tag_cps)
+        out.push_byte(93)
+    } else {
+        // Record last emitted start tag name (plain ASCII lowercase)
+        var lsb = StringBuilder.with_capacity(tag_cps.len() + 2)
+        var li: i64 = 0
+        while li < tag_cps.len() {
+            if tag_cps[li] > 0 && tag_cps[li] < 128 { lsb.push_byte(tag_cps[li]) }
+            li += 1
+        }
+        last_st_ref.set(0, lsb.finish())
+
+        // Sort canonical attribute keys for deterministic JSON equality
+        var sk = StrVec.with_capacity(akeys.len() + 1)
+        var sv = StrVec.with_capacity(avals.len() + 1)
+        var i: i64 = 0
+        while i < akeys.len() { sk.push(akeys.get(i)); sv.push(avals.get(i)); i += 1 }
+        i = 1
+        while i < sk.len() {
+            let kk = sk.get(i); let vv = sv.get(i)
+            var j = i - 1
+            while j >= 0 && str_gt_html(sk.get(j), kk) == 1 {
+                sk.set(j + 1, sk.get(j)); sv.set(j + 1, sv.get(j)); j -= 1
+            }
+            sk.set(j + 1, kk); sv.set(j + 1, vv); i += 1
+        }
+        out.push_str("[\"StartTag\",")
+        push_canon_cps(out, tag_cps)
+        out.push_str(",{")
+        i = 0
+        while i < sk.len() {
+            if i > 0 { out.push_byte(44) }
+            out.push_str(sk.get(i)); out.push_byte(58); out.push_str(sv.get(i))
+            i += 1
+        }
+        out.push_byte(125)
+        if self_close == 1 { out.push_str(",true") }
+        out.push_byte(93)
+    }
+    tok_cnt_ref[0] = tok_cnt_ref[0] + 1
+}
+
+fn emit_doctype_json(out: StringBuilder, char_cps: Vec, tok_cnt_ref: Vec, has_name: i64, name_cps: Vec, has_pub: i64, pub_cps: Vec, has_sys: i64, sys_cps: Vec, force_quirks: i64) {
+    flush_chars_json(out, char_cps, tok_cnt_ref)
+    if tok_cnt_ref[0] > 0 { out.push_byte(44) }
+    out.push_str("[\"DOCTYPE\",")
+    if has_name == 1 { push_canon_cps(out, name_cps) } else { out.push_str("null") }
+    out.push_byte(44)
+    if has_pub == 1 { push_canon_cps(out, pub_cps) } else { out.push_str("null") }
+    out.push_byte(44)
+    if has_sys == 1 { push_canon_cps(out, sys_cps) } else { out.push_str("null") }
+    out.push_byte(44)
+    out.push_str(if force_quirks == 0 { "true" } else { "false" })
+    out.push_byte(93)
+    tok_cnt_ref[0] = tok_cnt_ref[0] + 1
+}
+
+fn commit_cur_attr(has_attr: i64, aname_cps: Vec, aval_cps: Vec, seen: StrMap, akeys: StrVec, avals: StrVec) {
+    if has_attr == 0 { return }
+    let ck = cps_to_canon_str(aname_cps)
+    if seen.contains(ck) == 0 {
+        seen.insert(ck, 1)
+        akeys.push(ck)
+        avals.push(cps_to_canon_str(aval_cps))
+    }
+}
+
+pub fn tokenize_html5lib_cps(raw_in: Vec, init_state_name: str, init_last_st: str, xml_coerce: i64) -> str {
+    // §13.2.3.5 Input stream preprocessing: CRLF -> LF, CR -> LF
+    var src = Vec.with_capacity(raw_in.len() + 4)
+    var ri: i64 = 0
+    while ri < raw_in.len() {
+        let ch = raw_in[ri]
+        if ch == 13 {
+            src.push(10)
+            if ri + 1 < raw_in.len() && raw_in[ri + 1] == 10 { ri += 1 }
+        } else {
+            src.push(ch)
+        }
+        ri += 1
+    }
+    let n = src.len()
 
     var out = StringBuilder.with_capacity(n * 2 + 32)
     out.push_byte(91)
-    var tok_cnt: i64 = 0
-    var char_buf = StringBuilder.with_capacity(64)
-    var has_chars: i64 = 0
+    var tok_cnt = Vec.with_capacity(1); tok_cnt.push(0)
+    var char_cps = Vec.with_capacity(64)
+    var last_st_ref = StrVec.with_capacity(1); last_st_ref.push(init_last_st)
 
+    var st = state_from_name(init_state_name)
     var pos: i64 = 0
-    while pos < n {
-        let c = str.byte_at(src, pos)
-        if c == 60 {
-            if pos + 1 >= n {
-                char_buf.push_byte(60); has_chars = 1; pos += 1; continue
+
+    // Current token scratch buffers
+    var is_end: i64 = 0
+    var self_close: i64 = 0
+    var tag_cps = Vec.with_capacity(32)
+    var temp_cps = Vec.with_capacity(32)
+    var cm_cps = Vec.with_capacity(64)
+    var akeys = StrVec.with_capacity(8)
+    var avals = StrVec.with_capacity(8)
+    var aseen = StrMap.with_capacity(16)
+    var has_attr: i64 = 0
+    var aname_cps = Vec.with_capacity(32)
+    var aval_cps = Vec.with_capacity(64)
+
+    // DOCTYPE state
+    var dt_has_name: i64 = 0; var dt_name = Vec.with_capacity(16)
+    var dt_has_pub: i64 = 0; var dt_pub = Vec.with_capacity(32)
+    var dt_has_sys: i64 = 0; var dt_sys = Vec.with_capacity(32)
+    var dt_quirks: i64 = 0
+
+    var pr = Vec.with_capacity(1); pr.push(0)
+
+    while 1 == 1 {
+        let cp = if pos < n { src[pos] } else { -1 }
+        if st == HTS_DATA {
+            if cp == -1 { break }
+            if cp == 38 {
+                pr[0] = pos + 1
+                var cr = Vec.with_capacity(4)
+                consume_charref(src, pr, 0, cr)
+                var ci: i64 = 0
+                while ci < cr.len() { char_cps.push(if xml_coerce == 1 { xml_coerce_cp(cr[ci]) } else { cr[ci] }); ci += 1 }
+                pos = pr[0]; continue
             }
-            let c1 = str.byte_at(src, pos + 1)
-            let is_alpha1 = if (c1 >= 65 && c1 <= 90) || (c1 >= 97 && c1 <= 122) { 1 } else { 0 }
-            if c1 == 33 {
-                if has_chars == 1 {
-                    if tok_cnt > 0 { out.push_byte(44) }
-                    out.push_str("[\"Character\","); push_json_str(out, decode_html5_charrefs(char_buf.finish(), 0)); out.push_byte(93)
-                    tok_cnt += 1; char_buf = StringBuilder.with_capacity(32); has_chars = 0
-                }
-                if pos + 3 < n && str.byte_at(src, pos + 2) == 45 && str.byte_at(src, pos + 3) == 45 {
-                    var p = pos + 4
-                    if p < n && str.byte_at(src, p) == 62 {
-                        if tok_cnt > 0 { out.push_byte(44) }
-                        out.push_str("[\"Comment\",\"\"]"); tok_cnt += 1; pos = p + 1; continue
-                    }
-                    if p + 1 < n && str.byte_at(src, p) == 45 && str.byte_at(src, p + 1) == 62 {
-                        if tok_cnt > 0 { out.push_byte(44) }
-                        out.push_str("[\"Comment\",\"\"]"); tok_cnt += 1; pos = p + 2; continue
-                    }
-                    let cs = p
-                    var ce = n
-                    var closed_cm: i64 = 0
-                    while p < n {
-                        if p + 2 < n && str.byte_at(src, p) == 45 && str.byte_at(src, p + 1) == 45 && str.byte_at(src, p + 2) == 62 {
-                            ce = p; p += 3; closed_cm = 1; break
-                        }
-                        if p + 3 < n && str.byte_at(src, p) == 45 && str.byte_at(src, p + 1) == 45 && str.byte_at(src, p + 2) == 33 && str.byte_at(src, p + 3) == 62 {
-                            ce = p; p += 4; closed_cm = 1; break
-                        }
-                        p += 1
-                    }
-                    // HTML5 EOF in comment-less-than-sign-bang-dash-dash: strip trailing `--` before EOF if preceded by `<!`
-                    if closed_cm == 0 && ce - cs >= 4 && str.byte_at(src, ce - 1) == 45 && str.byte_at(src, ce - 2) == 45 &&
-                       str.byte_at(src, ce - 3) == 33 && str.byte_at(src, ce - 4) == 60 {
-                        ce -= 2
-                    }
-                    if tok_cnt > 0 { out.push_byte(44) }
-                    out.push_str("[\"Comment\","); push_json_str(out, str.slice(src, cs, ce)); out.push_byte(93)
-                    tok_cnt += 1; pos = p; continue
-                }
-                if pos + 9 <= n && str.eq(url.lower_ascii(str.slice(src, pos + 2, pos + 9)), "doctype") == 1 {
-                    var p = pos + 9
-                    while p < n && is_ws(str.byte_at(src, p)) == 1 { p += 1 }
-                    var dname = ""
-                    var has_name: i64 = 0
-                    var pub_id = ""; var has_pub: i64 = 0
-                    var sys_id = ""; var has_sys: i64 = 0
-                    var force_quirks: i64 = 0
-                    if p >= n {
-                        force_quirks = 1
-                    } else if str.byte_at(src, p) == 62 {
-                        force_quirks = 1; p += 1
-                    } else {
-                        let ns = p
-                        while p < n && is_ws(str.byte_at(src, p)) == 0 && str.byte_at(src, p) != 62 { p += 1 }
-                        dname = url.lower_ascii(str.slice(src, ns, p))
-                        has_name = 1
-                        while p < n && is_ws(str.byte_at(src, p)) == 1 { p += 1 }
-                        if p >= n {
-                            force_quirks = 1
-                        } else if str.byte_at(src, p) == 62 {
-                            p += 1
-                        } else {
-                            // Parse PUBLIC / SYSTEM identifiers per WHATWG HTML5 DOCTYPE states
-                            var handled: i64 = 0
-                            if p + 6 <= n && str.eq(url.lower_ascii(str.slice(src, p, p + 6)), "public") == 1 {
-                                handled = 1; p += 6
-                                while p < n && is_ws(str.byte_at(src, p)) == 1 { p += 1 }
-                                if p < n && (str.byte_at(src, p) == 34 || str.byte_at(src, p) == 39) {
-                                    let q = str.byte_at(src, p); p += 1; let ps = p
-                                    while p < n && str.byte_at(src, p) != q && str.byte_at(src, p) != 62 { p += 1 }
-                                    pub_id = str.slice(src, ps, p); has_pub = 1
-                                    if p < n && str.byte_at(src, p) == q {
-                                        p += 1
-                                        while p < n && is_ws(str.byte_at(src, p)) == 1 { p += 1 }
-                                        if p < n && (str.byte_at(src, p) == 34 || str.byte_at(src, p) == 39) {
-                                            let q2 = str.byte_at(src, p); p += 1; let ss = p
-                                            while p < n && str.byte_at(src, p) != q2 && str.byte_at(src, p) != 62 { p += 1 }
-                                            sys_id = str.slice(src, ss, p); has_sys = 1
-                                            if p < n && str.byte_at(src, p) == q2 { p += 1 } else { force_quirks = 1 }
-                                        } else if p >= n { force_quirks = 1 }
-                                    } else { force_quirks = 1 }
-                                } else { force_quirks = 1 }
-                            } else if p + 6 <= n && str.eq(url.lower_ascii(str.slice(src, p, p + 6)), "system") == 1 {
-                                handled = 1; p += 6
-                                while p < n && is_ws(str.byte_at(src, p)) == 1 { p += 1 }
-                                if p < n && (str.byte_at(src, p) == 34 || str.byte_at(src, p) == 39) {
-                                    let q = str.byte_at(src, p); p += 1; let ss = p
-                                    while p < n && str.byte_at(src, p) != q && str.byte_at(src, p) != 62 { p += 1 }
-                                    sys_id = str.slice(src, ss, p); has_sys = 1
-                                    if p < n && str.byte_at(src, p) == q { p += 1 } else { force_quirks = 1 }
-                                } else { force_quirks = 1 }
-                            }
-                            if handled == 0 { force_quirks = 1 }
-                            while p < n && str.byte_at(src, p) != 62 { p += 1 }
-                            if p >= n { force_quirks = 1 } else { p += 1 }
-                        }
-                    }
-                    if tok_cnt > 0 { out.push_byte(44) }
-                    out.push_str("[\"DOCTYPE\",")
-                    if has_name == 1 { push_json_str(out, dname) } else { out.push_str("null") }
-                    out.push_byte(44)
-                    if has_pub == 1 { push_json_str(out, pub_id) } else { out.push_str("null") }
-                    out.push_byte(44)
-                    if has_sys == 1 { push_json_str(out, sys_id) } else { out.push_str("null") }
-                    out.push_byte(44)
-                    out.push_str(if force_quirks == 0 { "true" } else { "false" })
-                    out.push_byte(93)
-                    tok_cnt += 1; pos = p; continue
-                }
-                var p = pos + 2
-                let cs = p
-                while p < n && str.byte_at(src, p) != 62 { p += 1 }
-                let ce = p
-                if p < n { p += 1 }
-                if tok_cnt > 0 { out.push_byte(44) }
-                out.push_str("[\"Comment\","); push_json_str(out, str.slice(src, cs, ce)); out.push_byte(93)
-                tok_cnt += 1; pos = p; continue
-            }
-            if c1 == 63 {
-                if has_chars == 1 {
-                    if tok_cnt > 0 { out.push_byte(44) }
-                    out.push_str("[\"Character\","); push_json_str(out, decode_html5_charrefs(char_buf.finish(), 0)); out.push_byte(93)
-                    tok_cnt += 1; char_buf = StringBuilder.with_capacity(32); has_chars = 0
-                }
-                var p = pos + 1
-                let cs = p
-                while p < n && str.byte_at(src, p) != 62 { p += 1 }
-                let ce = p
-                if p < n { p += 1 }
-                if tok_cnt > 0 { out.push_byte(44) }
-                out.push_str("[\"Comment\","); push_json_str(out, str.slice(src, cs, ce)); out.push_byte(93)
-                tok_cnt += 1; pos = p; continue
-            }
-            if c1 == 47 {
-                if pos + 2 < n && str.byte_at(src, pos + 2) == 62 { pos += 3; continue }
-                if pos + 2 >= n { char_buf.push_str("</"); has_chars = 1; pos += 2; continue }
-                let c2 = str.byte_at(src, pos + 2)
-                if has_chars == 1 {
-                    if tok_cnt > 0 { out.push_byte(44) }
-                    out.push_str("[\"Character\","); push_json_str(out, decode_html5_charrefs(char_buf.finish(), 0)); out.push_byte(93)
-                    tok_cnt += 1; char_buf = StringBuilder.with_capacity(32); has_chars = 0
-                }
-                if !((c2 >= 65 && c2 <= 90) || (c2 >= 97 && c2 <= 122)) {
-                    var p = pos + 2
-                    let cs = p
-                    while p < n && str.byte_at(src, p) != 62 { p += 1 }
-                    let ce = p
-                    if p < n { p += 1 }
-                    if tok_cnt > 0 { out.push_byte(44) }
-                    out.push_str("[\"Comment\","); push_json_str(out, str.slice(src, cs, ce)); out.push_byte(93)
-                    tok_cnt += 1; pos = p; continue
-                }
-                var p = pos + 2
-                let ns = p
-                while p < n && is_ws(str.byte_at(src, p)) == 0 && str.byte_at(src, p) != 62 && str.byte_at(src, p) != 47 { p += 1 }
-                let tname = url.lower_ascii(str.slice(src, ns, p))
-                while p < n && str.byte_at(src, p) != 62 { p += 1 }
-                if p < n {
-                    p += 1
-                    if tok_cnt > 0 { out.push_byte(44) }
-                    out.push_str("[\"EndTag\","); push_json_str(out, tname); out.push_byte(93)
-                    tok_cnt += 1
-                }
-                pos = p; continue
-            }
-            if is_alpha1 == 1 {
-                if has_chars == 1 {
-                    if tok_cnt > 0 { out.push_byte(44) }
-                    out.push_str("[\"Character\","); push_json_str(out, decode_html5_charrefs(char_buf.finish(), 0)); out.push_byte(93)
-                    tok_cnt += 1; char_buf = StringBuilder.with_capacity(32); has_chars = 0
-                }
-                var p = pos + 1
-                let ns = p
-                while p < n && is_ws(str.byte_at(src, p)) == 0 && str.byte_at(src, p) != 62 && str.byte_at(src, p) != 47 { p += 1 }
-                let tname = url.lower_ascii(str.slice(src, ns, p))
-                var akeys = StrVec.with_capacity(8)
-                var avals = StrVec.with_capacity(8)
-                var seen = StrMap.with_capacity(16)
-                var self_close: i64 = 0
-                var closed: i64 = 0
-                while p < n {
-                    while p < n && is_ws(str.byte_at(src, p)) == 1 { p += 1 }
-                    if p >= n { break }
-                    let ch = str.byte_at(src, p)
-                    if ch == 62 { closed = 1; p += 1; break }
-                    if ch == 47 {
-                        p += 1
-                        if p < n && str.byte_at(src, p) == 62 { self_close = 1; closed = 1; p += 1; break }
-                        continue
-                    }
-                    let ks = p
-                    // HTML5 Before attribute name state: leading `=` starts attribute name as `=`!
-                    if p < n && str.byte_at(src, p) == 61 { p += 1 }
-                    while p < n && is_ws(str.byte_at(src, p)) == 0 && str.byte_at(src, p) != 61 && str.byte_at(src, p) != 62 && str.byte_at(src, p) != 47 {
-                        p += 1
-                    }
-                    let kname = url.lower_ascii(str.slice(src, ks, p))
-                    while p < n && is_ws(str.byte_at(src, p)) == 1 { p += 1 }
-                    var val = ""
-                    if p < n && str.byte_at(src, p) == 61 {
-                        p += 1
-                        while p < n && is_ws(str.byte_at(src, p)) == 1 { p += 1 }
-                        if p < n && (str.byte_at(src, p) == 34 || str.byte_at(src, p) == 39) {
-                            let q = str.byte_at(src, p); p += 1; let vs = p
-                            while p < n && str.byte_at(src, p) != q { p += 1 }
-                            val = decode_html5_charrefs(str.slice(src, vs, p), 1)
-                            if p < n { p += 1 } else { break }
-                        } else {
-                            let vs = p
-                            while p < n && is_ws(str.byte_at(src, p)) == 0 && str.byte_at(src, p) != 62 { p += 1 }
-                            val = decode_html5_charrefs(str.slice(src, vs, p), 1)
-                        }
-                    }
-                    if str.len(kname) > 0 && seen.contains(kname) == 0 {
-                        seen.insert(kname, 1)
-                        akeys.push(kname)
-                        avals.push(val)
-                    }
-                }
-                if closed == 1 {
-                    if tok_cnt > 0 { out.push_byte(44) }
-                    out.push_str("[\"StartTag\","); push_json_str(out, tname); out.push_str(",{")
-                    var ai: i64 = 0
-                    while ai < akeys.len() {
-                        if ai > 0 { out.push_byte(44) }
-                        push_json_str(out, akeys.get(ai)); out.push_byte(58); push_json_str(out, avals.get(ai))
-                        ai += 1
-                    }
-                    out.push_byte(125)
-                    if self_close == 1 { out.push_str(",true") }
-                    out.push_byte(93)
-                    tok_cnt += 1
-                }
-                pos = p; continue
-            }
+            if cp == 60 { st = HTS_TAG_OPEN; pos += 1; continue }
+            char_cps.push(if xml_coerce == 1 { xml_coerce_cp(cp) } else { cp })
+            pos += 1; continue
         }
-        char_buf.push_byte(c); has_chars = 1; pos += 1
+        if st == HTS_RCDATA {
+            if cp == -1 { break }
+            if cp == 38 {
+                pr[0] = pos + 1
+                var cr = Vec.with_capacity(4)
+                consume_charref(src, pr, 0, cr)
+                var ci: i64 = 0
+                while ci < cr.len() { char_cps.push(cr[ci]); ci += 1 }
+                pos = pr[0]; continue
+            }
+            if cp == 60 { st = HTS_RCDATA_LT; pos += 1; continue }
+            if cp == 0 { char_cps.push(0xfffd); pos += 1; continue }
+            char_cps.push(cp); pos += 1; continue
+        }
+        if st == HTS_RAWTEXT {
+            if cp == -1 { break }
+            if cp == 60 { st = HTS_RAWTEXT_LT; pos += 1; continue }
+            if cp == 0 { char_cps.push(0xfffd); pos += 1; continue }
+            char_cps.push(cp); pos += 1; continue
+        }
+        if st == HTS_SCRIPT {
+            if cp == -1 { break }
+            if cp == 60 { st = HTS_SCRIPT_LT; pos += 1; continue }
+            if cp == 0 { char_cps.push(0xfffd); pos += 1; continue }
+            char_cps.push(cp); pos += 1; continue
+        }
+        if st == HTS_PLAINTEXT {
+            if cp == -1 { break }
+            if cp == 0 { char_cps.push(0xfffd); pos += 1; continue }
+            char_cps.push(cp); pos += 1; continue
+        }
+        if st == HTS_CDATA {
+            if cp == -1 { break }
+            if cp == 93 { st = HTS_CDATA_BR; pos += 1; continue }
+            char_cps.push(cp); pos += 1; continue
+        }
+        if st == HTS_CDATA_BR {
+            if cp == 93 { st = HTS_CDATA_END; pos += 1; continue }
+            char_cps.push(93); st = HTS_CDATA; continue
+        }
+        if st == HTS_CDATA_END {
+            if cp == 93 { char_cps.push(93); pos += 1; continue }
+            if cp == 62 { st = HTS_DATA; pos += 1; continue }
+            char_cps.push(93); char_cps.push(93); st = HTS_CDATA; continue
+        }
+        if st == HTS_TAG_OPEN {
+            if cp == 33 { st = HTS_MARKUP_DECL; pos += 1; continue }
+            if cp == 47 { st = HTS_END_TAG_OPEN; pos += 1; continue }
+            if is_ascii_alpha(cp) == 1 {
+                is_end = 0; self_close = 0; tag_cps.clear(); akeys.clear(); avals.clear(); aseen.clear(); has_attr = 0
+                st = HTS_TAG_NAME; continue
+            }
+            if cp == 63 { cm_cps.clear(); st = HTS_BOGUS_COMMENT; continue }
+            if cp == -1 { char_cps.push(60); break }
+            char_cps.push(60); st = HTS_DATA; continue
+        }
+        if st == HTS_END_TAG_OPEN {
+            if is_ascii_alpha(cp) == 1 {
+                is_end = 1; self_close = 0; tag_cps.clear(); akeys.clear(); avals.clear(); aseen.clear(); has_attr = 0
+                st = HTS_TAG_NAME; continue
+            }
+            if cp == 62 { st = HTS_DATA; pos += 1; continue }
+            if cp == -1 { char_cps.push(60); char_cps.push(47); break }
+            cm_cps.clear(); st = HTS_BOGUS_COMMENT; continue
+        }
+        if st == HTS_TAG_NAME {
+            if is_html_ws(cp) == 1 { st = HTS_BEFORE_ATTR_NAME; pos += 1; continue }
+            if cp == 47 { st = HTS_SELF_CLOSING; pos += 1; continue }
+            if cp == 62 {
+                emit_tag_json(out, char_cps, tok_cnt, is_end, tag_cps, akeys, avals, self_close, last_st_ref)
+                st = HTS_DATA; pos += 1; continue
+            }
+            if is_ascii_upper(cp) == 1 { tag_cps.push(cp + 32); pos += 1; continue }
+            if cp == 0 { tag_cps.push(0xfffd); pos += 1; continue }
+            if cp == -1 { break }
+            tag_cps.push(cp); pos += 1; continue
+        }
+        // RCDATA / RAWTEXT / SCRIPT end-tag detection
+        if st == HTS_RCDATA_LT {
+            if cp == 47 { temp_cps.clear(); st = HTS_RCDATA_ET_OPEN; pos += 1; continue }
+            char_cps.push(60); st = HTS_RCDATA; continue
+        }
+        if st == HTS_RCDATA_ET_OPEN {
+            if is_ascii_alpha(cp) == 1 {
+                is_end = 1; self_close = 0; tag_cps.clear(); akeys.clear(); avals.clear(); aseen.clear(); has_attr = 0
+                st = HTS_RCDATA_ET_NAME; continue
+            }
+            char_cps.push(60); char_cps.push(47); st = HTS_RCDATA; continue
+        }
+        if st == HTS_RCDATA_ET_NAME || st == HTS_RAWTEXT_ET_NAME || st == HTS_SCRIPT_ET_NAME || st == HTS_SCRIPT_ESC_ET_NAME {
+            let fallback_st = if st == HTS_RCDATA_ET_NAME { HTS_RCDATA }
+                              else if st == HTS_RAWTEXT_ET_NAME { HTS_RAWTEXT }
+                              else if st == HTS_SCRIPT_ET_NAME { HTS_SCRIPT }
+                              else { HTS_SCRIPT_ESC }
+            let lst = last_st_ref.get(0)
+            let is_approp = if str.len(lst) > 0 && cps_eq_ascii(tag_cps, lst) == 1 { 1 } else { 0 }
+            if is_html_ws(cp) == 1 && is_approp == 1 { st = HTS_BEFORE_ATTR_NAME; pos += 1; continue }
+            if cp == 47 && is_approp == 1 { st = HTS_SELF_CLOSING; pos += 1; continue }
+            if cp == 62 && is_approp == 1 {
+                emit_tag_json(out, char_cps, tok_cnt, 1, tag_cps, akeys, avals, 0, last_st_ref)
+                st = HTS_DATA; pos += 1; continue
+            }
+            if is_ascii_upper(cp) == 1 { tag_cps.push(cp + 32); temp_cps.push(cp); pos += 1; continue }
+            if is_ascii_lower(cp) == 1 { tag_cps.push(cp); temp_cps.push(cp); pos += 1; continue }
+            char_cps.push(60); char_cps.push(47)
+            var ti: i64 = 0
+            while ti < temp_cps.len() { char_cps.push(temp_cps[ti]); ti += 1 }
+            st = fallback_st; continue
+        }
+        if st == HTS_RAWTEXT_LT {
+            if cp == 47 { temp_cps.clear(); st = HTS_RAWTEXT_ET_OPEN; pos += 1; continue }
+            char_cps.push(60); st = HTS_RAWTEXT; continue
+        }
+        if st == HTS_RAWTEXT_ET_OPEN {
+            if is_ascii_alpha(cp) == 1 {
+                is_end = 1; self_close = 0; tag_cps.clear(); akeys.clear(); avals.clear(); aseen.clear(); has_attr = 0
+                st = HTS_RAWTEXT_ET_NAME; continue
+            }
+            char_cps.push(60); char_cps.push(47); st = HTS_RAWTEXT; continue
+        }
+        if st == HTS_SCRIPT_LT {
+            if cp == 47 { temp_cps.clear(); st = HTS_SCRIPT_ET_OPEN; pos += 1; continue }
+            if cp == 33 { char_cps.push(60); char_cps.push(33); st = HTS_SCRIPT_ESC_START; pos += 1; continue }
+            char_cps.push(60); st = HTS_SCRIPT; continue
+        }
+        if st == HTS_SCRIPT_ET_OPEN {
+            if is_ascii_alpha(cp) == 1 {
+                is_end = 1; self_close = 0; tag_cps.clear(); akeys.clear(); avals.clear(); aseen.clear(); has_attr = 0
+                st = HTS_SCRIPT_ET_NAME; continue
+            }
+            char_cps.push(60); char_cps.push(47); st = HTS_SCRIPT; continue
+        }
+        if st == HTS_SCRIPT_ESC_START {
+            if cp == 45 { char_cps.push(45); st = HTS_SCRIPT_ESC_START_DASH; pos += 1; continue }
+            st = HTS_SCRIPT; continue
+        }
+        if st == HTS_SCRIPT_ESC_START_DASH {
+            if cp == 45 { char_cps.push(45); st = HTS_SCRIPT_ESC_DD; pos += 1; continue }
+            st = HTS_SCRIPT; continue
+        }
+        if st == HTS_SCRIPT_ESC {
+            if cp == 45 { char_cps.push(45); st = HTS_SCRIPT_ESC_DASH; pos += 1; continue }
+            if cp == 60 { st = HTS_SCRIPT_ESC_LT; pos += 1; continue }
+            if cp == 0 { char_cps.push(0xfffd); pos += 1; continue }
+            if cp == -1 { break }
+            char_cps.push(cp); pos += 1; continue
+        }
+        if st == HTS_SCRIPT_ESC_DASH {
+            if cp == 45 { char_cps.push(45); st = HTS_SCRIPT_ESC_DD; pos += 1; continue }
+            if cp == 60 { st = HTS_SCRIPT_ESC_LT; pos += 1; continue }
+            if cp == 0 { char_cps.push(0xfffd); st = HTS_SCRIPT_ESC; pos += 1; continue }
+            if cp == -1 { break }
+            char_cps.push(cp); st = HTS_SCRIPT_ESC; pos += 1; continue
+        }
+        if st == HTS_SCRIPT_ESC_DD {
+            if cp == 45 { char_cps.push(45); pos += 1; continue }
+            if cp == 60 { st = HTS_SCRIPT_ESC_LT; pos += 1; continue }
+            if cp == 62 { char_cps.push(62); st = HTS_SCRIPT; pos += 1; continue }
+            if cp == 0 { char_cps.push(0xfffd); st = HTS_SCRIPT_ESC; pos += 1; continue }
+            if cp == -1 { break }
+            char_cps.push(cp); st = HTS_SCRIPT_ESC; pos += 1; continue
+        }
+        if st == HTS_SCRIPT_ESC_LT {
+            if cp == 47 { temp_cps.clear(); st = HTS_SCRIPT_ESC_ET_OPEN; pos += 1; continue }
+            if is_ascii_alpha(cp) == 1 { temp_cps.clear(); char_cps.push(60); st = HTS_SCRIPT_DESC_START; continue }
+            char_cps.push(60); st = HTS_SCRIPT_ESC; continue
+        }
+        if st == HTS_SCRIPT_ESC_ET_OPEN {
+            if is_ascii_alpha(cp) == 1 {
+                is_end = 1; self_close = 0; tag_cps.clear(); akeys.clear(); avals.clear(); aseen.clear(); has_attr = 0
+                st = HTS_SCRIPT_ESC_ET_NAME; continue
+            }
+            char_cps.push(60); char_cps.push(47); st = HTS_SCRIPT_ESC; continue
+        }
+        if st == HTS_SCRIPT_DESC_START {
+            if is_html_ws(cp) == 1 || cp == 47 || cp == 62 {
+                char_cps.push(cp)
+                st = if cps_eq_ascii(temp_cps, "script") == 1 { HTS_SCRIPT_DESC } else { HTS_SCRIPT_ESC }
+                pos += 1; continue
+            }
+            if is_ascii_upper(cp) == 1 { temp_cps.push(cp + 32); char_cps.push(cp); pos += 1; continue }
+            if is_ascii_lower(cp) == 1 { temp_cps.push(cp); char_cps.push(cp); pos += 1; continue }
+            st = HTS_SCRIPT_ESC; continue
+        }
+        if st == HTS_SCRIPT_DESC {
+            if cp == 45 { char_cps.push(45); st = HTS_SCRIPT_DESC_DASH; pos += 1; continue }
+            if cp == 60 { char_cps.push(60); st = HTS_SCRIPT_DESC_LT; pos += 1; continue }
+            if cp == 0 { char_cps.push(0xfffd); pos += 1; continue }
+            if cp == -1 { break }
+            char_cps.push(cp); pos += 1; continue
+        }
+        if st == HTS_SCRIPT_DESC_DASH {
+            if cp == 45 { char_cps.push(45); st = HTS_SCRIPT_DESC_DD; pos += 1; continue }
+            if cp == 60 { char_cps.push(60); st = HTS_SCRIPT_DESC_LT; pos += 1; continue }
+            if cp == 0 { char_cps.push(0xfffd); st = HTS_SCRIPT_DESC; pos += 1; continue }
+            if cp == -1 { break }
+            char_cps.push(cp); st = HTS_SCRIPT_DESC; pos += 1; continue
+        }
+        if st == HTS_SCRIPT_DESC_DD {
+            if cp == 45 { char_cps.push(45); pos += 1; continue }
+            if cp == 60 { char_cps.push(60); st = HTS_SCRIPT_DESC_LT; pos += 1; continue }
+            if cp == 62 { char_cps.push(62); st = HTS_SCRIPT; pos += 1; continue }
+            if cp == 0 { char_cps.push(0xfffd); st = HTS_SCRIPT_DESC; pos += 1; continue }
+            if cp == -1 { break }
+            char_cps.push(cp); st = HTS_SCRIPT_DESC; pos += 1; continue
+        }
+        if st == HTS_SCRIPT_DESC_LT {
+            if cp == 47 { temp_cps.clear(); char_cps.push(47); st = HTS_SCRIPT_DESC_END; pos += 1; continue }
+            st = HTS_SCRIPT_DESC; continue
+        }
+        if st == HTS_SCRIPT_DESC_END {
+            if is_html_ws(cp) == 1 || cp == 47 || cp == 62 {
+                char_cps.push(cp)
+                st = if cps_eq_ascii(temp_cps, "script") == 1 { HTS_SCRIPT_ESC } else { HTS_SCRIPT_DESC }
+                pos += 1; continue
+            }
+            if is_ascii_upper(cp) == 1 { temp_cps.push(cp + 32); char_cps.push(cp); pos += 1; continue }
+            if is_ascii_lower(cp) == 1 { temp_cps.push(cp); char_cps.push(cp); pos += 1; continue }
+            st = HTS_SCRIPT_DESC; continue
+        }
+        // Attributes
+        if st == HTS_BEFORE_ATTR_NAME {
+            if is_html_ws(cp) == 1 { pos += 1; continue }
+            if cp == 47 || cp == 62 || cp == -1 { st = HTS_AFTER_ATTR_NAME; continue }
+            if cp == 61 {
+                aname_cps.clear(); aval_cps.clear(); has_attr = 1
+                aname_cps.push(61); st = HTS_ATTR_NAME; pos += 1; continue
+            }
+            aname_cps.clear(); aval_cps.clear(); has_attr = 1
+            st = HTS_ATTR_NAME; continue
+        }
+        if st == HTS_ATTR_NAME {
+            if is_html_ws(cp) == 1 || cp == 47 || cp == 62 || cp == -1 { st = HTS_AFTER_ATTR_NAME; continue }
+            if cp == 61 { st = HTS_BEFORE_ATTR_VAL; pos += 1; continue }
+            if is_ascii_upper(cp) == 1 { aname_cps.push(cp + 32); pos += 1; continue }
+            if cp == 0 { aname_cps.push(0xfffd); pos += 1; continue }
+            aname_cps.push(cp); pos += 1; continue
+        }
+        if st == HTS_AFTER_ATTR_NAME {
+            if is_html_ws(cp) == 1 { pos += 1; continue }
+            if cp == 47 {
+                commit_cur_attr(has_attr, aname_cps, aval_cps, aseen, akeys, avals); has_attr = 0
+                st = HTS_SELF_CLOSING; pos += 1; continue
+            }
+            if cp == 61 { st = HTS_BEFORE_ATTR_VAL; pos += 1; continue }
+            if cp == 62 {
+                commit_cur_attr(has_attr, aname_cps, aval_cps, aseen, akeys, avals); has_attr = 0
+                emit_tag_json(out, char_cps, tok_cnt, is_end, tag_cps, akeys, avals, self_close, last_st_ref)
+                st = HTS_DATA; pos += 1; continue
+            }
+            if cp == -1 { break }
+            commit_cur_attr(has_attr, aname_cps, aval_cps, aseen, akeys, avals); has_attr = 0
+            aname_cps.clear(); aval_cps.clear(); has_attr = 1
+            st = HTS_ATTR_NAME; continue
+        }
+        if st == HTS_BEFORE_ATTR_VAL {
+            if is_html_ws(cp) == 1 { pos += 1; continue }
+            if cp == 34 { st = HTS_ATTR_VAL_DQ; pos += 1; continue }
+            if cp == 39 { st = HTS_ATTR_VAL_SQ; pos += 1; continue }
+            if cp == 62 {
+                commit_cur_attr(has_attr, aname_cps, aval_cps, aseen, akeys, avals); has_attr = 0
+                emit_tag_json(out, char_cps, tok_cnt, is_end, tag_cps, akeys, avals, self_close, last_st_ref)
+                st = HTS_DATA; pos += 1; continue
+            }
+            st = HTS_ATTR_VAL_UQ; continue
+        }
+        if st == HTS_ATTR_VAL_DQ {
+            if cp == 34 {
+                commit_cur_attr(has_attr, aname_cps, aval_cps, aseen, akeys, avals); has_attr = 0
+                st = HTS_AFTER_ATTR_VAL_Q; pos += 1; continue
+            }
+            if cp == 38 {
+                pr[0] = pos + 1
+                consume_charref(src, pr, 1, aval_cps)
+                pos = pr[0]; continue
+            }
+            if cp == 0 { aval_cps.push(0xfffd); pos += 1; continue }
+            if cp == -1 { break }
+            aval_cps.push(cp); pos += 1; continue
+        }
+        if st == HTS_ATTR_VAL_SQ {
+            if cp == 39 {
+                commit_cur_attr(has_attr, aname_cps, aval_cps, aseen, akeys, avals); has_attr = 0
+                st = HTS_AFTER_ATTR_VAL_Q; pos += 1; continue
+            }
+            if cp == 38 {
+                pr[0] = pos + 1
+                consume_charref(src, pr, 1, aval_cps)
+                pos = pr[0]; continue
+            }
+            if cp == 0 { aval_cps.push(0xfffd); pos += 1; continue }
+            if cp == -1 { break }
+            aval_cps.push(cp); pos += 1; continue
+        }
+        if st == HTS_ATTR_VAL_UQ {
+            if is_html_ws(cp) == 1 {
+                commit_cur_attr(has_attr, aname_cps, aval_cps, aseen, akeys, avals); has_attr = 0
+                st = HTS_BEFORE_ATTR_NAME; pos += 1; continue
+            }
+            if cp == 38 {
+                pr[0] = pos + 1
+                consume_charref(src, pr, 1, aval_cps)
+                pos = pr[0]; continue
+            }
+            if cp == 62 {
+                commit_cur_attr(has_attr, aname_cps, aval_cps, aseen, akeys, avals); has_attr = 0
+                emit_tag_json(out, char_cps, tok_cnt, is_end, tag_cps, akeys, avals, self_close, last_st_ref)
+                st = HTS_DATA; pos += 1; continue
+            }
+            if cp == 0 { aval_cps.push(0xfffd); pos += 1; continue }
+            if cp == -1 { break }
+            aval_cps.push(cp); pos += 1; continue
+        }
+        if st == HTS_AFTER_ATTR_VAL_Q {
+            if is_html_ws(cp) == 1 { st = HTS_BEFORE_ATTR_NAME; pos += 1; continue }
+            if cp == 47 { st = HTS_SELF_CLOSING; pos += 1; continue }
+            if cp == 62 {
+                emit_tag_json(out, char_cps, tok_cnt, is_end, tag_cps, akeys, avals, self_close, last_st_ref)
+                st = HTS_DATA; pos += 1; continue
+            }
+            if cp == -1 { break }
+            st = HTS_BEFORE_ATTR_NAME; continue
+        }
+        if st == HTS_SELF_CLOSING {
+            if cp == 62 {
+                self_close = 1
+                emit_tag_json(out, char_cps, tok_cnt, is_end, tag_cps, akeys, avals, self_close, last_st_ref)
+                st = HTS_DATA; pos += 1; continue
+            }
+            if cp == -1 { break }
+            st = HTS_BEFORE_ATTR_NAME; continue
+        }
+        // Comments & Markup declaration open
+        if st == HTS_BOGUS_COMMENT {
+            if cp == 62 {
+                emit_comment_json(out, char_cps, tok_cnt, cm_cps, xml_coerce)
+                st = HTS_DATA; pos += 1; continue
+            }
+            if cp == -1 {
+                emit_comment_json(out, char_cps, tok_cnt, cm_cps, xml_coerce)
+                break
+            }
+            if cp == 0 { cm_cps.push(0xfffd); pos += 1; continue }
+            cm_cps.push(cp); pos += 1; continue
+        }
+        if st == HTS_MARKUP_DECL {
+            if match_exact_at(src, pos, "--") == 1 {
+                cm_cps.clear(); pos += 2; st = HTS_COMMENT_START; continue
+            }
+            if match_ci_at(src, pos, "doctype") == 1 {
+                pos += 7; st = HTS_DOCTYPE; continue
+            }
+            cm_cps.clear(); st = HTS_BOGUS_COMMENT; continue
+        }
+        if st == HTS_COMMENT_START {
+            if cp == 45 { st = HTS_COMMENT_START_DASH; pos += 1; continue }
+            if cp == 62 {
+                emit_comment_json(out, char_cps, tok_cnt, cm_cps, xml_coerce)
+                st = HTS_DATA; pos += 1; continue
+            }
+            st = HTS_COMMENT; continue
+        }
+        if st == HTS_COMMENT_START_DASH {
+            if cp == 45 { st = HTS_COMMENT_END; pos += 1; continue }
+            if cp == 62 {
+                emit_comment_json(out, char_cps, tok_cnt, cm_cps, xml_coerce)
+                st = HTS_DATA; pos += 1; continue
+            }
+            if cp == -1 {
+                emit_comment_json(out, char_cps, tok_cnt, cm_cps, xml_coerce)
+                break
+            }
+            cm_cps.push(45); st = HTS_COMMENT; continue
+        }
+        if st == HTS_COMMENT {
+            if cp == 60 { cm_cps.push(60); st = HTS_COMMENT_LT; pos += 1; continue }
+            if cp == 45 { st = HTS_COMMENT_END_DASH; pos += 1; continue }
+            if cp == 0 { cm_cps.push(0xfffd); pos += 1; continue }
+            if cp == -1 {
+                emit_comment_json(out, char_cps, tok_cnt, cm_cps, xml_coerce)
+                break
+            }
+            cm_cps.push(cp); pos += 1; continue
+        }
+        if st == HTS_COMMENT_LT {
+            if cp == 33 { cm_cps.push(33); st = HTS_COMMENT_LT_BANG; pos += 1; continue }
+            if cp == 60 { cm_cps.push(60); pos += 1; continue }
+            st = HTS_COMMENT; continue
+        }
+        if st == HTS_COMMENT_LT_BANG {
+            if cp == 45 { st = HTS_COMMENT_LT_BD; pos += 1; continue }
+            st = HTS_COMMENT; continue
+        }
+        if st == HTS_COMMENT_LT_BD {
+            if cp == 45 { st = HTS_COMMENT_LT_BDD; pos += 1; continue }
+            st = HTS_COMMENT_END_DASH; continue
+        }
+        if st == HTS_COMMENT_LT_BDD {
+            st = HTS_COMMENT_END; continue
+        }
+        if st == HTS_COMMENT_END_DASH {
+            if cp == 45 { st = HTS_COMMENT_END; pos += 1; continue }
+            if cp == -1 {
+                emit_comment_json(out, char_cps, tok_cnt, cm_cps, xml_coerce)
+                break
+            }
+            cm_cps.push(45); st = HTS_COMMENT; continue
+        }
+        if st == HTS_COMMENT_END {
+            if cp == 62 {
+                emit_comment_json(out, char_cps, tok_cnt, cm_cps, xml_coerce)
+                st = HTS_DATA; pos += 1; continue
+            }
+            if cp == 33 { st = HTS_COMMENT_END_BANG; pos += 1; continue }
+            if cp == 45 { cm_cps.push(45); pos += 1; continue }
+            if cp == -1 {
+                emit_comment_json(out, char_cps, tok_cnt, cm_cps, xml_coerce)
+                break
+            }
+            cm_cps.push(45); cm_cps.push(45); st = HTS_COMMENT; continue
+        }
+        if st == HTS_COMMENT_END_BANG {
+            if cp == 45 { cm_cps.push(45); cm_cps.push(45); cm_cps.push(33); st = HTS_COMMENT_END_DASH; pos += 1; continue }
+            if cp == 62 {
+                emit_comment_json(out, char_cps, tok_cnt, cm_cps, xml_coerce)
+                st = HTS_DATA; pos += 1; continue
+            }
+            if cp == -1 {
+                emit_comment_json(out, char_cps, tok_cnt, cm_cps, xml_coerce)
+                break
+            }
+            cm_cps.push(45); cm_cps.push(45); cm_cps.push(33); st = HTS_COMMENT; continue
+        }
+        // DOCTYPE states (§13.2.5.53..67)
+        if st == HTS_DOCTYPE {
+            if is_html_ws(cp) == 1 { st = HTS_BEFORE_DT_NAME; pos += 1; continue }
+            if cp == 62 { st = HTS_BEFORE_DT_NAME; continue }
+            if cp == -1 {
+                dt_has_name = 0; dt_has_pub = 0; dt_has_sys = 0; dt_quirks = 1
+                emit_doctype_json(out, char_cps, tok_cnt, dt_has_name, dt_name, dt_has_pub, dt_pub, dt_has_sys, dt_sys, dt_quirks)
+                break
+            }
+            st = HTS_BEFORE_DT_NAME; continue
+        }
+        if st == HTS_BEFORE_DT_NAME {
+            if is_html_ws(cp) == 1 { pos += 1; continue }
+            if cp == -1 {
+                dt_has_name = 0; dt_has_pub = 0; dt_has_sys = 0; dt_quirks = 1
+                emit_doctype_json(out, char_cps, tok_cnt, dt_has_name, dt_name, dt_has_pub, dt_pub, dt_has_sys, dt_sys, dt_quirks)
+                break
+            }
+            if cp == 62 {
+                dt_has_name = 0; dt_has_pub = 0; dt_has_sys = 0; dt_quirks = 1
+                emit_doctype_json(out, char_cps, tok_cnt, dt_has_name, dt_name, dt_has_pub, dt_pub, dt_has_sys, dt_sys, dt_quirks)
+                st = HTS_DATA; pos += 1; continue
+            }
+            dt_has_name = 1; dt_name.clear(); dt_has_pub = 0; dt_pub.clear(); dt_has_sys = 0; dt_sys.clear(); dt_quirks = 0
+            if is_ascii_upper(cp) == 1 { dt_name.push(cp + 32) }
+            else if cp == 0 { dt_name.push(0xfffd) }
+            else { dt_name.push(cp) }
+            st = HTS_DT_NAME; pos += 1; continue
+        }
+        if st == HTS_DT_NAME {
+            if is_html_ws(cp) == 1 { st = HTS_AFTER_DT_NAME; pos += 1; continue }
+            if cp == 62 {
+                emit_doctype_json(out, char_cps, tok_cnt, dt_has_name, dt_name, dt_has_pub, dt_pub, dt_has_sys, dt_sys, dt_quirks)
+                st = HTS_DATA; pos += 1; continue
+            }
+            if cp == -1 {
+                dt_quirks = 1
+                emit_doctype_json(out, char_cps, tok_cnt, dt_has_name, dt_name, dt_has_pub, dt_pub, dt_has_sys, dt_sys, dt_quirks)
+                break
+            }
+            if is_ascii_upper(cp) == 1 { dt_name.push(cp + 32) }
+            else if cp == 0 { dt_name.push(0xfffd) }
+            else { dt_name.push(cp) }
+            pos += 1; continue
+        }
+        if st == HTS_AFTER_DT_NAME {
+            if is_html_ws(cp) == 1 { pos += 1; continue }
+            if cp == 62 {
+                emit_doctype_json(out, char_cps, tok_cnt, dt_has_name, dt_name, dt_has_pub, dt_pub, dt_has_sys, dt_sys, dt_quirks)
+                st = HTS_DATA; pos += 1; continue
+            }
+            if cp == -1 {
+                dt_quirks = 1
+                emit_doctype_json(out, char_cps, tok_cnt, dt_has_name, dt_name, dt_has_pub, dt_pub, dt_has_sys, dt_sys, dt_quirks)
+                break
+            }
+            if match_ci_at(src, pos, "public") == 1 { pos += 6; st = HTS_AFTER_DT_PUB_KW; continue }
+            if match_ci_at(src, pos, "system") == 1 { pos += 6; st = HTS_AFTER_DT_SYS_KW; continue }
+            dt_quirks = 1; st = HTS_BOGUS_DT; pos += 1; continue
+        }
+        if st == HTS_AFTER_DT_PUB_KW {
+            if is_html_ws(cp) == 1 { st = HTS_BEFORE_DT_PUB; pos += 1; continue }
+            if cp == 34 { dt_has_pub = 1; dt_pub.clear(); st = HTS_DT_PUB_DQ; pos += 1; continue }
+            if cp == 39 { dt_has_pub = 1; dt_pub.clear(); st = HTS_DT_PUB_SQ; pos += 1; continue }
+            if cp == 62 {
+                dt_quirks = 1
+                emit_doctype_json(out, char_cps, tok_cnt, dt_has_name, dt_name, dt_has_pub, dt_pub, dt_has_sys, dt_sys, dt_quirks)
+                st = HTS_DATA; pos += 1; continue
+            }
+            if cp == -1 {
+                dt_quirks = 1
+                emit_doctype_json(out, char_cps, tok_cnt, dt_has_name, dt_name, dt_has_pub, dt_pub, dt_has_sys, dt_sys, dt_quirks)
+                break
+            }
+            dt_quirks = 1; st = HTS_BOGUS_DT; pos += 1; continue
+        }
+        if st == HTS_BEFORE_DT_PUB {
+            if is_html_ws(cp) == 1 { pos += 1; continue }
+            if cp == 34 { dt_has_pub = 1; dt_pub.clear(); st = HTS_DT_PUB_DQ; pos += 1; continue }
+            if cp == 39 { dt_has_pub = 1; dt_pub.clear(); st = HTS_DT_PUB_SQ; pos += 1; continue }
+            if cp == 62 {
+                dt_quirks = 1
+                emit_doctype_json(out, char_cps, tok_cnt, dt_has_name, dt_name, dt_has_pub, dt_pub, dt_has_sys, dt_sys, dt_quirks)
+                st = HTS_DATA; pos += 1; continue
+            }
+            if cp == -1 {
+                dt_quirks = 1
+                emit_doctype_json(out, char_cps, tok_cnt, dt_has_name, dt_name, dt_has_pub, dt_pub, dt_has_sys, dt_sys, dt_quirks)
+                break
+            }
+            dt_quirks = 1; st = HTS_BOGUS_DT; pos += 1; continue
+        }
+        if st == HTS_DT_PUB_DQ || st == HTS_DT_PUB_SQ {
+            let q = if st == HTS_DT_PUB_DQ { 34 } else { 39 }
+            if cp == q { st = HTS_AFTER_DT_PUB; pos += 1; continue }
+            if cp == 0 { dt_pub.push(0xfffd); pos += 1; continue }
+            if cp == 62 {
+                dt_quirks = 1
+                emit_doctype_json(out, char_cps, tok_cnt, dt_has_name, dt_name, dt_has_pub, dt_pub, dt_has_sys, dt_sys, dt_quirks)
+                st = HTS_DATA; pos += 1; continue
+            }
+            if cp == -1 {
+                dt_quirks = 1
+                emit_doctype_json(out, char_cps, tok_cnt, dt_has_name, dt_name, dt_has_pub, dt_pub, dt_has_sys, dt_sys, dt_quirks)
+                break
+            }
+            dt_pub.push(cp); pos += 1; continue
+        }
+        if st == HTS_AFTER_DT_PUB {
+            if is_html_ws(cp) == 1 { st = HTS_BETWEEN_DT_PS; pos += 1; continue }
+            if cp == 62 {
+                emit_doctype_json(out, char_cps, tok_cnt, dt_has_name, dt_name, dt_has_pub, dt_pub, dt_has_sys, dt_sys, dt_quirks)
+                st = HTS_DATA; pos += 1; continue
+            }
+            if cp == 34 { dt_has_sys = 1; dt_sys.clear(); st = HTS_DT_SYS_DQ; pos += 1; continue }
+            if cp == 39 { dt_has_sys = 1; dt_sys.clear(); st = HTS_DT_SYS_SQ; pos += 1; continue }
+            if cp == -1 {
+                dt_quirks = 1
+                emit_doctype_json(out, char_cps, tok_cnt, dt_has_name, dt_name, dt_has_pub, dt_pub, dt_has_sys, dt_sys, dt_quirks)
+                break
+            }
+            dt_quirks = 1; st = HTS_BOGUS_DT; pos += 1; continue
+        }
+        if st == HTS_BETWEEN_DT_PS {
+            if is_html_ws(cp) == 1 { pos += 1; continue }
+            if cp == 62 {
+                emit_doctype_json(out, char_cps, tok_cnt, dt_has_name, dt_name, dt_has_pub, dt_pub, dt_has_sys, dt_sys, dt_quirks)
+                st = HTS_DATA; pos += 1; continue
+            }
+            if cp == 34 { dt_has_sys = 1; dt_sys.clear(); st = HTS_DT_SYS_DQ; pos += 1; continue }
+            if cp == 39 { dt_has_sys = 1; dt_sys.clear(); st = HTS_DT_SYS_SQ; pos += 1; continue }
+            if cp == -1 {
+                dt_quirks = 1
+                emit_doctype_json(out, char_cps, tok_cnt, dt_has_name, dt_name, dt_has_pub, dt_pub, dt_has_sys, dt_sys, dt_quirks)
+                break
+            }
+            dt_quirks = 1; st = HTS_BOGUS_DT; pos += 1; continue
+        }
+        if st == HTS_AFTER_DT_SYS_KW {
+            if is_html_ws(cp) == 1 { st = HTS_BEFORE_DT_SYS; pos += 1; continue }
+            if cp == 34 { dt_has_sys = 1; dt_sys.clear(); st = HTS_DT_SYS_DQ; pos += 1; continue }
+            if cp == 39 { dt_has_sys = 1; dt_sys.clear(); st = HTS_DT_SYS_SQ; pos += 1; continue }
+            if cp == 62 {
+                dt_quirks = 1
+                emit_doctype_json(out, char_cps, tok_cnt, dt_has_name, dt_name, dt_has_pub, dt_pub, dt_has_sys, dt_sys, dt_quirks)
+                st = HTS_DATA; pos += 1; continue
+            }
+            if cp == -1 {
+                dt_quirks = 1
+                emit_doctype_json(out, char_cps, tok_cnt, dt_has_name, dt_name, dt_has_pub, dt_pub, dt_has_sys, dt_sys, dt_quirks)
+                break
+            }
+            dt_quirks = 1; st = HTS_BOGUS_DT; pos += 1; continue
+        }
+        if st == HTS_BEFORE_DT_SYS {
+            if is_html_ws(cp) == 1 { pos += 1; continue }
+            if cp == 34 { dt_has_sys = 1; dt_sys.clear(); st = HTS_DT_SYS_DQ; pos += 1; continue }
+            if cp == 39 { dt_has_sys = 1; dt_sys.clear(); st = HTS_DT_SYS_SQ; pos += 1; continue }
+            if cp == 62 {
+                dt_quirks = 1
+                emit_doctype_json(out, char_cps, tok_cnt, dt_has_name, dt_name, dt_has_pub, dt_pub, dt_has_sys, dt_sys, dt_quirks)
+                st = HTS_DATA; pos += 1; continue
+            }
+            if cp == -1 {
+                dt_quirks = 1
+                emit_doctype_json(out, char_cps, tok_cnt, dt_has_name, dt_name, dt_has_pub, dt_pub, dt_has_sys, dt_sys, dt_quirks)
+                break
+            }
+            dt_quirks = 1; st = HTS_BOGUS_DT; pos += 1; continue
+        }
+        if st == HTS_DT_SYS_DQ || st == HTS_DT_SYS_SQ {
+            let q = if st == HTS_DT_SYS_DQ { 34 } else { 39 }
+            if cp == q { st = HTS_AFTER_DT_SYS; pos += 1; continue }
+            if cp == 0 { dt_sys.push(0xfffd); pos += 1; continue }
+            if cp == 62 {
+                dt_quirks = 1
+                emit_doctype_json(out, char_cps, tok_cnt, dt_has_name, dt_name, dt_has_pub, dt_pub, dt_has_sys, dt_sys, dt_quirks)
+                st = HTS_DATA; pos += 1; continue
+            }
+            if cp == -1 {
+                dt_quirks = 1
+                emit_doctype_json(out, char_cps, tok_cnt, dt_has_name, dt_name, dt_has_pub, dt_pub, dt_has_sys, dt_sys, dt_quirks)
+                break
+            }
+            dt_sys.push(cp); pos += 1; continue
+        }
+        if st == HTS_AFTER_DT_SYS {
+            if is_html_ws(cp) == 1 { pos += 1; continue }
+            if cp == 62 {
+                emit_doctype_json(out, char_cps, tok_cnt, dt_has_name, dt_name, dt_has_pub, dt_pub, dt_has_sys, dt_sys, dt_quirks)
+                st = HTS_DATA; pos += 1; continue
+            }
+            if cp == -1 {
+                dt_quirks = 1
+                emit_doctype_json(out, char_cps, tok_cnt, dt_has_name, dt_name, dt_has_pub, dt_pub, dt_has_sys, dt_sys, dt_quirks)
+                break
+            }
+            st = HTS_BOGUS_DT; pos += 1; continue
+        }
+        if st == HTS_BOGUS_DT {
+            if cp == 62 {
+                emit_doctype_json(out, char_cps, tok_cnt, dt_has_name, dt_name, dt_has_pub, dt_pub, dt_has_sys, dt_sys, dt_quirks)
+                st = HTS_DATA; pos += 1; continue
+            }
+            if cp == -1 {
+                emit_doctype_json(out, char_cps, tok_cnt, dt_has_name, dt_name, dt_has_pub, dt_pub, dt_has_sys, dt_sys, dt_quirks)
+                break
+            }
+            pos += 1; continue
+        }
+        break
     }
-    if has_chars == 1 {
-        if tok_cnt > 0 { out.push_byte(44) }
-        out.push_str("[\"Character\","); push_json_str(out, decode_html5_charrefs(char_buf.finish(), 0)); out.push_byte(93)
-    }
+    flush_chars_json(out, char_cps, tok_cnt)
     out.push_byte(93)
     out.finish()
+}
+
+pub fn utf8_str_to_cps(s: str) -> Vec {
+    let n = str.len(s)
+    var out = Vec.with_capacity(n + 4)
+    var i: i64 = 0
+    while i < n {
+        let c = str.byte_at(s, i)
+        if c < 128 { out.push(c); i += 1 }
+        else if (c & 224) == 192 && i + 1 < n {
+            out.push(((c & 31) << 6) | (str.byte_at(s, i + 1) & 63)); i += 2
+        } else if (c & 240) == 224 && i + 2 < n {
+            out.push(((c & 15) << 12) | ((str.byte_at(s, i + 1) & 63) << 6) | (str.byte_at(s, i + 2) & 63)); i += 3
+        } else if (c & 248) == 240 && i + 3 < n {
+            out.push(((c & 7) << 18) | ((str.byte_at(s, i + 1) & 63) << 12) | ((str.byte_at(s, i + 2) & 63) << 6) | (str.byte_at(s, i + 3) & 63)); i += 4
+        } else { out.push(c); i += 1 }
+    }
+    out
+}
+
+pub fn tokenize_html5lib(src_in: str) -> str {
+    tokenize_html5lib_cps(utf8_str_to_cps(src_in), "Data state", "", 0)
 }

@@ -60,8 +60,17 @@ static mut LAY_LINK_HREF: StrVec = 0
 static mut LAY_IMG_URL: StrVec = 0
 static mut LAY_DOC_H: f64 = 0.0
 static mut LAY_PAGE_BG: i64 = 0
+static mut LAY_HTML_HAS_BG: i64 = 0
 static mut LAY_BASE_URL: str = ""
 static mut LAY_FETCH_IMGS: i64 = 0
+
+// CSS 2.1 §9.5 BFC Float Shelf Context (supports multi-float horizontal packing & clear!)
+static mut LAY_FL_BASE: i64 = 0
+static mut LAY_FL_SIDE: Vec = 0      // 1=left, 2=right
+static mut LAY_FL_X0: Vec[f64] = 0
+static mut LAY_FL_X1: Vec[f64] = 0
+static mut LAY_FL_Y0: Vec[f64] = 0
+static mut LAY_FL_Y1: Vec[f64] = 0
 
 // Decoded image cache for <img> elements
 static mut LAY_IMGC_MAP: StrMap = 0
@@ -74,6 +83,8 @@ pub fn reset(base_url: str, fetch_imgs: i64) {
     LAY_FETCH_IMGS = fetch_imgs
     LAY_DOC_H = 0.0
     LAY_PAGE_BG = css.rgba(255, 255, 255, 255)
+    LAY_HTML_HAS_BG = 0
+    LAY_FL_BASE = 0
     if LAY_READY == 0 {
         LAY_KIND = Vec.with_capacity(4096)
         LAY_NODE = Vec.with_capacity(4096)
@@ -112,8 +123,14 @@ pub fn reset(base_url: str, fetch_imgs: i64) {
         LAY_IMGC_W = Vec.with_capacity(64)
         LAY_IMGC_H = Vec.with_capacity(64)
         LAY_IMGC_B64 = StrVec.with_capacity(64)
+        LAY_FL_SIDE = Vec.with_capacity(64)
+        LAY_FL_X0 = Vec.with_capacity(64)
+        LAY_FL_X1 = Vec.with_capacity(64)
+        LAY_FL_Y0 = Vec.with_capacity(64)
+        LAY_FL_Y1 = Vec.with_capacity(64)
         LAY_READY = 1
     } else {
+        LAY_FL_SIDE.clear(); LAY_FL_X0.clear(); LAY_FL_X1.clear(); LAY_FL_Y0.clear(); LAY_FL_Y1.clear()
         LAY_KIND.clear(); LAY_NODE.clear(); LAY_PARENT.clear()
         LAY_X.clear(); LAY_Y.clear(); LAY_W.clear(); LAY_H.clear()
         LAY_TEXT.clear(); LAY_Z.clear(); LAY_POS.clear(); LAY_CLIP.clear(); LAY_OPACITY.clear()
@@ -582,6 +599,19 @@ fn layout_inline_node(fl: InlineFlow, node: i64, parent_st: Style, cur_href: str
     if str.eq(tg, "input") == 1 || str.eq(tg, "button") == 1 || str.eq(tg, "select") == 1 {
         let tp = url.lower_ascii(dom.get_attr(node, "type"))
         if str.eq(tp, "hidden") == 1 { return }
+        if str.eq(tg, "input") == 1 && (str.eq(tp, "radio") == 1 || str.eq(tp, "checkbox") == 1) {
+            var rst = st
+            rst.radius = if str.eq(tp, "radio") == 1 { 6.0 } else { 2.0 }
+            rst.bg_color = css.rgba(255, 255, 255, 255)
+            rst.bt = 1.0; rst.br = 1.0; rst.bb = 1.0; rst.bl = 1.0
+            rst.btc = css.rgba(110, 110, 110, 255); rst.brc = rst.btc; rst.bbc = rst.btc; rst.blc = rst.btc
+            let bw: f64 = 12.0; let bh: f64 = 12.0
+            if fl.cur_x > fl.base_x + 0.1 && (fl.cur_x - fl.base_x) + bw > fl.max_w { iflow_finish_line(fl) }
+            let _ = push_box(BOX_BLOCK, node, fl.parent_box, fl.cur_x + 2.0, fl.cur_y + 2.0, bw, bh, "", rst, href, "")
+            fl.cur_x += bw + 6.0
+            if fl.line_h < bh + 4.0 { fl.line_h = bh + 4.0 }
+            return
+        }
         var lbl = dom.get_attr(node, "value")
         if str.len(lbl) == 0 { lbl = dom.get_attr(node, "placeholder") }
         if str.len(lbl) == 0 && str.eq(tg, "button") == 1 { lbl = url.trim_ws(dom.text_content(node)) }
@@ -846,8 +876,30 @@ fn layout_flex(node: i64, st: Style, box_id: i64, cx: f64, cy: f64, cw: f64, ch_
         return if min_main > max_col_h { min_main } else { max_col_h }
     }
 
-    // Flex row layout (supports flex-wrap, flex-grow, flex-shrink, justify-content, align-items, gap!)
+    // Sort flex items by CSS `order` (stable insertion sort!)
+    var oi: i64 = 1
+    while oi < ni {
+        let it_k = items[oi]
+        let ord_k = if dom.kind(it_k) == NODE_ELEM { css.compute_style_for_node(it_k, st).order } else { 0 }
+        var oj = oi - 1
+        while oj >= 0 {
+            let it_j = items[oj]
+            let ord_j = if dom.kind(it_j) == NODE_ELEM { css.compute_style_for_node(it_j, st).order } else { 0 }
+            if ord_j > ord_k { items[oj + 1] = it_j; oj -= 1 } else { break }
+        }
+        items[oj + 1] = it_k
+        oi += 1
+    }
+    if st.flex_dir == 2 {
+        // row-reverse: reverse item order
+        var lo: i64 = 0; var hi = ni - 1
+        while lo < hi { let tmp = items[lo]; items[lo] = items[hi]; items[hi] = tmp; lo += 1; hi -= 1 }
+    }
+
+    // Flex row layout (supports flex-wrap, flex-grow, flex-shrink, min/max-width, justify-content, align-items, gap!)
     var base_w: Vec[f64] = Vec.with_capacity(ni)
+    var min_ws: Vec[f64] = Vec.with_capacity(ni)
+    var max_ws: Vec[f64] = Vec.with_capacity(ni)
     var grows: Vec[f64] = Vec.with_capacity(ni)
     var shrinks: Vec[f64] = Vec.with_capacity(ni)
     var mls: Vec[f64] = Vec.with_capacity(ni)
@@ -858,15 +910,30 @@ fn layout_flex(node: i64, st: Style, box_id: i64, cx: f64, cy: f64, cw: f64, ch_
         if dom.kind(it) == NODE_TEXT {
             let txt = transform_text(collapse_ws(url.trim_ws(dom.text(it)), 0), st.text_transform)
             let tw = font.measure_text(st.font_family, st.font_size, st.letter_spacing, txt)
-            base_w.push(tw); grows.push(0.0); shrinks.push(0.0); mls.push(0.0); mrs.push(0.0)
+            base_w.push(tw); min_ws.push(0.0); max_ws.push(1000000.0); grows.push(0.0); shrinks.push(0.0); mls.push(0.0); mrs.push(0.0)
             i += 1; continue
         }
         let ist = css.compute_style_for_node(it, st)
         var bw: f64 = 0.0
-        if ist.flex_basis_u != UNIT_AUTO { bw = resolve_dim(ist.flex_basis, ist.flex_basis_u, cw) }
-        else if ist.width_u != UNIT_AUTO { bw = compute_box_width(ist, cw, 1) }
+        if ist.flex_basis_u != UNIT_AUTO {
+            let fb = resolve_dim(ist.flex_basis, ist.flex_basis_u, cw)
+            bw = if ist.box_sizing == 1 { fb } else { fb + ist.bl + ist.br + ist.pl + ist.pr }
+        } else if ist.width_u != UNIT_AUTO { bw = compute_box_width(ist, cw, 1) }
         else { bw = measure_intrinsic_width(it, ist, cw) }
-        base_w.push(bw)
+        var mnw: f64 = 0.0
+        if ist.min_width_u != UNIT_AUTO && ist.min_width_u != UNIT_NONE {
+            let rmn = resolve_dim(ist.min_width, ist.min_width_u, cw)
+            mnw = if ist.box_sizing == 1 { rmn } else { rmn + ist.bl + ist.br + ist.pl + ist.pr }
+        }
+        var mxw: f64 = 1000000.0
+        if ist.max_width_u != UNIT_AUTO && ist.max_width_u != UNIT_NONE {
+            let rmx = resolve_dim(ist.max_width, ist.max_width_u, cw)
+            mxw = if ist.box_sizing == 1 { rmx } else { rmx + ist.bl + ist.br + ist.pl + ist.pr }
+        }
+        if mxw < mnw { mxw = mnw }
+        if bw > mxw { bw = mxw }
+        if bw < mnw { bw = mnw }
+        base_w.push(bw); min_ws.push(mnw); max_ws.push(mxw)
         grows.push(ist.flex_grow)
         shrinks.push(if ist.white_space == 1 { 0.0 } else { ist.flex_shrink })
         mls.push(ist.ml)
@@ -912,8 +979,10 @@ fn layout_flex(node: i64, st: Style, box_id: i64, cx: f64, cy: f64, cw: f64, ch_
             if rem > 0.0 && grow_sum > 0.0 {
                 fw += rem * (grows[k] / grow_denom)
             } else if rem < 0.0 && shrink_sum > 0.0 {
-                fw = math.max(12.0, fw + rem * (shrinks[k] * math.max(1.0, base_w[k]) / shrink_sum))
+                fw = math.max(0.0, fw + rem * (shrinks[k] * math.max(1.0, base_w[k]) / shrink_sum))
             }
+            if fw > max_ws[k] { fw = max_ws[k] }
+            if fw < min_ws[k] { fw = min_ws[k] }
             final_w.push(fw)
             tot_w += fw + mls[k] + mrs[k]
             k += 1
@@ -1053,31 +1122,39 @@ fn layout_grid(node: i64, st: Style, box_id: i64, cx: f64, cy: f64, cw: f64, ch_
         acc_x += col_ws[c] + st.col_gap
         c += 1
     }
+    // Explicit grid-template-rows track heights (when specified!)
+    var row_trks: Vec[f64] = Vec.with_capacity(8)
+    if str.len(url.trim_ws(st.grid_rows)) > 0 {
+        row_trks = resolve_grid_tracks(st.grid_rows, math.max(0.0, ch_in), st.row_gap, 1)
+    }
     var cur_y = cy
+    var cur_row: i64 = 0
     var cur_col: i64 = 0
-    var row_h: f64 = 0.0
+    var row_h: f64 = if cur_row < row_trks.len() { row_trks[cur_row] } else { 0.0 }
     var row_boxes = Vec.with_capacity(ncols)
     var i: i64 = 0
     while i < ni {
         let it = items[i]
-        let ist = css.compute_style_for_node(it, st)
+        var ist = css.compute_style_for_node(it, st)
+        ist.float_mode = 0; ist.clear_mode = 0
         var span = ist.grid_col_span
         if span < 1 { span = 1 }
         if span > ncols { span = ncols }
         if ist.grid_col_start > 0 && ist.grid_col_start - 1 < ncols {
             let want_c = ist.grid_col_start - 1
             if want_c < cur_col {
-                // Stretch current row boxes & advance row
                 var rb: i64 = 0
                 while rb < row_boxes.len() { LAY_H[row_boxes[rb]] = row_h; rb += 1 }
-                row_boxes.clear(); cur_y += row_h + st.row_gap; row_h = 0.0
+                row_boxes.clear(); cur_y += row_h + st.row_gap; cur_row += 1
+                row_h = if cur_row < row_trks.len() { row_trks[cur_row] } else { 0.0 }
             }
             cur_col = want_c
         }
         if cur_col + span > ncols {
             var rb: i64 = 0
             while rb < row_boxes.len() { LAY_H[row_boxes[rb]] = row_h; rb += 1 }
-            row_boxes.clear(); cur_y += row_h + st.row_gap; row_h = 0.0; cur_col = 0
+            row_boxes.clear(); cur_y += row_h + st.row_gap; cur_row += 1
+            row_h = if cur_row < row_trks.len() { row_trks[cur_row] } else { 0.0 }; cur_col = 0
         }
         var cell_w: f64 = 0.0
         var s: i64 = 0
@@ -1087,15 +1164,46 @@ fn layout_grid(node: i64, st: Style, box_id: i64, cx: f64, cy: f64, cw: f64, ch_
             s += 1
         }
         let sb = LAY_KIND.len()
-        let ih = layout_element(it, st, box_id, col_xs[cur_col], cur_y, cell_w, ch_in, href, depth + 1, 1)
-        if sb < LAY_KIND.len() { row_boxes.push(sb) }
-        if ih > row_h { row_h = ih }
+        let cell_avail_h = if cur_row < row_trks.len() && row_trks[cur_row] > 0.0 { row_trks[cur_row] } else { ch_in }
+        let iw = if ist.width_u != UNIT_AUTO { compute_box_width(ist, cell_w, 1) } else { cell_w }
+        let ih = layout_element_styled(it, ist, box_id, col_xs[cur_col] + ist.ml, cur_y + ist.mt, iw, cell_avail_h, href, depth + 1, 1)
+        if sb < LAY_KIND.len() && ist.height_u == UNIT_AUTO { row_boxes.push(sb) }
+        if ih + ist.mt + ist.mb > row_h { row_h = ih + ist.mt + ist.mb }
         cur_col += span
         i += 1
     }
     var rb: i64 = 0
     while rb < row_boxes.len() { LAY_H[row_boxes[rb]] = row_h; rb += 1 }
-    (cur_y + row_h) - cy
+    var grid_h = (cur_y + row_h) - cy
+    // Also lay out abspos children inside Grid container!
+    ch = dom.first_child(node)
+    while ch >= 0 {
+        if dom.kind(ch) == NODE_ELEM {
+            let cst = css.compute_style_for_node(ch, st)
+            if cst.display != DISP_NONE && (cst.position == POS_ABSOLUTE || cst.position == POS_FIXED) {
+                let ref_w = if cst.position == POS_FIXED { CSS_VW } else { cw }
+                let ref_h = if cst.position == POS_FIXED { CSS_VH } else { math.max(grid_h, math.max(0.0, ch_in)) }
+                let ref_x = if cst.position == POS_FIXED { 0.0 } else { cx }
+                let ref_y = if cst.position == POS_FIXED { 0.0 } else { cy }
+                var aw = if cst.width_u != UNIT_AUTO { compute_box_width(cst, ref_w, 1) }
+                         else if cst.left_u != UNIT_AUTO && cst.right_u != UNIT_AUTO { math.max(0.0, ref_w - resolve_dim(cst.left, cst.left_u, ref_w) - resolve_dim(cst.right, cst.right_u, ref_w)) }
+                         else { measure_intrinsic_width(ch, cst, ref_w) }
+                var ax = ref_x
+                if cst.left_u != UNIT_AUTO { ax = ref_x + resolve_dim(cst.left, cst.left_u, ref_w) }
+                else if cst.right_u != UNIT_AUTO { ax = ref_x + ref_w - resolve_dim(cst.right, cst.right_u, ref_w) - aw }
+                var ay = ref_y
+                if cst.top_u != UNIT_AUTO { ay = ref_y + resolve_dim(cst.top, cst.top_u, ref_h) }
+                var cst2 = cst
+                if cst.height_u == UNIT_AUTO && cst.top_u != UNIT_AUTO && cst.bottom_u != UNIT_AUTO {
+                    cst2.height = math.max(0.0, ref_h - resolve_dim(cst.top, cst.top_u, ref_h) - resolve_dim(cst.bottom, cst.bottom_u, ref_h))
+                    cst2.height_u = UNIT_PX
+                }
+                let _ = layout_element_styled(ch, cst2, box_id, ax, ay, aw, ref_h, href, depth + 1, 1)
+            }
+        }
+        ch = dom.next_sib(ch)
+    }
+    grid_h
 }
 
 // Collect all <tr> rows under <table> (including inside <thead>/<tbody>/<tfoot>)
@@ -1290,8 +1398,10 @@ fn layout_element_styled(node: i64, st: Style, parent_box: i64, x_in: f64, y_in:
         let h = dom.href_attr(node)
         if str.len(h) > 0 { href = h }
     }
-    if str.eq(tg, "body") == 1 || str.eq(tg, "html") == 1 {
-        if (st.bg_color & 255) > 0 { LAY_PAGE_BG = st.bg_color }
+    if str.eq(tg, "html") == 1 {
+        if (st.bg_color & 255) > 0 { LAY_PAGE_BG = st.bg_color; LAY_HTML_HAS_BG = 1 }
+    } else if str.eq(tg, "body") == 1 {
+        if LAY_HTML_HAS_BG == 0 && (st.bg_color & 255) > 0 { LAY_PAGE_BG = st.bg_color }
     }
 
     var box_w = if force_width == 1 { avail_w } else { compute_box_width(st, avail_w, 0) }
@@ -1372,11 +1482,16 @@ fn layout_element_styled(node: i64, st: Style, parent_box: i64, x_in: f64, y_in:
     } else if st.display == DISP_TABLE {
         content_h = layout_table(node, st, box_id, content_x, content_y, content_w, child_avail_h, href, depth)
     } else {
-        // Block Formatting Context (BFC) + Inline Formatting Context (IFC) + Floats + Absolute children!
+        // Block Formatting Context (BFC) + Inline Formatting Context (IFC) + True CSS2.1 Float Shelf!
+        let creates_bfc = if str.eq(tg, "html") == 1 || str.eq(tg, "body") == 1 || st.float_mode != 0 ||
+                             st.overflow_x != 0 || st.overflow_y != 0 || st.position == POS_ABSOLUTE || st.position == POS_FIXED ||
+                             st.display == DISP_INLINE_BLOCK || st.display == DISP_TABLE_CELL { 1 } else { 0 }
+        let saved_fl_base = LAY_FL_BASE
+        let saved_fl_len = LAY_FL_SIDE.len()
+        if creates_bfc == 1 { LAY_FL_BASE = saved_fl_len }
+
         var cur_y = content_y
         var prev_mb: f64 = 0.0
-        var float_l_w: f64 = 0.0; var float_l_bot: f64 = content_y
-        var float_r_w: f64 = 0.0; var float_r_bot: f64 = content_y
 
         // Optional list-item bullet marker
         if st.display == DISP_LIST_ITEM && st.list_style != 0 {
@@ -1397,9 +1512,16 @@ fn layout_element_styled(node: i64, st: Style, parent_box: i64, x_in: f64, y_in:
                 let trimmed = url.trim_ws(txt)
                 if str.len(trimmed) > 0 || in_inline == 1 || st.white_space >= 2 {
                     if in_inline == 0 {
-                        let lx = content_x + (if cur_y < float_l_bot { float_l_w } else { 0.0 })
-                        let rw = (if cur_y < float_r_bot { float_r_w } else { 0.0 })
-                        fl.base_x = lx; fl.max_w = math.max(40.0, content_w - (lx - content_x) - rw)
+                        var lx = content_x; var rx = content_x + content_w
+                        var fi = LAY_FL_BASE
+                        while fi < LAY_FL_SIDE.len() {
+                            if cur_y >= LAY_FL_Y0[fi] - 0.1 && cur_y < LAY_FL_Y1[fi] - 0.1 {
+                                if LAY_FL_SIDE[fi] == 1 && LAY_FL_X1[fi] > lx { lx = LAY_FL_X1[fi] }
+                                if LAY_FL_SIDE[fi] == 2 && LAY_FL_X0[fi] < rx { rx = LAY_FL_X0[fi] }
+                            }
+                            fi += 1
+                        }
+                        fl.base_x = lx; fl.max_w = math.max(20.0, rx - lx)
                         fl.cur_x = lx; fl.cur_y = cur_y; fl.line_h = 0.0; fl.line_start_box = LAY_KIND.len()
                         in_inline = 1
                     }
@@ -1423,17 +1545,61 @@ fn layout_element_styled(node: i64, st: Style, parent_box: i64, x_in: f64, y_in:
                         let _ = layout_element_styled(ch, cst, box_id, ax, ay, aw, ref_h, href, depth + 1, 1)
                     } else if cst.float_mode != 0 {
                         if in_inline == 1 { iflow_finish_line(fl); cur_y = fl.cur_y; in_inline = 0 }
+                        if cst.clear_mode == 1 || cst.clear_mode == 3 {
+                            var fi = LAY_FL_BASE
+                            while fi < LAY_FL_SIDE.len() { if LAY_FL_SIDE[fi] == 1 && LAY_FL_Y1[fi] > cur_y { cur_y = LAY_FL_Y1[fi] }; fi += 1 }
+                        }
+                        if cst.clear_mode == 2 || cst.clear_mode == 3 {
+                            var fi = LAY_FL_BASE
+                            while fi < LAY_FL_SIDE.len() { if LAY_FL_SIDE[fi] == 2 && LAY_FL_Y1[fi] > cur_y { cur_y = LAY_FL_Y1[fi] }; fi += 1 }
+                        }
                         let fw = if cst.width_u != UNIT_AUTO { compute_box_width(cst, content_w, 1) }
-                                 else { math.min(content_w * 0.45, math.max(120.0, measure_intrinsic_width(ch, cst, content_w))) }
-                        let fx = if cst.float_mode == 2 { content_x + math.max(0.0, content_w - fw - cst.mr) } else { content_x + cst.ml }
-                        let fh = layout_element_styled(ch, cst, box_id, fx, cur_y + cst.mt, fw, child_avail_h, href, depth + 1, 1)
-                        if cst.float_mode == 1 { float_l_w = fw + cst.ml + cst.mr + 12.0; float_l_bot = cur_y + fh + cst.mt + cst.mb }
-                        else { float_r_w = fw + cst.ml + cst.mr + 12.0; float_r_bot = cur_y + fh + cst.mt + cst.mb }
+                                 else { math.min(content_w, math.max(20.0, measure_intrinsic_width(ch, cst, content_w))) }
+                        let f_outer_w = fw + cst.ml + cst.mr
+                        // CSS 2.1 §9.5.1 Rule 6: top of float cannot be higher than earlier floats in same BFC!
+                        var fy = cur_y
+                        var fi = LAY_FL_BASE
+                        while fi < LAY_FL_SIDE.len() { if LAY_FL_Y0[fi] > fy { fy = LAY_FL_Y0[fi] }; fi += 1 }
+                        // Find topmost y >= fy where f_outer_w fits between active left & right floats!
+                        var fx = content_x + cst.ml
+                        var tries: i64 = 0
+                        while tries < 32 {
+                            tries += 1
+                            var lx = content_x; var rx = content_x + content_w
+                            var next_y: f64 = 1000000000.0
+                            fi = LAY_FL_BASE
+                            while fi < LAY_FL_SIDE.len() {
+                                if fy >= LAY_FL_Y0[fi] - 0.1 && fy < LAY_FL_Y1[fi] - 0.1 {
+                                    if LAY_FL_SIDE[fi] == 1 && LAY_FL_X1[fi] > lx { lx = LAY_FL_X1[fi] }
+                                    if LAY_FL_SIDE[fi] == 2 && LAY_FL_X0[fi] < rx { rx = LAY_FL_X0[fi] }
+                                    if LAY_FL_Y1[fi] < next_y { next_y = LAY_FL_Y1[fi] }
+                                }
+                                fi += 1
+                            }
+                            if rx - lx + 0.5 >= f_outer_w || next_y >= 999999999.0 {
+                                fx = if cst.float_mode == 2 { rx - fw - cst.mr } else { lx + cst.ml }
+                                break
+                            }
+                            fy = next_y
+                        }
+                        let fh = layout_element_styled(ch, cst, box_id, fx, fy + cst.mt, fw, child_avail_h, href, depth + 1, 1)
+                        LAY_FL_SIDE.push(cst.float_mode)
+                        LAY_FL_X0.push(fx - cst.ml)
+                        LAY_FL_X1.push(fx + fw + cst.mr)
+                        LAY_FL_Y0.push(fy)
+                        LAY_FL_Y1.push(fy + fh + cst.mt + cst.mb)
                     } else if is_inline_display(cst.display) == 1 {
                         if in_inline == 0 {
-                            let lx = content_x + (if cur_y < float_l_bot { float_l_w } else { 0.0 })
-                            let rw = (if cur_y < float_r_bot { float_r_w } else { 0.0 })
-                            fl.base_x = lx; fl.max_w = math.max(40.0, content_w - (lx - content_x) - rw)
+                            var lx = content_x; var rx = content_x + content_w
+                            var fi = LAY_FL_BASE
+                            while fi < LAY_FL_SIDE.len() {
+                                if cur_y >= LAY_FL_Y0[fi] - 0.1 && cur_y < LAY_FL_Y1[fi] - 0.1 {
+                                    if LAY_FL_SIDE[fi] == 1 && LAY_FL_X1[fi] > lx { lx = LAY_FL_X1[fi] }
+                                    if LAY_FL_SIDE[fi] == 2 && LAY_FL_X0[fi] < rx { rx = LAY_FL_X0[fi] }
+                                }
+                                fi += 1
+                            }
+                            fl.base_x = lx; fl.max_w = math.max(20.0, rx - lx)
                             fl.cur_x = lx; fl.cur_y = cur_y; fl.line_h = 0.0; fl.line_start_box = LAY_KIND.len()
                             in_inline = 1
                         }
@@ -1441,16 +1607,19 @@ fn layout_element_styled(node: i64, st: Style, parent_box: i64, x_in: f64, y_in:
                     } else {
                         // Block child
                         if in_inline == 1 { iflow_finish_line(fl); cur_y = fl.cur_y; prev_mb = 0.0; in_inline = 0 }
-                        if cst.clear_mode == 1 || cst.clear_mode == 3 { if cur_y < float_l_bot { cur_y = float_l_bot } }
-                        if cst.clear_mode == 2 || cst.clear_mode == 3 { if cur_y < float_r_bot { cur_y = float_r_bot } }
+                        if cst.clear_mode == 1 || cst.clear_mode == 3 {
+                            var fi = LAY_FL_BASE
+                            while fi < LAY_FL_SIDE.len() { if LAY_FL_SIDE[fi] == 1 && LAY_FL_Y1[fi] > cur_y { cur_y = LAY_FL_Y1[fi] }; fi += 1 }
+                        }
+                        if cst.clear_mode == 2 || cst.clear_mode == 3 {
+                            var fi = LAY_FL_BASE
+                            while fi < LAY_FL_SIDE.len() { if LAY_FL_SIDE[fi] == 2 && LAY_FL_Y1[fi] > cur_y { cur_y = LAY_FL_Y1[fi] }; fi += 1 }
+                        }
                         // Vertical margin collapse between sibling blocks!
                         let gap_m = math.max(prev_mb, cst.mt)
                         if cur_y > content_y || st.pt > 0.0 || st.bt > 0.0 { cur_y += gap_m }
                         else { cur_y += cst.mt }
-                        let lx = content_x + (if cur_y < float_l_bot { float_l_w } else { 0.0 })
-                        let rw = (if cur_y < float_r_bot { float_r_w } else { 0.0 })
-                        let bw_avail = math.max(60.0, content_w - (lx - content_x) - rw)
-                        let ch_h = layout_element_styled(ch, cst, box_id, lx, cur_y, bw_avail, child_avail_h, href, depth + 1, 0)
+                        let ch_h = layout_element_styled(ch, cst, box_id, content_x, cur_y, content_w, child_avail_h, href, depth + 1, 0)
                         cur_y += ch_h
                         prev_mb = cst.mb
                     }
@@ -1459,8 +1628,14 @@ fn layout_element_styled(node: i64, st: Style, parent_box: i64, x_in: f64, y_in:
             ch = dom.next_sib(ch)
         }
         if in_inline == 1 { iflow_finish_line(fl); cur_y = fl.cur_y }
-        if cur_y < float_l_bot { cur_y = float_l_bot }
-        if cur_y < float_r_bot { cur_y = float_r_bot }
+        if creates_bfc == 1 {
+            var fi = LAY_FL_BASE
+            while fi < LAY_FL_SIDE.len() { if LAY_FL_Y1[fi] > cur_y { cur_y = LAY_FL_Y1[fi] }; fi += 1 }
+            while LAY_FL_SIDE.len() > saved_fl_len {
+                let _ = LAY_FL_SIDE.pop(); let _ = LAY_FL_X0.pop(); let _ = LAY_FL_X1.pop(); let _ = LAY_FL_Y0.pop(); let _ = LAY_FL_Y1.pop()
+            }
+            LAY_FL_BASE = saved_fl_base
+        }
         content_h = cur_y - content_y
     }
 
@@ -1474,13 +1649,16 @@ fn layout_element_styled(node: i64, st: Style, parent_box: i64, x_in: f64, y_in:
             box_h = target_h
         }
     }
-    if st.min_height_u != UNIT_AUTO && st.min_height_u != UNIT_NONE && (st.min_height_u != UNIT_PCT || avail_h >= 0.0) {
-        let mh = resolve_dim(st.min_height, st.min_height_u, math.max(0.0, avail_h))
-        if box_h < mh { box_h = mh }
-    }
+    // CSS 2.1 §10.7: apply max-height FIRST, then min-height (min-height wins over max-height!)
     if st.max_height_u != UNIT_NONE && st.max_height_u != UNIT_AUTO && (st.max_height_u != UNIT_PCT || avail_h >= 0.0) {
-        let mxh = resolve_dim(st.max_height, st.max_height_u, math.max(0.0, avail_h))
+        let mxh_raw = resolve_dim(st.max_height, st.max_height_u, math.max(0.0, avail_h))
+        let mxh = if st.box_sizing == 1 { mxh_raw } else { mxh_raw + st.bt + st.bb + st.pt + st.pb }
         if box_h > mxh { box_h = mxh }
+    }
+    if st.min_height_u != UNIT_AUTO && st.min_height_u != UNIT_NONE && (st.min_height_u != UNIT_PCT || avail_h >= 0.0) {
+        let mh_raw = resolve_dim(st.min_height, st.min_height_u, math.max(0.0, avail_h))
+        let mh = if st.box_sizing == 1 { mh_raw } else { mh_raw + st.bt + st.bb + st.pt + st.pb }
+        if box_h < mh { box_h = mh }
     }
     LAY_H[box_id] = math.max(0.0, box_h)
     let bot = box_y + LAY_H[box_id]
