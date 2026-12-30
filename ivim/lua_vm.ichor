@@ -190,6 +190,7 @@ const BI_IO_FCLOSE: i64   = 213
 const BI_IO_FLINES: i64   = 214
 const BI_IO_TYPE: i64     = 215
 const BI_IO_WRITE: i64    = 216
+const BI_IO_FSEEK: i64    = 217
 
 // coroutine.* 230..239
 const BI_CO_CREATE: i64   = 230
@@ -199,6 +200,7 @@ const BI_CO_STATUS: i64   = 233
 const BI_CO_WRAP: i64     = 234
 const BI_CO_RUN: i64      = 235
 const BI_CO_WRAP_CALL: i64 = 236
+const BI_CO_CAP_CB: i64   = 237
 
 // debug.* 240..259 & package/jit helpers
 const BI_DBG_GETMT: i64   = 240
@@ -227,8 +229,11 @@ static mut g_pkg_tbl: i64 = 0
 
 // Lexical environment frames
 static mut g_env_parent: Vec[i64] = 0
-static mut g_env_tbl: Vec[i64] = 0
-static mut g_env_va: Vec[i64] = 0   // varargs list vid
+static mut g_env_bhead: Vec[i64] = 0 // flat lexical binding linked list head (-1 = empty)
+static mut g_env_va: Vec[i64] = 0    // varargs list vid (0 = none)
+static mut g_eb_name: StrVec = 0
+static mut g_eb_val: Vec[i64] = 0
+static mut g_eb_next: Vec[i64] = 0
 
 // Lua Closures (fid = -(index + 1) for user closures, >= 1 for builtins!)
 static mut g_cl_ast: Vec[i64] = 0
@@ -244,10 +249,13 @@ static mut g_cur_co: i64 = -1
 // Coroutines
 static mut g_co_fn: Vec[i64] = 0
 static mut g_co_status: Vec[i64] = 0 // 0=suspended, 1=running, 2=dead
+static mut g_co_cap_done: i64 = 0
+static mut g_co_cap_vals: Vec[i64] = 0
 
 // Execution control flags
 static mut g_ret_flag: i64 = 0
 static mut g_brk_flag: i64 = 0
+static mut g_yield_flag: i64 = 0
 static mut g_goto_lbl: str = ""
 static mut g_err_flag: i64 = 0
 static mut g_err_val: i64 = 0
@@ -296,46 +304,71 @@ pub fn pkg_loaded() -> i64 { init(); g_pkg_loaded }
 pub fn pkg_preload() -> i64 { init(); g_pkg_preload }
 
 // ===========================================================================
-// Environment Helpers
+// Environment Helpers (Zero-Allocation Flat Lexical Scope Pool!)
 // ===========================================================================
 fn new_env(parent: i64, va_vid: i64) -> i64 {
     let id = g_env_parent.len()
     g_env_parent.push(parent)
-    g_env_tbl.push(V.mk_table())
+    g_env_bhead.push(-1)
     g_env_va.push(va_vid)
     id
 }
 
 fn env_define(eid: i64, name: str, val: i64) {
-    let t = g_env_tbl[eid]
-    // Store VID_NIL using a shadow key "$loc:" .. name so local nil properly shadows globals!
-    V.tbl_set_s(t, str.concat("$loc:", name), VID_TRUE)
-    V.tbl_set_s(t, name, val)
+    var b = g_env_bhead[eid]
+    while b >= 0 {
+        if str.eq(g_eb_name.get(b), name) == 1 {
+            g_eb_val[b] = val
+            return
+        }
+        b = g_eb_next[b]
+    }
+    let nb = g_eb_val.len()
+    g_eb_name.push(name)
+    g_eb_val.push(val)
+    g_eb_next.push(g_env_bhead[eid])
+    g_env_bhead[eid] = nb
 }
 
 fn env_get(eid: i64, name: str, host: fn(i64, i64) -> i64) -> i64 {
     var cur = eid
     while cur > 0 {
-        let t = g_env_tbl[cur]
-        if V.tbl_has_s(t, str.concat("$loc:", name)) == 1 {
-            return V.tbl_get_s(t, name)
+        var b = g_env_bhead[cur]
+        while b >= 0 {
+            if str.eq(g_eb_name.get(b), name) == 1 {
+                return g_eb_val[b]
+            }
+            b = g_eb_next[b]
         }
         cur = g_env_parent[cur]
     }
-    lua_index(g_G, V.mk_str(name), host)
+    lua_index_s(g_G, name, host)
 }
 
 fn env_set(eid: i64, name: str, val: i64, host: fn(i64, i64) -> i64) {
     var cur = eid
     while cur > 0 {
-        let t = g_env_tbl[cur]
-        if V.tbl_has_s(t, str.concat("$loc:", name)) == 1 {
-            V.tbl_set_s(t, name, val)
-            return
+        var b = g_env_bhead[cur]
+        while b >= 0 {
+            if str.eq(g_eb_name.get(b), name) == 1 {
+                g_eb_val[b] = val
+                return
+            }
+            b = g_eb_next[b]
         }
         cur = g_env_parent[cur]
     }
-    lua_newindex(g_G, V.mk_str(name), val, host)
+    lua_newindex_s(g_G, name, val, host)
+}
+
+fn blk_has_local(blk: i64) -> i64 {
+    let n = LP.nclen(blk)
+    var i: i64 = 0
+    while i < n {
+        if LP.nk(LP.nch(blk, i)) == LN_LOCAL { return 1 }
+        i += 1
+    }
+    0
 }
 
 // ===========================================================================
@@ -351,9 +384,12 @@ pub fn init() {
     V.init()
     LP.init()
     g_boot_ms = pos.epoch_ms()
-    g_env_parent = Vec.with_capacity(256)
-    g_env_tbl = Vec.with_capacity(256)
-    g_env_va = Vec.with_capacity(256)
+    g_env_parent = Vec.with_capacity(1024)
+    g_env_bhead = Vec.with_capacity(1024)
+    g_env_va = Vec.with_capacity(1024)
+    g_eb_name = StrVec.with_capacity(4096)
+    g_eb_val = Vec.with_capacity(4096)
+    g_eb_next = Vec.with_capacity(4096)
     g_cl_ast = Vec.with_capacity(256)
     g_cl_env = Vec.with_capacity(256)
     g_cl_src = StrVec.with_capacity(256)
@@ -363,6 +399,8 @@ pub fn init() {
     g_cur_co = -1
     g_co_fn = Vec.with_capacity(32)
     g_co_status = Vec.with_capacity(32)
+    g_co_cap_done = 0
+    g_co_cap_vals = Vec.with_capacity(16)
     g_mret = Vec.with_capacity(16)
     g_fh_path = StrVec.with_capacity(16)
     g_fh_mode = StrVec.with_capacity(16)
@@ -375,8 +413,8 @@ pub fn init() {
 
     g_G = V.mk_table()
     g_env_parent.push(-1)
-    g_env_tbl.push(g_G)
-    g_env_va.push(V.mk_list())
+    g_env_bhead.push(-1)
+    g_env_va.push(0)
     g_root_env = 0
 
     V.tbl_set_s(g_G, "_G", g_G)
@@ -488,6 +526,7 @@ pub fn init() {
     let fh_idx = V.mk_table()
     reg_bi(fh_idx, "read", BI_IO_FREAD); reg_bi(fh_idx, "write", BI_IO_FWRITE)
     reg_bi(fh_idx, "close", BI_IO_FCLOSE); reg_bi(fh_idx, "lines", BI_IO_FLINES)
+    reg_bi(fh_idx, "seek", BI_IO_FSEEK)
     reg_bi(fh_idx, "flush", BI_COLLECT)
     V.tbl_set_s(g_fh_mt, "__index", fh_idx)
 
@@ -572,6 +611,59 @@ fn get_mm(vid: i64, mm_name: str) -> i64 {
     let mt = get_mt(vid)
     if mt <= 0 { return VID_NIL }
     V.tbl_get_s(mt, mm_name)
+}
+
+pub fn lua_index_s(obj: i64, key: str, host: fn(i64, i64) -> i64) -> i64 {
+    var cur = obj
+    var hops: i64 = 0
+    while hops < 32 {
+        if V.kind(cur) == VK_TABLE {
+            let v = V.tbl_get_s(cur, key)
+            if V.kind(v) != VK_NIL { return v }
+        }
+        let mm = get_mm(cur, "__index")
+        if V.kind(mm) == VK_NIL { return VID_NIL }
+        if V.kind(mm) == VK_FUNC {
+            let args = V.mk_list()
+            V.tbl_set_i(args, 1, obj)
+            V.tbl_set_i(args, 2, V.mk_str(key))
+            V.tbl_set_argn(args, 2)
+            return call_val(mm, args, host)
+        }
+        cur = mm
+        hops += 1
+    }
+    VID_NIL
+}
+
+pub fn lua_newindex_s(obj: i64, key: str, val: i64, host: fn(i64, i64) -> i64) {
+    if V.kind(obj) != VK_TABLE {
+        raise_err(str.concat("attempt to index a ", str.concat(V.lua_type_name(obj), " value")))
+        return
+    }
+    if V.kind(V.tbl_get_s(obj, key)) != VK_NIL {
+        V.tbl_set_s(obj, key, val)
+        return
+    }
+    let mm = get_mm(obj, "__newindex")
+    if V.kind(mm) == VK_NIL {
+        V.tbl_set_s(obj, key, val)
+        return
+    }
+    if V.kind(mm) == VK_FUNC {
+        let args = V.mk_list()
+        V.tbl_set_i(args, 1, obj)
+        V.tbl_set_i(args, 2, V.mk_str(key))
+        V.tbl_set_i(args, 3, val)
+        V.tbl_set_argn(args, 3)
+        let _ = call_val(mm, args, host)
+        return
+    }
+    if V.kind(mm) == VK_TABLE {
+        lua_newindex_s(mm, key, val, host)
+        return
+    }
+    V.tbl_set_s(obj, key, val)
 }
 
 pub fn lua_index(obj: i64, key: i64, host: fn(i64, i64) -> i64) -> i64 {
@@ -815,6 +907,9 @@ fn str_cmp(a: str, b: str) -> i64 {
 // Expression & Statement Evaluation
 // ===========================================================================
 fn args_len(t: i64) -> i64 {
+    if t <= 0 { return 0 }
+    let an = V.tbl_get_argn(t)
+    if an >= 0 { return an }
     if V.tbl_has_s(t, "$n") == 1 { return V.as_int(V.tbl_get_s(t, "$n")) }
     V.tbl_len(t)
 }
@@ -841,12 +936,12 @@ fn eval_expr_list(node: i64, start_idx: i64, count: i64, eid: i64, host: fn(i64,
         }
         i += 1
     }
-    V.tbl_set_s(out, "$n", V.mk_int(oi - 1))
+    V.tbl_set_argn(out, oi - 1)
     out
 }
 
 fn eval_expr(nid: i64, eid: i64, host: fn(i64, i64) -> i64) -> i64 {
-    if g_err_flag == 1 || nid < 0 { return VID_NIL }
+    if g_err_flag == 1 || g_yield_flag == 1 || nid < 0 { return VID_NIL }
     let k = LP.nk(nid)
     if k == LN_NIL { set_mret1(VID_NIL); return VID_NIL }
     if k == LN_BOOL { let v = V.mk_bool(LP.na(nid)); set_mret1(v); return v }
@@ -931,7 +1026,7 @@ fn eval_expr(nid: i64, eid: i64, host: fn(i64, i64) -> i64) -> i64 {
     if k == LN_FIELD {
         let obj = eval_expr(LP.na(nid), eid, host)
         if g_err_flag == 1 { return VID_NIL }
-        let v = lua_index(obj, V.mk_str(LP.ns(nid)), host)
+        let v = lua_index_s(obj, LP.ns(nid), host)
         set_mret1(v); return v
     }
     if k == LN_INDEX {
@@ -984,19 +1079,32 @@ fn eval_expr(nid: i64, eid: i64, host: fn(i64, i64) -> i64) -> i64 {
     if k == LN_MCALL {
         let obj = eval_expr(LP.na(nid), eid, host)
         if g_err_flag == 1 { return VID_NIL }
-        let meth = lua_index(obj, V.mk_str(LP.ns(nid)), host)
+        let meth = lua_index_s(obj, LP.ns(nid), host)
         if g_err_flag == 1 { return VID_NIL }
-        let raw_args = eval_expr_list(nid, 0, LP.nclen(nid), eid, host)
-        if g_err_flag == 1 { return VID_NIL }
+        let argc = LP.nclen(nid)
         let args = V.mk_list()
         V.tbl_set_i(args, 1, obj)
-        let rn = args_len(raw_args)
-        var i: i64 = 1
-        while i <= rn {
-            V.tbl_set_i(args, i + 1, V.tbl_get_i(raw_args, i))
+        var oi: i64 = 2
+        var i: i64 = 0
+        while i < argc {
+            let en = LP.nch(nid, i)
+            let is_last = if i == argc - 1 { 1 } else { 0 }
+            let ek = LP.nk(en)
+            let v = eval_expr(en, eid, host)
+            if g_err_flag == 1 { return VID_NIL }
+            if is_last == 1 && (ek == LN_CALL || ek == LN_MCALL || ek == LN_VARARG) {
+                var mi: i64 = 0
+                while mi < g_mret.len() {
+                    V.tbl_set_i(args, oi, g_mret[mi])
+                    oi += 1; mi += 1
+                }
+            } else {
+                V.tbl_set_i(args, oi, v)
+                oi += 1
+            }
             i += 1
         }
-        V.tbl_set_s(args, "$n", V.mk_int(rn + 1))
+        V.tbl_set_argn(args, oi - 1)
         return call_val(meth, args, host)
     }
     VID_NIL
@@ -1008,7 +1116,7 @@ fn assign_lhs(lhs_node: i64, val: i64, eid: i64, host: fn(i64, i64) -> i64) {
         env_set(eid, LP.ns(lhs_node), val, host)
     } else if k == LN_FIELD {
         let obj = eval_expr(LP.na(lhs_node), eid, host)
-        if g_err_flag == 0 { lua_newindex(obj, V.mk_str(LP.ns(lhs_node)), val, host) }
+        if g_err_flag == 0 { lua_newindex_s(obj, LP.ns(lhs_node), val, host) }
     } else if k == LN_INDEX {
         let obj = eval_expr(LP.na(lhs_node), eid, host)
         let key = eval_expr(LP.nb(lhs_node), eid, host)
@@ -1017,11 +1125,15 @@ fn assign_lhs(lhs_node: i64, val: i64, eid: i64, host: fn(i64, i64) -> i64) {
 }
 
 fn eval_block(blk: i64, parent_eid: i64, own_env: i64, host: fn(i64, i64) -> i64) {
-    let eid = if own_env >= 0 { own_env } else { new_env(parent_eid, g_env_va[parent_eid]) }
+    let need_new = if own_env >= 0 { 0 } else { blk_has_local(blk) }
+    let saved_cl = g_cl_ast.len()
+    let saved_env = g_env_parent.len()
+    let saved_eb = g_eb_val.len()
+    let eid = if own_env >= 0 { own_env } else if need_new == 1 { new_env(parent_eid, g_env_va[parent_eid]) } else { parent_eid }
     let n = LP.nclen(blk)
     var i: i64 = 0
     while i < n {
-        if g_err_flag == 1 || g_ret_flag == 1 || g_brk_flag == 1 { return }
+        if g_err_flag == 1 || g_ret_flag == 1 || g_brk_flag == 1 || g_yield_flag == 1 { break }
         if str.len(g_goto_lbl) > 0 {
             // Scan block for matching ::label::
             var found: i64 = -1
@@ -1032,15 +1144,23 @@ fn eval_block(blk: i64, parent_eid: i64, own_env: i64, host: fn(i64, i64) -> i64
                 j += 1
             }
             if found >= 0 { g_goto_lbl = ""; i = found + 1; continue }
-            return
+            break
         }
         eval_stmt(LP.nch(blk, i), eid, host)
         i += 1
     }
+    if need_new == 1 && g_cl_ast.len() == saved_cl {
+        while g_env_parent.len() > saved_env {
+            let _ = g_env_parent.pop(); let _ = g_env_bhead.pop(); let _ = g_env_va.pop()
+        }
+        while g_eb_val.len() > saved_eb {
+            let _ = g_eb_name.pop(); let _ = g_eb_val.pop(); let _ = g_eb_next.pop()
+        }
+    }
 }
 
 fn eval_stmt(st: i64, eid: i64, host: fn(i64, i64) -> i64) {
-    if g_err_flag == 1 || st < 0 { return }
+    if g_err_flag == 1 || g_yield_flag == 1 || st < 0 { return }
     let k = LP.nk(st)
     if k == LN_BLK { eval_block(st, eid, -1, host); return }
     if k == LN_EXPR_ST { let _ = eval_expr(LP.na(st), eid, host); return }
@@ -1048,7 +1168,18 @@ fn eval_stmt(st: i64, eid: i64, host: fn(i64, i64) -> i64) {
     if k == LN_GOTO { g_goto_lbl = LP.ns(st); return }
     if k == LN_LABEL { return }
     if k == LN_RETURN {
-        let vals = eval_expr_list(st, 0, LP.nclen(st), eid, host)
+        let rc = LP.nclen(st)
+        if rc == 0 { g_mret.clear(); g_ret_flag = 1; return }
+        if rc == 1 {
+            let en = LP.nch(st, 0)
+            let ek = LP.nk(en)
+            let v = eval_expr(en, eid, host)
+            if g_err_flag == 1 { return }
+            if ek != LN_CALL && ek != LN_MCALL && ek != LN_VARARG { set_mret1(v) }
+            g_ret_flag = 1
+            return
+        }
+        let vals = eval_expr_list(st, 0, rc, eid, host)
         if g_err_flag == 1 { return }
         g_mret.clear()
         let vn = args_len(vals)
@@ -1070,6 +1201,16 @@ fn eval_stmt(st: i64, eid: i64, host: fn(i64, i64) -> i64) {
             return
         }
         let rhs_cnt = nch - nn
+        if nn == 1 && rhs_cnt == 1 {
+            let v = eval_expr(LP.nch(st, 1), eid, host)
+            if g_err_flag == 1 { return }
+            env_define(eid, LP.ns(LP.nch(st, 0)), v)
+            return
+        }
+        if nn == 1 && rhs_cnt == 0 {
+            env_define(eid, LP.ns(LP.nch(st, 0)), VID_NIL)
+            return
+        }
         let vals = if rhs_cnt > 0 { eval_expr_list(st, nn, rhs_cnt, eid, host) } else { V.mk_list() }
         if g_err_flag == 1 { return }
         var i: i64 = 0
@@ -1083,6 +1224,12 @@ fn eval_stmt(st: i64, eid: i64, host: fn(i64, i64) -> i64) {
     if k == LN_ASSIGN {
         let nlhs = LP.na(st)
         let nrhs = LP.nclen(st) - nlhs
+        if nlhs == 1 && nrhs == 1 {
+            let v = eval_expr(LP.nch(st, 1), eid, host)
+            if g_err_flag == 1 { return }
+            assign_lhs(LP.nch(st, 0), v, eid, host)
+            return
+        }
         let vals = eval_expr_list(st, nlhs, nrhs, eid, host)
         if g_err_flag == 1 { return }
         var i: i64 = 0
@@ -1113,9 +1260,9 @@ fn eval_stmt(st: i64, eid: i64, host: fn(i64, i64) -> i64) {
         let blk = LP.nb(st)
         loop {
             let cv = eval_expr(cond, eid, host)
-            if g_err_flag == 1 || V.is_truthy_lua(cv) == 0 { break }
+            if g_err_flag == 1 || g_yield_flag == 1 || V.is_truthy_lua(cv) == 0 { break }
             eval_block(blk, eid, -1, host)
-            if g_err_flag == 1 || g_ret_flag == 1 { break }
+            if g_err_flag == 1 || g_ret_flag == 1 || g_yield_flag == 1 { break }
             if g_brk_flag == 1 { g_brk_flag = 0; break }
         }
         return
@@ -1126,10 +1273,10 @@ fn eval_stmt(st: i64, eid: i64, host: fn(i64, i64) -> i64) {
         loop {
             let le = new_env(eid, g_env_va[eid])
             eval_block(blk, eid, le, host)
-            if g_err_flag == 1 || g_ret_flag == 1 { break }
+            if g_err_flag == 1 || g_ret_flag == 1 || g_yield_flag == 1 { break }
             if g_brk_flag == 1 { g_brk_flag = 0; break }
             let cv = eval_expr(cond, le, host)
-            if g_err_flag == 1 || V.is_truthy_lua(cv) == 1 { break }
+            if g_err_flag == 1 || g_yield_flag == 1 || V.is_truthy_lua(cv) == 1 { break }
         }
         return
     }
@@ -1145,13 +1292,39 @@ fn eval_stmt(st: i64, eid: i64, host: fn(i64, i64) -> i64) {
             var cur = V.as_int(sv)
             let lim = V.as_int(lv)
             let step = V.as_int(tv)
+            let saved_cl0 = g_cl_ast.len()
+            let saved_env0 = g_env_parent.len()
+            let saved_eb0 = g_eb_val.len()
+            var le = new_env(eid, g_env_va[eid])
+            env_define(le, vnm, V.mk_int(0))
+            var var_slot = g_env_bhead[le]
+            var base_eb = g_eb_val.len()
             while (step > 0 && cur <= lim) || (step < 0 && cur >= lim) {
-                let le = new_env(eid, g_env_va[eid])
-                env_define(le, vnm, V.mk_int(cur))
+                let iter_cl = g_cl_ast.len()
+                g_eb_val[var_slot] = V.mk_int(cur)
                 eval_block(blk, eid, le, host)
-                if g_err_flag == 1 || g_ret_flag == 1 { break }
+                if g_cl_ast.len() == iter_cl {
+                    g_env_bhead[le] = var_slot
+                    while g_eb_val.len() > base_eb {
+                        let _ = g_eb_name.pop(); let _ = g_eb_val.pop(); let _ = g_eb_next.pop()
+                    }
+                } else {
+                    le = new_env(eid, g_env_va[eid])
+                    env_define(le, vnm, V.mk_int(0))
+                    var_slot = g_env_bhead[le]
+                    base_eb = g_eb_val.len()
+                }
+                if g_err_flag == 1 || g_ret_flag == 1 || g_yield_flag == 1 { break }
                 if g_brk_flag == 1 { g_brk_flag = 0; break }
                 cur += step
+            }
+            if g_cl_ast.len() == saved_cl0 {
+                while g_env_parent.len() > saved_env0 {
+                    let _ = g_env_parent.pop(); let _ = g_env_bhead.pop(); let _ = g_env_va.pop()
+                }
+                while g_eb_val.len() > saved_eb0 {
+                    let _ = g_eb_name.pop(); let _ = g_eb_val.pop(); let _ = g_eb_next.pop()
+                }
             }
         } else {
             var cur = V.as_float(sv)
@@ -1161,7 +1334,7 @@ fn eval_stmt(st: i64, eid: i64, host: fn(i64, i64) -> i64) {
                 let le = new_env(eid, g_env_va[eid])
                 env_define(le, vnm, V.mk_float(cur))
                 eval_block(blk, eid, le, host)
-                if g_err_flag == 1 || g_ret_flag == 1 { break }
+                if g_err_flag == 1 || g_ret_flag == 1 || g_yield_flag == 1 { break }
                 if g_brk_flag == 1 { g_brk_flag = 0; break }
                 cur += step
             }
@@ -1177,14 +1350,21 @@ fn eval_stmt(st: i64, eid: i64, host: fn(i64, i64) -> i64) {
         let f = V.tbl_get_i(iter_vals, 1)
         let s = V.tbl_get_i(iter_vals, 2)
         var ctrl = V.tbl_get_i(iter_vals, 3)
+        let ca = V.mk_list()
+        V.tbl_set_i(ca, 1, s)
+        V.tbl_set_argn(ca, 2)
+        let saved_cl0 = g_cl_ast.len()
+        let saved_env0 = g_env_parent.len()
+        let saved_eb0 = g_eb_val.len()
+        var le = new_env(eid, g_env_va[eid])
+        var le_eb0 = g_eb_val.len()
         loop {
-            let ca = V.mk_list()
-            V.tbl_set_i(ca, 1, s)
             V.tbl_set_i(ca, 2, ctrl)
             let r0 = call_val(f, ca, host)
-            if g_err_flag == 1 || V.kind(r0) == VK_NIL { break }
+            if g_err_flag == 1 || g_yield_flag == 1 || V.kind(r0) == VK_NIL { break }
             ctrl = r0
-            let le = new_env(eid, g_env_va[eid])
+            let iter_cl = g_cl_ast.len()
+            g_env_bhead[le] = -1
             var i: i64 = 0
             while i < nn {
                 let nm = LP.ns(LP.nch(st, i))
@@ -1193,8 +1373,25 @@ fn eval_stmt(st: i64, eid: i64, host: fn(i64, i64) -> i64) {
                 i += 1
             }
             eval_block(blk, eid, le, host)
-            if g_err_flag == 1 || g_ret_flag == 1 { break }
+            if g_cl_ast.len() == iter_cl {
+                g_env_bhead[le] = -1
+                while g_eb_val.len() > le_eb0 {
+                    let _ = g_eb_name.pop(); let _ = g_eb_val.pop(); let _ = g_eb_next.pop()
+                }
+            } else {
+                le = new_env(eid, g_env_va[eid])
+                le_eb0 = g_eb_val.len()
+            }
+            if g_err_flag == 1 || g_ret_flag == 1 || g_yield_flag == 1 { break }
             if g_brk_flag == 1 { g_brk_flag = 0; break }
+        }
+        if g_cl_ast.len() == saved_cl0 {
+            while g_env_parent.len() > saved_env0 {
+                let _ = g_env_parent.pop(); let _ = g_env_bhead.pop(); let _ = g_env_va.pop()
+            }
+            while g_eb_val.len() > saved_eb0 {
+                let _ = g_eb_name.pop(); let _ = g_eb_val.pop(); let _ = g_eb_next.pop()
+            }
         }
         return
     }
@@ -1218,7 +1415,7 @@ pub fn call_val(fn_vid: i64, args_vid: i64, host: fn(i64, i64) -> i64) -> i64 {
                 V.tbl_set_i(na, i + 1, V.tbl_get_i(args_vid, i))
                 i += 1
             }
-            V.tbl_set_s(na, "$n", V.mk_int(an + 1))
+            V.tbl_set_argn(na, an + 1)
             return call_val(mm, na, host)
         }
         raise_err("attempt to call a table value")
@@ -1238,17 +1435,24 @@ pub fn call_val(fn_vid: i64, args_vid: i64, host: fn(i64, i64) -> i64) -> i64 {
         let penv = g_cl_env[cid]
         let is_chunk = if LP.nk(ast) == LN_BLK { 1 } else { 0 }
         let np = if is_chunk == 1 { 0 } else { LP.nclen(ast) }
-        let nargs = args_len(args_vid)
-        let va = V.mk_list()
-        if (is_chunk == 1 || LP.nb(ast) == 1) && nargs > np {
-            var vi: i64 = 1
-            var ai = np + 1
-            while ai <= nargs {
-                V.tbl_set_i(va, vi, V.tbl_get_i(args_vid, ai))
-                vi += 1; ai += 1
+        let is_va = if is_chunk == 1 || LP.nb(ast) == 1 { 1 } else { 0 }
+        var va: i64 = 0
+        if is_va == 1 {
+            let nargs = args_len(args_vid)
+            if nargs > np {
+                va = V.mk_list()
+                var vi: i64 = 1
+                var ai = np + 1
+                while ai <= nargs {
+                    V.tbl_set_i(va, vi, V.tbl_get_i(args_vid, ai))
+                    vi += 1; ai += 1
+                }
+                V.tbl_set_argn(va, vi - 1)
             }
-            V.tbl_set_s(va, "$n", V.mk_int(vi - 1))
         }
+        let saved_cl = g_cl_ast.len()
+        let saved_env = g_env_parent.len()
+        let saved_eb = g_eb_val.len()
         let fe = new_env(penv, va)
         var pi: i64 = 0
         while pi < np {
@@ -1267,9 +1471,17 @@ pub fn call_val(fn_vid: i64, args_vid: i64, host: fn(i64, i64) -> i64) -> i64 {
         let _ = g_stack_src.pop()
         let _ = g_stack_fn.pop()
         if g_ret_flag == 1 && g_mret.len() > 0 { res = g_mret[0] }
-        else if g_ret_flag == 0 { g_mret.clear(); res = VID_NIL }
+        else if g_ret_flag == 0 && g_yield_flag == 0 { g_mret.clear(); res = VID_NIL }
         g_ret_flag = saved_ret
         g_brk_flag = saved_brk
+        if g_cl_ast.len() == saved_cl {
+            while g_env_parent.len() > saved_env {
+                let _ = g_env_parent.pop(); let _ = g_env_bhead.pop(); let _ = g_env_va.pop()
+            }
+            while g_eb_val.len() > saved_eb {
+                let _ = g_eb_name.pop(); let _ = g_eb_val.pop(); let _ = g_eb_next.pop()
+            }
+        }
     } else if fid >= 1000 {
         // Neovim Host API / vim.* builtin!
         g_mret.clear()
@@ -1627,7 +1839,8 @@ fn call_stdlib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
     if fid == BI_DBG_GETUPV || fid == BI_DBG_NOOP { set_mret1(VID_NIL); return VID_NIL }
     if fid == BI_DBG_TB {
         var sb = StringBuilder.with_capacity(128)
-        if n >= 1 && V.kind(a1) != VK_NIL { sb.push_str(V.as_str(a1)); sb.push_byte(10) }
+        let msg_v = if n >= 1 && V.kind(a1) == VK_THREAD { if n >= 2 { a2 } else { VID_NIL } } else { a1 }
+        if V.kind(msg_v) != VK_NIL { sb.push_str(V.as_str(msg_v)); sb.push_byte(10) }
         sb.push_str("stack traceback:")
         if g_err_stack.len() > 0 {
             var ei: i64 = 0
@@ -2327,6 +2540,19 @@ fn call_io_lib(fid: i64, args: i64) -> i64 {
             let _ = fs.write_text(g_fh_path.get(id), cur)
             set_mret1(a1); return a1
         }
+        if fid == BI_IO_FSEEK {
+            let a3 = V.tbl_get_i(args, 3)
+            let wh = if V.kind(a2) == VK_STR { V.raw_str(a2) } else { "cur" }
+            let off = if V.kind(a3) == VK_INT || V.kind(a3) == VK_FLOAT { V.as_int(a3) } else { 0 }
+            let blen = str.len(g_fh_buf.get(id))
+            var np = g_fh_pos[id]
+            if str.eq(wh, "set") == 1 { np = off }
+            else if str.eq(wh, "end") == 1 { np = blen + off }
+            else { np = g_fh_pos[id] + off }
+            if np < 0 { np = 0 }
+            g_fh_pos[id] = np
+            let r = V.mk_int(np); set_mret1(r); return r
+        }
         if fid == BI_IO_FCLOSE {
             if g_fh_open[id] == 1 && str.byte_at(g_fh_mode.get(id), 0) != 114 {
                 let _ = fs.write_text(g_fh_path.get(id), g_fh_buf.get(id))
@@ -2361,13 +2587,25 @@ fn call_co_lib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
         }
         g_co_status[cid] = 1
         let prev_co = g_cur_co
+        let prev_yf = g_yield_flag
         g_cur_co = a1
+        g_yield_flag = 0
         let ca = V.mk_list()
         var i: i64 = 2
         while i <= V.tbl_len(args) { V.tbl_set_i(ca, i - 1, V.tbl_get_i(args, i)); i += 1 }
         let _ = call_val(g_co_fn[cid], ca, host)
         g_cur_co = prev_co
+        let did_yield = g_yield_flag
+        g_yield_flag = prev_yf
         g_co_status[cid] = 2
+        if did_yield == 1 {
+            // Unwound cleanly out of non-CPS coroutine.yield: return (true, yielded...) with dead status
+            var sv_y = Vec.with_capacity(g_mret.len() + 1)
+            i = 0; while i < g_mret.len() { sv_y.push(g_mret[i]); i += 1 }
+            g_mret.clear(); g_mret.push(VID_TRUE)
+            i = 0; while i < sv_y.len() { g_mret.push(sv_y[i]); i += 1 }
+            return VID_TRUE
+        }
         if g_err_flag == 1 {
             let ev = g_err_val; clear_err()
             g_mret.clear(); g_mret.push(VID_FALSE); g_mret.push(ev)
@@ -2383,6 +2621,72 @@ fn call_co_lib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
         g_mret.clear()
         if g_cur_co >= 0 { g_mret.push(g_cur_co); g_mret.push(VID_FALSE); return g_cur_co }
         g_mret.push(VID_NIL); g_mret.push(VID_TRUE); return VID_NIL
+    }
+    if fid == BI_CO_CAP_CB {
+        let an = args_len(args)
+        g_co_cap_vals.clear()
+        var ci: i64 = 1
+        while ci <= an { g_co_cap_vals.push(V.tbl_get_i(args, ci)); ci += 1 }
+        g_co_cap_done = 1
+        set_mret1(VID_NIL); return VID_NIL
+    }
+    if fid == BI_CO_YIELD {
+        let an = args_len(args)
+        let a2 = V.tbl_get_i(args, 2)
+        // Standard Neovim / gitsigns / plenary CPS async yield(argc, pfunc, arg1, ...)
+        if an >= 2 && V.kind(a1) == VK_INT && V.kind(a2) == VK_FUNC {
+            let want_argc = V.as_int(a1)
+            let prev_done = g_co_cap_done
+            var prev_vals = Vec.with_capacity(g_co_cap_vals.len() + 1)
+            var pi: i64 = 0
+            while pi < g_co_cap_vals.len() { prev_vals.push(g_co_cap_vals[pi]); pi += 1 }
+            g_co_cap_done = 0
+            g_co_cap_vals.clear()
+
+            let ca = V.mk_list()
+            var ai: i64 = 1
+            while ai < want_argc {
+                let sv = if ai + 2 <= an { V.tbl_get_i(args, ai + 2) } else { VID_NIL }
+                V.tbl_set_i(ca, ai, sv)
+                ai += 1
+            }
+            V.tbl_set_i(ca, want_argc, V.mk_func(BI_CO_CAP_CB, "co_cb"))
+            V.tbl_set_argn(ca, want_argc)
+            let _ = call_val(a2, ca, host)
+
+            // If pfunc completed asynchronously (e.g. vim.system / uv.spawn), pump briefly until done!
+            if g_co_cap_done == 0 && g_err_flag == 0 {
+                let br = V.tbl_get_s(g_G, "__nvim_bridge")
+                let pump = if V.kind(br) == VK_TABLE { V.tbl_get_s(br, "co_pump") } else { VID_NIL }
+                if V.kind(pump) == VK_FUNC {
+                    let t0 = pos.epoch_ms()
+                    while g_co_cap_done == 0 && (pos.epoch_ms() - t0) < 60 {
+                        let pr = V.as_int(call_val(pump, V.mk_list(), host))
+                        if pr < 0 { break } // nothing active (e.g. nio event.wait()) -> suspend immediately!
+                        if g_co_cap_done == 0 && pr == 0 { sys.sleep_ms(1) }
+                    }
+                }
+            }
+
+            g_mret.clear()
+            let got_res = g_co_cap_done
+            if got_res == 1 {
+                var ri: i64 = 0
+                while ri < g_co_cap_vals.len() { g_mret.push(g_co_cap_vals[ri]); ri += 1 }
+            } else {
+                // Waiting on an indefinite future event -> suspend coroutine cleanly!
+                if g_cur_co >= 0 { g_yield_flag = 1 }
+            }
+            g_co_cap_done = prev_done
+            g_co_cap_vals.clear()
+            pi = 0; while pi < prev_vals.len() { g_co_cap_vals.push(prev_vals[pi]); pi += 1 }
+            return if g_mret.len() > 0 { g_mret[0] } else { VID_NIL }
+        }
+        g_mret.clear()
+        var yi: i64 = 1
+        while yi <= an { g_mret.push(V.tbl_get_i(args, yi)); yi += 1 }
+        if g_cur_co >= 0 { g_yield_flag = 1 }
+        return if g_mret.len() > 0 { g_mret[0] } else { VID_NIL }
     }
     if fid == BI_CO_WRAP { set_mret1(a1); return a1 }
     set_mret1(VID_NIL); VID_NIL

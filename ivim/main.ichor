@@ -29,7 +29,7 @@ const VK_INT: i64 = 3
 const VK_STR: i64 = 5
 
 fn print_version() {
-    println("ivim 0.5.3 (Neovim v0.13.0 API Level 15 compatible)")
+    println("ivim 0.6.1 (Neovim v0.13.0 API Level 15 compatible)")
     println("Build type: Release")
     println("LuaJIT 2.1.1795877850 + Pure-Ichor FFI (require('ffi'))")
     println("Implementation: 100% Pure Ichor (0% C, 0% Go, 0% Rust, 0% Python, 0% Lua)")
@@ -297,6 +297,9 @@ pub fn main() -> i64 {
     ST.set_embed(embed)
     ST.set_ex_script(ex_mode)
     ST.set_cli_files(files)
+    if headless == 0 && embed == 0 && ex_mode == 0 && pos.isatty(1) == 1 {
+        UI.tui_refresh_size()
+    }
 
     // Handle --server --remote* client mode immediately
     if str.len(server_addr) > 0 && str.len(remote_mode) > 0 {
@@ -350,26 +353,43 @@ pub fn main() -> i64 {
         let _ = ST.buf_set_lines(ST.cur_buf(), 0, -1, V.mk_str(raw), 0)
         ST.buf_set_modified(ST.cur_buf(), 0)
     }
+    let defer_buf_events = if files.len() > 0 && headless == 0 && embed == 0 && ex_mode == 0 && post_cmds.len() == 0 && str.len(scriptin_file) == 0 && pos.isatty(0) == 1 && pos.isatty(1) == 1 { 1 } else { 0 }
+    var loaded_bufs = Vec.with_capacity(files.len() + 1)
     var fi: i64 = 0
     while fi < files.len() {
         let fp = files.get(fi)
+        var target_b: i64 = ST.cur_buf()
         if fi == 0 {
-            let _ = ST.buf_load_file(ST.cur_buf(), fp)
+            let _ = ST.buf_load_file(target_b, fp)
         } else if split_mode == 1 {
-            let nb = ST.buf_create(1, 0)
-            let _ = ST.buf_load_file(nb, fp)
-            let _ = ST.win_split(0, nb, 0)
+            target_b = ST.buf_create(1, 0)
+            let _ = ST.buf_load_file(target_b, fp)
+            let _ = ST.win_split(0, target_b, 0)
         } else if split_mode == 2 {
-            let nb = ST.buf_create(1, 0)
-            let _ = ST.buf_load_file(nb, fp)
-            let _ = ST.win_split(1, nb, 0)
+            target_b = ST.buf_create(1, 0)
+            let _ = ST.buf_load_file(target_b, fp)
+            let _ = ST.win_split(1, target_b, 0)
         } else if split_mode == 3 {
-            let nb = ST.buf_create(1, 0)
-            let _ = ST.buf_load_file(nb, fp)
-            let _ = ST.tab_open(nb, 0)
+            target_b = ST.buf_create(1, 0)
+            let _ = ST.buf_load_file(target_b, fp)
+            let _ = ST.tab_open(target_b, 0)
         } else {
-            let nb = ST.buf_create(1, 0)
-            let _ = ST.buf_load_file(nb, fp)
+            target_b = ST.buf_create(1, 0)
+            let _ = ST.buf_load_file(target_b, fp)
+        }
+        loaded_bufs.push(target_b)
+        if defer_buf_events == 0 {
+            let ao = V.mk_empty_dict(); V.tbl_set_s(ao, "buffer", V.mk_int(target_b))
+            ENG.exec_autocmds(V.mk_str("BufReadPre"), ao)
+            ENG.exec_autocmds(V.mk_str("BufRead"), ao)
+            ENG.exec_autocmds(V.mk_str("BufReadPost"), ao)
+            let det_ft = V.as_str(ST.get_option_val("filetype", 1, target_b))
+            if str.len(det_ft) > 0 {
+                let fto = V.mk_empty_dict(); V.tbl_set_s(fto, "buffer", V.mk_int(target_b)); V.tbl_set_s(fto, "pattern", V.mk_str(det_ft))
+                ENG.exec_autocmds(V.mk_str("FileType"), fto)
+            }
+            ENG.exec_autocmds(V.mk_str("BufWinEnter"), ao)
+            ENG.exec_autocmds(V.mk_str("BufEnter"), ao)
         }
         fi += 1
     }
@@ -444,13 +464,51 @@ pub fn main() -> i64 {
     if ST.is_running() == 1 {
         if pos.isatty(0) == 1 && pos.isatty(1) == 1 {
             UI.tui_enter()
-            ENG.exec_autocmds(V.mk_str("UIEnter"), V.mk_empty_dict())
-            ENG.flush_scheduled()
+            // Immediate first paint BEFORE blocking on slow BufRead/VeryLazy plugins (matches Neovim!)
+            let _ = ST.term_poll_all()
             ENG.refresh_statuslines()
             UI.tui_render(1)
+
+            // Fire deferred BufRead/FileType lifecycle now that Frame 1 is already visible!
+            if defer_buf_events == 1 {
+                var bi: i64 = 0
+                while bi < loaded_bufs.len() {
+                    let tb = loaded_bufs[bi]
+                    let ao = V.mk_empty_dict(); V.tbl_set_s(ao, "buffer", V.mk_int(tb))
+                    ENG.exec_autocmds(V.mk_str("BufReadPre"), ao)
+                    ENG.exec_autocmds(V.mk_str("BufRead"), ao)
+                    ENG.exec_autocmds(V.mk_str("BufReadPost"), ao)
+                    let det_ft = V.as_str(ST.get_option_val("filetype", 1, tb))
+                    if str.len(det_ft) > 0 {
+                        let fto = V.mk_empty_dict(); V.tbl_set_s(fto, "buffer", V.mk_int(tb)); V.tbl_set_s(fto, "pattern", V.mk_str(det_ft))
+                        ENG.exec_autocmds(V.mk_str("FileType"), fto)
+                    }
+                    ENG.exec_autocmds(V.mk_str("BufWinEnter"), ao)
+                    ENG.exec_autocmds(V.mk_str("BufEnter"), ao)
+                    bi += 1
+                }
+                let _ = ENG.flush_scheduled_budget(25)
+                ENG.refresh_statuslines()
+                UI.mark_dirty()
+                UI.tui_render(0)
+            }
+
+            // Fire UIEnter and interleave scheduled/timer/terminal work with instant keystroke responsiveness!
+            ENG.exec_autocmds(V.mk_str("UIEnter"), V.mk_empty_dict())
+            let init_work = ENG.flush_scheduled_budget(20)
+            let init_term = ST.term_poll_all()
+            if init_work > 0 || init_term > 0 {
+                if init_work > 0 { ENG.refresh_statuslines() }
+                UI.mark_dirty()
+                UI.tui_render(0)
+            }
+
             while ST.is_running() == 1 {
-                let stdin_rdy = RPC.poll_and_service(50, 1)
-                ENG.flush_scheduled()
+                let poll_ms = if ST.sched_count() > 0 { 1 }
+                              else if ST.term_has_active() == 1 { 33 }
+                              else { 50 }
+                let stdin_rdy = RPC.poll_and_service(poll_ms, 1)
+                var need_stl: i64 = 0
                 if stdin_rdy == 1 {
                     let raw = pos.read_fd(0, 4096)
                     if raw.len() <= 0 { break }
@@ -461,10 +519,23 @@ pub fn main() -> i64 {
                         ST.set_status_msg("")
                         ENG.feed_keys(keys, 1)
                         UI.mark_dirty()
+                        need_stl = 1
                     }
                 }
                 if ST.is_running() == 1 {
-                    ENG.refresh_statuslines()
+                    let sw = ENG.flush_scheduled_budget(12)
+                    let tw = ENG.poll_timers_and_procs()
+                    let term_upd = ST.term_poll_all()
+                    if sw > 0 || tw > 0 {
+                        UI.mark_dirty()
+                        need_stl = 1
+                    }
+                    if term_upd > 0 {
+                        UI.mark_dirty()
+                    }
+                    if need_stl == 1 {
+                        ENG.refresh_statuslines()
+                    }
                     UI.tui_render(0)
                 }
             }
@@ -480,6 +551,8 @@ pub fn main() -> i64 {
     }
 
     ENG.exec_autocmds(V.mk_str("VimLeavePre"), V.mk_empty_dict())
+    ST.term_cleanup_all()
+    ENG.cleanup_async_procs()
     RPC.listen_cleanup()
     ST.exit_code()
 }

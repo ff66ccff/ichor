@@ -4,6 +4,46 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.6.1] - 2026-12-31
+
+### Summary — `ivim`: 5×–15× Faster Startup & Zero-Lag Rendering + 1:1 Local Neovim Visual Parity & Zero-Error 104-Plugin Runtime
+
+- **5×–15× Performance Overhaul ([`ivim/val.ichor`](ivim/val.ichor), [`ivim/lua_vm.ichor`](ivim/lua_vm.ichor), [`ivim/engine.ichor`](ivim/engine.ichor), [`ivim/ui.ichor`](ivim/ui.ichor), [`ivim/main.ichor`](ivim/main.ichor))**:
+  - **Zero-Allocation `val.ichor`**: Pre-allocated small-int pool (`-16..4096`), 262,144-bucket hash table, zero-allocation direct `tbl_get_s`/`tbl_set_s`/`tbl_get_i`/`tbl_set_i`, O(1) `tbl_len`/`tbl_push` via per-table `g_tbl_seq`, dedicated `g_tbl_argn` (eliminating `"$n"` string hashing on every call), and Neovim-compatible `VK_EXT == VK_INT` numeric/hash equivalence (unlocking `lualine.is_focused()`).
+  - **Fast Flat-Slot Lua VM (`lua_vm.ichor`)**: Replaced table-backed lexical environments (`V.mk_table()` + `"$loc:"..name` concat per access) with a zero-allocation flat binding pool, stack-reclaimed call/loop frames (closure-capture safe), `lua_index_s`/`lua_newindex_s`, and 0/1-expression fast paths for assignment/local/return.
+  - **Real Monotonic Timer Queue + Async `uv.spawn` + Zero-Churn TUI**: Replaced synchronous `defer_fn`/`uv.new_timer` firing with real monotonic deadlines, added immediate first-frame paint before deferred `BufRead`/`VeryLazy` work (interleaved with 1ms stdin polling), and enforced true dirty-flag rendering (`0 B` idle redraws/sec vs 20 full-screen redraws/sec).
+- **1:1 Visual Parity with Local Neovim ([`ivim/state.ichor`](ivim/state.ichor), [`ivim/ui.ichor`](ivim/ui.ichor), [`ivim/api_core.ichor`](ivim/api_core.ichor))**:
+  - **Live Embedded Terminal Buffers (`vim.fn.termopen`)**: Non-blocking child process streaming with full 24-bit TrueColor ANSI VT100 cell parser — rendering animated `chafa` braille `dashboard.gif` live inside `dashboard-nvim`'s floating preview window with automatic child cleanup on exit.
+  - **Full Window & Buffer Visual Fidelity**: `laststatus == 0` full-height layout (35-row dashboard showing all 4 items with zero stray statusline), `winhighlight`/`winhl` remapping (`Normal:DashboardPreview`), `style = 'minimal'` + `fillchars` `eob:` support (zero `~` tildes on floats/dashboard), `nvim_set_hl` `foreground`/`background`/`special` compat, active `lualine.nvim` TrueColor powerline (`NORMAL`, ` main`, ` markdown`, `%`, `line:col`), soft line wrapping (`wrap=true`), `signcolumn="auto"` (`gitsigns.nvim` `┃`), full extmark rendering (`hl_group`/`end_col`, `line_hl_group`, `virt_text_pos = "overlay" | "inline" | "eol"`), `indent-blankline` `▎` guides, rich `tabline` `%!...` (`bufferline.nvim`), and `onedark` Markdown/HTML syntax highlighting.
+- **Zero-Error 104-Plugin Compatibility ([`ivim/ffi.ichor`](ivim/ffi.ichor), [`ivim/lua_vm.ichor`](ivim/lua_vm.ichor), [`ivim/vimscript.ichor`](ivim/vimscript.ichor), [`ivim/api_core.ichor`](ivim/api_core.ichor), [`ivim/engine.ichor`](ivim/engine.ichor))**:
+  - **Live SQLite3 & Self-Referential Pointer FFI**: Wired `sqlite3_*` FFI calls directly to Ichor's native zero-C `sqlite.*` runtime (`smart-open.nvim` + `sqlite.lua`), added `__int64`/`unsigned __int64`, `ffi.typeof('$ *', T)` substitution, `ffi.cast` preserving arena offset, self-referential struct completion, and NULL/tagged `CT_PTR` pointer arrays (`nvim-colorizer.lua` C trie).
+  - **CPS Async Coroutines & Runtime Fixes**: Implemented CPS async `coroutine.yield(argc, pfunc, ...)` + clean `g_yield_flag` suspension (`gitsigns.nvim` computing live `{ head = "main", added = 2, changed = 7 }` + `nvim-dap-ui`/`nvim-nio`), `vim.split` pattern-default fix, `io` file `:seek()`, `vim.fn.getbufinfo`/`gettabinfo`/`getwininfo`, `vim.fn.exists('##Event')`, `vim.tbl_flatten`, 17 `vim.uv` fs/stream APIs for `nvim-nio`, `vim.treesitter` parser methods (`indent-blankline.nvim`), Vimscript `=~`/`!~` boolean fix + bare `g:`/`b:`/`w:`/`t:`/`v:`/`s:` scope dicts (`fzf.vim`), `:set opt&vim` (`cpo&vim`), `:messages` snapshot fix, and autocmd snapshot iteration (`supermaven-nvim`).
+
+### Measured Before → After Performance (`v0.5.3` → `v0.6.1`, macOS ARM64 HQ, built with `ichor 0.6.0`)
+
+| Benchmark | Local `nvim` (v0.10.3) | `ivim` `v0.5.3` (Before) | `ivim` `v0.6.1` (After) | Speedup |
+|---|---:|---:|---:|---:|
+| `--clean --headless -c qa!` | `42.6 ms` | `14.0 ms` | **`6.2 ms`** | **2.3×** (6.9× vs `nvim`) |
+| Full 104-plugin `--headless -c qa!` | `292.4 ms` | `1,517.5 ms` | **`311.7 ms`** | **4.9×** |
+| Interactive PTY `ivim` (no args) first paint | `31.9 ms` | `4,397.5 ms` | **`288.1 ms`** | **15.3×** |
+| Interactive PTY `ivim README.md` first paint | `17.4 ms` | `2,721.1 ms` | **`281.7 ms`** | **9.7×** |
+| Idle PTY output (600 ms on `README.md`) | `0 B` | 20 frames/sec | **`0 B`** | **Zero idle churn** |
+| Keystroke latency (`j`/`k` on `README.md`) | `0.4–22.1 ms` | `1.2–1.9 ms` | **`0.91–1.04 ms`** | Sub-ms |
+| Lua micro (`loop50k` / `tbl5k` / `call20k`) | `0 / 0.5 / 0 ms` | `51.0 / 15.4 / 79.1 ms` | **`5.8 / 3.0 / 7.6 ms`** | **5.1×–10.4×** |
+| Startup errors (`~/.config/nvim`, 104 plugins) | `0` | `3–9` | **`0`** | Clean |
+
+### Verified Cross-Platform `ivim` Release Binaries (`v0.6.1`)
+
+Cross-arch bit-identical reproducibility verified between **macOS ARM64** cross-compile and **Linux x86-64** native build (`e645485cebb7394684576294ae677ae90cf3be419a403dc84cea3adb8a4f161d`):
+
+```text
+2af293a8972fb2ede5608cbf39e2464dd083c83aa2181dc5e9e22575590616a4  ivim-0.6.1-darwin-arm64 (1,223,047 B)
+e645485cebb7394684576294ae677ae90cf3be419a403dc84cea3adb8a4f161d  ivim-0.6.1-linux-x64    (1,417,832 B)
+594baf0d89c2def51312f25b20e4d38646248cbb562f258f5294e7bf155a9afb  ivim-0.6.1-linux-arm64  (1,249,880 B)
+```
+
+---
+
 ## [0.6.0] - 2026-12-31
 
 ### Summary — Dual-ISA Zero-LLVM Auto-Vectorization, Runtime-Probed SIMD/Crypto, Leaf Data Structures & 8.4 KiB Linux ELF64

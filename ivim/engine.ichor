@@ -104,8 +104,25 @@ const HB_UV_FS_WRITE: i64   = 1082
 const HB_UV_FS_CLOSE: i64   = 1083
 const HB_UV_FS_FSTAT: i64   = 1084
 const HB_UV_ENVIRON: i64    = 1085
+const HB_FFI_CD_CTYPE: i64  = 1086
+const HB_TIMER_START: i64   = 1087
+const HB_TIMER_STOP: i64    = 1088
+const HB_SPAWN_ASYNC: i64   = 1089
+const HB_CO_PUMP: i64       = 1090
+const HB_FFI_CAST: i64      = 1091
 
 static mut g_eng_init: i64 = 0
+static mut g_tm_due: Vec[i64] = 0
+static mut g_tm_rep: Vec[i64] = 0
+static mut g_tm_cb: Vec[i64] = 0
+static mut g_tm_alive: Vec[i64] = 0
+static mut g_sp_pid: Vec[i64] = 0
+static mut g_sp_out_fd: Vec[i64] = 0
+static mut g_sp_err_fd: Vec[i64] = 0
+static mut g_sp_out_cb: Vec[i64] = 0
+static mut g_sp_err_cb: Vec[i64] = 0
+static mut g_sp_exit_cb: Vec[i64] = 0
+static mut g_sp_alive: Vec[i64] = 0
 static mut g_rpc_next_id: i64 = 1
 static mut g_uv_fd_path: StrVec = 0
 static mut g_uv_fd_mode: StrVec = 0
@@ -140,8 +157,9 @@ pub fn exec_autocmds(events_vid: i64, opts_vid: i64) {
     var ei: i64 = 0
     while ei < evs.len() {
         let ev_nm = evs.get(ei)
+        let n_au = ST.au_len()
         var i: i64 = 0
-        while i < ST.au_len() {
+        while i < n_au {
             if ST.au_dead(i) == 0 && str.eq(ST.au_event(i), ev_nm) == 1 {
                 let au_b = ST.au_buf(i)
                 let au_p = ST.au_pat(i)
@@ -192,6 +210,122 @@ pub fn flush_scheduled() {
             i += 1
         }
         wave += 1
+    }
+}
+
+pub fn flush_scheduled_budget(max_ms: i64) -> i64 {
+    let t0 = pos.epoch_ms()
+    var ran: i64 = 0
+    while ST.sched_count() > 0 {
+        let cb = ST.sched_pop_one()
+        if cb == 0 { break }
+        LUA.clear_err()
+        let _ = LUA.call_val(cb, V.mk_list(), host_cb())
+        if LUA.has_err() == 1 { LUA.clear_err() }
+        ran += 1
+        if max_ms > 0 && (pos.epoch_ms() - t0) >= max_ms { break }
+    }
+    ran
+}
+
+pub fn poll_timers_and_procs() -> i64 {
+    var work: i64 = 0
+    let now = pos.epoch_ms()
+    var ti: i64 = 0
+    while ti < g_tm_alive.len() {
+        if g_tm_alive[ti] == 1 && g_tm_due[ti] <= now {
+            let cb = g_tm_cb[ti]
+            let rep = g_tm_rep[ti]
+            if rep > 0 { g_tm_due[ti] = now + rep }
+            else { g_tm_alive[ti] = 0 }
+            if V.kind(cb) == VK_FUNC || V.kind(cb) == VK_TABLE {
+                LUA.clear_err()
+                let _ = LUA.call_val(cb, V.mk_list(), host_cb())
+                if LUA.has_err() == 1 { LUA.clear_err() }
+                work += 1
+            }
+        }
+        ti += 1
+    }
+    var si: i64 = 0
+    while si < g_sp_alive.len() {
+        if g_sp_alive[si] == 1 {
+            let ofd = g_sp_out_fd[si]
+            if ofd >= 0 {
+                let d = pos.read_fd(ofd, 65536)
+                if d.len() > 0 {
+                    let cb = g_sp_out_cb[si]
+                    if V.kind(cb) == VK_FUNC {
+                        let ca = V.mk_list(); V.tbl_set_i(ca, 1, VID_NIL); V.tbl_set_i(ca, 2, V.mk_str(d.to_str())); V.tbl_set_argn(ca, 2)
+                        LUA.clear_err(); let _ = LUA.call_val(cb, ca, host_cb()); if LUA.has_err() == 1 { LUA.clear_err() }
+                    }
+                    work += 1
+                }
+            }
+            let efd = g_sp_err_fd[si]
+            if efd >= 0 {
+                let d = pos.read_fd(efd, 65536)
+                if d.len() > 0 {
+                    let cb = g_sp_err_cb[si]
+                    if V.kind(cb) == VK_FUNC {
+                        let ca = V.mk_list(); V.tbl_set_i(ca, 1, VID_NIL); V.tbl_set_i(ca, 2, V.mk_str(d.to_str())); V.tbl_set_argn(ca, 2)
+                        LUA.clear_err(); let _ = LUA.call_val(cb, ca, host_cb()); if LUA.has_err() == 1 { LUA.clear_err() }
+                    }
+                    work += 1
+                }
+            }
+            let st = pos.waitpid_nohang(g_sp_pid[si])
+            if st >= 0 {
+                if ofd >= 0 {
+                    let d = pos.read_fd(ofd, 65536)
+                    let cb = g_sp_out_cb[si]
+                    if V.kind(cb) == VK_FUNC {
+                        if d.len() > 0 {
+                            let ca = V.mk_list(); V.tbl_set_i(ca, 1, VID_NIL); V.tbl_set_i(ca, 2, V.mk_str(d.to_str())); V.tbl_set_argn(ca, 2)
+                            LUA.clear_err(); let _ = LUA.call_val(cb, ca, host_cb()); if LUA.has_err() == 1 { LUA.clear_err() }
+                        }
+                        let ca2 = V.mk_list(); V.tbl_set_i(ca2, 1, VID_NIL); V.tbl_set_i(ca2, 2, VID_NIL); V.tbl_set_argn(ca2, 2)
+                        LUA.clear_err(); let _ = LUA.call_val(cb, ca2, host_cb()); if LUA.has_err() == 1 { LUA.clear_err() }
+                    }
+                    let _ = pos.close_fd(ofd); g_sp_out_fd[si] = -1
+                }
+                if efd >= 0 {
+                    let d = pos.read_fd(efd, 65536)
+                    let cb = g_sp_err_cb[si]
+                    if V.kind(cb) == VK_FUNC {
+                        if d.len() > 0 {
+                            let ca = V.mk_list(); V.tbl_set_i(ca, 1, VID_NIL); V.tbl_set_i(ca, 2, V.mk_str(d.to_str())); V.tbl_set_argn(ca, 2)
+                            LUA.clear_err(); let _ = LUA.call_val(cb, ca, host_cb()); if LUA.has_err() == 1 { LUA.clear_err() }
+                        }
+                        let ca2 = V.mk_list(); V.tbl_set_i(ca2, 1, VID_NIL); V.tbl_set_i(ca2, 2, VID_NIL); V.tbl_set_argn(ca2, 2)
+                        LUA.clear_err(); let _ = LUA.call_val(cb, ca2, host_cb()); if LUA.has_err() == 1 { LUA.clear_err() }
+                    }
+                    let _ = pos.close_fd(efd); g_sp_err_fd[si] = -1
+                }
+                g_sp_alive[si] = 0
+                let ecb = g_sp_exit_cb[si]
+                if V.kind(ecb) == VK_FUNC {
+                    let ca = V.mk_list(); V.tbl_set_i(ca, 1, V.mk_int(st)); V.tbl_set_i(ca, 2, V.mk_int(0)); V.tbl_set_argn(ca, 2)
+                    LUA.clear_err(); let _ = LUA.call_val(ecb, ca, host_cb()); if LUA.has_err() == 1 { LUA.clear_err() }
+                }
+                work += 1
+            }
+        }
+        si += 1
+    }
+    work
+}
+
+pub fn cleanup_async_procs() {
+    var si: i64 = 0
+    while si < g_sp_alive.len() {
+        if g_sp_alive[si] == 1 {
+            if g_sp_pid[si] > 0 { let _ = pos.kill_pid(g_sp_pid[si], 15) }
+            if g_sp_out_fd[si] >= 0 { let _ = pos.close_fd(g_sp_out_fd[si]); g_sp_out_fd[si] = -1 }
+            if g_sp_err_fd[si] >= 0 { let _ = pos.close_fd(g_sp_err_fd[si]); g_sp_err_fd[si] = -1 }
+            g_sp_alive[si] = 0
+        }
+        si += 1
     }
 }
 
@@ -372,15 +506,37 @@ pub fn run_lua_named(code: str, src_name: str, args_vid: i64) -> i64 {
 
 pub fn refresh_statuslines() {
     let w = ST.cur_win()
-    let fmt = V.as_str(ST.get_option_val("statusline", 2, w))
-    if str.starts_with(fmt, "%!") == 1 {
-        let expr = str.slice(fmt, 2, str.len(fmt))
-        LUA.clear_err()
-        let r = VS.eval_expr(expr, host_cb())
-        if LUA.has_err() == 1 { LUA.clear_err(); ST.set_eval_stl(""); return }
-        if V.kind(r) == VK_STR { ST.set_eval_stl(V.raw_str(r)); return }
+    // Neovim sets g:statusline_winid & g:actual_curwin before evaluating %! statusline (required by lualine!)
+    V.tbl_set_s(ST.vars_g(), "statusline_winid", V.mk_int(w))
+    V.tbl_set_s(ST.vars_g(), "actual_curwin", V.mk_int(w))
+    let ls = V.as_int(ST.get_option_val("laststatus", 0, 0))
+    if ls > 0 {
+        let fmt = V.as_str(ST.get_option_val("statusline", 2, w))
+        if str.starts_with(fmt, "%!") == 1 {
+            let expr = str.slice(fmt, 2, str.len(fmt))
+            LUA.clear_err()
+            let r = VS.eval_expr(expr, host_cb())
+            if LUA.has_err() == 1 { LUA.clear_err(); ST.set_eval_stl("") }
+            else if V.kind(r) == VK_STR { ST.set_eval_stl(V.raw_str(r)) }
+            else { ST.set_eval_stl("") }
+        } else {
+            ST.set_eval_stl("")
+        }
+    } else {
+        ST.set_eval_stl("")
     }
-    ST.set_eval_stl("")
+    let stbl = V.as_int(ST.get_option_val("showtabline", 0, 0))
+    let tfmt = V.as_str(ST.get_option_val("tabline", 0, 0))
+    if stbl > 0 && str.starts_with(tfmt, "%!") == 1 {
+        let texpr = str.slice(tfmt, 2, str.len(tfmt))
+        LUA.clear_err()
+        let tr = VS.eval_expr(texpr, host_cb())
+        if LUA.has_err() == 1 { LUA.clear_err(); ST.set_eval_tabline("") }
+        else if V.kind(tr) == VK_STR { ST.set_eval_tabline(V.raw_str(tr)) }
+        else { ST.set_eval_tabline("") }
+    } else {
+        ST.set_eval_tabline("")
+    }
 }
 
 // ===========================================================================
@@ -687,6 +843,72 @@ pub fn host_dispatch(fid: i64, args: i64) -> i64 {
         return VID_NIL
     }
     if fid == HB_FFI_CCALL { return FFI.call_c_func(V.as_str(a1), a2) }
+    if fid == HB_FFI_CD_CTYPE {
+        let tid = FFI.cdata_ctype_id(V.as_int(a1))
+        let nm = FFI.ctype_name_by_id(tid)
+        LUA.clear_mret()
+        LUA.push_mret(V.mk_int(tid))
+        LUA.push_mret(V.mk_str(nm))
+        return V.mk_int(tid)
+    }
+    if fid == HB_TIMER_START {
+        let delay = V.as_int(a1)
+        let rep = V.as_int(a2)
+        let cb = a3
+        let id = g_tm_alive.len()
+        g_tm_due.push(pos.epoch_ms() + (if delay > 0 { delay } else { 0 }))
+        g_tm_rep.push(if rep > 0 { rep } else { 0 })
+        g_tm_cb.push(cb)
+        g_tm_alive.push(1)
+        return V.mk_int(id)
+    }
+    if fid == HB_TIMER_STOP {
+        let id = V.as_int(a1)
+        if id >= 0 && id < g_tm_alive.len() { g_tm_alive[id] = 0 }
+        return V.mk_int(0)
+    }
+    if fid == HB_SPAWN_ASYNC {
+        let argv_v = a1
+        let cwd = V.as_str(a2)
+        let out_cb = a3
+        let err_cb = V.tbl_get_i(args, 4)
+        let exit_cb = V.tbl_get_i(args, 5)
+        var argv = StrVec.with_capacity(8)
+        var ai: i64 = 1
+        while ai <= V.tbl_len(argv_v) { argv.push(V.as_str(V.tbl_get_i(argv_v, ai))); ai += 1 }
+        let sp = pos.spawn_argv(argv, cwd)
+        if sp.len() < 4 || sp[0] <= 0 {
+            return V.mk_int(-1)
+        }
+        let pid = sp[0]; let in_fd = sp[1]; let out_fd = sp[2]; let err_fd = sp[3]
+        if in_fd >= 0 { let _ = pos.close_fd(in_fd) }
+        if out_fd >= 0 { let _ = pos.set_nonblock(out_fd, 1) }
+        if err_fd >= 0 { let _ = pos.set_nonblock(err_fd, 1) }
+        g_sp_pid.push(pid)
+        g_sp_out_fd.push(out_fd)
+        g_sp_err_fd.push(err_fd)
+        g_sp_out_cb.push(out_cb)
+        g_sp_err_cb.push(err_cb)
+        g_sp_exit_cb.push(exit_cb)
+        g_sp_alive.push(1)
+        return V.mk_int(pid)
+    }
+    if fid == HB_CO_PUMP {
+        let w1 = flush_scheduled_budget(10)
+        let w2 = poll_timers_and_procs()
+        if w1 + w2 > 0 { return V.mk_int(w1 + w2) }
+        var has_sp: i64 = 0
+        var si: i64 = 0
+        while si < g_sp_alive.len() {
+            if g_sp_alive[si] == 1 { has_sp = 1; break }
+            si += 1
+        }
+        if has_sp == 1 || ST.sched_count() > 0 { return V.mk_int(0) }
+        return V.mk_int(-1) // nothing pending -> waiting on future event, suspend immediately!
+    }
+    if fid == HB_FFI_CAST {
+        return V.mk_int(FFI.cdata_cast(a1, V.as_int(a2)))
+    }
 
     // vim.uv fs_open / fs_read / fs_write / fs_close / fs_fstat / os_environ
     if fid == HB_UV_FS_OPEN {
@@ -800,6 +1022,17 @@ fn parse_content_length(hdr: str) -> i64 {
 pub fn init() {
     if g_eng_init == 1 { return }
     g_eng_init = 1
+    g_tm_due = Vec.with_capacity(32)
+    g_tm_rep = Vec.with_capacity(32)
+    g_tm_cb = Vec.with_capacity(32)
+    g_tm_alive = Vec.with_capacity(32)
+    g_sp_pid = Vec.with_capacity(16)
+    g_sp_out_fd = Vec.with_capacity(16)
+    g_sp_err_fd = Vec.with_capacity(16)
+    g_sp_out_cb = Vec.with_capacity(16)
+    g_sp_err_cb = Vec.with_capacity(16)
+    g_sp_exit_cb = Vec.with_capacity(16)
+    g_sp_alive = Vec.with_capacity(16)
     V.init(); OPT.init(); ST.init(); LUA.init(); VS.init(); FFI.init()
     g_uv_fd_path = StrVec.with_capacity(32)
     g_uv_fd_mode = StrVec.with_capacity(32)
@@ -861,6 +1094,12 @@ pub fn init() {
     V.tbl_set_s(br, "ffi_errno", V.mk_func(HB_FFI_ERRNO, "ffi.errno"))
     V.tbl_set_s(br, "ffi_enum", V.mk_func(HB_FFI_ENUM, "ffi.enum"))
     V.tbl_set_s(br, "ffi_ccall", V.mk_func(HB_FFI_CCALL, "ffi.ccall"))
+    V.tbl_set_s(br, "ffi_cd_ctype", V.mk_func(HB_FFI_CD_CTYPE, "ffi.cd_ctype"))
+    V.tbl_set_s(br, "timer_start", V.mk_func(HB_TIMER_START, "timer_start"))
+    V.tbl_set_s(br, "timer_stop", V.mk_func(HB_TIMER_STOP, "timer_stop"))
+    V.tbl_set_s(br, "spawn_async", V.mk_func(HB_SPAWN_ASYNC, "spawn_async"))
+    V.tbl_set_s(br, "co_pump", V.mk_func(HB_CO_PUMP, "co_pump"))
+    V.tbl_set_s(br, "ffi_cast", V.mk_func(HB_FFI_CAST, "ffi.cast"))
     V.tbl_set_s(br, "uv_fs_open", V.mk_func(HB_UV_FS_OPEN, "uv.fs_open"))
     V.tbl_set_s(br, "uv_fs_read", V.mk_func(HB_UV_FS_READ, "uv.fs_read"))
     V.tbl_set_s(br, "uv_fs_write", V.mk_func(HB_UV_FS_WRITE, "uv.fs_write"))
@@ -928,12 +1167,27 @@ vim.print = function(...)
 end
 vim.deepcopy = B.deepcopy
 vim.deep_equal = B.deep_equal
+vim.tbl_flatten = function(t)
+  local out = {}
+  local function flat(x)
+    if type(x) == 'table' then
+      for i = 1, #x do flat(x[i]) end
+    elseif x ~= nil then
+      out[#out + 1] = x
+    end
+  end
+  flat(t)
+  return out
+end
 vim.islist = B.islist
 vim.isarray = B.islist
 vim.empty_dict = B.empty_dict
 vim.schedule = B.schedule
 vim.schedule_wrap = function(fn) return function(...) local a = {...}; vim.schedule(function() fn(unpack(a)) end) end end
-vim.defer_fn = function(fn, ms) vim.schedule(fn) end
+vim.defer_fn = function(fn, ms)
+  if type(fn) ~= 'function' then return end
+  B.timer_start(tonumber(ms) or 0, 0, fn)
+end
 vim.on_key = B.on_key
 vim.wait = B.wait
 vim.in_fast_event = function() return false end
@@ -1231,7 +1485,7 @@ function vim.split(s, sep, opts)
   end
   local i = 1
   while true do
-    local a, b = s:find(sep, i, opts.plain ~= false)
+    local a, b = s:find(sep, i, opts.plain == true)
     if not a then
       local tail = s:sub(i)
       if not (opts.trimempty and tail == '') then table.insert(out, tail) end
@@ -1701,7 +1955,14 @@ vim.treesitter = {
           child_count = function() return 0 end
         }
         return { { root = function() return root end } }
-      end
+      end,
+      children = function() return {} end,
+      contains = function() return false end,
+      tree_for_range = function() return nil end,
+      language_for_range = function(self) return self end,
+      named_node_for_range = function() return nil end,
+      register_cbs = function() end,
+      is_valid = function() return false end,
     }
   end,
   get_parser = function(bufnr, lang)
@@ -1818,7 +2079,21 @@ vim.loader = {
   end,
 }
 vim.filetype = {
-  _ext = {}, _fname = {}, _pat = {},
+  _ext = {
+    lua = 'lua', vim = 'vim', ichor = 'ichor', md = 'markdown', markdown = 'markdown',
+    c = 'c', h = 'c', cpp = 'cpp', cc = 'cpp', hpp = 'cpp', rs = 'rust', go = 'go',
+    py = 'python', js = 'javascript', mjs = 'javascript', jsx = 'javascriptreact',
+    ts = 'typescript', tsx = 'typescriptreact', json = 'json', jsonc = 'jsonc',
+    yaml = 'yaml', yml = 'yaml', toml = 'toml', sh = 'sh', bash = 'sh', zsh = 'zsh',
+    html = 'html', htm = 'html', css = 'css', scss = 'scss', xml = 'xml', sql = 'sql',
+    txt = 'text', zig = 'zig', rb = 'ruby', java = 'java', kt = 'kotlin', swift = 'swift',
+  },
+  _fname = {
+    Makefile = 'make', makefile = 'make', GNUmakefile = 'make',
+    Dockerfile = 'dockerfile', Vagrantfile = 'ruby', Gemfile = 'ruby',
+    ['.gitignore'] = 'gitignore', ['.zshrc'] = 'zsh', ['.bashrc'] = 'sh',
+  },
+  _pat = {},
   add = function(ft)
     if type(ft) ~= 'table' then return end
     if type(ft.extension) == 'table' then for k, v in pairs(ft.extension) do vim.filetype._ext[k] = v end end
@@ -1831,7 +2106,11 @@ vim.filetype = {
     local base = vim.fs.basename(fname)
     if vim.filetype._fname[base] then return vim.filetype._fname[base] end
     local ext = base:match('%.([^%.]+)$')
-    if ext and vim.filetype._ext[ext] then return vim.filetype._ext[ext] end
+    if ext then
+      local low = ext:lower()
+      if vim.filetype._ext[ext] then return vim.filetype._ext[ext] end
+      if vim.filetype._ext[low] then return vim.filetype._ext[low] end
+    end
     return nil
   end,
   get_option = function(ft, opt) return vim.api.nvim_get_option_value(opt, {}) end,
@@ -1905,6 +2184,12 @@ local ctype_mt = {
     end
     return wrap_cdata(B.ffi_new(tid, type(a1) == 'number' and a1 or 1, a1))
   end,
+  __eq = function(a, b)
+    if type(a) == 'cdata' and type(b) == 'cdata' then
+      return rawget(a, '__ctype_id') == rawget(b, '__ctype_id')
+    end
+    return false
+  end,
   __tostring = function(self) return 'ctype<' .. tostring(rawget(self, '__ctype_name') or 'c') .. '>' end
 }
 
@@ -1929,11 +2214,32 @@ local ffi = {
   arch = jit.arch,
   C = make_clib(),
   cdef = function(src) B.ffi_cdef(src) end,
-  typeof = function(ct)
-    if type(ct) == 'cdata' and rawget(ct, '__ctype_id') then return ct end
-    local tid = B.ffi_typeof(tostring(ct))
-    if not tid or tid <= 0 then error('unknown C type: ' .. tostring(ct)) end
-    return setmetatable({ __ctype_id = tid, __ctype_name = tostring(ct) }, ctype_mt)
+  typeof = function(ct, ...)
+    if type(ct) == 'cdata' then
+      if rawget(ct, '__ctype_id') then return ct end
+      local cd_id = rawget(ct, '__cd_id')
+      if cd_id then
+        local tid, tnm = B.ffi_cd_ctype(cd_id)
+        if tid and tid > 0 then
+          return setmetatable({ __ctype_id = tid, __ctype_name = tnm or 'c' }, ctype_mt)
+        end
+      end
+    end
+    local s = tostring(ct)
+    local na = select('#', ...)
+    if na > 0 and s:find('%$') then
+      local idx = 0
+      local args = { ... }
+      s = s:gsub('%$', function()
+        idx = idx + 1
+        local a = args[idx]
+        if type(a) == 'cdata' and rawget(a, '__ctype_name') then return rawget(a, '__ctype_name') end
+        return tostring(a or '')
+      end)
+    end
+    local tid = B.ffi_typeof(s)
+    if not tid or tid <= 0 then error('unknown C type: ' .. s) end
+    return setmetatable({ __ctype_id = tid, __ctype_name = s }, ctype_mt)
   end,
   new = function(ct, ...)
     local n = select('#', ...)
@@ -1951,7 +2257,11 @@ local ffi = {
     return wrap_cdata(cd)
   end,
   cast = function(ct, val)
-    if type(val) == 'cdata' and rawget(val, '__cd_id') then return val end
+    if type(val) == 'cdata' and rawget(val, '__cd_id') then
+      local ncd = B.ffi_cast(ct, rawget(val, '__cd_id'))
+      if ncd and ncd >= 0 then return wrap_cdata(ncd) end
+      return val
+    end
     local cd = B.ffi_new(ct, 1, val)
     if not cd or cd < 0 then return val end
     return wrap_cdata(cd)
@@ -2111,10 +2421,26 @@ uv.set_process_title = function() end
 uv.update_time = function() end
 uv.new_timer = function()
   local h = make_uv_handle()
+  h._tid = -1
   function h:start(timeout, rep, cb)
+    if self._tid >= 0 then B.timer_stop(self._tid) end
     self._active = true
-    if type(cb) == 'function' then vim.schedule(function() if not self._closed then cb() end end) end
+    if type(cb) == 'function' then
+      self._tid = B.timer_start(tonumber(timeout) or 0, tonumber(rep) or 0, function()
+        if not self._closed and self._active then cb() end
+      end)
+    end
     return 0
+  end
+  function h:stop()
+    self._active = false
+    if self._tid >= 0 then B.timer_stop(self._tid); self._tid = -1 end
+    return 0
+  end
+  function h:close(cb)
+    self:stop()
+    self._closed = true
+    if cb then cb() end
   end
   function h:again() return 0 end
   return h
@@ -2131,6 +2457,43 @@ uv.read_stop = function(h) if h and h.read_stop then return h:read_stop() end; r
 uv.shutdown = function(h, cb) if h and h.shutdown then return h:shutdown(cb) elseif cb then cb() end; return 0 end
 uv.kill = function(pid, sig) return 0 end
 uv.process_kill = function(h, sig) if h and h.kill then return h:kill(sig) end; return 0 end
+uv.fs_mkdtemp = function(tpl, cb)
+  local dir = (tpl or '/tmp/ivim_XXXXXX'):gsub('X+$', tostring(uv.hrtime()))
+  uv.fs_mkdir(dir, 448)
+  if cb then cb(nil, dir) end
+  return dir
+end
+uv.fs_fsync = function(fd, cb) if cb then cb(nil, true) end; return true end
+uv.fs_fdatasync = function(fd, cb) if cb then cb(nil, true) end; return true end
+uv.fs_ftruncate = function(fd, off, cb) if cb then cb(nil, true) end; return true end
+uv.fs_sendfile = function(out_fd, in_fd, in_off, len, cb) if cb then cb(nil, 0) end; return 0 end
+uv.fs_fchmod = function(fd, mode, cb) if cb then cb(nil, true) end; return true end
+uv.fs_utime = function(path, at, mt, cb) if cb then cb(nil, true) end; return true end
+uv.fs_futime = function(fd, at, mt, cb) if cb then cb(nil, true) end; return true end
+uv.fs_link = function(path, np, cb) if cb then cb(nil, true) end; return true end
+uv.fs_chown = function(path, uid, gid, cb) if cb then cb(nil, true) end; return true end
+uv.fs_fchown = function(fd, uid, gid, cb) if cb then cb(nil, true) end; return true end
+uv.fs_opendir = function(path, cb, entries)
+  local h = uv.fs_scandir(path)
+  if cb then cb(h and nil or 'ENOENT', h) end
+  return h
+end
+uv.fs_readdir = function(h, cb)
+  if not h or not h._ents or h._done then if cb then cb(nil, nil) end; return nil end
+  h._done = true
+  local res = {}
+  for _, e in ipairs(h._ents) do res[#res + 1] = { name = e[1], type = e[2] } end
+  if cb then cb(nil, res) end
+  return res
+end
+uv.fs_closedir = function(h, cb) if cb then cb(nil, true) end; return true end
+uv.fs_statfs = function(path, cb)
+  local st = { type = 0, bsize = 4096, blocks = 1000000, bfree = 500000, bavail = 500000, files = 100000, ffree = 50000 }
+  if cb then cb(nil, st) end
+  return st
+end
+uv.listen = function(h, backlog, cb) return 0 end
+uv.write2 = function(h, d, send_h, cb) if cb then cb() end; return 0 end
 uv.new_check = function()
   local h = make_uv_handle()
   function h:start(cb)
@@ -2167,21 +2530,24 @@ uv.spawn = function(cmd, opts, on_exit)
   end
   local h = make_uv_handle()
   function h:kill() end
-  vim.schedule(function()
-    local res = B.system(argv, { cwd = opts.cwd }, nil)
-    if opts.stdio then
-      if opts.stdio[2] and opts.stdio[2]._cb then
-        if res.stdout and #res.stdout > 0 then opts.stdio[2]._cb(nil, res.stdout) end
-        opts.stdio[2]._cb(nil, nil)
-      elseif opts.stdio[2] then opts.stdio[2]._data = res.stdout end
-      if opts.stdio[3] and opts.stdio[3]._cb then
-        if res.stderr and #res.stderr > 0 then opts.stdio[3]._cb(nil, res.stderr) end
-        opts.stdio[3]._cb(nil, nil)
-      elseif opts.stdio[3] then opts.stdio[3]._data = res.stderr end
+  local out_p = opts.stdio and opts.stdio[2] or nil
+  local err_p = opts.stdio and opts.stdio[3] or nil
+  local out_cb = function(e, d)
+    if out_p then
+      if out_p._cb then out_p._cb(e, d)
+      elseif d then out_p._data = (out_p._data or '') .. d end
     end
-    if type(on_exit) == 'function' then on_exit(res.code or 0, 0) end
+  end
+  local err_cb = function(e, d)
+    if err_p then
+      if err_p._cb then err_p._cb(e, d)
+      elseif d then err_p._data = (err_p._data or '') .. d end
+    end
+  end
+  local pid = B.spawn_async(argv, opts.cwd or '', out_cb, err_cb, function(code, sig)
+    if type(on_exit) == 'function' then on_exit(code or 0, sig or 0) end
   end)
-  return h, 1
+  return h, (pid and pid > 0) and pid or 1
 end
 
 -- ==========================================================================

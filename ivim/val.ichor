@@ -21,10 +21,13 @@ pub const EXT_BUF: i64     = 0
 pub const EXT_WIN: i64     = 1
 pub const EXT_TABPAGE: i64 = 2
 
-const HBUCKETS: i64 = 65536
-const HMASK: i64    = 65535
+const HBUCKETS: i64 = 262144
+const HMASK: i64    = 262143
+const SMALL_INT_MIN: i64 = -16
+const SMALL_INT_MAX: i64 = 4096
 
 static mut g_val_init: i64 = 0
+static mut g_small_int_base: i64 = 0
 static mut g_vk: Vec[i64] = 0
 static mut g_vi: Vec[i64] = 0
 static mut g_vf: Vec[f64] = 0
@@ -39,6 +42,8 @@ static mut g_blob_len: Vec[i64] = 0
 static mut g_tbl_head: Vec[i64] = 0
 static mut g_tbl_tail: Vec[i64] = 0
 static mut g_tbl_cnt: Vec[i64] = 0
+static mut g_tbl_seq: Vec[i64] = 0
+static mut g_tbl_argn: Vec[i64] = 0
 static mut g_tbl_kind: Vec[i64] = 0 // 0=table/dict, 1=list/array, 2=explicit empty_dict
 static mut g_tbl_mt: Vec[i64] = 0   // metatable vid (0 = none)
 
@@ -72,18 +77,20 @@ pub fn init() {
     g_blob_off = Vec.with_capacity(256)
     g_blob_len = Vec.with_capacity(256)
 
-    g_tbl_head = Vec.with_capacity(1024)
-    g_tbl_tail = Vec.with_capacity(1024)
-    g_tbl_cnt = Vec.with_capacity(1024)
-    g_tbl_kind = Vec.with_capacity(1024)
-    g_tbl_mt = Vec.with_capacity(1024)
+    g_tbl_head = Vec.with_capacity(4096)
+    g_tbl_tail = Vec.with_capacity(4096)
+    g_tbl_cnt = Vec.with_capacity(4096)
+    g_tbl_seq = Vec.with_capacity(4096)
+    g_tbl_argn = Vec.with_capacity(4096)
+    g_tbl_kind = Vec.with_capacity(4096)
+    g_tbl_mt = Vec.with_capacity(4096)
 
-    g_ent_tid = Vec.with_capacity(4096)
-    g_ent_k = Vec.with_capacity(4096)
-    g_ent_v = Vec.with_capacity(4096)
-    g_ent_next = Vec.with_capacity(4096)
-    g_ent_hnext = Vec.with_capacity(4096)
-    g_ent_dead = Vec.with_capacity(4096)
+    g_ent_tid = Vec.with_capacity(16384)
+    g_ent_k = Vec.with_capacity(16384)
+    g_ent_v = Vec.with_capacity(16384)
+    g_ent_next = Vec.with_capacity(16384)
+    g_ent_hnext = Vec.with_capacity(16384)
+    g_ent_dead = Vec.with_capacity(16384)
 
     g_hhead = Vec.with_capacity(HBUCKETS)
     var i: i64 = 0
@@ -100,6 +107,14 @@ pub fn init() {
     let _ = raw_alloc(VK_INT, 0, 0.0, "")
     let _ = raw_alloc(VK_INT, 1, 0.0, "")
     let _ = raw_alloc(VK_STR, 0, 0.0, "")
+
+    // Pre-allocate cached small integers [-16..4096] for zero-alloc mk_int
+    g_small_int_base = g_vk.len()
+    var si: i64 = SMALL_INT_MIN
+    while si <= SMALL_INT_MAX {
+        let _ = raw_alloc(VK_INT, si, si as f64, "")
+        si += 1
+    }
 }
 
 fn raw_alloc(k: i64, iv: i64, fv: f64, sv: str) -> i64 {
@@ -118,6 +133,9 @@ pub fn mk_bool(b: i64) -> i64 { if b != 0 { VID_TRUE } else { VID_FALSE } }
 pub fn mk_int(n: i64) -> i64 {
     if n == 0 { return VID_ZERO }
     if n == 1 { return VID_ONE }
+    if n >= SMALL_INT_MIN && n <= SMALL_INT_MAX {
+        return g_small_int_base + (n - SMALL_INT_MIN)
+    }
     raw_alloc(VK_INT, n, n as f64, "")
 }
 
@@ -157,6 +175,8 @@ pub fn mk_table_kind(tkind: i64) -> i64 {
     g_tbl_head.push(-1)
     g_tbl_tail.push(-1)
     g_tbl_cnt.push(0)
+    g_tbl_seq.push(0)
+    g_tbl_argn.push(-1)
     g_tbl_kind.push(tkind)
     g_tbl_mt.push(0)
     raw_alloc(VK_TABLE, tid, 0.0, "")
@@ -311,22 +331,36 @@ fn fnv1a_str(s: str) -> i64 {
     h
 }
 
+fn hash_mix(tid: i64, kh: i64) -> i64 {
+    let x = (tid * 1000003) ^ kh
+    return (x ^ (x >> 16)) & HMASK
+}
+
+fn hash_int_key(tid: i64, iv: i64) -> i64 {
+    hash_mix(tid, iv * 2654435761)
+}
+
+fn hash_str_key(tid: i64, s: str) -> i64 {
+    hash_mix(tid, fnv1a_str(s))
+}
+
 fn key_hash(tid: i64, kvid: i64) -> i64 {
     let k = kind(kvid)
     var kh: i64 = k * 31
     if k == VK_INT {
         kh = g_vi[kvid] * 2654435761
+    } else if k == VK_EXT {
+        kh = ext_handle(kvid) * 2654435761
     } else if k == VK_STR {
         kh = fnv1a_str(g_vs.get(kvid))
     } else if k == VK_BOOL {
         kh = 9001 + g_vi[kvid]
     } else if k == VK_FLOAT {
         kh = pos.f64_to_bits(g_vf[kvid])
-    } else if k == VK_TABLE || k == VK_FUNC || k == VK_EXT || k == VK_THREAD {
+    } else if k == VK_TABLE || k == VK_FUNC || k == VK_THREAD {
         kh = (k * 1000003) ^ (g_vi[kvid] * 2654435761)
     }
-    let mixed = ((tid * 1000003) ^ kh) ^ (((tid * 1000003) ^ kh) >> 16)
-    mixed & HMASK
+    hash_mix(tid, kh)
 }
 
 pub fn key_eq(a: i64, b: i64) -> i64 {
@@ -334,14 +368,19 @@ pub fn key_eq(a: i64, b: i64) -> i64 {
     let ka = kind(a)
     let kb = kind(b)
     if ka == VK_INT && kb == VK_INT { return if g_vi[a] == g_vi[b] { 1 } else { 0 } }
+    if ka == VK_INT && kb == VK_EXT { return if g_vi[a] == ext_handle(b) { 1 } else { 0 } }
+    if ka == VK_EXT && kb == VK_INT { return if ext_handle(a) == g_vi[b] { 1 } else { 0 } }
+    if ka == VK_EXT && kb == VK_EXT { return if ext_handle(a) == ext_handle(b) { 1 } else { 0 } }
     if ka == VK_FLOAT && kb == VK_INT { return if g_vf[a] == (g_vi[b] as f64) { 1 } else { 0 } }
     if ka == VK_INT && kb == VK_FLOAT { return if (g_vi[a] as f64) == g_vf[b] { 1 } else { 0 } }
+    if ka == VK_FLOAT && kb == VK_EXT { return if g_vf[a] == (ext_handle(b) as f64) { 1 } else { 0 } }
+    if ka == VK_EXT && kb == VK_FLOAT { return if (ext_handle(a) as f64) == g_vf[b] { 1 } else { 0 } }
     if ka == VK_FLOAT && kb == VK_FLOAT { return if g_vf[a] == g_vf[b] { 1 } else { 0 } }
     if ka != kb { return 0 }
     if ka == VK_STR { return str.eq(g_vs.get(a), g_vs.get(b)) }
     if ka == VK_BOOL { return if g_vi[a] == g_vi[b] { 1 } else { 0 } }
     if ka == VK_NIL || ka == VK_VIM_NIL { return 1 }
-    if ka == VK_TABLE || ka == VK_FUNC || ka == VK_EXT || ka == VK_THREAD {
+    if ka == VK_TABLE || ka == VK_FUNC || ka == VK_THREAD {
         return if g_vi[a] == g_vi[b] { 1 } else { 0 }
     }
     if ka == VK_BLOB {
@@ -403,15 +442,43 @@ pub fn tbl_rawget(vid: i64, kvid: i64) -> i64 {
     VID_NIL
 }
 
+pub fn tbl_set_argn(vid: i64, n: i64) {
+    let tid = tbl_id(vid)
+    if tid >= 0 { g_tbl_argn[tid] = n }
+}
+
+pub fn tbl_get_argn(vid: i64) -> i64 {
+    let tid = tbl_id(vid)
+    if tid < 0 { return -1 }
+    g_tbl_argn[tid]
+}
+
+fn tbl_seq_update(vid: i64, tid: i64, idx: i64, is_nil: i64) {
+    if idx < 1 { return }
+    let cur = g_tbl_seq[tid]
+    if is_nil == 1 {
+        if idx <= cur { g_tbl_seq[tid] = idx - 1 }
+    } else {
+        if idx == cur + 1 {
+            var ns = idx
+            while kind(tbl_get_i(vid, ns + 1)) != VK_NIL { ns += 1 }
+            g_tbl_seq[tid] = ns
+        }
+    }
+}
+
 pub fn tbl_rawset(vid: i64, kvid: i64, vvid: i64) {
     let tid = tbl_id(vid)
     if tid < 0 || kind(kvid) == VK_NIL { return }
     let ck = canonical_key(kvid)
+    let is_int_k = if kind(ck) == VK_INT { 1 } else { 0 }
+    let int_k = if is_int_k == 1 { g_vi[ck] } else { 0 }
+    let is_v_nil = if kind(vvid) == VK_NIL { 1 } else { 0 }
     let b = key_hash(tid, ck)
     var e = g_hhead[b]
     while e >= 0 {
         if g_ent_tid[e] == tid && key_eq(g_ent_k[e], ck) == 1 {
-            if kind(vvid) == VK_NIL {
+            if is_v_nil == 1 {
                 if g_ent_dead[e] == 0 {
                     g_ent_dead[e] = 1
                     g_ent_v[e] = VID_NIL
@@ -424,11 +491,12 @@ pub fn tbl_rawset(vid: i64, kvid: i64, vvid: i64) {
                 }
                 g_ent_v[e] = vvid
             }
+            if is_int_k == 1 { tbl_seq_update(vid, tid, int_k, is_v_nil) }
             return
         }
         e = g_ent_hnext[e]
     }
-    if kind(vvid) == VK_NIL { return }
+    if is_v_nil == 1 { return }
     let ne = g_ent_tid.len()
     g_ent_tid.push(tid)
     g_ent_k.push(ck)
@@ -446,14 +514,72 @@ pub fn tbl_rawset(vid: i64, kvid: i64, vvid: i64) {
         g_tbl_tail[tid] = ne
     }
     g_tbl_cnt[tid] = g_tbl_cnt[tid] + 1
+    if is_int_k == 1 { tbl_seq_update(vid, tid, int_k, 0) }
 }
 
 pub fn tbl_get_s(vid: i64, key: str) -> i64 {
-    tbl_rawget(vid, mk_str(key))
+    let tid = tbl_id(vid)
+    if tid < 0 { return VID_NIL }
+    let b = hash_str_key(tid, key)
+    var e = g_hhead[b]
+    while e >= 0 {
+        if g_ent_tid[e] == tid && g_ent_dead[e] == 0 {
+            let ek = g_ent_k[e]
+            if g_vk[ek] == VK_STR && str.eq(g_vs.get(ek), key) == 1 {
+                return g_ent_v[e]
+            }
+        }
+        e = g_ent_hnext[e]
+    }
+    VID_NIL
 }
 
 pub fn tbl_set_s(vid: i64, key: str, vvid: i64) {
-    tbl_rawset(vid, mk_str(key), vvid)
+    let tid = tbl_id(vid)
+    if tid < 0 { return }
+    let is_v_nil = if kind(vvid) == VK_NIL { 1 } else { 0 }
+    let b = hash_str_key(tid, key)
+    var e = g_hhead[b]
+    while e >= 0 {
+        if g_ent_tid[e] == tid {
+            let ek = g_ent_k[e]
+            if g_vk[ek] == VK_STR && str.eq(g_vs.get(ek), key) == 1 {
+                if is_v_nil == 1 {
+                    if g_ent_dead[e] == 0 {
+                        g_ent_dead[e] = 1
+                        g_ent_v[e] = VID_NIL
+                        g_tbl_cnt[tid] = g_tbl_cnt[tid] - 1
+                    }
+                } else {
+                    if g_ent_dead[e] == 1 {
+                        g_ent_dead[e] = 0
+                        g_tbl_cnt[tid] = g_tbl_cnt[tid] + 1
+                    }
+                    g_ent_v[e] = vvid
+                }
+                return
+            }
+        }
+        e = g_ent_hnext[e]
+    }
+    if is_v_nil == 1 { return }
+    let ne = g_ent_tid.len()
+    g_ent_tid.push(tid)
+    g_ent_k.push(mk_str(key))
+    g_ent_v.push(vvid)
+    g_ent_next.push(-1)
+    g_ent_hnext.push(g_hhead[b])
+    g_ent_dead.push(0)
+    g_hhead[b] = ne
+    let tail = g_tbl_tail[tid]
+    if tail < 0 {
+        g_tbl_head[tid] = ne
+        g_tbl_tail[tid] = ne
+    } else {
+        g_ent_next[tail] = ne
+        g_tbl_tail[tid] = ne
+    }
+    g_tbl_cnt[tid] = g_tbl_cnt[tid] + 1
 }
 
 pub fn tbl_has_s(vid: i64, key: str) -> i64 {
@@ -461,21 +587,77 @@ pub fn tbl_has_s(vid: i64, key: str) -> i64 {
 }
 
 pub fn tbl_get_i(vid: i64, idx: i64) -> i64 {
-    tbl_rawget(vid, mk_int(idx))
+    let tid = tbl_id(vid)
+    if tid < 0 { return VID_NIL }
+    let b = hash_int_key(tid, idx)
+    var e = g_hhead[b]
+    while e >= 0 {
+        if g_ent_tid[e] == tid && g_ent_dead[e] == 0 {
+            let ek = g_ent_k[e]
+            let ekk = g_vk[ek]
+            if (ekk == VK_INT && g_vi[ek] == idx) || (ekk == VK_EXT && ext_handle(ek) == idx) {
+                return g_ent_v[e]
+            }
+        }
+        e = g_ent_hnext[e]
+    }
+    VID_NIL
 }
 
 pub fn tbl_set_i(vid: i64, idx: i64, vvid: i64) {
-    tbl_rawset(vid, mk_int(idx), vvid)
+    let tid = tbl_id(vid)
+    if tid < 0 { return }
+    let is_v_nil = if kind(vvid) == VK_NIL { 1 } else { 0 }
+    let b = hash_int_key(tid, idx)
+    var e = g_hhead[b]
+    while e >= 0 {
+        if g_ent_tid[e] == tid {
+            let ek = g_ent_k[e]
+            if g_vk[ek] == VK_INT && g_vi[ek] == idx {
+                if is_v_nil == 1 {
+                    if g_ent_dead[e] == 0 {
+                        g_ent_dead[e] = 1
+                        g_ent_v[e] = VID_NIL
+                        g_tbl_cnt[tid] = g_tbl_cnt[tid] - 1
+                    }
+                } else {
+                    if g_ent_dead[e] == 1 {
+                        g_ent_dead[e] = 0
+                        g_tbl_cnt[tid] = g_tbl_cnt[tid] + 1
+                    }
+                    g_ent_v[e] = vvid
+                }
+                tbl_seq_update(vid, tid, idx, is_v_nil)
+                return
+            }
+        }
+        e = g_ent_hnext[e]
+    }
+    if is_v_nil == 1 { return }
+    let ne = g_ent_tid.len()
+    g_ent_tid.push(tid)
+    g_ent_k.push(mk_int(idx))
+    g_ent_v.push(vvid)
+    g_ent_next.push(-1)
+    g_ent_hnext.push(g_hhead[b])
+    g_ent_dead.push(0)
+    g_hhead[b] = ne
+    let tail = g_tbl_tail[tid]
+    if tail < 0 {
+        g_tbl_head[tid] = ne
+        g_tbl_tail[tid] = ne
+    } else {
+        g_ent_next[tail] = ne
+        g_tbl_tail[tid] = ne
+    }
+    g_tbl_cnt[tid] = g_tbl_cnt[tid] + 1
+    tbl_seq_update(vid, tid, idx, 0)
 }
 
 pub fn tbl_len(vid: i64) -> i64 {
     let tid = tbl_id(vid)
     if tid < 0 { return 0 }
-    var n: i64 = 0
-    while kind(tbl_get_i(vid, n + 1)) != VK_NIL {
-        n += 1
-    }
-    n
+    g_tbl_seq[tid]
 }
 
 pub fn tbl_push(vid: i64, vvid: i64) {
@@ -522,6 +704,8 @@ pub fn tbl_clear(vid: i64) {
         e = g_ent_next[e]
     }
     g_tbl_cnt[tid] = 0
+    g_tbl_seq[tid] = 0
+    g_tbl_argn[tid] = -1
 }
 
 // Iteration helpers: returns entry id or -1
