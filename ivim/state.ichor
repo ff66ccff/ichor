@@ -48,6 +48,11 @@ const VK_FUNC: i64  = 8
 
 const VID_NIL: i64  = 0
 
+// 2D Window Layout Tree node kinds (Neovim winlayout(): "leaf", "row", "col")
+const LT_LEAF: i64 = 0
+const LT_ROW: i64  = 1
+const LT_COL: i64  = 2
+
 // ===========================================================================
 // Global Editor State
 // ===========================================================================
@@ -165,6 +170,23 @@ static mut g_win_split_dir: Vec[i64] = 0 // 0=horiz, 1=vert
 static mut g_win_req_w: Vec[i64] = 0     // requested fixed width (0=auto)
 static mut g_win_req_h: Vec[i64] = 0     // requested fixed height (0=auto)
 static mut g_win_side: Vec[i64] = 0      // 0=default, 1=left, 2=right, 3=above, 4=below
+static mut g_win_node: Vec[i64] = 0      // leaf node id in 2D split tree (-1 for floats/closed)
+
+// 2D Split Container Tree Node Pool (intrusive doubly-linked child lists)
+static mut g_lt_kind: Vec[i64] = 0       // LT_LEAF / LT_ROW / LT_COL / -1(free)
+static mut g_lt_parent: Vec[i64] = 0     // parent node id (-1 if tab root)
+static mut g_lt_win: Vec[i64] = 0        // window handle (LT_LEAF only)
+static mut g_lt_first: Vec[i64] = 0      // first child node id
+static mut g_lt_last: Vec[i64] = 0       // last child node id
+static mut g_lt_prev: Vec[i64] = 0       // previous sibling node id
+static mut g_lt_next: Vec[i64] = 0       // next sibling node id
+static mut g_lt_req_w: Vec[i64] = 0      // requested subtree width (0=flex)
+static mut g_lt_req_h: Vec[i64] = 0      // requested subtree height (0=flex)
+static mut g_lt_x: Vec[i64] = 0          // computed screen x
+static mut g_lt_y: Vec[i64] = 0          // computed screen y
+static mut g_lt_w: Vec[i64] = 0          // computed screen width
+static mut g_lt_h: Vec[i64] = 0          // computed screen height
+static mut g_tab_root: Vec[i64] = 0      // tab_id - 1 -> root node id (-1 if empty)
 
 // Multiple Cursors (Neovim v0.13.0!)
 static mut g_mc_win: Vec[i64] = 0
@@ -440,6 +462,22 @@ pub fn init() {
     g_win_req_w = Vec.with_capacity(32)
     g_win_req_h = Vec.with_capacity(32)
     g_win_side = Vec.with_capacity(32)
+    g_win_node = Vec.with_capacity(32)
+
+    g_lt_kind = Vec.with_capacity(64)
+    g_lt_parent = Vec.with_capacity(64)
+    g_lt_win = Vec.with_capacity(64)
+    g_lt_first = Vec.with_capacity(64)
+    g_lt_last = Vec.with_capacity(64)
+    g_lt_prev = Vec.with_capacity(64)
+    g_lt_next = Vec.with_capacity(64)
+    g_lt_req_w = Vec.with_capacity(64)
+    g_lt_req_h = Vec.with_capacity(64)
+    g_lt_x = Vec.with_capacity(64)
+    g_lt_y = Vec.with_capacity(64)
+    g_lt_w = Vec.with_capacity(64)
+    g_lt_h = Vec.with_capacity(64)
+    g_tab_root = Vec.with_capacity(16)
 
     g_mc_win = Vec.with_capacity(32)
     g_mc_row = Vec.with_capacity(32)
@@ -576,6 +614,9 @@ pub fn init() {
     let b1 = buf_create(1, 0)
     let t1 = tab_create_raw()
     let w1 = win_create_raw(t1, b1, 0)
+    let n1 = lt_alloc(LT_LEAF, w1)
+    g_win_node[w1 - 1000] = n1
+    g_tab_root[t1 - 1] = n1
     g_tab_curwin[t1 - 1] = w1
     g_cur_tab = t1
     g_cur_win = w1
@@ -1630,6 +1671,7 @@ fn tab_create_raw() -> i64 {
     g_tab_vars.push(V.mk_empty_dict())
     g_tab_opts.push(V.mk_empty_dict())
     g_tab_dir.push("")
+    g_tab_root.push(-1)
     slot + 1
 }
 
@@ -1658,6 +1700,7 @@ fn win_create_raw(tab: i64, buf: i64, is_float: i64) -> i64 {
     g_win_req_w.push(0)
     g_win_req_h.push(0)
     g_win_side.push(0)
+    g_win_node.push(-1)
     handle
 }
 
@@ -1815,6 +1858,7 @@ pub fn win_set_w(w_raw: i64, nv: i64) {
             term_sync_all_sizes()
         } else {
             g_win_req_w[wi] = nv
+            lt_set_req_w(g_win_node[wi], nv)
             win_layout_recompute()
         }
     }
@@ -1830,6 +1874,7 @@ pub fn win_set_h(w_raw: i64, nv: i64) {
             term_sync_all_sizes()
         } else {
             g_win_req_h[wi] = nv
+            lt_set_req_h(g_win_node[wi], nv)
             win_layout_recompute()
         }
     }
@@ -1882,6 +1927,9 @@ pub fn tab_open(b_raw: i64, enter: i64) -> i64 {
     let b = if b_raw > 0 && buf_is_valid(b_raw) == 1 { b_raw } else { buf_create(1, 0) }
     let t = tab_create_raw()
     let w = win_create_raw(t, b, 0)
+    let nid = lt_alloc(LT_LEAF, w)
+    g_win_node[w - 1000] = nid
+    g_tab_root[t - 1] = nid
     g_tab_curwin[t - 1] = w
     if enter != 0 {
         g_cur_tab = t
@@ -1902,9 +1950,13 @@ pub fn tab_close(t_raw: i64) -> i64 {
     }
     if valid_cnt <= 1 { return 0 }
     g_tab_valid[t - 1] = 0
+    g_tab_root[t - 1] = -1
     var wi: i64 = 0
     while wi < g_win_valid.len() {
-        if g_win_valid[wi] == 1 && g_win_tab[wi] == t { g_win_valid[wi] = 0 }
+        if g_win_valid[wi] == 1 && g_win_tab[wi] == t {
+            g_win_valid[wi] = 0
+            g_win_node[wi] = -1
+        }
         wi += 1
     }
     if g_cur_tab == t {
@@ -1917,29 +1969,596 @@ pub fn tab_close(t_raw: i64) -> i64 {
     1
 }
 
-pub fn win_split_ex(vert: i64, side: i64, b_raw: i64, enter: i64) -> i64 {
+// ===========================================================================
+// 2D Window Split Container Tree (`row` / `col` / `leaf`, Neovim winlayout())
+// ===========================================================================
+fn lt_alloc(kind: i64, win: i64) -> i64 {
+    let id = g_lt_kind.len()
+    g_lt_kind.push(kind)
+    g_lt_parent.push(-1)
+    g_lt_win.push(win)
+    g_lt_first.push(-1)
+    g_lt_last.push(-1)
+    g_lt_prev.push(-1)
+    g_lt_next.push(-1)
+    g_lt_req_w.push(0)
+    g_lt_req_h.push(0)
+    g_lt_x.push(0)
+    g_lt_y.push(0)
+    g_lt_w.push(0)
+    g_lt_h.push(0)
+    id
+}
+
+fn lt_append_child(p: i64, ch: i64) {
+    g_lt_parent[ch] = p
+    g_lt_next[ch] = -1
+    let last = g_lt_last[p]
+    g_lt_prev[ch] = last
+    if last >= 0 { g_lt_next[last] = ch } else { g_lt_first[p] = ch }
+    g_lt_last[p] = ch
+}
+
+fn lt_prepend_child(p: i64, ch: i64) {
+    g_lt_parent[ch] = p
+    g_lt_prev[ch] = -1
+    let first = g_lt_first[p]
+    g_lt_next[ch] = first
+    if first >= 0 { g_lt_prev[first] = ch } else { g_lt_last[p] = ch }
+    g_lt_first[p] = ch
+}
+
+fn lt_insert_before(p: i64, ref_c: i64, ch: i64) {
+    let pr = g_lt_prev[ref_c]
+    g_lt_parent[ch] = p
+    g_lt_prev[ch] = pr
+    g_lt_next[ch] = ref_c
+    g_lt_prev[ref_c] = ch
+    if pr >= 0 { g_lt_next[pr] = ch } else { g_lt_first[p] = ch }
+}
+
+fn lt_insert_after(p: i64, ref_c: i64, ch: i64) {
+    let nx = g_lt_next[ref_c]
+    g_lt_parent[ch] = p
+    g_lt_prev[ch] = ref_c
+    g_lt_next[ch] = nx
+    g_lt_next[ref_c] = ch
+    if nx >= 0 { g_lt_prev[nx] = ch } else { g_lt_last[p] = ch }
+}
+
+fn lt_replace_in_parent(tab: i64, old_n: i64, new_n: i64) {
+    let p = g_lt_parent[old_n]
+    let pr = g_lt_prev[old_n]
+    let nx = g_lt_next[old_n]
+    g_lt_parent[new_n] = p
+    g_lt_prev[new_n] = pr
+    g_lt_next[new_n] = nx
+    if p < 0 {
+        g_tab_root[tab - 1] = new_n
+    } else {
+        if pr >= 0 { g_lt_next[pr] = new_n } else { g_lt_first[p] = new_n }
+        if nx >= 0 { g_lt_prev[nx] = new_n } else { g_lt_last[p] = new_n }
+    }
+    g_lt_parent[old_n] = -1
+    g_lt_prev[old_n] = -1
+    g_lt_next[old_n] = -1
+}
+
+fn lt_splice_same_axis(gp: i64, child_c: i64) {
+    // Flatten children of child_c directly into gp at child_c's slot (canonical Neovim winlayout)
+    let first = g_lt_first[child_c]
+    let last = g_lt_last[child_c]
+    if first < 0 { return }
+    let pr = g_lt_prev[child_c]
+    let nx = g_lt_next[child_c]
+    var cur = first
+    while cur >= 0 {
+        g_lt_parent[cur] = gp
+        cur = g_lt_next[cur]
+    }
+    g_lt_prev[first] = pr
+    g_lt_next[last] = nx
+    if pr >= 0 { g_lt_next[pr] = first } else { g_lt_first[gp] = first }
+    if nx >= 0 { g_lt_prev[nx] = last } else { g_lt_last[gp] = last }
+    g_lt_first[child_c] = -1; g_lt_last[child_c] = -1
+    g_lt_parent[child_c] = -1; g_lt_prev[child_c] = -1; g_lt_next[child_c] = -1
+    g_lt_kind[child_c] = -1
+}
+
+fn lt_unlink(tab: i64, nid: i64) {
+    if nid < 0 || nid >= g_lt_kind.len() { return }
+    let p = g_lt_parent[nid]
+    let pr = g_lt_prev[nid]
+    let nx = g_lt_next[nid]
+    g_lt_parent[nid] = -1
+    g_lt_prev[nid] = -1
+    g_lt_next[nid] = -1
+    if p < 0 {
+        if g_tab_root[tab - 1] == nid { g_tab_root[tab - 1] = -1 }
+        return
+    }
+    if pr >= 0 { g_lt_next[pr] = nx } else { g_lt_first[p] = nx }
+    if nx >= 0 { g_lt_prev[nx] = pr } else { g_lt_last[p] = pr }
+    // Collapse parent if it now has 0 or 1 child
+    let f = g_lt_first[p]
+    if f < 0 {
+        lt_unlink(tab, p)
+        g_lt_kind[p] = -1
+        return
+    }
+    if g_lt_next[f] < 0 {
+        // Single remaining child `f`: promote `f` into `p`'s slot, inheriting container size hints
+        if g_lt_req_w[f] == 0 && g_lt_req_w[p] > 0 { g_lt_req_w[f] = g_lt_req_w[p] }
+        if g_lt_req_h[f] == 0 && g_lt_req_h[p] > 0 { g_lt_req_h[f] = g_lt_req_h[p] }
+        g_lt_first[p] = -1; g_lt_last[p] = -1
+        let gp = g_lt_parent[p]
+        lt_replace_in_parent(tab, p, f)
+        g_lt_kind[p] = -1
+        if gp >= 0 && g_lt_kind[f] == g_lt_kind[gp] {
+            lt_splice_same_axis(gp, f)
+        }
+    }
+}
+
+fn lt_insert_root(tab: i64, new_n: i64, want_kind: i64, after: i64) {
+    let root = g_tab_root[tab - 1]
+    if root < 0 {
+        g_tab_root[tab - 1] = new_n
+        g_lt_parent[new_n] = -1
+        g_lt_prev[new_n] = -1
+        g_lt_next[new_n] = -1
+        return
+    }
+    if g_lt_kind[root] == want_kind {
+        if after == 0 { lt_prepend_child(root, new_n) }
+        else { lt_append_child(root, new_n) }
+        return
+    }
+    let c = lt_alloc(want_kind, 0)
+    g_tab_root[tab - 1] = c
+    g_lt_parent[c] = -1
+    if after == 0 {
+        lt_append_child(c, new_n)
+        lt_append_child(c, root)
+    } else {
+        lt_append_child(c, root)
+        lt_append_child(c, new_n)
+    }
+}
+
+fn lt_insert_relative(tab: i64, target_n: i64, new_n: i64, want_kind: i64, after: i64) {
+    if target_n < 0 {
+        lt_insert_root(tab, new_n, want_kind, after)
+        return
+    }
+    let p = g_lt_parent[target_n]
+    if p >= 0 && g_lt_kind[p] == want_kind {
+        if after == 0 { lt_insert_before(p, target_n, new_n) }
+        else { lt_insert_after(p, target_n, new_n) }
+        return
+    }
+    let c = lt_alloc(want_kind, 0)
+    // Preserve orthogonal subtree size on the new container (e.g. sidebar column width stays fixed when splitting vertically!)
+    if want_kind == LT_COL {
+        g_lt_req_w[c] = g_lt_req_w[target_n]
+        g_lt_req_w[target_n] = 0
+    } else if want_kind == LT_ROW {
+        g_lt_req_h[c] = g_lt_req_h[target_n]
+        g_lt_req_h[target_n] = 0
+    }
+    lt_replace_in_parent(tab, target_n, c)
+    if after == 0 {
+        lt_append_child(c, new_n)
+        lt_append_child(c, target_n)
+    } else {
+        lt_append_child(c, target_n)
+        lt_append_child(c, new_n)
+    }
+}
+
+fn lt_set_req_w(nid: i64, nw: i64) {
+    if nid < 0 || nid >= g_lt_kind.len() { return }
+    var cur = nid
+    while cur >= 0 {
+        let p = g_lt_parent[cur]
+        if p < 0 { return }
+        if g_lt_kind[p] == LT_ROW {
+            g_lt_req_w[cur] = nw
+            // Ensure at least one sibling stays flexible so `cur` can take exact requested width
+            var has_flex: i64 = 0
+            var sc = g_lt_first[p]
+            while sc >= 0 {
+                if sc != cur && g_lt_req_w[sc] == 0 { has_flex = 1; break }
+                sc = g_lt_next[sc]
+            }
+            if has_flex == 0 {
+                let adj = if g_lt_next[cur] >= 0 { g_lt_next[cur] } else { g_lt_prev[cur] }
+                if adj >= 0 { g_lt_req_w[adj] = 0 }
+            }
+            return
+        }
+        cur = p
+    }
+}
+
+fn lt_set_req_h(nid: i64, nh: i64) {
+    if nid < 0 || nid >= g_lt_kind.len() { return }
+    var cur = nid
+    while cur >= 0 {
+        let p = g_lt_parent[cur]
+        if p < 0 { return }
+        if g_lt_kind[p] == LT_COL {
+            g_lt_req_h[cur] = nh
+            var has_flex: i64 = 0
+            var sc = g_lt_first[p]
+            while sc >= 0 {
+                if sc != cur && g_lt_req_h[sc] == 0 { has_flex = 1; break }
+                sc = g_lt_next[sc]
+            }
+            if has_flex == 0 {
+                let adj = if g_lt_next[cur] >= 0 { g_lt_next[cur] } else { g_lt_prev[cur] }
+                if adj >= 0 { g_lt_req_h[adj] = 0 }
+            }
+            return
+        }
+        cur = p
+    }
+}
+
+fn lt_has_fix_w(nid: i64) -> i64 {
+    if nid < 0 || nid >= g_lt_kind.len() { return 0 }
+    let k = g_lt_kind[nid]
+    if k == LT_LEAF {
+        let w = g_lt_win[nid]
+        if win_is_valid(w) == 1 && V.as_bool_i64(get_option_val("winfixwidth", 2, w)) == 1 { return 1 }
+        return 0
+    }
+    var ch = g_lt_first[nid]
+    if k == LT_COL {
+        while ch >= 0 { if lt_has_fix_w(ch) == 1 { return 1 }; ch = g_lt_next[ch] }
+        return 0
+    }
+    var any: i64 = 0
+    while ch >= 0 { any = 1; if lt_has_fix_w(ch) == 0 { return 0 }; ch = g_lt_next[ch] }
+    any
+}
+
+fn lt_has_fix_h(nid: i64) -> i64 {
+    if nid < 0 || nid >= g_lt_kind.len() { return 0 }
+    let k = g_lt_kind[nid]
+    if k == LT_LEAF {
+        let w = g_lt_win[nid]
+        if win_is_valid(w) == 1 && V.as_bool_i64(get_option_val("winfixheight", 2, w)) == 1 { return 1 }
+        return 0
+    }
+    var ch = g_lt_first[nid]
+    if k == LT_ROW {
+        while ch >= 0 { if lt_has_fix_h(ch) == 1 { return 1 }; ch = g_lt_next[ch] }
+        return 0
+    }
+    var any: i64 = 0
+    while ch >= 0 { any = 1; if lt_has_fix_h(ch) == 0 { return 0 }; ch = g_lt_next[ch] }
+    any
+}
+
+fn lt_clear_reqs_rec(nid: i64) {
+    if nid < 0 { return }
+    if g_lt_kind[nid] == LT_LEAF {
+        let w = g_lt_win[nid]
+        let wi = w - 1000
+        let fix_w = if win_is_valid(w) == 1 && V.as_bool_i64(get_option_val("winfixwidth", 2, w)) == 1 { 1 } else { 0 }
+        let fix_h = if win_is_valid(w) == 1 && V.as_bool_i64(get_option_val("winfixheight", 2, w)) == 1 { 1 } else { 0 }
+        if fix_w == 0 {
+            g_lt_req_w[nid] = 0
+            if wi >= 0 && wi < g_win_req_w.len() { g_win_req_w[wi] = 0 }
+        } else if g_lt_req_w[nid] <= 0 && wi >= 0 && wi < g_win_w.len() {
+            g_lt_req_w[nid] = g_win_w[wi]
+        }
+        if fix_h == 0 {
+            g_lt_req_h[nid] = 0
+            if wi >= 0 && wi < g_win_req_h.len() { g_win_req_h[wi] = 0 }
+        } else if g_lt_req_h[nid] <= 0 && wi >= 0 && wi < g_win_h.len() {
+            g_lt_req_h[nid] = g_win_h[wi]
+        }
+        return
+    }
+    if lt_has_fix_w(nid) == 0 { g_lt_req_w[nid] = 0 }
+    if lt_has_fix_h(nid) == 0 { g_lt_req_h[nid] = 0 }
+    var ch = g_lt_first[nid]
+    while ch >= 0 {
+        lt_clear_reqs_rec(ch)
+        ch = g_lt_next[ch]
+    }
+}
+
+fn lt_collect_leaves(nid: i64, out: Vec[i64]) {
+    if nid < 0 { return }
+    if g_lt_kind[nid] == LT_LEAF {
+        let w = g_lt_win[nid]
+        if win_is_valid(w) == 1 { out.push(w) }
+        return
+    }
+    var ch = g_lt_first[nid]
+    while ch >= 0 {
+        lt_collect_leaves(ch, out)
+        ch = g_lt_next[ch]
+    }
+}
+
+fn lt_to_vid(nid: i64) -> i64 {
+    if nid < 0 { return V.mk_list() }
+    let res = V.mk_list()
+    let k = g_lt_kind[nid]
+    if k == LT_LEAF {
+        V.tbl_set_i(res, 1, V.mk_str("leaf"))
+        V.tbl_set_i(res, 2, V.mk_int(g_lt_win[nid]))
+        return res
+    }
+    V.tbl_set_i(res, 1, V.mk_str(if k == LT_ROW { "row" } else { "col" }))
+    let chs = V.mk_list()
+    var ci: i64 = 1
+    var ch = g_lt_first[nid]
+    while ch >= 0 {
+        V.tbl_set_i(chs, ci, lt_to_vid(ch))
+        ci += 1
+        ch = g_lt_next[ch]
+    }
+    V.tbl_set_i(res, 2, chs)
+    res
+}
+
+pub fn tab_winlayout_vid(t_raw: i64) -> i64 {
+    let t = resolve_tab(t_raw)
+    if tab_is_valid(t) == 0 { return V.mk_list() }
+    lt_to_vid(g_tab_root[t - 1])
+}
+
+pub fn tab_win_order(t_raw: i64, out: Vec[i64]) {
+    let t = resolve_tab(t_raw)
+    if tab_is_valid(t) == 0 { return }
+    lt_collect_leaves(g_tab_root[t - 1], out)
+    // Append floating windows in tab after layout leaves (matches Neovim nvim_tabpage_list_wins)
+    var wi: i64 = 0
+    while wi < g_win_valid.len() {
+        let wh = 1000 + wi
+        if g_win_valid[wi] == 1 && g_win_tab[wi] == t && g_win_is_float[wi] == 1 {
+            out.push(wh)
+        }
+        wi += 1
+    }
+}
+
+pub fn tab_normal_win_count(t_raw: i64) -> i64 {
+    let t = resolve_tab(t_raw)
+    if tab_is_valid(t) == 0 { return 0 }
+    var c: i64 = 0
+    var wi: i64 = 0
+    while wi < g_win_valid.len() {
+        if g_win_valid[wi] == 1 && g_win_tab[wi] == t && g_win_is_float[wi] == 0 { c += 1 }
+        wi += 1
+    }
+    c
+}
+
+fn find_anchor_win(tab: i64, target_raw: i64) -> i64 {
+    if target_raw >= 1000 && win_is_valid(target_raw) == 1 && g_win_tab[target_raw - 1000] == tab && g_win_is_float[target_raw - 1000] == 0 {
+        return target_raw
+    }
+    if win_is_valid(g_cur_win) == 1 && g_win_tab[g_cur_win - 1000] == tab && g_win_is_float[g_cur_win - 1000] == 0 {
+        return g_cur_win
+    }
+    var wi: i64 = 0
+    while wi < g_win_valid.len() {
+        if g_win_valid[wi] == 1 && g_win_tab[wi] == tab && g_win_is_float[wi] == 0 { return 1000 + wi }
+        wi += 1
+    }
+    0
+}
+
+// Unified 2D tree split creation with optional explicit size on the split axis:
+//   vert: 1 = vertical split (left/right -> LT_ROW), 0 = horizontal split (above/below -> LT_COL)
+//   scope: 2 = editor/tab root (topleft/botright/win=-1), 1 = relative to target (aboveleft/belowright), 0 = default (splitright/splitbelow)
+//   after_in: 0 = before (left/above), 1 = after (right/below), -1 = check splitright/splitbelow option
+//   req_sz: >0 requests explicit width (vert==1) or height (vert==0) for the new window
+pub fn win_split_tree_sized(vert: i64, scope: i64, after_in: i64, target_raw: i64, b_raw: i64, enter: i64, req_sz: i64) -> i64 {
+    let tab = g_cur_tab
     let b = if b_raw > 0 && buf_is_valid(b_raw) == 1 { b_raw } else { cur_buf() }
-    let w = win_create_raw(g_cur_tab, b, 0)
+    var after = after_in
+    if after < 0 {
+        if vert == 1 { after = V.as_bool_i64(get_option_val("splitright", 0, 0)) }
+        else { after = V.as_bool_i64(get_option_val("splitbelow", 0, 0)) }
+    }
+    let anchor = find_anchor_win(tab, target_raw)
+    var anchor_leaf: i64 = -1
+    var old_req: i64 = 0
+    var old_cur: i64 = 0
+    if anchor >= 1000 {
+        anchor_leaf = g_win_node[anchor - 1000]
+        if anchor_leaf >= 0 {
+            old_req = if vert == 1 { g_lt_req_w[anchor_leaf] } else { g_lt_req_h[anchor_leaf] }
+            old_cur = if vert == 1 { g_win_w[anchor - 1000] } else { g_win_h[anchor - 1000] }
+        }
+    }
+    let w = win_create_raw(tab, b, 0)
     let wi = w - 1000
     g_win_split_dir[wi] = vert
-    g_win_side[wi] = side
+    let leaf = lt_alloc(LT_LEAF, w)
+    g_win_node[wi] = leaf
+    let want_kind = if vert == 1 { LT_ROW } else { LT_COL }
+    if scope == 2 || anchor == 0 {
+        lt_insert_root(tab, leaf, want_kind, after)
+        if req_sz > 0 {
+            if vert == 1 { g_lt_req_w[leaf] = req_sz } else { g_lt_req_h[leaf] = req_sz }
+        }
+    } else {
+        lt_insert_relative(tab, anchor_leaf, leaf, want_kind, after)
+        if req_sz > 0 {
+            if vert == 1 {
+                g_lt_req_w[leaf] = req_sz
+                if old_req > 0 {
+                    let rem = old_cur - req_sz - 1
+                    g_lt_req_w[anchor_leaf] = if rem > 0 { rem } else { 1 }
+                }
+            } else {
+                g_lt_req_h[leaf] = req_sz
+                if old_req > 0 {
+                    let rem = old_cur - req_sz - 1
+                    g_lt_req_h[anchor_leaf] = if rem > 0 { rem } else { 1 }
+                }
+            }
+        } else if old_req > 0 {
+            let half = if old_cur > 2 { (old_cur - 1) / 2 } else { 1 }
+            let rem = if old_cur - 1 - half > 0 { old_cur - 1 - half } else { 1 }
+            if vert == 1 { g_lt_req_w[leaf] = half; g_lt_req_w[anchor_leaf] = rem }
+            else { g_lt_req_h[leaf] = half; g_lt_req_h[anchor_leaf] = rem }
+        }
+    }
     if enter != 0 { let _ = set_cur_win(w) }
     win_layout_recompute()
     w
 }
 
+pub fn win_split_tree(vert: i64, scope: i64, after_in: i64, target_raw: i64, b_raw: i64, enter: i64) -> i64 {
+    win_split_tree_sized(vert, scope, after_in, target_raw, b_raw, enter, 0)
+}
+
+pub fn win_split_ex(vert: i64, side: i64, b_raw: i64, enter: i64) -> i64 {
+    // Legacy compatibility wrapper: side=1(left)/2(right)/3(above)/4(below) -> root scope; 0 -> default relative
+    if side == 1 { return win_split_tree(1, 2, 0, 0, b_raw, enter) }
+    if side == 2 { return win_split_tree(1, 2, 1, 0, b_raw, enter) }
+    if side == 3 { return win_split_tree(0, 2, 0, 0, b_raw, enter) }
+    if side == 4 { return win_split_tree(0, 2, 1, 0, b_raw, enter) }
+    win_split_tree(vert, 0, -1, 0, b_raw, enter)
+}
+
 pub fn win_split(vert: i64, b_raw: i64, enter: i64) -> i64 {
-    win_split_ex(vert, 0, b_raw, enter)
+    win_split_tree(vert, 0, -1, 0, b_raw, enter)
 }
 
 pub fn win_move_side(w_raw: i64, vert: i64, side: i64) {
+    // Neovim <C-w>H / J / K / L: detach window and dock at tab root edge!
     let w = resolve_win(w_raw)
     if win_is_valid(w) == 0 { return }
     let wi = w - 1000
     if g_win_is_float[wi] == 1 { return }
-    g_win_split_dir[wi] = vert
-    g_win_side[wi] = side
+    let tab = g_win_tab[wi]
+    if tab_normal_win_count(tab) <= 1 { return }
+    let leaf = g_win_node[wi]
+    if leaf < 0 { return }
+    let saved_w = g_win_req_w[wi]
+    let saved_h = g_win_req_h[wi]
+    lt_unlink(tab, leaf)
+    g_lt_req_w[leaf] = if vert == 1 { saved_w } else { 0 }
+    g_lt_req_h[leaf] = if vert == 0 { saved_h } else { 0 }
+    let want_kind = if vert == 1 { LT_ROW } else { LT_COL }
+    let after = if side == 2 || side == 4 { 1 } else { 0 }
+    lt_insert_root(tab, leaf, want_kind, after)
     win_layout_recompute()
+}
+
+pub fn win_splitmove(w_raw: i64, target_raw: i64, vert: i64, rightbelow: i64) -> i64 {
+    // Neovim win_splitmove(win, target, #{ vertical, rightbelow }): used by nui.split!
+    let w = resolve_win(w_raw)
+    let tw = resolve_win(target_raw)
+    if win_is_valid(w) == 0 || win_is_valid(tw) == 0 || w == tw { return -1 }
+    let wi = w - 1000; let twi = tw - 1000
+    if g_win_is_float[wi] == 1 || g_win_is_float[twi] == 1 { return -1 }
+    let tab = g_win_tab[wi]
+    if g_win_tab[twi] != tab { return -1 }
+    let leaf = g_win_node[wi]
+    let tleaf = g_win_node[twi]
+    if leaf < 0 || tleaf < 0 { return -1 }
+    lt_unlink(tab, leaf)
+    g_lt_req_w[leaf] = 0; g_lt_req_h[leaf] = 0
+    lt_insert_relative(tab, tleaf, leaf, if vert == 1 { LT_ROW } else { LT_COL }, if rightbelow != 0 { 1 } else { 0 })
+    win_layout_recompute()
+    0
+}
+
+pub fn win_equalize() {
+    if tab_is_valid(g_cur_tab) == 0 { return }
+    lt_clear_reqs_rec(g_tab_root[g_cur_tab - 1])
+    win_layout_recompute()
+}
+
+pub fn win_find_dir(w_raw: i64, dir: i64) -> i64 {
+    // Geometric 2D directional neighbor: 0=left('h'), 1=down('j'), 2=up('k'), 3=right('l')
+    let cw = resolve_win(w_raw)
+    if win_is_valid(cw) == 0 { return 0 }
+    let cwi = cw - 1000
+    let tab = g_win_tab[cwi]
+    let cx = g_win_x[cwi]; let cy = g_win_y[cwi]
+    let cww = g_win_w[cwi]; let cwh = g_win_h[cwi]
+    let px = cx + (if g_win_ccol[cwi] < cww { g_win_ccol[cwi] } else { if cww > 0 { cww - 1 } else { 0 } })
+    let rel_r = g_win_crow[cwi] - g_win_top[cwi]
+    let py = cy + (if rel_r >= 0 && rel_r < cwh { rel_r } else { 0 })
+
+    var best_w: i64 = 0
+    var best_score: i64 = 1000000000
+    var wi: i64 = 0
+    while wi < g_win_valid.len() {
+        let wh = 1000 + wi
+        if g_win_valid[wi] == 1 && g_win_tab[wi] == tab && g_win_is_float[wi] == 0 && wh != cw {
+            let wx = g_win_x[wi]; let wy = g_win_y[wi]
+            let ww = g_win_w[wi]; let whh = g_win_h[wi]
+            var ok: i64 = 0
+            var prim: i64 = 0
+            var sec: i64 = 0
+            if dir == 0 { // left: wx + ww <= cx
+                if wx + ww <= cx {
+                    ok = 1
+                    prim = cx - (wx + ww)
+                    if py < wy { sec = wy - py } else if py >= wy + whh { sec = py - (wy + whh - 1) } else { sec = 0 }
+                }
+            } else if dir == 3 { // right: wx >= cx + cww
+                if wx >= cx + cww {
+                    ok = 1
+                    prim = wx - (cx + cww)
+                    if py < wy { sec = wy - py } else if py >= wy + whh { sec = py - (wy + whh - 1) } else { sec = 0 }
+                }
+            } else if dir == 2 { // up: wy + whh <= cy
+                if wy + whh <= cy {
+                    ok = 1
+                    prim = cy - (wy + whh)
+                    if px < wx { sec = wx - px } else if px >= wx + ww { sec = px - (wx + ww - 1) } else { sec = 0 }
+                }
+            } else if dir == 1 { // down: wy >= cy + cwh
+                if wy >= cy + cwh {
+                    ok = 1
+                    prim = wy - (cy + cwh)
+                    if px < wx { sec = wx - px } else if px >= wx + ww { sec = px - (wx + ww - 1) } else { sec = 0 }
+                }
+            }
+            if ok == 1 {
+                let sc = prim * 10000 + sec
+                if sc < best_score { best_score = sc; best_w = wh }
+            }
+        }
+        wi += 1
+    }
+    best_w
+}
+
+pub fn win_focus_dir(dir: i64) -> i64 {
+    let best_w = win_find_dir(g_cur_win, dir)
+    if best_w >= 1000 { let _ = set_cur_win(best_w); return 1 }
+    0
+}
+
+pub fn win_cycle(step: i64) -> i64 {
+    var ord = Vec.with_capacity(16)
+    tab_win_order(g_cur_tab, ord)
+    if ord.len() <= 1 { return 0 }
+    var cur_i: i64 = 0
+    var i: i64 = 0
+    while i < ord.len() {
+        if ord[i] == g_cur_win { cur_i = i; break }
+        i += 1
+    }
+    let n = ord.len()
+    let nxt = ((cur_i + step) % n + n) % n
+    let _ = set_cur_win(ord[nxt])
+    1
 }
 
 pub fn win_open(b_raw: i64, enter: i64, cfg_vid: i64) -> i64 {
@@ -1948,10 +2567,10 @@ pub fn win_open(b_raw: i64, enter: i64, cfg_vid: i64) -> i64 {
     let rel = V.tbl_get_s(cfg_vid, "relative")
     let sp = V.tbl_get_s(cfg_vid, "split")
     let is_fl = if V.kind(rel) == VK_STR && str.len(V.raw_str(rel)) > 0 { 1 } else { 0 }
-    let w = win_create_raw(g_cur_tab, b, is_fl)
-    let wi = w - 1000
     let c = V.deepcopy(cfg_vid)
     if is_fl == 1 {
+        let w = win_create_raw(g_cur_tab, b, 1)
+        let wi = w - 1000
         let fw = V.as_int(V.tbl_get_s(c, "width"))
         let fh = V.as_int(V.tbl_get_s(c, "height"))
         let fr = V.as_int(V.tbl_get_s(c, "row"))
@@ -1972,22 +2591,33 @@ pub fn win_open(b_raw: i64, enter: i64, cfg_vid: i64) -> i64 {
             V.tbl_set_s(g_win_opts[wi], "signcolumn", V.mk_str("no"))
             V.tbl_set_s(g_win_opts[wi], "fillchars", V.mk_str("eob: "))
         }
-    } else {
-        if V.kind(sp) == VK_STR {
-            let sps = V.raw_str(sp)
-            if str.eq(sps, "left") == 1 { g_win_split_dir[wi] = 1; g_win_side[wi] = 1 }
-            else if str.eq(sps, "right") == 1 { g_win_split_dir[wi] = 1; g_win_side[wi] = 2 }
-            else if str.eq(sps, "above") == 1 { g_win_split_dir[wi] = 0; g_win_side[wi] = 3 }
-            else if str.eq(sps, "below") == 1 { g_win_split_dir[wi] = 0; g_win_side[wi] = 4 }
-        }
-        let rw = V.as_int(V.tbl_get_s(c, "width"))
-        let rh = V.as_int(V.tbl_get_s(c, "height"))
-        if rw > 0 { g_win_req_w[wi] = rw }
-        if rh > 0 { g_win_req_h[wi] = rh }
-        g_win_cfg[wi] = c
+        if enter != 0 { let _ = set_cur_win(w) }
+        return w
     }
-    if enter != 0 { let _ = set_cur_win(w) }
-    win_layout_recompute()
+    // Split window via 2D container tree!
+    var vert: i64 = 0
+    var after: i64 = -1
+    var scope: i64 = 1
+    if V.kind(sp) == VK_STR {
+        let sps = V.raw_str(sp)
+        if str.eq(sps, "left") == 1 { vert = 1; after = 0 }
+        else if str.eq(sps, "right") == 1 { vert = 1; after = 1 }
+        else if str.eq(sps, "above") == 1 { vert = 0; after = 0 }
+        else if str.eq(sps, "below") == 1 { vert = 0; after = 1 }
+    }
+    var target_w: i64 = 0
+    if V.tbl_has_s(c, "win") == 1 {
+        let tw = V.as_int(V.tbl_get_s(c, "win"))
+        if tw == -1 { scope = 2 } else { target_w = tw }
+    }
+    let rw = V.as_int(V.tbl_get_s(c, "width"))
+    let rh = V.as_int(V.tbl_get_s(c, "height"))
+    let req_sz = if vert == 1 { rw } else { rh }
+    let w = win_split_tree_sized(vert, scope, after, target_w, b, enter, req_sz)
+    let wi = w - 1000
+    g_win_cfg[wi] = c
+    if vert == 1 && rh > 0 { g_win_req_h[wi] = rh; lt_set_req_h(g_win_node[wi], rh); win_layout_recompute() }
+    if vert == 0 && rw > 0 { g_win_req_w[wi] = rw; lt_set_req_w(g_win_node[wi], rw); win_layout_recompute() }
     w
 }
 
@@ -2005,12 +2635,20 @@ pub fn win_set_config(w_raw: i64, cfg_vid: i64) -> i64 {
         let rs = V.as_str(V.tbl_get_s(cfg_vid, "relative"))
         g_win_is_float[wi] = if str.len(rs) > 0 { 1 } else { 0 }
     }
-    if V.tbl_has_s(cfg_vid, "width") == 1 { g_win_w[wi] = V.as_int(V.tbl_get_s(cfg_vid, "width")) }
-    if V.tbl_has_s(cfg_vid, "height") == 1 { g_win_h[wi] = V.as_int(V.tbl_get_s(cfg_vid, "height")) }
+    if V.tbl_has_s(cfg_vid, "width") == 1 {
+        let nw = V.as_int(V.tbl_get_s(cfg_vid, "width"))
+        g_win_w[wi] = nw
+        if g_win_is_float[wi] == 0 && nw > 0 { g_win_req_w[wi] = nw; lt_set_req_w(g_win_node[wi], nw) }
+    }
+    if V.tbl_has_s(cfg_vid, "height") == 1 {
+        let nh = V.as_int(V.tbl_get_s(cfg_vid, "height"))
+        g_win_h[wi] = nh
+        if g_win_is_float[wi] == 0 && nh > 0 { g_win_req_h[wi] = nh; lt_set_req_h(g_win_node[wi], nh) }
+    }
     if V.tbl_has_s(cfg_vid, "row") == 1 { g_win_y[wi] = V.as_int(V.tbl_get_s(cfg_vid, "row")) }
     if V.tbl_has_s(cfg_vid, "col") == 1 { g_win_x[wi] = V.as_int(V.tbl_get_s(cfg_vid, "col")) }
-    if g_win_is_float[wi] == 1 { win_apply_float_geom(wi) }
-    term_sync_all_sizes()
+    if g_win_is_float[wi] == 1 { win_apply_float_geom(wi); term_sync_all_sizes() }
+    else { win_layout_recompute() }
     1
 }
 
@@ -2019,8 +2657,14 @@ pub fn win_resize_wh(w_raw: i64, nw: i64, nh: i64) -> i64 {
     let w = resolve_win(w_raw)
     if win_is_valid(w) == 0 { return 0 }
     let wi = w - 1000
-    if nw > 0 { g_win_w[wi] = nw; if g_win_is_float[wi] == 0 { g_win_req_w[wi] = nw } }
-    if nh > 0 { g_win_h[wi] = nh; if g_win_is_float[wi] == 0 { g_win_req_h[wi] = nh } }
+    if nw > 0 {
+        g_win_w[wi] = nw
+        if g_win_is_float[wi] == 0 { g_win_req_w[wi] = nw; lt_set_req_w(g_win_node[wi], nw) }
+    }
+    if nh > 0 {
+        g_win_h[wi] = nh
+        if g_win_is_float[wi] == 0 { g_win_req_h[wi] = nh; lt_set_req_h(g_win_node[wi], nh) }
+    }
     if g_win_is_float[wi] == 0 { win_layout_recompute() } else { term_sync_all_sizes() }
     1
 }
@@ -2031,14 +2675,23 @@ pub fn win_resize(w_raw: i64, opts_vid: i64) -> i64 {
     let wi = w - 1000
     if V.tbl_has_s(opts_vid, "width") == 1 {
         let nw = V.as_int(V.tbl_get_s(opts_vid, "width"))
-        if nw > 0 { g_win_w[wi] = nw; if g_win_is_float[wi] == 0 { g_win_req_w[wi] = nw } }
+        if nw > 0 { g_win_w[wi] = nw; if g_win_is_float[wi] == 0 { g_win_req_w[wi] = nw; lt_set_req_w(g_win_node[wi], nw) } }
     }
     if V.tbl_has_s(opts_vid, "height") == 1 {
         let nh = V.as_int(V.tbl_get_s(opts_vid, "height"))
-        if nh > 0 { g_win_h[wi] = nh; if g_win_is_float[wi] == 0 { g_win_req_h[wi] = nh } }
+        if nh > 0 { g_win_h[wi] = nh; if g_win_is_float[wi] == 0 { g_win_req_h[wi] = nh; lt_set_req_h(g_win_node[wi], nh) } }
     }
     if g_win_is_float[wi] == 0 { win_layout_recompute() } else { term_sync_all_sizes() }
     1
+}
+
+fn lt_first_leaf_win(nid: i64) -> i64 {
+    var cur = nid
+    while cur >= 0 {
+        if g_lt_kind[cur] == LT_LEAF { return g_lt_win[cur] }
+        cur = g_lt_first[cur]
+    }
+    0
 }
 
 pub fn win_close(w_raw: i64, force: i64) -> i64 {
@@ -2046,112 +2699,209 @@ pub fn win_close(w_raw: i64, force: i64) -> i64 {
     if win_is_valid(w) == 0 { return 0 }
     let wi = w - 1000
     let tab = g_win_tab[wi]
-    // Count normal windows in this tab
-    var normal_cnt: i64 = 0
-    var other: i64 = -1
-    var i: i64 = 0
-    while i < g_win_valid.len() {
-        if g_win_valid[i] == 1 && g_win_tab[i] == tab && g_win_is_float[i] == 0 {
-            normal_cnt += 1
-            if i != wi { other = 1000 + i }
-        }
-        i += 1
-    }
+    let normal_cnt = tab_normal_win_count(tab)
     if g_win_is_float[wi] == 0 && normal_cnt <= 1 {
-        // Closing last window in tab: close tab if multiple tabs, else fail (caller may quit)
         if tab_close(tab) == 1 { return 1 }
         return 0
     }
+    // Choose next active window (prefer adjacent tree sibling, then prev_win, then any valid non-float)
+    var next_w: i64 = 0
+    if g_win_is_float[wi] == 0 && g_win_node[wi] >= 0 {
+        let leaf = g_win_node[wi]
+        let sib = if g_lt_prev[leaf] >= 0 { g_lt_prev[leaf] } else { g_lt_next[leaf] }
+        if sib >= 0 { next_w = lt_first_leaf_win(sib) }
+        lt_unlink(tab, leaf)
+        g_lt_kind[leaf] = -1
+        g_win_node[wi] = -1
+    }
     g_win_valid[wi] = 0
-    if g_cur_win == w && other >= 1000 { let _ = set_cur_win(other) }
+    if g_cur_win == w {
+        if next_w < 1000 || win_is_valid(next_w) == 0 {
+            if g_prev_win != w && win_is_valid(g_prev_win) == 1 && g_win_tab[g_prev_win - 1000] == tab && g_win_is_float[g_prev_win - 1000] == 0 {
+                next_w = g_prev_win
+            } else {
+                var i: i64 = 0
+                while i < g_win_valid.len() {
+                    if g_win_valid[i] == 1 && g_win_tab[i] == tab && g_win_is_float[i] == 0 { next_w = 1000 + i; break }
+                    i += 1
+                }
+            }
+        }
+        if next_w >= 1000 { let _ = set_cur_win(next_w) }
+    } else if tab >= 1 && tab <= g_tab_curwin.len() && g_tab_curwin[tab - 1] == w {
+        if next_w < 1000 || win_is_valid(next_w) == 0 {
+            var i: i64 = 0
+            while i < g_win_valid.len() {
+                if g_win_valid[i] == 1 && g_win_tab[i] == tab && g_win_is_float[i] == 0 { next_w = 1000 + i; break }
+                i += 1
+            }
+        }
+        if next_w >= 1000 { g_tab_curwin[tab - 1] = next_w }
+    }
     win_layout_recompute()
     1
 }
 
+fn lt_layout_node(nid: i64, x: i64, y: i64, w: i64, h: i64, per_win_sl: i64) {
+    if nid < 0 || nid >= g_lt_kind.len() { return }
+    let rw = if w > 0 { w } else { 1 }
+    let rh = if h > 0 { h } else { 1 }
+    g_lt_x[nid] = x; g_lt_y[nid] = y; g_lt_w[nid] = rw; g_lt_h[nid] = rh
+    let k = g_lt_kind[nid]
+    if k == LT_LEAF {
+        let wi = g_lt_win[nid] - 1000
+        if wi >= 0 && wi < g_win_valid.len() && g_win_valid[wi] == 1 {
+            g_win_x[wi] = x
+            g_win_y[wi] = y
+            g_win_w[wi] = rw
+            g_win_h[wi] = if per_win_sl == 1 && rh > 1 { rh - 1 } else { rh }
+        }
+        return
+    }
+    // Collect children into local scratch vectors (never assigned to static!)
+    var chs = Vec.with_capacity(8)
+    var ch = g_lt_first[nid]
+    while ch >= 0 { chs.push(ch); ch = g_lt_next[ch] }
+    let nc = chs.len()
+    if nc == 0 { return }
+
+    if k == LT_ROW {
+        // Horizontal arrangement (left-to-right), 1-col vertical WinSeparator between siblings
+        let sep_cols = nc - 1
+        let avail = if rw > sep_cols { rw - sep_cols } else { nc }
+        var fixed_sum: i64 = 0
+        var flex_cnt: i64 = 0
+        var i: i64 = 0
+        while i < nc {
+            let rq = g_lt_req_w[chs[i]]
+            if rq > 0 { fixed_sum += rq } else { flex_cnt += 1 }
+            i += 1
+        }
+        var alloc = Vec.with_capacity(nc)
+        if flex_cnt == 0 {
+            // All children requested fixed widths: scale proportionally so total == avail
+            var used: i64 = 0
+            i = 0
+            while i < nc {
+                let cw = if i == nc - 1 { avail - used }
+                         else { let v = (g_lt_req_w[chs[i]] * avail) / (if fixed_sum > 0 { fixed_sum } else { 1 }); if v < 1 { 1 } else { v } }
+                alloc.push(if cw > 0 { cw } else { 1 })
+                used += alloc[i]
+                i += 1
+            }
+        } else if fixed_sum + flex_cnt <= avail {
+            let rem = avail - fixed_sum
+            let flex_each = rem / flex_cnt
+            var flex_rem = rem - flex_each * flex_cnt
+            i = 0
+            while i < nc {
+                let rq = g_lt_req_w[chs[i]]
+                if rq > 0 { alloc.push(rq) }
+                else {
+                    let extra = if flex_rem > 0 { flex_rem -= 1; 1 } else { 0 }
+                    alloc.push(if flex_each + extra > 0 { flex_each + extra } else { 1 })
+                }
+                i += 1
+            }
+        } else {
+            // Fixed sum exceeds available width: distribute evenly with min 1
+            let each = avail / nc
+            var rem = avail - each * nc
+            i = 0
+            while i < nc {
+                let extra = if rem > 0 { rem -= 1; 1 } else { 0 }
+                alloc.push(if each + extra > 0 { each + extra } else { 1 })
+                i += 1
+            }
+        }
+        var cx = x
+        i = 0
+        while i < nc {
+            let cw = if i == nc - 1 { let rem_w = (x + rw) - cx; if rem_w > 0 { rem_w } else { 1 } } else { alloc[i] }
+            lt_layout_node(chs[i], cx, y, cw, rh, per_win_sl)
+            cx += cw + 1
+            i += 1
+        }
+    } else {
+        // LT_COL: Vertical stack (top-to-bottom)
+        // When per_win_sl==1 each leaf owns its bottom statusline row (gap=0); else 1-row horizontal WinSeparator between siblings (gap=1)
+        let gap = if per_win_sl == 1 { 0 } else { 1 }
+        let sep_rows = (nc - 1) * gap
+        let avail = if rh > sep_rows { rh - sep_rows } else { nc }
+        let min_h = if per_win_sl == 1 { 2 } else { 1 }
+        var reqs = Vec.with_capacity(nc)
+        var fixed_sum: i64 = 0
+        var flex_cnt: i64 = 0
+        var i: i64 = 0
+        while i < nc {
+            let c = chs[i]
+            var rq = g_lt_req_h[c]
+            if rq > 0 && g_lt_kind[c] == LT_LEAF && per_win_sl == 1 { rq += 1 }
+            reqs.push(rq)
+            if rq > 0 { fixed_sum += rq } else { flex_cnt += 1 }
+            i += 1
+        }
+        var alloc = Vec.with_capacity(nc)
+        if flex_cnt == 0 {
+            var used: i64 = 0
+            i = 0
+            while i < nc {
+                let ch_h = if i == nc - 1 { avail - used }
+                           else { let v = (reqs[i] * avail) / (if fixed_sum > 0 { fixed_sum } else { 1 }); if v < min_h { min_h } else { v } }
+                alloc.push(if ch_h > 0 { ch_h } else { 1 })
+                used += alloc[i]
+                i += 1
+            }
+        } else if fixed_sum + flex_cnt * min_h <= avail {
+            let rem = avail - fixed_sum
+            let flex_each = rem / flex_cnt
+            var flex_rem = rem - flex_each * flex_cnt
+            i = 0
+            while i < nc {
+                if reqs[i] > 0 { alloc.push(reqs[i]) }
+                else {
+                    let extra = if flex_rem > 0 { flex_rem -= 1; 1 } else { 0 }
+                    alloc.push(if flex_each + extra > 0 { flex_each + extra } else { 1 })
+                }
+                i += 1
+            }
+        } else {
+            let each = avail / nc
+            var rem = avail - each * nc
+            i = 0
+            while i < nc {
+                let extra = if rem > 0 { rem -= 1; 1 } else { 0 }
+                alloc.push(if each + extra > 0 { each + extra } else { 1 })
+                i += 1
+            }
+        }
+        var cy = y
+        i = 0
+        while i < nc {
+            let ch_h = if i == nc - 1 { let rem_h = (y + rh) - cy; if rem_h > 0 { rem_h } else { 1 } } else { alloc[i] }
+            lt_layout_node(chs[i], x, cy, rw, ch_h, per_win_sl)
+            cy += ch_h + gap
+            i += 1
+        }
+    }
+}
+
 pub fn win_layout_recompute() {
-    // Compute screen rectangles for all non-float windows in g_cur_tab
+    if tab_is_valid(g_cur_tab) == 0 { return }
+    let root = g_tab_root[g_cur_tab - 1]
+    if root < 0 { return }
     let cmdh = V.as_int(get_option_val("cmdheight", 3, g_cur_tab))
     let ch = if cmdh > 0 { cmdh } else { 1 }
     let stl = V.as_int(get_option_val("showtabline", 0, 0))
     let top_off = if stl == 2 || (stl == 1 && tab_valid_count() > 1) { 1 } else { 0 }
     let avail_h = if g_screen_rows > ch + top_off { g_screen_rows - ch - top_off } else { 1 }
     let ls = V.as_int(get_option_val("laststatus", 0, 0))
-    // Order windows: side=1/3 (left/above) first, side=0 middle, side=2/4 (right/below) last
-    var wins = Vec.with_capacity(8)
-    var has_vert: i64 = 0
-    var pass: i64 = 0
-    while pass < 3 {
-        var i: i64 = 0
-        while i < g_win_valid.len() {
-            if g_win_valid[i] == 1 && g_win_tab[i] == g_cur_tab && g_win_is_float[i] == 0 {
-                let sd = g_win_side[i]
-                let grp = if sd == 1 || sd == 3 { 0 } else if sd == 2 || sd == 4 { 2 } else { 1 }
-                if grp == pass {
-                    wins.push(i)
-                    if g_win_split_dir[i] == 1 { has_vert = 1 }
-                }
-            }
-            i += 1
-        }
-        pass += 1
-    }
-    let nw = wins.len()
-    if nw == 0 { return }
-    let want_sl = if ls >= 2 || (ls == 1 && nw > 1) { 1 } else { 0 }
-    if has_vert == 1 {
-        let total_w = if g_screen_cols > (nw - 1) { g_screen_cols - (nw - 1) } else { nw }
-        var fixed_sum: i64 = 0
-        var flex_cnt: i64 = 0
-        var i: i64 = 0
-        while i < nw {
-            let wi = wins[i]
-            if g_win_req_w[wi] > 0 && nw > 1 { fixed_sum += g_win_req_w[wi] } else { flex_cnt += 1 }
-            i += 1
-        }
-        let max_fixed = total_w - (if flex_cnt > 0 { flex_cnt * 4 } else { 0 })
-        let use_req = if fixed_sum > 0 && fixed_sum <= max_fixed && flex_cnt > 0 { 1 } else { 0 }
-        let flex_each = if use_req == 1 { (total_w - fixed_sum) / flex_cnt } else { total_w / nw }
-        var cx: i64 = 0
-        i = 0
-        while i < nw {
-            let wi = wins[i]
-            let w_this = if i == nw - 1 { g_screen_cols - cx }
-                         else if use_req == 1 && g_win_req_w[wi] > 0 { g_win_req_w[wi] }
-                         else { if flex_each > 0 { flex_each } else { 1 } }
-            g_win_x[wi] = cx
-            g_win_y[wi] = top_off
-            g_win_w[wi] = if w_this > 0 { w_this } else { 1 }
-            g_win_h[wi] = if want_sl == 1 && avail_h > 1 { avail_h - 1 } else { avail_h }
-            cx += g_win_w[wi] + 1
-            i += 1
-        }
-    } else {
-        var fixed_sum: i64 = 0
-        var flex_cnt: i64 = 0
-        var i: i64 = 0
-        while i < nw {
-            let wi = wins[i]
-            if g_win_req_h[wi] > 0 && nw > 1 { fixed_sum += g_win_req_h[wi] + (if want_sl == 1 { 1 } else { 0 }) }
-            else { flex_cnt += 1 }
-            i += 1
-        }
-        let use_req = if fixed_sum > 0 && fixed_sum + flex_cnt * 2 <= avail_h && flex_cnt > 0 { 1 } else { 0 }
-        let flex_each = if use_req == 1 { (avail_h - fixed_sum) / flex_cnt } else { if avail_h > nw { avail_h / nw } else { 1 } }
-        var cy = top_off
-        i = 0
-        while i < nw {
-            let wi = wins[i]
-            let seg = if i == nw - 1 { top_off + avail_h - cy }
-                      else if use_req == 1 && g_win_req_h[wi] > 0 { g_win_req_h[wi] + (if want_sl == 1 { 1 } else { 0 }) }
-                      else { if flex_each > 0 { flex_each } else { 1 } }
-            g_win_x[wi] = 0
-            g_win_y[wi] = cy
-            g_win_w[wi] = g_screen_cols
-            g_win_h[wi] = if want_sl == 1 && seg > 1 { seg - 1 } else { if seg > 0 { seg } else { 1 } }
-            cy += seg
-            i += 1
-        }
-    }
+    let nw = tab_normal_win_count(g_cur_tab)
+    // laststatus==3: 1 single global statusline at bottom; laststatus==2 or (1 && nw>1): per-window statusline
+    let global_sl = if ls == 3 { 1 } else { 0 }
+    let per_win_sl = if ls == 2 || (ls == 1 && nw > 1) { 1 } else { 0 }
+    let root_h = if global_sl == 1 && avail_h > 1 { avail_h - 1 } else { avail_h }
+    lt_layout_node(root, 0, top_off, g_screen_cols, root_h, per_win_sl)
     term_sync_all_sizes()
 }
 
@@ -2268,7 +3018,13 @@ pub fn set_option_val(name: str, val_vid: i64, scope_kind: i64, handle: i64, op:
     }
     if sc == 0 {
         OPT.set_global(full, nv)
-        if str.eq(full, "laststatus") == 1 || str.eq(full, "showtabline") == 1 || str.eq(full, "cmdheight") == 1 {
+        if str.eq(full, "lines") == 1 {
+            let nr = V.as_int(nv)
+            if nr >= 3 { g_screen_rows = nr; win_layout_recompute() }
+        } else if str.eq(full, "columns") == 1 {
+            let nc = V.as_int(nv)
+            if nc >= 10 { g_screen_cols = nc; win_layout_recompute() }
+        } else if str.eq(full, "laststatus") == 1 || str.eq(full, "showtabline") == 1 || str.eq(full, "cmdheight") == 1 {
             win_layout_recompute()
         }
     } else if sc == 1 {
@@ -2287,6 +3043,7 @@ pub fn set_option_val(name: str, val_vid: i64, scope_kind: i64, handle: i64, op:
         let t = resolve_tab(handle)
         if tab_is_valid(t) == 1 { V.tbl_set_s(g_tab_opts[t - 1], full, nv) }
         if scope_kind < 0 { OPT.set_global(full, nv) }
+        if str.eq(full, "cmdheight") == 1 { win_layout_recompute() }
     }
     nv
 }

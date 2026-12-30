@@ -4,6 +4,33 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.8.1] - 2026-12-31
+
+### Summary — `ivim`: True Neovim-Faithful 2D Split Container Tree (`row`/`col`/`leaf`), `laststatus=3` Global Statusline, Box-Drawing Junctions & Full `avante.nvim` / `nvim-tree` Layout Parity
+
+Replaced `ivim`'s 1D flat window layout with a full recursive Neovim-faithful **2D `row` / `col` / `leaf` Split Container Tree** — still **100% pure `.ichor` (0% C, 0% Go, 0% Rust, 0% Python, 0% Lua)** with zero compiler or bootstrap edits:
+
+- **Recursive 2D Split Tree Engine ([`ivim/state.ichor`](ivim/state.ichor))**:
+  - Added intrusive doubly-linked `LT_LEAF` / `LT_ROW` / `LT_COL` container tree per tabpage supporting arbitrary nesting depth (`col -> row -> col -> leaf`), automatic single-child container collapse with orthogonal size inheritance, nested same-axis flattening, `splitright`/`splitbelow`, root-level vs window-local insertion (`win_split_tree_sized`), proportional + fixed axis resizing, **`winfixwidth` / `winfixheight`** preservation across `:wincmd =`, `win_splitmove`, `wincmd H/J/K/L`, `nvim_open_win({ split = ..., win = -1 | wid })`, DFS tree-ordered window numbering (`tab_win_order`), exact `vim.fn.winlayout()`, and geometric 2D directional focus (`win_find_dir` / `win_focus_dir`).
+  - Synced `lines` / `columns` and tab-local `cmdheight` option changes directly into `win_layout_recompute()`.
+- **Complete Ex, Normal & API Window Commands ([`ivim/vimscript.ichor`](ivim/vimscript.ichor), [`ivim/normal.ichor`](ivim/normal.ichor), [`ivim/api_core.ichor`](ivim/api_core.ichor), [`ivim/lua_vm.ichor`](ivim/lua_vm.ichor))**:
+  - Separated editor-level modifiers (`topleft`/`botright`) from window-local modifiers (`aboveleft`/`leftabove`/`belowright`/`rightbelow`), added unclamped count prefixes (`:24split`, `:8split`, `:5split`, `:30wincmd |`, `:2wincmd w`), Vim9/Neovim literal dictionary syntax `#{ key: val }` (used by `nui.split`), `:tabonly`, `:syn` alias, full `<C-w>h/j/k/l/H/J/K/L/w/W/t/b/=/+/-/>/</_/|`, and tree-ordered `nvim_tabpage_list_wins`, `nvim_win_get_number`, `winnr([expr])` (including `winnr('h'|'j'|'k'|'l'|'#'|'$')`), `win_getid`, `win_id2win`, `win_id2tabwin`, `winwidth`, `winheight`, `win_screenpos`, `bufwinnr`, `winlayout`, and `win_splitmove`.
+  - Fixed Lua 5.1/LuaJIT `string.format("%q", ...)` control-byte escaping (`\ddd` decimal escapes instead of JSON `\u00xx`), unlocking interactive `<C-w>` and control-key triggers through `which-key.nvim`.
+- **2D `WinSeparator`, Box Junctions & `laststatus=3` Global Statusline ([`ivim/ui.ichor`](ivim/ui.ichor))**:
+  - Implemented horizontal (`─`) and vertical (`│`) 2D `WinSeparator` rendering with `winhighlight` resolution (`AvanteSidebarWinSeparator`), automatic Unicode box-drawing intersections (`├`, `┤`, `┬`, `┴`, `┼`), embedded terminal split chrome (no early return skipping separators/statuslines), and single full-width global statusline (`laststatus == 3`) alongside per-window statuslines (`laststatus == 2` / `1`).
+- **Verification ([`ivim/test_suite.ichor`](ivim/test_suite.ichor))**:
+  - Added Layer 8 conformance suite covering 2D nested trees, exact cell-for-cell Neovim geometry parity (`avante.nvim` `:AvanteAsk` `83×28 + 36×19 + 36×8`, `nvim-tree` `30`-col `winfixwidth` + 3-level nested IDE layout), `winlayout()`, `win_splitmove`, `wincmd H/J/K/L/=`, `<C-w>h/j/k/l`, `%q` control escapes, and rendered `│`/`─`/`├`/`┴` grid cells — **8/8 layers passing natively on both macOS ARM64 (`hq`) and Linux x86-64 (`xiaomi-gpu` WSL2)** with bit-identical cross-arch binaries under `PATH=/nonexistent`.
+
+### Verified Cross-Arch Bit-Identical `ivim v0.8.1` Binaries
+
+```text
+6764009122643d4c982171e296e4b29e26ab2b8c7d43604a5f9831d582acc14f  ivim-0.8.1-darwin-arm64  (1,404,935 B)
+a4dbd3f053d7a05c8eeeee9040c5a38e9487919f28dfd46f299d4de0eac5f35a  ivim-0.8.1-linux-x64     (1,394,920 B)
+dcfd91f6aaa06c143364d7481954663eed15e8be0be1ee8e64d61d4fa0f36859  ivim-0.8.1-linux-arm64   (1,448,160 B)
+```
+
+---
+
 ## [0.8.0] - 2026-12-31
 
 ### Summary — Sweeping All 6/6 Zero-LLVM Benchmark Tracks vs Grace v0.3.8 on BOTH ARM64 & x86-64 + 240 B Zero-Libc Static Linux ELF64

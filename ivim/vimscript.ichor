@@ -436,6 +436,29 @@ fn ve_atom(s: str, pv: Vec[i64], host: fn(i64, i64) -> i64) -> i64 {
         if j < n && str.byte_at(s, j) == 93 { pv[0] = j + 1 }
         return lst
     }
+    if c == 35 && p + 1 < n && str.byte_at(s, p + 1) == 123 { // #{ literal_key: expr } Vim literal dict
+        pv[0] = p + 2
+        let d = V.mk_empty_dict()
+        var j = vs_skip_ws(s, pv[0])
+        while j < n && str.byte_at(s, j) != 125 {
+            let ks = j
+            while j < n {
+                let kb = str.byte_at(s, j)
+                if (kb >= 65 && kb <= 90) || (kb >= 97 && kb <= 122) || (kb >= 48 && kb <= 57) || kb == 95 || kb == 45 { j += 1 }
+                else { break }
+            }
+            let kstr = str.slice(s, ks, j)
+            j = vs_skip_ws(s, j)
+            if j < n && str.byte_at(s, j) == 58 { j += 1 }
+            pv[0] = j
+            let vv = ve_ternary(s, pv, host)
+            if str.len(kstr) > 0 { V.tbl_set_s(d, kstr, vv) }
+            j = vs_skip_ws(s, pv[0])
+            if j < n && str.byte_at(s, j) == 44 { j = vs_skip_ws(s, j + 1) } else { break }
+        }
+        if j < n && str.byte_at(s, j) == 125 { pv[0] = j + 1 }
+        return d
+    }
     if c == 123 { // {dict}
         pv[0] = p + 1
         let d = V.mk_empty_dict()
@@ -951,6 +974,7 @@ fn parse_ex_addr(s: str, pv: Vec[i64], cur_l: i64, max_l: i64) -> i64 {
         val += sg * (if has_d == 1 { off } else { 1 })
     }
     pv[0] = p
+    if pv.len() >= 2 { pv[1] = val }
     if val < 0 { val = 0 }
     if val > max_l { val = max_l }
     val
@@ -964,9 +988,10 @@ pub fn exec_ex_line(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
     let cur_l = ST.win_get_crow(w)
     let max_l = ST.buf_line_count(b)
 
-    // Strip command modifiers (silent, silent!, noautocmd, keeppatterns, vertical, topleft, botright, etc.)
+    // Strip command modifiers (silent, silent!, noautocmd, keeppatterns, vertical, topleft, botright, aboveleft, leftabove, belowright, rightbelow, etc.)
     var mod_vert: i64 = 0
-    var mod_side: i64 = 0 // 0=default, 1=top/left, 2=bot/right
+    var mod_scope: i64 = 0  // 0=default, 1=window-local (aboveleft/belowright/leftabove/rightbelow), 2=root (topleft/botright)
+    var mod_after: i64 = -1 // -1=option default, 0=before (top/left/above), 1=after (bot/right/below)
     loop {
         let mw = first_word(s)
         if str.eq(mw, "silent") == 1 || str.eq(mw, "silent!") == 1 || str.eq(mw, "sil") == 1 || str.eq(mw, "sil!") == 1 ||
@@ -975,24 +1000,30 @@ pub fn exec_ex_line(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
            str.eq(mw, "noswapfile") == 1 || str.eq(mw, "nos") == 1 || str.eq(mw, "lockmarks") == 1 ||
            str.eq(mw, "keepalt") == 1 || str.eq(mw, "hide") == 1 {
             s = AC.trim_ws(after_word(s))
-        } else if str.eq(mw, "topleft") == 1 || str.eq(mw, "to") == 1 || str.eq(mw, "aboveleft") == 1 || str.eq(mw, "abo") == 1 {
-            mod_side = 1; s = AC.trim_ws(after_word(s))
-        } else if str.eq(mw, "botright") == 1 || str.eq(mw, "bo") == 1 || str.eq(mw, "belowright") == 1 || str.eq(mw, "bel") == 1 {
-            mod_side = 2; s = AC.trim_ws(after_word(s))
+        } else if str.eq(mw, "topleft") == 1 || str.eq(mw, "to") == 1 {
+            mod_scope = 2; mod_after = 0; s = AC.trim_ws(after_word(s))
+        } else if str.eq(mw, "botright") == 1 || str.eq(mw, "bo") == 1 {
+            mod_scope = 2; mod_after = 1; s = AC.trim_ws(after_word(s))
+        } else if str.eq(mw, "aboveleft") == 1 || str.eq(mw, "abo") == 1 || str.eq(mw, "leftabove") == 1 || str.eq(mw, "lefta") == 1 {
+            mod_scope = 1; mod_after = 0; s = AC.trim_ws(after_word(s))
+        } else if str.eq(mw, "belowright") == 1 || str.eq(mw, "bel") == 1 || str.eq(mw, "rightbelow") == 1 || str.eq(mw, "rightb") == 1 {
+            mod_scope = 1; mod_after = 1; s = AC.trim_ws(after_word(s))
         } else if str.eq(mw, "vertical") == 1 || str.eq(mw, "vert") == 1 {
             mod_vert = 1; s = AC.trim_ws(after_word(s))
+        } else if str.eq(mw, "horizontal") == 1 || str.eq(mw, "hor") == 1 {
+            mod_vert = 0; s = AC.trim_ws(after_word(s))
         } else { break }
     }
 
-    // Parse optional range (%, a,b, a)
-    var r1 = cur_l; var r2 = cur_l; var has_range: i64 = 0
-    var pv = Vec.with_capacity(2); pv.push(0)
+    // Parse optional range (%, a,b, a) — also capture unclamped numeric count raw_r1 for :24split / :5wincmd!
+    var r1 = cur_l; var r2 = cur_l; var raw_r1: i64 = 0; var has_range: i64 = 0
+    var pv = Vec.with_capacity(2); pv.push(0); pv.push(0)
     if str.len(s) > 0 && str.byte_at(s, 0) == 37 { // %
-        r1 = 1; r2 = max_l; has_range = 1; pv[0] = 1
+        r1 = 1; r2 = max_l; raw_r1 = 1; has_range = 1; pv[0] = 1
     } else {
         let a1 = parse_ex_addr(s, pv, cur_l, max_l)
         if a1 >= 0 {
-            r1 = a1; r2 = a1; has_range = 1
+            r1 = a1; r2 = a1; raw_r1 = pv[1]; has_range = 1
             let p2 = vs_skip_ws(s, pv[0])
             if p2 < str.len(s) && (str.byte_at(s, p2) == 44 || str.byte_at(s, p2) == 59) {
                 pv[0] = p2 + 1
@@ -1357,14 +1388,9 @@ pub fn exec_ex_line(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
        str.eq(cname, "vs") == 1 || str.eq(cname, "vsp") == 1 || str.eq(cname, "vspl") == 1 || str.eq(cname, "vspli") == 1 || str.eq(cname, "vsplit") == 1 ||
        str.eq(cname, "new") == 1 || str.eq(cname, "vnew") == 1 {
         let vert = if mod_vert == 1 || str.eq(cname, "vs") == 1 || str.eq(cname, "vsp") == 1 || str.eq(cname, "vspl") == 1 || str.eq(cname, "vspli") == 1 || str.eq(cname, "vsplit") == 1 || str.eq(cname, "vnew") == 1 { 1 } else { 0 }
-        let side = if mod_side == 1 { if vert == 1 { 1 } else { 3 } }
-                   else if mod_side == 2 { if vert == 1 { 2 } else { 4 } }
-                   else { 0 }
         let nb = if str.eq(cname, "new") == 1 || str.eq(cname, "vnew") == 1 || str.len(arg) > 0 { ST.buf_create(1, 0) } else { b }
-        let nw = ST.win_split_ex(vert, side, nb, 1)
-        if has_range == 1 && r1 > 0 {
-            if vert == 1 { ST.win_set_w(nw, r1) } else { ST.win_set_h(nw, r1) }
-        }
+        let req_sz = if has_range == 1 && raw_r1 > 0 { raw_r1 } else { 0 }
+        let _ = ST.win_split_tree_sized(vert, mod_scope, mod_after, 0, nb, 1, req_sz)
         if str.len(arg) > 0 { let _ = ST.buf_load_file(nb, OPT.expand_env_tilde(arg)) }
         return 0
     }
@@ -1383,8 +1409,9 @@ pub fn exec_ex_line(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
     if str.eq(cname, "wincmd") == 1 || str.eq(cname, "winc") == 1 {
         if str.len(arg) > 0 {
             let wc = str.byte_at(arg, 0)
-            if wc == 118 { let _ = ST.win_split(1, 0, 1) }
-            else if wc == 115 { let _ = ST.win_split(0, 0, 1) }
+            let wcnt = if has_range == 1 && raw_r1 > 0 { raw_r1 } else { 1 }
+            if wc == 118 { let _ = ST.win_split_tree_sized(1, mod_scope, mod_after, 0, 0, 1, if has_range == 1 && raw_r1 > 0 { raw_r1 } else { 0 }) }
+            else if wc == 115 { let _ = ST.win_split_tree_sized(0, mod_scope, mod_after, 0, 0, 1, if has_range == 1 && raw_r1 > 0 { raw_r1 } else { 0 }) }
             else if wc == 72 { ST.win_move_side(w, 1, 1) } // H: far left
             else if wc == 76 { ST.win_move_side(w, 1, 2) } // L: far right
             else if wc == 75 { ST.win_move_side(w, 0, 3) } // K: top
@@ -1392,21 +1419,35 @@ pub fn exec_ex_line(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
             else if wc == 99 || wc == 113 { let _ = ST.win_close(w, bang) }
             else if wc == 111 { let _ = exec_ex_line("only", host) }
             else if wc == 112 { let _ = ST.set_cur_win(ST.prev_win()) }
-            else if wc == 61 { ST.win_layout_recompute() }
-            else if wc == 119 || wc == 87 || wc == 104 || wc == 106 || wc == 107 || wc == 108 {
-                var wins = Vec.with_capacity(8); var cur_i: i64 = 0
-                var wi: i64 = 0
-                while wi < ST.win_count_slots() {
-                    let wh = 1000 + wi
-                    if ST.win_is_valid(wh) == 1 && ST.win_get_tab(wh) == ST.cur_tab() {
-                        if wh == w { cur_i = wins.len() }
-                        wins.push(wh)
-                    }
-                    wi += 1
+            else if wc == 61 { ST.win_equalize() }
+            else if wc == 43 { ST.win_set_h(w, ST.win_get_h(w) + wcnt) } // +
+            else if wc == 45 { ST.win_set_h(w, ST.win_get_h(w) - wcnt) } // -
+            else if wc == 62 { ST.win_set_w(w, ST.win_get_w(w) + wcnt) } // >
+            else if wc == 60 { ST.win_set_w(w, ST.win_get_w(w) - wcnt) } // <
+            else if wc == 95 { ST.win_set_h(w, if has_range == 1 && raw_r1 > 0 { raw_r1 } else { ST.screen_rows() }) } // _
+            else if wc == 124 { ST.win_set_w(w, if has_range == 1 && raw_r1 > 0 { raw_r1 } else { ST.screen_cols() }) } // |
+            else if wc == 104 || wc == 106 || wc == 107 || wc == 108 {
+                let dir = if wc == 104 { 0 } else if wc == 106 { 1 } else if wc == 107 { 2 } else { 3 }
+                var step_i: i64 = 0
+                while step_i < wcnt {
+                    if ST.win_focus_dir(dir) == 0 { break }
+                    step_i += 1
                 }
-                if wins.len() > 1 {
-                    let step = if wc == 87 || wc == 104 || wc == 107 { wins.len() - 1 } else { 1 }
-                    let _ = ST.set_cur_win(wins[(cur_i + step) % wins.len()])
+            } else if wc == 119 {
+                if has_range == 1 && raw_r1 > 0 {
+                    var ord = Vec.with_capacity(16)
+                    ST.tab_win_order(ST.cur_tab(), ord)
+                    if raw_r1 <= ord.len() { let _ = ST.set_cur_win(ord[raw_r1 - 1]) }
+                } else {
+                    let _ = ST.win_cycle(1)
+                }
+            } else if wc == 87 {
+                let _ = ST.win_cycle(-wcnt)
+            } else if wc == 116 || wc == 98 { // t: top-left, b: bottom-right
+                var ord = Vec.with_capacity(16)
+                ST.tab_win_order(ST.cur_tab(), ord)
+                if ord.len() > 0 {
+                    let _ = ST.set_cur_win(if wc == 116 { ord[0] } else { ord[ord.len() - 1] })
                 }
             }
         }
@@ -1429,6 +1470,15 @@ pub fn exec_ex_line(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
         return 0
     }
     if str.eq(cname, "tabclose") == 1 || str.eq(cname, "tabc") == 1 { let _ = ST.tab_close(0); return 0 }
+    if str.eq(cname, "tabonly") == 1 || str.eq(cname, "tabo") == 1 {
+        let ct = ST.cur_tab()
+        var ti: i64 = 1
+        while ti <= ST.tab_count_slots() {
+            if ST.tab_is_valid(ti) == 1 && ti != ct { let _ = ST.tab_close(ti) }
+            ti += 1
+        }
+        return 0
+    }
     if str.eq(cname, "tabnext") == 1 || str.eq(cname, "tabn") == 1 || str.eq(cname, "tabprev") == 1 || str.eq(cname, "tabp") == 1 {
         let fwd = if str.eq(cname, "tabnext") == 1 || str.eq(cname, "tabn") == 1 { 1 } else { -1 }
         var ts = Vec.with_capacity(8); var ct_i: i64 = 0
@@ -1616,7 +1666,7 @@ pub fn exec_ex_line(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
         let _ = host(HB_DOAUTOCMD, ha)
         return 0
     }
-    if str.eq(cname, "syntax") == 1 || str.eq(cname, "filetype") == 1 ||
+    if str.eq(cname, "syntax") == 1 || str.eq(cname, "syn") == 1 || str.eq(cname, "filetype") == 1 ||
        str.eq(cname, "helptags") == 1 || str.eq(cname, "checktime") == 1 ||
        str.eq(cname, "packadd") == 1 ||
        str.eq(cname, "cabbrev") == 1 || str.eq(cname, "iabbrev") == 1 || str.eq(cname, "abbrev") == 1 ||
