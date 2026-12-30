@@ -132,10 +132,10 @@ Every commit runs on `ubuntu-latest`, `ubuntu-24.04-arm`, `macos-latest`, and `w
 
 | Target | Binary Size | Bootstrap Seed | Verified `v0.8.0` SHA-256 |
 |---|---:|---|---|
-| **`macos-arm64`** | 1,272,009 B | [`bootstrap/ichor_stage0.macos-arm64.gz`](bootstrap/ichor_stage0.macos-arm64.gz) | `5edffa3cabc6cd6f4c4bb0167f61cd2b0255eeb1f2772cd826410a7445cc76b8` |
-| **`linux-x64`** | 1,387,512 B | [`bootstrap/ichor_stage0.linux-x64.gz`](bootstrap/ichor_stage0.linux-x64.gz) | `0c911e54adc7f335ce9d9bf714c45d06efd9e6be34f2342d7bb9f1c16efcfae4` |
-| **`linux-arm64`** | 1,313,784 B | [`bootstrap/ichor_stage0.linux-arm64.gz`](bootstrap/ichor_stage0.linux-arm64.gz) | `8edd88e846b05a644200c3440505bb79aea6b87712cd08c85cf55bc5860b20b3` |
-| **`windows-x64`** | 1,375,744 B | [`bootstrap/ichor_stage0.windows-x64.gz`](bootstrap/ichor_stage0.windows-x64.gz) | `1373b2a364d78ac959e83fbaa3cfc6635a2e567df234066ba4144408270a642f` |
+| **`macos-arm64`** | 1,272,009 B | [`bootstrap/ichor_stage0.macos-arm64.gz`](bootstrap/ichor_stage0.macos-arm64.gz) | `2b315b480d572d3ed250325311f068ba3f819607fd664d6bfc2b9c9c186237b1` |
+| **`linux-x64`** | 1,387,512 B | [`bootstrap/ichor_stage0.linux-x64.gz`](bootstrap/ichor_stage0.linux-x64.gz) | `7476392b1165849d35a71eee80a6a2fbe8ec1944347a1624afb75bbbc2d715d0` |
+| **`linux-arm64`** | 1,313,784 B | [`bootstrap/ichor_stage0.linux-arm64.gz`](bootstrap/ichor_stage0.linux-arm64.gz) | `f1fbcfa33d54a7c462cf526437e8d1a01ffeb023be94d4eb6909582c9086e276` |
+| **`windows-x64`** | 1,375,744 B | [`bootstrap/ichor_stage0.windows-x64.gz`](bootstrap/ichor_stage0.windows-x64.gz) | `e288d79441b112b42839f7bf9255d94c0d8ba3ad53547127cfaf2bf6f2d34acc` |
 
 ## Current Scope & Limitations
 
