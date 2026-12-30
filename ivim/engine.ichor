@@ -16,6 +16,7 @@ use ivim.normal as NM
 use ivim.lua_vm as LUA
 use ivim.vimscript as VS
 use ivim.ffi as FFI
+use ivim.ui as UI
 
 const VK_NIL: i64     = 0
 const VK_VIM_NIL: i64 = 1
@@ -110,8 +111,13 @@ const HB_TIMER_STOP: i64    = 1088
 const HB_SPAWN_ASYNC: i64   = 1089
 const HB_CO_PUMP: i64       = 1090
 const HB_FFI_CAST: i64      = 1091
+const HB_GETCHAR: i64       = 1092
+const HB_GETCHARSTR: i64    = 1093
+const HB_REDRAW: i64        = 1094
+const HB_EDIT_FILE: i64     = 1095
 
 static mut g_eng_init: i64 = 0
+static mut g_eng_t0_ms: i64 = 0
 static mut g_tm_due: Vec[i64] = 0
 static mut g_tm_rep: Vec[i64] = 0
 static mut g_tm_cb: Vec[i64] = 0
@@ -197,11 +203,45 @@ pub fn exec_autocmds(events_vid: i64, opts_vid: i64) {
     }
 }
 
+pub fn flush_buf_attach_events() -> i64 {
+    var ev = Vec.with_capacity(5); ev.push(0); ev.push(0); ev.push(0); ev.push(0); ev.push(0)
+    var fired: i64 = 0
+    while ST.ba_ev_pop(ev) == 1 {
+        let b_id = ev[0]; let tick = ev[1]; let fl = ev[2]; let ll = ev[3]; let nll = ev[4]
+        let n_ba = ST.ba_len()
+        var i: i64 = 0
+        while i < n_ba {
+            if ST.ba_dead(i) == 0 && ST.ba_buf(i) == b_id {
+                let cb = ST.ba_on_lines(i)
+                if V.kind(cb) == VK_FUNC {
+                    let ca = V.mk_list()
+                    V.tbl_set_i(ca, 1, V.mk_str("lines"))
+                    V.tbl_set_i(ca, 2, V.mk_int(b_id))
+                    V.tbl_set_i(ca, 3, V.mk_int(tick))
+                    V.tbl_set_i(ca, 4, V.mk_int(fl))
+                    V.tbl_set_i(ca, 5, V.mk_int(ll))
+                    V.tbl_set_i(ca, 6, V.mk_int(nll))
+                    V.tbl_set_i(ca, 7, V.mk_int(0))
+                    V.tbl_set_argn(ca, 7)
+                    LUA.clear_err()
+                    let r = LUA.call_val(cb, ca, host_cb())
+                    if LUA.has_err() == 1 { LUA.clear_err() }
+                    else if V.kind(r) == VK_BOOL && V.as_bool_i64(r) == 1 { ST.ba_kill(i) }
+                    fired += 1
+                }
+            }
+            i += 1
+        }
+    }
+    fired
+}
+
 pub fn flush_scheduled() {
     var wave: i64 = 0
     while wave < 16 {
+        let bf = flush_buf_attach_events()
         let cbs = ST.sched_pop_all()
-        if cbs.len() == 0 { break }
+        if cbs.len() == 0 && bf == 0 { break }
         var i: i64 = 0
         while i < cbs.len() {
             LUA.clear_err()
@@ -215,7 +255,7 @@ pub fn flush_scheduled() {
 
 pub fn flush_scheduled_budget(max_ms: i64) -> i64 {
     let t0 = pos.epoch_ms()
-    var ran: i64 = 0
+    var ran: i64 = flush_buf_attach_events()
     while ST.sched_count() > 0 {
         let cb = ST.sched_pop_one()
         if cb == 0 { break }
@@ -223,6 +263,7 @@ pub fn flush_scheduled_budget(max_ms: i64) -> i64 {
         let _ = LUA.call_val(cb, V.mk_list(), host_cb())
         if LUA.has_err() == 1 { LUA.clear_err() }
         ran += 1
+        ran += flush_buf_attach_events()
         if max_ms > 0 && (pos.epoch_ms() - t0) >= max_ms { break }
     }
     ran
@@ -252,51 +293,67 @@ pub fn poll_timers_and_procs() -> i64 {
         if g_sp_alive[si] == 1 {
             let ofd = g_sp_out_fd[si]
             if ofd >= 0 {
-                let d = pos.read_fd(ofd, 65536)
-                if d.len() > 0 {
+                var rc_o: i64 = 0
+                while rc_o < 16 {
+                    let d = pos.read_fd(ofd, 65536)
+                    if d.len() <= 0 { break }
                     let cb = g_sp_out_cb[si]
                     if V.kind(cb) == VK_FUNC {
                         let ca = V.mk_list(); V.tbl_set_i(ca, 1, VID_NIL); V.tbl_set_i(ca, 2, V.mk_str(d.to_str())); V.tbl_set_argn(ca, 2)
                         LUA.clear_err(); let _ = LUA.call_val(cb, ca, host_cb()); if LUA.has_err() == 1 { LUA.clear_err() }
                     }
                     work += 1
+                    rc_o += 1
                 }
             }
             let efd = g_sp_err_fd[si]
             if efd >= 0 {
-                let d = pos.read_fd(efd, 65536)
-                if d.len() > 0 {
+                var rc_e: i64 = 0
+                while rc_e < 16 {
+                    let d = pos.read_fd(efd, 65536)
+                    if d.len() <= 0 { break }
                     let cb = g_sp_err_cb[si]
                     if V.kind(cb) == VK_FUNC {
                         let ca = V.mk_list(); V.tbl_set_i(ca, 1, VID_NIL); V.tbl_set_i(ca, 2, V.mk_str(d.to_str())); V.tbl_set_argn(ca, 2)
                         LUA.clear_err(); let _ = LUA.call_val(cb, ca, host_cb()); if LUA.has_err() == 1 { LUA.clear_err() }
                     }
                     work += 1
+                    rc_e += 1
                 }
             }
             let st = pos.waitpid_nohang(g_sp_pid[si])
             if st >= 0 {
                 if ofd >= 0 {
-                    let d = pos.read_fd(ofd, 65536)
                     let cb = g_sp_out_cb[si]
-                    if V.kind(cb) == VK_FUNC {
-                        if d.len() > 0 {
+                    var rc_o2: i64 = 0
+                    while rc_o2 < 32 {
+                        let d = pos.read_fd(ofd, 65536)
+                        if d.len() <= 0 { break }
+                        if V.kind(cb) == VK_FUNC {
                             let ca = V.mk_list(); V.tbl_set_i(ca, 1, VID_NIL); V.tbl_set_i(ca, 2, V.mk_str(d.to_str())); V.tbl_set_argn(ca, 2)
                             LUA.clear_err(); let _ = LUA.call_val(cb, ca, host_cb()); if LUA.has_err() == 1 { LUA.clear_err() }
                         }
+                        rc_o2 += 1
+                    }
+                    if V.kind(cb) == VK_FUNC {
                         let ca2 = V.mk_list(); V.tbl_set_i(ca2, 1, VID_NIL); V.tbl_set_i(ca2, 2, VID_NIL); V.tbl_set_argn(ca2, 2)
                         LUA.clear_err(); let _ = LUA.call_val(cb, ca2, host_cb()); if LUA.has_err() == 1 { LUA.clear_err() }
                     }
                     let _ = pos.close_fd(ofd); g_sp_out_fd[si] = -1
                 }
                 if efd >= 0 {
-                    let d = pos.read_fd(efd, 65536)
                     let cb = g_sp_err_cb[si]
-                    if V.kind(cb) == VK_FUNC {
-                        if d.len() > 0 {
+                    var rc_e2: i64 = 0
+                    while rc_e2 < 32 {
+                        let d = pos.read_fd(efd, 65536)
+                        if d.len() <= 0 { break }
+                        if V.kind(cb) == VK_FUNC {
                             let ca = V.mk_list(); V.tbl_set_i(ca, 1, VID_NIL); V.tbl_set_i(ca, 2, V.mk_str(d.to_str())); V.tbl_set_argn(ca, 2)
                             LUA.clear_err(); let _ = LUA.call_val(cb, ca, host_cb()); if LUA.has_err() == 1 { LUA.clear_err() }
                         }
+                        rc_e2 += 1
+                    }
+                    if V.kind(cb) == VK_FUNC {
                         let ca2 = V.mk_list(); V.tbl_set_i(ca2, 1, VID_NIL); V.tbl_set_i(ca2, 2, VID_NIL); V.tbl_set_argn(ca2, 2)
                         LUA.clear_err(); let _ = LUA.call_val(cb, ca2, host_cb()); if LUA.has_err() == 1 { LUA.clear_err() }
                     }
@@ -472,9 +529,28 @@ pub fn feed_keys(raw_keys: str, remap: i64) {
     init()
     let ex_c = |cmd: str| -> i64 { VS.exec_ex_line(cmd, host_cb()) }
     let lua_c = |fv: i64, av: i64| -> i64 { LUA.call_val(fv, av, host_cb()) }
-    NM.feed_keys(raw_keys, remap, ex_c, lua_c)
+    let expr_c = |ex: str| -> str {
+        let rv = VS.eval_expr(ex, host_cb())
+        if V.kind(rv) == VK_STR { V.raw_str(rv) } else { "" }
+    }
+    NM.feed_keys(raw_keys, remap, ex_c, lua_c, expr_c)
     flush_scheduled()
 }
+
+pub fn flush_pending_map() {
+    init()
+    let ex_c = |cmd: str| -> i64 { VS.exec_ex_line(cmd, host_cb()) }
+    let lua_c = |fv: i64, av: i64| -> i64 { LUA.call_val(fv, av, host_cb()) }
+    let expr_c = |ex: str| -> str {
+        let rv = VS.eval_expr(ex, host_cb())
+        if V.kind(rv) == VK_STR { V.raw_str(rv) } else { "" }
+    }
+    NM.flush_pending_map(ex_c, lua_c, expr_c)
+    flush_scheduled()
+}
+
+pub fn has_pending_map() -> i64 { NM.has_pending_map() }
+pub fn pending_map_age_ms() -> i64 { NM.pending_map_age_ms() }
 
 pub fn exec_ex(cmd: str) -> i64 {
     init()
@@ -594,6 +670,7 @@ pub fn host_dispatch(fid: i64, args: i64) -> i64 {
         let interval = if V.kind(a3) == VK_INT && V.as_int(a3) > 0 { V.as_int(a3) } else { 20 }
         let start = pos.epoch_ms()
         loop {
+            let _ = poll_timers_and_procs()
             flush_scheduled()
             if V.kind(cond) == VK_FUNC {
                 if V.is_truthy_lua(LUA.call_val(cond, V.mk_list(), host_cb())) == 1 {
@@ -601,7 +678,7 @@ pub fn host_dispatch(fid: i64, args: i64) -> i64 {
                 }
             }
             if pos.epoch_ms() - start >= timeout { break }
-            sys.sleep_ms(interval)
+            sys.sleep_ms(if interval < 15 { interval } else { 15 })
         }
         LUA.clear_mret(); LUA.push_mret(VID_FALSE); LUA.push_mret(V.mk_int(-1)); return VID_FALSE
     }
@@ -909,11 +986,145 @@ pub fn host_dispatch(fid: i64, args: i64) -> i64 {
     if fid == HB_FFI_CAST {
         return V.mk_int(FFI.cdata_cast(a1, V.as_int(a2)))
     }
+    if fid == HB_REDRAW {
+        UI.mark_dirty()
+        if ST.is_headless() == 0 && ST.is_embed() == 0 && pos.isatty(1) == 1 {
+            UI.tui_render(0)
+        }
+        return V.mk_int(0)
+    }
+    if fid == HB_EDIT_FILE {
+        let raw_path = V.as_str(a1)
+        // Unescape fnameescape backslashes (e.g. `\ `)
+        var psb = StringBuilder.with_capacity(str.len(raw_path) + 1)
+        var pi: i64 = 0
+        while pi < str.len(raw_path) {
+            if str.byte_at(raw_path, pi) == 92 && pi + 1 < str.len(raw_path) {
+                psb.push_byte(str.byte_at(raw_path, pi + 1))
+                pi += 2
+            } else {
+                psb.push_byte(str.byte_at(raw_path, pi))
+                pi += 1
+            }
+        }
+        let path = psb.finish()
+        if str.eq(ST.get_mode(), "i") == 1 { ST.set_mode("n") }
+        let w = ST.cur_win()
+        let cur_b = ST.cur_buf()
+        let full = if str.len(path) > 0 && str.byte_at(path, 0) != 47 { str.concat(ST.get_cwd(), str.concat("/", path)) } else { path }
+        var target_b = ST.buf_find_by_name(full)
+        if target_b <= 0 { target_b = ST.buf_find_by_name(path) }
+        var need_load: i64 = 0
+        if target_b <= 0 {
+            let cur_bt = V.as_str(ST.get_option_val("buftype", 1, cur_b))
+            let cur_nm = ST.buf_get_name(cur_b)
+            if str.len(cur_bt) > 0 || str.len(cur_nm) > 0 {
+                target_b = ST.buf_create(1, 0)
+            } else {
+                target_b = cur_b
+            }
+            need_load = 1
+        }
+        if target_b != cur_b {
+            let lo = V.mk_empty_dict(); V.tbl_set_s(lo, "buffer", V.mk_int(cur_b))
+            exec_autocmds(V.mk_str("BufLeave"), lo)
+            exec_autocmds(V.mk_str("BufWinLeave"), lo)
+            let _ = ST.win_set_buf(w, target_b)
+        }
+        if need_load == 1 {
+            let ao = V.mk_empty_dict(); V.tbl_set_s(ao, "buffer", V.mk_int(target_b))
+            exec_autocmds(V.mk_str("BufReadPre"), ao)
+            let _ = ST.buf_load_file(target_b, path)
+            // Paint newly opened file immediately in TUI before slower FileType plugins (e.g. colorizer) run!
+            if ST.is_headless() == 0 && ST.is_embed() == 0 && pos.isatty(1) == 1 {
+                refresh_statuslines()
+                UI.mark_dirty()
+                UI.tui_render(0)
+            }
+            exec_autocmds(V.mk_str("BufRead"), ao)
+            exec_autocmds(V.mk_str("BufReadPost"), ao)
+            let det_ft = V.as_str(ST.get_option_val("filetype", 1, target_b))
+            if str.len(det_ft) > 0 {
+                let fto = V.mk_empty_dict(); V.tbl_set_s(fto, "buffer", V.mk_int(target_b)); V.tbl_set_s(fto, "pattern", V.mk_str(det_ft))
+                exec_autocmds(V.mk_str("FileType"), fto)
+            }
+        }
+        let eo = V.mk_empty_dict(); V.tbl_set_s(eo, "buffer", V.mk_int(target_b))
+        exec_autocmds(V.mk_str("BufWinEnter"), eo)
+        exec_autocmds(V.mk_str("BufEnter"), eo)
+        flush_scheduled()
+        UI.mark_dirty()
+        return V.mk_int(0)
+    }
+    if fid == HB_GETCHAR || fid == HB_GETCHARSTR {
+        let want_str = if fid == HB_GETCHARSTR { 1 } else { 0 }
+        let has_arg = if V.tbl_len(args) >= 1 && V.kind(a1) != VK_NIL { 1 } else { 0 }
+        let mode_arg = if has_arg == 1 { V.as_int(a1) } else { -1 }
+        // mode_arg == 0: non-blocking pop; mode_arg == 1: non-blocking peek; -1: blocking read
+        if mode_arg == 0 || mode_arg == 1 {
+            if ST.input_has() == 0 && ST.is_headless() == 0 && ST.is_embed() == 0 && pos.isatty(0) == 1 {
+                if pos.poll_fd(0, 0) > 0 {
+                    let raw = pos.read_fd(0, 4096)
+                    if raw.len() > 0 { ST.input_push(U.decode_term_input(raw)) }
+                }
+            }
+            if ST.input_has() == 0 {
+                return if want_str == 1 { V.mk_str("") } else { V.mk_int(0) }
+            }
+            let tok = if mode_arg == 1 { ST.input_peek_token() } else { ST.input_pop_token() }
+            if want_str == 1 { return V.mk_str(tok) }
+            if str.len(tok) > 0 && str.byte_at(tok, 0) != 0x80 {
+                return V.mk_int(U.utf8_decode_at(tok, 0))
+            }
+            return V.mk_str(tok)
+        }
+        // Blocking getchar()! Render pending popup (e.g. which-key) first, keep GIF & timers alive while waiting!
+        if ST.is_headless() == 1 || ST.is_embed() == 1 || pos.isatty(0) == 0 {
+            if ST.input_has() == 1 {
+                let tok = ST.input_pop_token()
+                if want_str == 1 { return V.mk_str(tok) }
+                if str.len(tok) > 0 && str.byte_at(tok, 0) != 0x80 { return V.mk_int(U.utf8_decode_at(tok, 0)) }
+                return V.mk_str(tok)
+            }
+            return if want_str == 1 { V.mk_str("\x1b") } else { V.mk_int(27) }
+        }
+        UI.tui_render(0)
+        while ST.input_has() == 0 && ST.is_running() == 1 {
+            let rdy = pos.poll_fd(0, 25)
+            if rdy > 0 {
+                let raw = pos.read_fd(0, 4096)
+                if raw.len() <= 0 { break }
+                let dec = U.decode_term_input(raw)
+                if str.len(dec) > 0 { ST.input_push(dec); break }
+            }
+            let tw = poll_timers_and_procs()
+            let tu = ST.term_poll_all()
+            if tw > 0 || tu > 0 {
+                UI.mark_dirty()
+                UI.tui_render(0)
+            }
+        }
+        if ST.input_has() == 0 {
+            return if want_str == 1 { V.mk_str("\x1b") } else { V.mk_int(27) }
+        }
+        let tok = ST.input_pop_token()
+        if want_str == 1 { return V.mk_str(tok) }
+        if str.len(tok) > 0 && str.byte_at(tok, 0) != 0x80 {
+            return V.mk_int(U.utf8_decode_at(tok, 0))
+        }
+        return V.mk_str(tok)
+    }
 
     // vim.uv fs_open / fs_read / fs_write / fs_close / fs_fstat / os_environ
     if fid == HB_UV_FS_OPEN {
         let p = V.as_str(a1)
-        let fl = if V.kind(a2) == VK_STR { V.raw_str(a2) } else { "r" }
+        var fl = "r"
+        if V.kind(a2) == VK_STR { fl = V.raw_str(a2) }
+        else if V.kind(a2) == VK_INT {
+            let fm = V.as_int(a2)
+            if (fm & 1024) != 0 { fl = "a" }
+            else if (fm & 1) != 0 || (fm & 2) != 0 || (fm & 64) != 0 || (fm & 512) != 0 { fl = "w" }
+        }
         let is_r = if str.eq(fl, "r") == 1 || str.eq(fl, "rb") == 1 { 1 } else { 0 }
         if is_r == 1 && pos.stat_kind(p) != 1 { return VID_NIL }
         let id = g_uv_fd_path.len() + 100
@@ -2310,12 +2521,12 @@ local raw_stat = uv.fs_stat
 local raw_lstat = uv.fs_lstat
 uv.fs_stat = function(path, cb)
   local r = raw_stat(path)
-  if cb then cb(r and nil or 'ENOENT', r) end
+  if cb then if r then cb(nil, r) else cb('ENOENT', nil) end end
   return r
 end
 uv.fs_lstat = function(path, cb)
   local r = raw_lstat(path)
-  if cb then cb(r and nil or 'ENOENT', r) end
+  if cb then if r then cb(nil, r) else cb('ENOENT', nil) end end
   return r
 end
 uv.fs_scandir = function(path, cb)
@@ -2336,20 +2547,21 @@ uv.fs_scandir_next = function(h)
   return nil
 end
 uv.fs_open = function(path, flags, mode, cb)
+  if type(mode) == 'function' then cb = mode; mode = 438 end
   local fd = B.uv_fs_open(path, flags or 'r', mode or 438)
-  if cb then cb(fd and nil or 'ENOENT', fd) end
+  if cb then if fd then cb(nil, fd) else cb('ENOENT', nil) end end
   return fd
 end
 uv.fs_read = function(fd, size, offset, cb)
   if type(offset) == 'function' then cb = offset; offset = -1 end
   local data = B.uv_fs_read(fd, size or 65536, offset == nil and -1 or offset)
-  if cb then cb(data ~= nil and nil or 'EIO', data) end
+  if cb then if data ~= nil then cb(nil, data) else cb('EIO', nil) end end
   return data
 end
 uv.fs_write = function(fd, data, offset, cb)
   if type(offset) == 'function' then cb = offset; offset = -1 end
   local n = B.uv_fs_write(fd, data, offset == nil and -1 or offset)
-  if cb then cb(n ~= nil and nil or 'EIO', n) end
+  if cb then if n ~= nil then cb(nil, n) else cb('EIO', nil) end end
   return n
 end
 uv.fs_close = function(fd, cb)
@@ -2359,7 +2571,7 @@ uv.fs_close = function(fd, cb)
 end
 uv.fs_fstat = function(fd, cb)
   local st = B.uv_fs_fstat(fd)
-  if cb then cb(st and nil or 'EBADF', st) end
+  if cb then if st then cb(nil, st) else cb('EBADF', nil) end end
   return st
 end
 uv.fs_copyfile = function(src, dst, flags, cb)
@@ -2377,13 +2589,13 @@ uv.fs_symlink = function(target, path, flags, cb)
   if type(flags) == 'function' then cb = flags end
   local r = vim.system({'ln', '-sf', target, path}):wait()
   local ok = (r.code == 0)
-  if cb then cb(ok and nil or 'EIO', ok) end
+  if cb then if ok then cb(nil, true) else cb('EIO', false) end end
   return ok
 end
 uv.fs_chmod = function(path, mode, cb)
   local r = vim.system({'chmod', string.format('%o', tonumber(mode) or 493), path}):wait()
   local ok = (r.code == 0)
-  if cb then cb(ok and nil or 'EIO', ok) end
+  if cb then if ok then cb(nil, true) else cb('EIO', false) end end
   return ok
 end
 local function make_uv_handle()
@@ -2475,7 +2687,7 @@ uv.fs_chown = function(path, uid, gid, cb) if cb then cb(nil, true) end; return 
 uv.fs_fchown = function(fd, uid, gid, cb) if cb then cb(nil, true) end; return true end
 uv.fs_opendir = function(path, cb, entries)
   local h = uv.fs_scandir(path)
-  if cb then cb(h and nil or 'ENOENT', h) end
+  if cb then if h then cb(nil, h) else cb('ENOENT', nil) end end
   return h
 end
 uv.fs_readdir = function(h, cb)
@@ -2512,15 +2724,39 @@ end
 uv.new_pipe = function(ipc)
   local h = make_uv_handle()
   h._data = nil
+  h._eof = false
   function h:read_start(cb)
     self._cb = cb
-    if self._data and cb then cb(nil, self._data); cb(nil, nil); self._data = nil end
+    if self._data and cb then
+      local d = self._data; self._data = nil
+      cb(nil, d)
+    end
+    if self._eof and cb then
+      self._eof = false
+      cb(nil, nil)
+    end
     return 0
   end
   function h:read_stop() self._cb = nil; return 0 end
   function h:write(d, cb) if cb then cb() end; return 0 end
   function h:shutdown(cb) if cb then cb() end; return 0 end
   return h
+end
+uv.uptime = function() return uv.now() / 1000.0 end
+uv.new_work = function(work_cb, after_cb)
+  return { _work = work_cb, _after = after_cb }
+end
+uv.queue_work = function(ctx, ...)
+  if not ctx or type(ctx._work) ~= 'function' then return false end
+  local a = { ... }
+  local n = select('#', ...)
+  vim.schedule(function()
+    local ok, r1, r2, r3, r4 = pcall(ctx._work, unpack(a, 1, n))
+    if ok and type(ctx._after) == 'function' then
+      ctx._after(r1, r2, r3, r4)
+    end
+  end)
+  return true
 end
 uv.spawn = function(cmd, opts, on_exit)
   opts = opts or {}
@@ -2535,13 +2771,15 @@ uv.spawn = function(cmd, opts, on_exit)
   local out_cb = function(e, d)
     if out_p then
       if out_p._cb then out_p._cb(e, d)
-      elseif d then out_p._data = (out_p._data or '') .. d end
+      elseif d then out_p._data = (out_p._data or '') .. d
+      else out_p._eof = true end
     end
   end
   local err_cb = function(e, d)
     if err_p then
       if err_p._cb then err_p._cb(e, d)
-      elseif d then err_p._data = (err_p._data or '') .. d end
+      elseif d then err_p._data = (err_p._data or '') .. d
+      else err_p._eof = true end
     end
   end
   local pid = B.spawn_async(argv, opts.cwd or '', out_cb, err_cb, function(code, sig)
@@ -2577,6 +2815,20 @@ vim.uri_from_fname = function(p) return 'file://' .. p end
 vim.uri_to_fname = function(u) return (u:gsub('^file://', '')) end
 vim.uri_from_bufnr = function(b) return 'file://' .. vim.api.nvim_buf_get_name(b or 0) end
 vim._load_package = function(name) return package.loaders[2](name) end
+table.getn = function(t) return type(t) == 'table' and #t or 0 end
+table.maxn = function(t)
+  local m = 0
+  if type(t) == 'table' then for k in pairs(t) do if type(k) == 'number' and k > m then m = k end end end
+  return m
+end
+coroutine.wrap = function(fn)
+  local co = coroutine.create(fn)
+  return function(...)
+    local res = { coroutine.resume(co, ...) }
+    if not res[1] then error(res[2], 2) end
+    return unpack(res, 2)
+  end
+end
 
 -- Preload standard Neovim runtime Lua modules & luv alias
 vim.treesitter.query = {
@@ -2621,7 +2873,7 @@ lpeg_mt = {
   __add = function(a, b) return mk_pat(function(s, i) return a._m(s, i) or b._m(s, i) end) end,
   __mul = function(a, b) return mk_pat(function(s, i) local j = a._m(s, i); return j and b._m(s, j) or nil end) end,
   __sub = function(a, b) return mk_pat(function(s, i) if b._m(s, i) then return nil end; return a._m(s, i) end) end,
-  __unm = function(a) return mk_pat(function(s, i) return a._m(s, i) and nil or i end) end,
+  __unm = function(a) return mk_pat(function(s, i) if a._m(s, i) then return nil else return i end end) end,
   __pow = function(a, n) return mk_pat(function(s, i)
     local cur = i
     if n >= 0 then

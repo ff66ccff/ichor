@@ -47,6 +47,21 @@ static mut g_vblock_buf: str = ""
 static mut g_ins_buf: str = ""
 static mut g_cmd_hist_idx: i64 = -1
 static mut g_map_depth: i64 = 0
+static mut g_map_pending: str = ""
+static mut g_map_pending_ts: i64 = 0
+
+pub fn has_pending_map() -> i64 { if str.len(g_map_pending) > 0 { 1 } else { 0 } }
+pub fn pending_map_age_ms() -> i64 {
+    if str.len(g_map_pending) == 0 { return 0 }
+    pos.epoch_ms() - g_map_pending_ts
+}
+pub fn flush_pending_map(ex_fn: fn(str) -> i64, lua_fn: fn(i64, i64) -> i64, expr_fn: fn(str) -> str) {
+    if str.len(g_map_pending) == 0 { return }
+    let p = g_map_pending
+    g_map_pending = ""
+    g_map_pending_ts = 0
+    feed_keys_impl(p, 1, 1, ex_fn, lua_fn, expr_fn)
+}
 
 pub fn reset_pending() {
     g_count = 0; g_reg = ""; g_op = 0; g_prefix = 0; g_tobj_prefix = 0
@@ -921,7 +936,17 @@ fn handle_cmdline_key(k: i64, k_str: str, ex_fn: fn(str) -> i64) {
 // ===========================================================================
 // Main Key Stream Dispatcher (`feed_keys`)
 // ===========================================================================
-pub fn feed_keys(raw_keys: str, remap: i64, ex_fn: fn(str) -> i64, lua_fn: fn(i64, i64) -> i64) {
+pub fn feed_keys(raw_keys: str, remap: i64, ex_fn: fn(str) -> i64, lua_fn: fn(i64, i64) -> i64, expr_fn: fn(str) -> str) {
+    feed_keys_impl(raw_keys, remap, 0, ex_fn, lua_fn, expr_fn)
+}
+
+fn feed_keys_impl(raw_keys_in: str, remap: i64, force_flush: i64, ex_fn: fn(str) -> i64, lua_fn: fn(i64, i64) -> i64, expr_fn: fn(str) -> str) {
+    var raw_keys = raw_keys_in
+    if remap == 1 && g_map_depth == 0 && str.len(g_map_pending) > 0 {
+        raw_keys = str.concat(g_map_pending, raw_keys_in)
+        g_map_pending = ""
+        g_map_pending_ts = 0
+    }
     let n = str.len(raw_keys)
     var i: i64 = 0
     while i < n && ST.is_running() == 1 {
@@ -930,16 +955,36 @@ pub fn feed_keys(raw_keys: str, remap: i64, ex_fn: fn(str) -> i64, lua_fn: fn(i6
         if remap == 1 && g_map_depth < 32 && g_prefix == 0 {
             let mmode = ST.get_mode()
             let km_mode = if str.eq(mmode, "V") == 1 || str.eq(mmode, U.utf8_encode(22)) == 1 || str.eq(mmode, "v") == 1 { "x" } else { mmode }
-            let max_try = if n - tok_start > 16 { 16 } else { n - tok_start }
+            let cur_b = ST.cur_buf()
+            let rem = n - tok_start
+            let max_try = if rem > 16 { 16 } else { rem }
+            // Check if remaining tail is a strict prefix of a longer mapping (wait for next key in interactive mode!)
+            if force_flush == 0 && g_map_depth == 0 && ST.is_headless() == 0 && ST.is_embed() == 0 && rem <= 16 {
+                let tail = str.slice(raw_keys, tok_start, n)
+                let exact_tail = ST.keymap_find_exact(cur_b, km_mode, tail)
+                let has_longer = ST.keymap_has_longer_prefix(cur_b, km_mode, tail)
+                if has_longer == 1 && (exact_tail < 0 || ST.km_nowait(exact_tail) == 0) {
+                    // Only wait if no exact match at the end has nowait=1 (e.g. which-key triggers have nowait=1!)
+                    g_map_pending = tail
+                    g_map_pending_ts = pos.epoch_ms()
+                    return
+                }
+            }
             var try_l = max_try
             var kmi: i64 = -1
             while try_l >= 1 {
                 let cand = str.slice(raw_keys, tok_start, tok_start + try_l)
-                let found = ST.keymap_find_exact(ST.cur_buf(), km_mode, cand)
+                let found = ST.keymap_find_exact(cur_b, km_mode, cand)
                 if found >= 0 { kmi = found; i = tok_start + try_l; break }
                 try_l -= 1
             }
             if kmi >= 0 {
+                // Push remaining unprocessed tail into shared input queue so vim.fn.getchar(0) (e.g. which-key) sees fast bursts!
+                let had_tail = if g_map_depth == 0 && i < n { 1 } else { 0 }
+                if had_tail == 1 {
+                    ST.input_push(str.slice(raw_keys, i, n))
+                    i = n
+                }
                 g_map_depth += 1
                 let cb = ST.km_cb(kmi)
                 if V.kind(cb) == VK_FUNC {
@@ -947,15 +992,30 @@ pub fn feed_keys(raw_keys: str, remap: i64, ex_fn: fn(str) -> i64, lua_fn: fn(i6
                     if ST.km_expr(kmi) == 1 && str.len(V.as_str(res)) > 0 {
                         let ld = V.as_str(V.tbl_get_s(ST.vars_g(), "mapleader"))
                         let ll = V.as_str(V.tbl_get_s(ST.vars_g(), "maplocalleader"))
-                        feed_keys(U.replace_termcodes(V.as_str(res), 1, 1, ld, ll), 0, ex_fn, lua_fn)
+                        feed_keys_impl(U.replace_termcodes(V.as_str(res), 1, 1, ld, ll), 0, 1, ex_fn, lua_fn, expr_fn)
+                    }
+                } else if ST.km_expr(kmi) == 1 {
+                    let eval_s = expr_fn(ST.km_rhs(kmi))
+                    if str.len(eval_s) > 0 {
+                        let ld = V.as_str(V.tbl_get_s(ST.vars_g(), "mapleader"))
+                        let ll = V.as_str(V.tbl_get_s(ST.vars_g(), "maplocalleader"))
+                        feed_keys_impl(U.replace_termcodes(eval_s, 1, 1, ld, ll), if ST.km_noremap(kmi) == 1 { 0 } else { 1 }, 1, ex_fn, lua_fn, expr_fn)
                     }
                 } else {
                     let ld = V.as_str(V.tbl_get_s(ST.vars_g(), "mapleader"))
                     let ll = V.as_str(V.tbl_get_s(ST.vars_g(), "maplocalleader"))
                     let rhs_exp = U.replace_termcodes(ST.km_rhs(kmi), 1, 1, ld, ll)
-                    feed_keys(rhs_exp, if ST.km_noremap(kmi) == 1 { 0 } else { 1 }, ex_fn, lua_fn)
+                    feed_keys_impl(rhs_exp, if ST.km_noremap(kmi) == 1 { 0 } else { 1 }, 1, ex_fn, lua_fn, expr_fn)
                 }
                 g_map_depth -= 1
+                if had_tail == 1 && ST.input_has() == 1 {
+                    var rem_sb = StringBuilder.with_capacity(32)
+                    while ST.input_has() == 1 { rem_sb.push_str(ST.input_pop_token()) }
+                    let rem_keys = rem_sb.finish()
+                    if str.len(rem_keys) > 0 {
+                        feed_keys_impl(rem_keys, remap, force_flush, ex_fn, lua_fn, expr_fn)
+                    }
+                }
                 continue
             }
         }
@@ -1006,7 +1066,7 @@ pub fn feed_keys(raw_keys: str, remap: i64, ex_fn: fn(str) -> i64, lua_fn: fn(i6
         } else if str.eq(m, "c") == 1 {
             handle_cmdline_key(k_code, k_str, ex_fn)
         } else {
-            handle_normal_or_visual_key(k_code, k_str, ex_fn, lua_fn)
+            handle_normal_or_visual_key(k_code, k_str, ex_fn, lua_fn, expr_fn)
             if g_ins_one_normal == 1 && str.eq(ST.get_mode(), "n") == 1 && g_op == 0 && g_prefix == 0 {
                 g_ins_one_normal = 0; ST.set_mode("i")
             }
@@ -1014,7 +1074,7 @@ pub fn feed_keys(raw_keys: str, remap: i64, ex_fn: fn(str) -> i64, lua_fn: fn(i6
     }
 }
 
-fn handle_normal_or_visual_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn: fn(i64, i64) -> i64) {
+fn handle_normal_or_visual_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn: fn(i64, i64) -> i64, expr_fn: fn(str) -> str) {
     let b = ST.cur_buf(); let w = ST.cur_win()
     let m = ST.get_mode()
     let is_vis = if str.eq(m, "v") == 1 || str.eq(m, "V") == 1 || str.eq(m, U.utf8_encode(22)) == 1 { 1 } else { 0 }
@@ -1037,15 +1097,15 @@ fn handle_normal_or_visual_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn
     // Special arrow/navigation keys in Normal/Visual
     if str.len(k_str) == 3 && str.byte_at(k_str, 0) == K_SPECIAL {
         let k1 = str.byte_at(k_str, 1); let k2 = str.byte_at(k_str, 2)
-        if k1 == 107 && k2 == 117 { handle_normal_or_visual_key(107, "k", ex_fn, lua_fn) }
-        else if k1 == 107 && k2 == 100 { handle_normal_or_visual_key(106, "j", ex_fn, lua_fn) }
-        else if k1 == 107 && k2 == 108 { handle_normal_or_visual_key(104, "h", ex_fn, lua_fn) }
-        else if k1 == 107 && k2 == 114 { handle_normal_or_visual_key(108, "l", ex_fn, lua_fn) }
-        else if k1 == 107 && k2 == 104 { handle_normal_or_visual_key(48, "0", ex_fn, lua_fn) }
-        else if k1 == 64 && k2 == 55 { handle_normal_or_visual_key(36, "$", ex_fn, lua_fn) }
-        else if k1 == 107 && k2 == 68 { handle_normal_or_visual_key(120, "x", ex_fn, lua_fn) }
-        else if k1 == 107 && k2 == 80 { handle_normal_or_visual_key(2, U.utf8_encode(2), ex_fn, lua_fn) }
-        else if k1 == 107 && k2 == 78 { handle_normal_or_visual_key(6, U.utf8_encode(6), ex_fn, lua_fn) }
+        if k1 == 107 && k2 == 117 { handle_normal_or_visual_key(107, "k", ex_fn, lua_fn, expr_fn) }
+        else if k1 == 107 && k2 == 100 { handle_normal_or_visual_key(106, "j", ex_fn, lua_fn, expr_fn) }
+        else if k1 == 107 && k2 == 108 { handle_normal_or_visual_key(104, "h", ex_fn, lua_fn, expr_fn) }
+        else if k1 == 107 && k2 == 114 { handle_normal_or_visual_key(108, "l", ex_fn, lua_fn, expr_fn) }
+        else if k1 == 107 && k2 == 104 { handle_normal_or_visual_key(48, "0", ex_fn, lua_fn, expr_fn) }
+        else if k1 == 64 && k2 == 55 { handle_normal_or_visual_key(36, "$", ex_fn, lua_fn, expr_fn) }
+        else if k1 == 107 && k2 == 68 { handle_normal_or_visual_key(120, "x", ex_fn, lua_fn, expr_fn) }
+        else if k1 == 107 && k2 == 80 { handle_normal_or_visual_key(2, U.utf8_encode(2), ex_fn, lua_fn, expr_fn) }
+        else if k1 == 107 && k2 == 78 { handle_normal_or_visual_key(6, U.utf8_encode(6), ex_fn, lua_fn, expr_fn) }
         return
     }
 
@@ -1077,7 +1137,7 @@ fn handle_normal_or_visual_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn
                 ST.set_last_exec_reg(reg_c)
                 let body = ST.reg_get_text(U.utf8_encode(reg_c))
                 var rep: i64 = 0
-                while rep < cnt { feed_keys(body, 1, ex_fn, lua_fn); rep += 1 }
+                while rep < cnt { feed_keys(body, 1, ex_fn, lua_fn, expr_fn); rep += 1 }
             }
             reset_pending(); return
         }
@@ -1461,7 +1521,7 @@ fn handle_normal_or_visual_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn
     if k == 5 { ST.win_set_top(w, ST.win_get_top(w) + cnt); reset_pending(); return }
     if k == 25 { ST.win_set_top(w, ST.win_get_top(w) - cnt); reset_pending(); return }
     if k == 46 { // . repeat
-        if str.len(ST.dot_keys()) > 0 { feed_keys(ST.dot_keys(), 0, ex_fn, lua_fn) }
+        if str.len(ST.dot_keys()) > 0 { feed_keys(ST.dot_keys(), 0, ex_fn, lua_fn, expr_fn) }
         reset_pending(); return
     }
     reset_pending()

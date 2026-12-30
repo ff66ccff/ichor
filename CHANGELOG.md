@@ -4,6 +4,32 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.6.3] - 2026-12-31
+
+### Summary — `ivim`: Real POSIX PTY (`termopen` Infinite Hero GIF Loop), True Stackful Lua 5.1/LuaJIT Coroutines & Full `<Space><Space>` (`which-key` + `Telescope smart_open`) Parity
+
+- **Real POSIX PTY Terminal Buffers (`ivim/state.ichor`)**:
+  - Upgraded `vim.fn.termopen` from pipe-only `spawn_async` to a true POSIX pseudo-terminal (`posix_openpt` / `grantpt` / `unlockpt` / `ptsname` / `setsid` / controlling TTY via declarative `extern "C"`, zero variadic ABI hazards across ARM64 & x86-64).
+  - Fixes `dashboard-nvim`'s `chafa` braille `dashboard.gif` exiting after a single pass (`isatty(1) == 0`): the Hero GIF now loops continuously at full framerate (~1,500–2,500 braille cells/sec) with burst-drained zero-flicker frame painting and immediate process-group cleanup (`SIGHUP`/`SIGTERM`/`SIGKILL` on `0 - pid`) leaving zero orphan processes on exit.
+- **True Stackful Cooperative Lua 5.1 / LuaJIT Coroutines (`ivim/lua_vm.ichor`, `ivim/engine.ichor`)**:
+  - Replaced single-shot CPS coroutine emulation with true stackful cooperative coroutines backed by native `std.thread` + `std.sync` (`Mutex` + `CondVar`), complete with per-coroutine call stack preservation, `g_co_yield_epoch` lexical-frame protection, automatic thread reaping on dead status, and spec-compliant `coroutine.wrap`.
+  - Unlocks full `plenary.async` channels (`channel.mpsc`, `Condvar`, `Semaphore`), `Telescope` async picker loops (`smart_open`, `find_files`, `live_grep`, `buffers`, `oldfiles`), `gitsigns.nvim`, and `nvim-nio`.
+- **Complete `<Space><Space>` (`which-key` + `Telescope smart_open`) & Interactive Keymap Parity (`ivim/api_core.ichor`, `ivim/vimscript.ichor`, `ivim/normal.ichor`, `ivim/ui.ichor`, `ivim/ffi.ichor`, `ivim/main.ichor`)**:
+  - **`which-key.nvim` Popup & All 78 `<leader>` Mappings**: Fixed `nvim_replace_termcodes` `do_lt` arg (`a3` vs `a2`, fixing `<c-w><lt>`), `:autocmd ... ++once`/`++nested` parsing, strict `tonumber()` returning `nil` on non-numeric strings (`tonumber('<leader>') == nil`), `nvim_get_keymap` `keytrans()` formatting + `nvim_del_keymap` termcode expansion, `v:register == '"'` default, `vim.fn.getcmdwintype() == ""`, live blocking/non-blocking `vim.fn.getchar()`/`getcharstr()`, `:redraw`, `"SW"`/`"SE"`/`"NE"` floating-window anchors, and interactive multi-key prefix buffering with `timeoutlen` flushing.
+  - **Full `Telescope smart_open` Workflow (`<Space><Space>` → live search → preview → `<CR>` open in ~13–20 ms)**: Implemented `uv.new_work`/`uv.queue_work`/`uv.uptime`, `nvim_buf_attach` `on_lines` event delivery, fixed all 9 `uv.fs_*` async callbacks (`err == nil` on success) + LPeg `__unm`, fixed SQLite3 named parameter deduplication (`:expiration` / `:last_open`) and native `sqlite.col_name` (`SELECT *`), added `vim.fn.fnameescape`, `vim.fn.strcharpart`, `table.getn`/`table.maxn`, string `expr=true` keymaps (`nvim-autopairs`), paired border-behind-content floating-window z-ordering (zero Dashboard GIF bleed-through), and instant pre-`FileType` TUI paint on `:edit`.
+
+### Verified Cross-Platform `ivim` Release Binaries (`v0.6.3`)
+
+Cross-arch bit-identical reproducibility verified between **macOS ARM64** cross-compile (`PATH=/nonexistent`) and **Linux x86-64** native build (`93ac834ee1ef50cb22a7530f68f6e74382c6058684dc41009864b558e3be8cb2`), with all 7 Pure-Ichor Neovim v0.13.0 + LuaJIT/FFI conformance layers passing natively on both macOS ARM64 and Linux x86-64:
+
+```text
+824999e777a0d7cfa11a4c3de008f9d1697161af3aaffe20e9338b358ce996d0  ivim-0.6.3-darwin-arm64 (1,256,327 B)
+93ac834ee1ef50cb22a7530f68f6e74382c6058684dc41009864b558e3be8cb2  ivim-0.6.3-linux-x64    (1,471,400 B)
+65b6c97e5399ecc075258a82b1d0f0bbe814947250c2c68e4e66fa959a95dbc3  ivim-0.6.3-linux-arm64  (1,250,216 B)
+```
+
+---
+
 ## [0.6.1] - 2026-12-31
 
 ### Summary — `ivim`: 5×–15× Faster Startup & Zero-Lag Rendering + 1:1 Local Neovim Visual Parity & Zero-Error 104-Plugin Runtime

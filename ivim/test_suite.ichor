@@ -483,6 +483,85 @@ pub fn main() -> i64 {
       local fp = assert(io.open(sf, 'w')); fp:write('abcdef'); fp:close()
       local fp2 = assert(io.open(sf, 'r')); assert(fp2:seek('end') == 6); fp2:close()
       vim.uv.fs_unlink(sf)
+
+      -- 9. v0.6.3: True stackful coroutines, strict tonumber, <lt> do_lt, :au ++once, keytrans/keymap_del,
+      --    fnameescape/getcmdwintype/strcharpart, uv.fs_* async err==nil, uv.new_work, on_lines, SW float anchor, SQLite param dedup
+      local co2 = coroutine.create(function(x)
+        local y = coroutine.yield(x + 1)
+        local z = coroutine.yield(y * 10)
+        return z + 5
+      end)
+      assert(coroutine.status(co2) == 'suspended')
+      local c1, v1 = coroutine.resume(co2, 10)
+      local c2, v2 = coroutine.resume(co2, 3)
+      local c3, v3 = coroutine.resume(co2, 7)
+      assert(c1 and v1 == 11 and c2 and v2 == 30 and c3 and v3 == 12 and coroutine.status(co2) == 'dead', 'co2')
+      local gen = coroutine.wrap(function() coroutine.yield('a'); coroutine.yield('b'); return 'c' end)
+      assert(gen() == 'a' and gen() == 'b' and gen() == 'c', 'co.wrap')
+      assert(tonumber('<leader>') == nil and tonumber('hello.world') == nil and tonumber('42') == 42 and tonumber('3.5') == 3.5 and tonumber('0xff') == 255, 'tonumber')
+      assert(vim.api.nvim_replace_termcodes('<c-w><lt>', false, true, true) == string.char(23) .. '<', 'termcodes_lt')
+      assert(vim.v.register == string.char(34) and vim.fn.getcmdwintype() == '' and vim.fn.fnameescape('a b.txt') == 'a' .. string.char(92) .. ' b.txt', 'vreg_fname')
+      assert(vim.fn.strcharpart('──Title──', 2, 5) == 'Title' and table.getn({1, 2, 3}) == 3, 'strcharpart_getn')
+      local once_n = 0
+      _G.__ivim_once_hit = function() once_n = once_n + 1 end
+      vim.cmd([[au User IvimOnceTest ++once lua __ivim_once_hit()]])
+      vim.api.nvim_exec_autocmds('User', { pattern = 'IvimOnceTest' })
+      vim.api.nvim_exec_autocmds('User', { pattern = 'IvimOnceTest' })
+      assert(once_n == 1, 'au_once')
+      vim.api.nvim_set_keymap('n', '<Plug>IvimTestKey', ':echo 1<CR>', { noremap = true })
+      local km_found = false
+      for _, km in ipairs(vim.api.nvim_get_keymap('n')) do
+        if km.lhs == '<Plug>IvimTestKey' then km_found = true end
+      end
+      assert(km_found == true, 'km_found')
+      vim.api.nvim_del_keymap('n', '<Plug>IvimTestKey')
+      local km_after = false
+      for _, km in ipairs(vim.api.nvim_get_keymap('n')) do
+        if km.lhs == '<Plug>IvimTestKey' then km_after = true end
+      end
+      assert(km_after == false, 'km_del')
+      local u_err, u_fd = 'init', nil
+      local tf2 = vim.fn.tempname()
+      vim.uv.fs_open(tf2, 'w', 438, function(e, f) u_err = e; u_fd = f end)
+      assert(u_err == nil and u_fd ~= nil, 'fs_open')
+      vim.uv.fs_write(u_fd, 'ok', -1, function(e) assert(e == nil, 'fs_write') end)
+      vim.uv.fs_close(u_fd, function(e) assert(e == nil, 'fs_close') end)
+      vim.uv.fs_stat(tf2, function(e, st2) assert(e == nil and st2 and st2.size == 2, 'fs_stat') end)
+      vim.uv.fs_unlink(tf2)
+      local work_res = nil
+      local wp = vim.uv.new_work(function(a, b) return a + b end, function(s) work_res = s end)
+      vim.uv.queue_work(wp, 19, 23)
+      vim.wait(100, function() return work_res ~= nil end)
+      assert(work_res == 42, 'uv_work')
+      local ol_hits = 0
+      local ab = vim.api.nvim_create_buf(false, true)
+      vim.api.nvim_buf_attach(ab, false, { on_lines = function() ol_hits = ol_hits + 1 end })
+      vim.api.nvim_buf_set_lines(ab, 0, -1, false, { 'changed' })
+      vim.wait(50, function() return ol_hits > 0 end)
+      assert(ol_hits >= 1, 'on_lines')
+      local sw_w = vim.api.nvim_open_win(ab, false, { relative = 'editor', anchor = 'SW', row = 20, col = 0, width = 30, height = 5 })
+      assert(vim.api.nvim_win_get_position(sw_w)[1] == 15, 'sw_open')
+      vim.api.nvim_win_set_height(sw_w, 8)
+      assert(vim.api.nvim_win_get_position(sw_w)[1] == 12, 'sw_resize')
+      vim.api.nvim_win_close(sw_w, true)
+      local sq = ffi.load('sqlite3')
+      local dbp = ffi.new('void*[1]')
+      assert(sq.sqlite3_open(':memory:', dbp) == 0, 'sq_open')
+      assert(sq.sqlite3_exec(dbp[0], 'CREATE TABLE t (id INTEGER PRIMARY KEY, last_open INTEGER, exp INTEGER)', nil, nil, nil) == 0, 'sq_ddl')
+      local stp = ffi.new('void*[1]')
+      local up_sql = 'INSERT INTO t (id, last_open, exp) VALUES (:id, :last_open, :exp) ON CONFLICT(id) DO UPDATE SET last_open = :last_open, exp = :exp'
+      assert(sq.sqlite3_prepare_v2(dbp[0], up_sql, -1, stp, nil) == 0, 'sq_prep')
+      assert(sq.sqlite3_bind_parameter_count(stp[0]) == 3, 'sq_dedup_cnt')
+      assert(ffi.string(sq.sqlite3_bind_parameter_name(stp[0], 2)) == ':last_open', 'sq_dedup_nm')
+      sq.sqlite3_bind_int(stp[0], 1, 7); sq.sqlite3_bind_int(stp[0], 2, 123); sq.sqlite3_bind_int(stp[0], 3, 456)
+      assert(sq.sqlite3_step(stp[0]) == 101, 'sq_step_ins')
+      sq.sqlite3_finalize(stp[0])
+      local stp2 = ffi.new('void*[1]')
+      assert(sq.sqlite3_prepare_v2(dbp[0], 'SELECT * FROM t', -1, stp2, nil) == 0, 'sq_prep_sel')
+      assert(sq.sqlite3_step(stp2[0]) == 100, 'sq_step_sel')
+      assert(ffi.string(sq.sqlite3_column_name(stp2[0], 1)) == 'last_open', 'sq_col_name')
+      sq.sqlite3_finalize(stp2[0])
+      sq.sqlite3_close(dbp[0])
       return 1
     ", 0)
     if LUA.has_err() == 1 { eprintln(str.concat("L12 ERR: ", LUA.err_str())) }

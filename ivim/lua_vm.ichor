@@ -246,9 +246,18 @@ static mut g_stack_fn: Vec[i64] = 0
 static mut g_err_stack: StrVec = 0
 static mut g_cur_co: i64 = -1
 
-// Coroutines
+// Coroutines (True Stackful Cooperative Lua 5.1/LuaJIT Coroutines via Native OS Threads!)
 static mut g_co_fn: Vec[i64] = 0
-static mut g_co_status: Vec[i64] = 0 // 0=suspended, 1=running, 2=dead
+static mut g_co_status: Vec[i64] = 0   // 0=suspended, 1=running, 2=dead
+static mut g_co_started: Vec[i64] = 0  // 0=not spawned, 1=spawned
+static mut g_co_mu: Vec[i64] = 0       // raw OS mutex handle
+static mut g_co_cv_go: Vec[i64] = 0    // raw OS condvar (parent -> child)
+static mut g_co_cv_back: Vec[i64] = 0  // raw OS condvar (child -> parent)
+static mut g_co_turn: Vec[i64] = 0     // 0=parent's turn, 1=child's turn
+static mut g_co_xfer: Vec[i64] = 0     // transfer list vid (resume args or yield/return vals)
+static mut g_co_xerr: Vec[i64] = 0     // 1 if child terminated with Lua error
+static mut g_co_thr: Vec[i64] = 0      // raw OS thread handle
+static mut g_co_yield_epoch: i64 = 0   // incremented on any yield to protect live env frames
 static mut g_co_cap_done: i64 = 0
 static mut g_co_cap_vals: Vec[i64] = 0
 
@@ -399,6 +408,15 @@ pub fn init() {
     g_cur_co = -1
     g_co_fn = Vec.with_capacity(32)
     g_co_status = Vec.with_capacity(32)
+    g_co_started = Vec.with_capacity(32)
+    g_co_mu = Vec.with_capacity(32)
+    g_co_cv_go = Vec.with_capacity(32)
+    g_co_cv_back = Vec.with_capacity(32)
+    g_co_turn = Vec.with_capacity(32)
+    g_co_xfer = Vec.with_capacity(32)
+    g_co_xerr = Vec.with_capacity(32)
+    g_co_thr = Vec.with_capacity(32)
+    g_co_yield_epoch = 0
     g_co_cap_done = 0
     g_co_cap_vals = Vec.with_capacity(16)
     g_mret = Vec.with_capacity(16)
@@ -738,6 +756,29 @@ fn try_num(vid: i64) -> i64 {
     0
 }
 
+fn is_valid_lua_float(s: str) -> i64 {
+    let n = str.len(s)
+    if n == 0 { return 0 }
+    var i: i64 = 0
+    let c0 = str.byte_at(s, 0)
+    if c0 == 43 || c0 == 45 { i = 1 }
+    var digits: i64 = 0
+    while i < n && str.byte_at(s, i) >= 48 && str.byte_at(s, i) <= 57 { digits += 1; i += 1 }
+    if i < n && str.byte_at(s, i) == 46 {
+        i += 1
+        while i < n && str.byte_at(s, i) >= 48 && str.byte_at(s, i) <= 57 { digits += 1; i += 1 }
+    }
+    if digits == 0 { return 0 }
+    if i < n && (str.byte_at(s, i) == 101 || str.byte_at(s, i) == 69) {
+        i += 1
+        if i < n && (str.byte_at(s, i) == 43 || str.byte_at(s, i) == 45) { i += 1 }
+        var ed: i64 = 0
+        while i < n && str.byte_at(s, i) >= 48 && str.byte_at(s, i) <= 57 { ed += 1; i += 1 }
+        if ed == 0 { return 0 }
+    }
+    if i == n { 1 } else { 0 }
+}
+
 fn to_num_val(vid: i64) -> i64 {
     let k = V.kind(vid)
     if k == VK_INT || k == VK_FLOAT { return vid }
@@ -749,9 +790,10 @@ fn to_num_val(vid: i64) -> i64 {
             return parse_radix_int(str.slice(s, 2, str.len(s)), 16)
         }
         if str.contains(s, ".") == 1 || str.contains(s, "e") == 1 || str.contains(s, "E") == 1 {
+            if is_valid_lua_float(s) == 0 { return VID_NIL }
             return V.mk_float(pos.str_to_f64(s))
         }
-        return V.mk_int(str.to_i64(s))
+        return parse_radix_int(s, 10)
     }
     VID_NIL
 }
@@ -1451,6 +1493,7 @@ pub fn call_val(fn_vid: i64, args_vid: i64, host: fn(i64, i64) -> i64) -> i64 {
             }
         }
         let saved_cl = g_cl_ast.len()
+        let saved_cye = g_co_yield_epoch
         let saved_env = g_env_parent.len()
         let saved_eb = g_eb_val.len()
         let fe = new_env(penv, va)
@@ -1474,7 +1517,7 @@ pub fn call_val(fn_vid: i64, args_vid: i64, host: fn(i64, i64) -> i64) -> i64 {
         else if g_ret_flag == 0 && g_yield_flag == 0 { g_mret.clear(); res = VID_NIL }
         g_ret_flag = saved_ret
         g_brk_flag = saved_brk
-        if g_cl_ast.len() == saved_cl {
+        if g_cl_ast.len() == saved_cl && g_co_yield_epoch == saved_cye {
             while g_env_parent.len() > saved_env {
                 let _ = g_env_parent.pop(); let _ = g_env_bhead.pop(); let _ = g_env_va.pop()
             }
@@ -2564,11 +2607,56 @@ fn call_io_lib(fid: i64, args: i64) -> i64 {
     set_mret1(VID_NIL); VID_NIL
 }
 
+fn co_thread_main(cid: i64, host: fn(i64, i64) -> i64) -> i64 {
+    let ca = g_co_xfer[cid]
+    let _ = call_val(g_co_fn[cid], ca, host)
+    let mu = g_co_mu[cid]
+    let cv_back = g_co_cv_back[cid]
+    if g_err_flag == 1 {
+        let el = V.mk_list()
+        V.tbl_set_i(el, 1, g_err_val)
+        V.tbl_set_argn(el, 1)
+        clear_err()
+        sync.mutex_lock(mu)
+        g_co_xfer[cid] = el
+        g_co_xerr[cid] = 1
+        g_co_status[cid] = 2
+        g_co_turn[cid] = 0
+        sync.cond_signal(cv_back)
+        sync.mutex_unlock(mu)
+    } else {
+        let rl = V.mk_list()
+        var i: i64 = 0
+        while i < g_mret.len() {
+            V.tbl_set_i(rl, i + 1, g_mret[i])
+            i += 1
+        }
+        V.tbl_set_argn(rl, g_mret.len())
+        sync.mutex_lock(mu)
+        g_co_xfer[cid] = rl
+        g_co_xerr[cid] = 0
+        g_co_status[cid] = 2
+        g_co_turn[cid] = 0
+        sync.cond_signal(cv_back)
+        sync.mutex_unlock(mu)
+    }
+    0
+}
+
 fn call_co_lib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
     let a1 = V.tbl_get_i(args, 1)
     if fid == BI_CO_CREATE {
         let cid = g_co_fn.len()
-        g_co_fn.push(a1); g_co_status.push(0)
+        g_co_fn.push(a1)
+        g_co_status.push(0)
+        g_co_started.push(0)
+        g_co_mu.push(0)
+        g_co_cv_go.push(0)
+        g_co_cv_back.push(0)
+        g_co_turn.push(0)
+        g_co_xfer.push(0)
+        g_co_xerr.push(0)
+        g_co_thr.push(0)
         let r = V.mk_thread(cid); set_mret1(r); return r
     }
     if fid == BI_CO_STATUS {
@@ -2581,40 +2669,102 @@ fn call_co_lib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
     }
     if fid == BI_CO_RESUME {
         let cid = V.thread_id(a1)
-        if cid < 0 || g_co_status[cid] == 2 {
+        if cid < 0 || cid >= g_co_status.len() || g_co_status[cid] == 2 {
             g_mret.clear(); g_mret.push(VID_FALSE); g_mret.push(V.mk_str("cannot resume dead coroutine"))
             return VID_FALSE
         }
-        g_co_status[cid] = 1
-        let prev_co = g_cur_co
-        let prev_yf = g_yield_flag
-        g_cur_co = a1
-        g_yield_flag = 0
-        let ca = V.mk_list()
-        var i: i64 = 2
-        while i <= V.tbl_len(args) { V.tbl_set_i(ca, i - 1, V.tbl_get_i(args, i)); i += 1 }
-        let _ = call_val(g_co_fn[cid], ca, host)
-        g_cur_co = prev_co
-        let did_yield = g_yield_flag
-        g_yield_flag = prev_yf
-        g_co_status[cid] = 2
-        if did_yield == 1 {
-            // Unwound cleanly out of non-CPS coroutine.yield: return (true, yielded...) with dead status
-            var sv_y = Vec.with_capacity(g_mret.len() + 1)
-            i = 0; while i < g_mret.len() { sv_y.push(g_mret[i]); i += 1 }
-            g_mret.clear(); g_mret.push(VID_TRUE)
-            i = 0; while i < sv_y.len() { g_mret.push(sv_y[i]); i += 1 }
-            return VID_TRUE
-        }
-        if g_err_flag == 1 {
-            let ev = g_err_val; clear_err()
-            g_mret.clear(); g_mret.push(VID_FALSE); g_mret.push(ev)
+        if g_co_status[cid] == 1 {
+            g_mret.clear(); g_mret.push(VID_FALSE); g_mret.push(V.mk_str("cannot resume non-suspended coroutine"))
             return VID_FALSE
         }
-        var sv = Vec.with_capacity(g_mret.len() + 1)
-        i = 0; while i < g_mret.len() { sv.push(g_mret[i]); i += 1 }
-        g_mret.clear(); g_mret.push(VID_TRUE)
-        i = 0; while i < sv.len() { g_mret.push(sv[i]); i += 1 }
+        let an = args_len(args)
+        let ca = V.mk_list()
+        var i: i64 = 2
+        while i <= an { V.tbl_set_i(ca, i - 1, V.tbl_get_i(args, i)); i += 1 }
+        V.tbl_set_argn(ca, if an > 1 { an - 1 } else { 0 })
+
+        // Save caller VM state onto caller's native stack
+        let sv_co = g_cur_co
+        let sv_ret = g_ret_flag
+        let sv_brk = g_brk_flag
+        let sv_yf = g_yield_flag
+        let sv_err = g_err_flag
+        let sv_ev = g_err_val
+        let sv_cd = g_call_depth
+        var sv_ss = StrVec.with_capacity(g_stack_src.len() + 1)
+        var sv_sf = Vec.with_capacity(g_stack_fn.len() + 1)
+        i = 0; while i < g_stack_src.len() { sv_ss.push(g_stack_src.get(i)); i += 1 }
+        i = 0; while i < g_stack_fn.len() { sv_sf.push(g_stack_fn[i]); i += 1 }
+        g_stack_src.clear(); g_stack_fn.clear()
+
+        g_cur_co = a1
+        g_ret_flag = 0; g_brk_flag = 0; g_yield_flag = 0
+        g_err_flag = 0; g_err_val = VID_NIL
+        g_call_depth = 0
+        g_mret.clear()
+
+        if g_co_started[cid] == 0 {
+            let mu = sync.mutex_new()
+            let cv_go = sync.cond_new()
+            let cv_back = sync.cond_new()
+            g_co_mu[cid] = mu
+            g_co_cv_go[cid] = cv_go
+            g_co_cv_back[cid] = cv_back
+            g_co_started[cid] = 1
+            g_co_xfer[cid] = ca
+            g_co_xerr[cid] = 0
+            g_co_status[cid] = 1
+            g_co_turn[cid] = 1
+            g_co_thr[cid] = thread.spawn(|c: i64| -> i64 { co_thread_main(c, host) }, cid)
+            sync.mutex_lock(mu)
+            while g_co_turn[cid] == 1 { sync.cond_wait(cv_back, mu) }
+            sync.mutex_unlock(mu)
+        } else {
+            let mu = g_co_mu[cid]
+            let cv_go = g_co_cv_go[cid]
+            let cv_back = g_co_cv_back[cid]
+            sync.mutex_lock(mu)
+            g_co_xfer[cid] = ca
+            g_co_xerr[cid] = 0
+            g_co_status[cid] = 1
+            g_co_turn[cid] = 1
+            sync.cond_signal(cv_go)
+            while g_co_turn[cid] == 1 { sync.cond_wait(cv_back, mu) }
+            sync.mutex_unlock(mu)
+        }
+
+        let res_list = g_co_xfer[cid]
+        let had_err = g_co_xerr[cid]
+
+        // Reap finished coroutine OS thread & sync primitives immediately
+        if g_co_status[cid] == 2 {
+            if g_co_thr[cid] != 0 { let _ = thread.join(g_co_thr[cid]); g_co_thr[cid] = 0 }
+            if g_co_cv_go[cid] != 0 { sync.cond_free(g_co_cv_go[cid]); g_co_cv_go[cid] = 0 }
+            if g_co_cv_back[cid] != 0 { sync.cond_free(g_co_cv_back[cid]); g_co_cv_back[cid] = 0 }
+            if g_co_mu[cid] != 0 { sync.mutex_free(g_co_mu[cid]); g_co_mu[cid] = 0 }
+        }
+
+        // Restore caller VM state
+        g_cur_co = sv_co
+        g_ret_flag = sv_ret; g_brk_flag = sv_brk; g_yield_flag = sv_yf
+        g_err_flag = sv_err; g_err_val = sv_ev
+        g_call_depth = sv_cd
+        g_stack_src.clear(); g_stack_fn.clear()
+        i = 0; while i < sv_ss.len() { g_stack_src.push(sv_ss.get(i)); i += 1 }
+        i = 0; while i < sv_sf.len() { g_stack_fn.push(sv_sf[i]); i += 1 }
+
+        if had_err == 1 {
+            g_mret.clear(); g_mret.push(VID_FALSE); g_mret.push(V.tbl_get_i(res_list, 1))
+            return VID_FALSE
+        }
+        g_mret.clear()
+        g_mret.push(VID_TRUE)
+        let rn = args_len(res_list)
+        i = 1
+        while i <= rn {
+            g_mret.push(V.tbl_get_i(res_list, i))
+            i += 1
+        }
         return VID_TRUE
     }
     if fid == BI_CO_RUN {
@@ -2622,70 +2772,49 @@ fn call_co_lib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
         if g_cur_co >= 0 { g_mret.push(g_cur_co); g_mret.push(VID_FALSE); return g_cur_co }
         g_mret.push(VID_NIL); g_mret.push(VID_TRUE); return VID_NIL
     }
-    if fid == BI_CO_CAP_CB {
-        let an = args_len(args)
-        g_co_cap_vals.clear()
-        var ci: i64 = 1
-        while ci <= an { g_co_cap_vals.push(V.tbl_get_i(args, ci)); ci += 1 }
-        g_co_cap_done = 1
-        set_mret1(VID_NIL); return VID_NIL
-    }
     if fid == BI_CO_YIELD {
-        let an = args_len(args)
-        let a2 = V.tbl_get_i(args, 2)
-        // Standard Neovim / gitsigns / plenary CPS async yield(argc, pfunc, arg1, ...)
-        if an >= 2 && V.kind(a1) == VK_INT && V.kind(a2) == VK_FUNC {
-            let want_argc = V.as_int(a1)
-            let prev_done = g_co_cap_done
-            var prev_vals = Vec.with_capacity(g_co_cap_vals.len() + 1)
-            var pi: i64 = 0
-            while pi < g_co_cap_vals.len() { prev_vals.push(g_co_cap_vals[pi]); pi += 1 }
-            g_co_cap_done = 0
-            g_co_cap_vals.clear()
-
-            let ca = V.mk_list()
-            var ai: i64 = 1
-            while ai < want_argc {
-                let sv = if ai + 2 <= an { V.tbl_get_i(args, ai + 2) } else { VID_NIL }
-                V.tbl_set_i(ca, ai, sv)
-                ai += 1
-            }
-            V.tbl_set_i(ca, want_argc, V.mk_func(BI_CO_CAP_CB, "co_cb"))
-            V.tbl_set_argn(ca, want_argc)
-            let _ = call_val(a2, ca, host)
-
-            // If pfunc completed asynchronously (e.g. vim.system / uv.spawn), pump briefly until done!
-            if g_co_cap_done == 0 && g_err_flag == 0 {
-                let br = V.tbl_get_s(g_G, "__nvim_bridge")
-                let pump = if V.kind(br) == VK_TABLE { V.tbl_get_s(br, "co_pump") } else { VID_NIL }
-                if V.kind(pump) == VK_FUNC {
-                    let t0 = pos.epoch_ms()
-                    while g_co_cap_done == 0 && (pos.epoch_ms() - t0) < 60 {
-                        let pr = V.as_int(call_val(pump, V.mk_list(), host))
-                        if pr < 0 { break } // nothing active (e.g. nio event.wait()) -> suspend immediately!
-                        if g_co_cap_done == 0 && pr == 0 { sys.sleep_ms(1) }
-                    }
-                }
-            }
-
-            g_mret.clear()
-            let got_res = g_co_cap_done
-            if got_res == 1 {
-                var ri: i64 = 0
-                while ri < g_co_cap_vals.len() { g_mret.push(g_co_cap_vals[ri]); ri += 1 }
-            } else {
-                // Waiting on an indefinite future event -> suspend coroutine cleanly!
-                if g_cur_co >= 0 { g_yield_flag = 1 }
-            }
-            g_co_cap_done = prev_done
-            g_co_cap_vals.clear()
-            pi = 0; while pi < prev_vals.len() { g_co_cap_vals.push(prev_vals[pi]); pi += 1 }
-            return if g_mret.len() > 0 { g_mret[0] } else { VID_NIL }
+        if g_cur_co < 0 {
+            raise_err("attempt to yield from outside a coroutine")
+            return VID_NIL
         }
+        let cid = V.thread_id(g_cur_co)
+        let an = args_len(args)
+        let yl = V.mk_list()
+        var i: i64 = 1
+        while i <= an { V.tbl_set_i(yl, i, V.tbl_get_i(args, i)); i += 1 }
+        V.tbl_set_argn(yl, an)
+
+        g_co_yield_epoch += 1
+        let sv_cd = g_call_depth
+        var ch_ss = StrVec.with_capacity(g_stack_src.len() + 1)
+        var ch_sf = Vec.with_capacity(g_stack_fn.len() + 1)
+        i = 0; while i < g_stack_src.len() { ch_ss.push(g_stack_src.get(i)); i += 1 }
+        i = 0; while i < g_stack_fn.len() { ch_sf.push(g_stack_fn[i]); i += 1 }
+        g_stack_src.clear(); g_stack_fn.clear()
+
+        let mu = g_co_mu[cid]
+        let cv_go = g_co_cv_go[cid]
+        let cv_back = g_co_cv_back[cid]
+        sync.mutex_lock(mu)
+        g_co_xfer[cid] = yl
+        g_co_xerr[cid] = 0
+        g_co_status[cid] = 0
+        g_co_turn[cid] = 0
+        sync.cond_signal(cv_back)
+        while g_co_turn[cid] == 0 { sync.cond_wait(cv_go, mu) }
+        sync.mutex_unlock(mu)
+
+        // Resumed! Restore child stack & unpack resume arguments into g_mret
+        g_call_depth = sv_cd
+        g_stack_src.clear(); g_stack_fn.clear()
+        i = 0; while i < ch_ss.len() { g_stack_src.push(ch_ss.get(i)); i += 1 }
+        i = 0; while i < ch_sf.len() { g_stack_fn.push(ch_sf[i]); i += 1 }
+
+        let ra = g_co_xfer[cid]
+        let ran = args_len(ra)
         g_mret.clear()
-        var yi: i64 = 1
-        while yi <= an { g_mret.push(V.tbl_get_i(args, yi)); yi += 1 }
-        if g_cur_co >= 0 { g_yield_flag = 1 }
+        i = 1
+        while i <= ran { g_mret.push(V.tbl_get_i(ra, i)); i += 1 }
         return if g_mret.len() > 0 { g_mret[0] } else { VID_NIL }
     }
     if fid == BI_CO_WRAP { set_mret1(a1); return a1 }

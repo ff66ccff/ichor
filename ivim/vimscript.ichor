@@ -31,6 +31,10 @@ const VK_FUNC: i64    = 8
 const VID_NIL: i64    = 0
 const VID_FALSE: i64  = 2
 const VID_TRUE: i64   = 3
+const HB_GETCHAR: i64    = 1092
+const HB_GETCHARSTR: i64 = 1093
+const HB_REDRAW: i64     = 1094
+const HB_EDIT_FILE: i64  = 1095
 
 // User-defined Vimscript functions
 static mut g_vs_init: i64 = 0
@@ -526,6 +530,12 @@ pub fn invoke_vim_fn(name: str, args: i64, host: fn(i64, i64) -> i64) -> i64 {
         feed_via_host(keys, remap, host)
         return V.mk_int(0)
     }
+    if str.eq(name, "getchar") == 1 {
+        return host(HB_GETCHAR, args)
+    }
+    if str.eq(name, "getcharstr") == 1 {
+        return host(HB_GETCHARSTR, args)
+    }
     if str.starts_with(name, "v:lua.") == 1 {
         let expr = str.slice(name, 6, str.len(name))
         let fn_v = LUA.eval_expr_code(expr, V.mk_list(), host)
@@ -577,7 +587,11 @@ fn feed_via_host(keys: str, remap: i64, host: fn(i64, i64) -> i64) {
     // Pass closures capturing `host` directly into NM.feed_keys!
     let ex_c = |cmd: str| -> i64 { exec_ex_line(cmd, host) }
     let lua_c = |fv: i64, av: i64| -> i64 { LUA.call_val(fv, av, host) }
-    NM.feed_keys(keys, remap, ex_c, lua_c)
+    let expr_c = |ex: str| -> str {
+        let rv = eval_expr(ex, host)
+        if V.kind(rv) == VK_STR { V.raw_str(rv) } else { "" }
+    }
+    NM.feed_keys(keys, remap, ex_c, lua_c, expr_c)
 }
 
 // ===========================================================================
@@ -1198,8 +1212,12 @@ pub fn exec_ex_line(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
 
     // --- File / Buffer / Directory (:e, :enew, :w, :wa, :wq, :x, :q, :qa, :cq, :r, :cd/:lcd/:tcd/:bcd, :pwd, :b, :bn, :bp, :bd, :ls) ---
     if str.eq(cname, "e") == 1 || str.eq(cname, "edit") == 1 || str.eq(cname, "visual") == 1 || str.eq(cname, "vi") == 1 {
-        if str.len(arg) > 0 { let _ = ST.buf_load_file(b, OPT.expand_env_tilde(arg)) }
-        else if str.len(ST.buf_get_name(b)) > 0 { let _ = ST.buf_load_file(b, ST.buf_get_name(b)) }
+        if str.len(arg) > 0 {
+            let ea = V.mk_list(); V.tbl_set_i(ea, 1, V.mk_str(OPT.expand_env_tilde(arg)))
+            let _ = host(HB_EDIT_FILE, ea)
+        } else if str.len(ST.buf_get_name(b)) > 0 {
+            let _ = ST.buf_load_file(b, ST.buf_get_name(b))
+        }
         return 0
     }
     if str.eq(cname, "enew") == 1 || str.eq(cname, "ene") == 1 {
@@ -1384,7 +1402,15 @@ pub fn exec_ex_line(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
     }
     if str.eq(cname, "autocmd") == 1 || str.eq(cname, "au") == 1 {
         let ev = first_word(arg); let r1a = AC.trim_ws(after_word(arg))
-        let pat = first_word(r1a); let cmd_s = AC.trim_ws(after_word(r1a))
+        let pat = first_word(r1a); var cmd_s = AC.trim_ws(after_word(r1a))
+        var is_once: i64 = 0
+        var is_nested: i64 = 0
+        while str.starts_with(cmd_s, "++") == 1 {
+            let fl = first_word(cmd_s)
+            if str.eq(fl, "++once") == 1 { is_once = 1 }
+            else if str.eq(fl, "++nested") == 1 { is_nested = 1 }
+            cmd_s = AC.trim_ws(after_word(cmd_s))
+        }
         if bang == 1 {
             let opts = V.mk_empty_dict()
             if ST.augroup_cur() > 0 { V.tbl_set_s(opts, "group", V.mk_int(ST.augroup_cur())) }
@@ -1397,6 +1423,8 @@ pub fn exec_ex_line(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
             let opts = V.mk_empty_dict()
             V.tbl_set_s(opts, "pattern", V.mk_str(pat))
             V.tbl_set_s(opts, "command", V.mk_str(cmd_s))
+            if is_once == 1 { V.tbl_set_s(opts, "once", V.mk_bool(1)) }
+            if is_nested == 1 { V.tbl_set_s(opts, "nested", V.mk_bool(1)) }
             if ST.augroup_cur() > 0 { V.tbl_set_s(opts, "group", V.mk_int(ST.augroup_cur())) }
             let _ = ST.autocmd_create(V.mk_str(ev), opts)
         }
@@ -1505,7 +1533,11 @@ pub fn exec_ex_line(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
         if LUA.has_err() == 1 { LUA.clear_err() }
         return 0
     }
-    if str.eq(cname, "redraw") == 1 || str.eq(cname, "syntax") == 1 || str.eq(cname, "filetype") == 1 ||
+    if str.eq(cname, "redraw") == 1 || str.eq(cname, "redr") == 1 {
+        let _ = host(HB_REDRAW, V.mk_list())
+        return 0
+    }
+    if str.eq(cname, "syntax") == 1 || str.eq(cname, "filetype") == 1 ||
        str.eq(cname, "helptags") == 1 || str.eq(cname, "checktime") == 1 ||
        str.eq(cname, "packadd") == 1 || str.eq(cname, "doautocmd") == 1 || str.eq(cname, "doautoall") == 1 ||
        str.eq(cname, "cabbrev") == 1 || str.eq(cname, "iabbrev") == 1 || str.eq(cname, "abbrev") == 1 ||

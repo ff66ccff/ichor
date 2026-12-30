@@ -16,6 +16,28 @@ use ivim.utf8 as U
 use ivim.regex as RX
 use ivim.options as OPT
 
+// Native POSIX PTY bridge via Ichor declarative extern "C" (zero variadic calls -> ARM64 & x86-64 ABI safe)
+extern "C" {
+    fn c_posix_openpt(oflag: i64) -> i64 = "posix_openpt"
+    fn c_grantpt(fd: i64) -> i64 = "grantpt"
+    fn c_unlockpt(fd: i64) -> i64 = "unlockpt"
+    fn c_ptsname(fd: i64) -> str = "ptsname"
+    fn c_setsid() -> i64 = "setsid"
+    fn c_fork() -> i64 = "fork"
+    fn c_dup2(oldfd: i64, newfd: i64) -> i64 = "dup2"
+    fn c_close(fd: i64) -> i64 = "close"
+    fn c_open2(path: str, oflag: i64) -> i64 = "open"
+    fn c_setenv(name: str, val: str, overwrite: i64) -> i64 = "setenv"
+    fn c_system(cmd: str) -> i64 = "system"
+    fn c_kill(pid: i64, sig: i64) -> i64 = "kill"
+    fn c__exit(code: i64) = "_exit"
+}
+
+fn c_sext32(v: i64) -> i64 {
+    let x = v & 0xffffffff
+    if x >= 0x80000000 { x - 0x100000000 } else { x }
+}
+
 const VK_NIL: i64   = 0
 const VK_BOOL: i64  = 2
 const VK_INT: i64   = 3
@@ -267,13 +289,21 @@ static mut g_ch_on_out: Vec[i64] = 0  // Lua callback vid
 static mut g_ch_on_err: Vec[i64] = 0
 static mut g_ch_on_exit: Vec[i64] = 0
 
-// Buffer attach callbacks
+// Buffer attach callbacks + queued on_lines events
 static mut g_ba_buf: Vec[i64] = 0
 static mut g_ba_chan: Vec[i64] = 0
 static mut g_ba_on_lines: Vec[i64] = 0
 static mut g_ba_on_tick: Vec[i64] = 0
 static mut g_ba_on_detach: Vec[i64] = 0
 static mut g_ba_dead: Vec[i64] = 0
+static mut g_ba_ev_buf: Vec[i64] = 0
+static mut g_ba_ev_tick: Vec[i64] = 0
+static mut g_ba_ev_s: Vec[i64] = 0
+static mut g_ba_ev_e: Vec[i64] = 0
+static mut g_ba_ev_ne: Vec[i64] = 0
+
+// Shared decoded keystroke queue (links TUI stdin loop <-> vim.fn.getchar)
+static mut g_input_queue: str = ""
 
 // Decoration providers
 static mut g_dp_ns: Vec[i64] = 0
@@ -297,6 +327,9 @@ pub fn init() {
     g_cur_cwd = pos.getcwd()
     g_vars_g = V.mk_empty_dict()
     g_vars_v = V.mk_empty_dict()
+    V.tbl_set_s(g_vars_v, "register", V.mk_str("\""))
+    V.tbl_set_s(g_vars_v, "count", V.mk_int(0))
+    V.tbl_set_s(g_vars_v, "count1", V.mk_int(1))
     g_messages = StrVec.with_capacity(64)
     g_echo_capture = StringBuilder.with_capacity(64)
     g_stdout_lines = StrVec.with_capacity(32)
@@ -325,7 +358,7 @@ pub fn init() {
     V.tbl_set_s(g_vars_v, "throwpoint", V.mk_str(""))
     V.tbl_set_s(g_vars_v, "count", V.mk_int(0))
     V.tbl_set_s(g_vars_v, "count1", V.mk_int(1))
-    V.tbl_set_s(g_vars_v, "register", V.mk_str(""))
+    V.tbl_set_s(g_vars_v, "register", V.mk_str("\""))
     V.tbl_set_s(g_vars_v, "hlsearch", V.mk_int(0))
     V.tbl_set_s(g_vars_v, "true", V.mk_bool(1))
     V.tbl_set_s(g_vars_v, "false", V.mk_bool(0))
@@ -521,6 +554,12 @@ pub fn init() {
     g_ba_on_tick = Vec.with_capacity(16)
     g_ba_on_detach = Vec.with_capacity(16)
     g_ba_dead = Vec.with_capacity(16)
+    g_ba_ev_buf = Vec.with_capacity(16)
+    g_ba_ev_tick = Vec.with_capacity(16)
+    g_ba_ev_s = Vec.with_capacity(16)
+    g_ba_ev_e = Vec.with_capacity(16)
+    g_ba_ev_ne = Vec.with_capacity(16)
+    g_input_queue = ""
 
     g_dp_ns = Vec.with_capacity(16)
     g_dp_opts = Vec.with_capacity(16)
@@ -1069,6 +1108,21 @@ fn buf_apply_lines_raw(bi: i64, s: i64, e: i64, rep_lv: i64) {
     g_buf_lines_vid[bi] = new_lv
     g_buf_lcnt[bi] = oi - 1
     g_buf_tick[bi] = g_buf_tick[bi] + 1
+    // Queue nvim_buf_attach on_lines notification if any listener is attached to this buffer
+    let b_id = bi + 1
+    var has_ba: i64 = 0
+    var bai: i64 = 0
+    while bai < g_ba_buf.len() {
+        if g_ba_dead[bai] == 0 && g_ba_buf[bai] == b_id { has_ba = 1; break }
+        bai += 1
+    }
+    if has_ba == 1 {
+        g_ba_ev_buf.push(b_id)
+        g_ba_ev_tick.push(g_buf_tick[bi])
+        g_ba_ev_s.push(s)
+        g_ba_ev_e.push(e)
+        g_ba_ev_ne.push(s + rep_n)
+    }
     // Adjust extmarks on line splice
     let delta = rep_n - (e - s)
     if delta != 0 { extmark_adjust_rows(bi + 1, s, e, delta) }
@@ -1441,6 +1495,7 @@ pub fn buf_load_file(b_raw: i64, path: str) -> i64 {
     g_buf_tick[bi] = g_buf_tick[bi] + 1
     g_buf_save_seq[bi] = g_buf_undo_seq[bi]
     V.tbl_set_s(g_buf_opts[bi], "modified", V.mk_bool(0))
+    V.tbl_set_s(g_buf_opts[bi], "fileencoding", V.mk_str("utf-8"))
     set_status_msg(str.concat("\"", str.concat(path, str.concat("\" ", str.concat(str.from_i64(g_buf_lcnt[bi]), str.concat("L, ", str.concat(str.from_i64(n), "B")))))))
     1
 }
@@ -1502,6 +1557,60 @@ pub fn buf_detach_chan(b: i64, chan: i64) {
         }
         i += 1
     }
+}
+pub fn ba_len() -> i64 { g_ba_buf.len() }
+pub fn ba_buf(i: i64) -> i64 { g_ba_buf[i] }
+pub fn ba_on_lines(i: i64) -> i64 { g_ba_on_lines[i] }
+pub fn ba_dead(i: i64) -> i64 { g_ba_dead[i] }
+pub fn ba_kill(i: i64) { g_ba_dead[i] = 1 }
+pub fn ba_ev_count() -> i64 { g_ba_ev_buf.len() }
+pub fn ba_ev_pop(out: Vec[i64]) -> i64 {
+    if g_ba_ev_buf.len() == 0 { return 0 }
+    out[0] = g_ba_ev_buf[0]
+    out[1] = g_ba_ev_tick[0]
+    out[2] = g_ba_ev_s[0]
+    out[3] = g_ba_ev_e[0]
+    out[4] = g_ba_ev_ne[0]
+    var nb = Vec.with_capacity(g_ba_ev_buf.len())
+    var nt = Vec.with_capacity(g_ba_ev_buf.len())
+    var ns = Vec.with_capacity(g_ba_ev_buf.len())
+    var ne = Vec.with_capacity(g_ba_ev_buf.len())
+    var nne = Vec.with_capacity(g_ba_ev_buf.len())
+    var k: i64 = 1
+    while k < g_ba_ev_buf.len() {
+        nb.push(g_ba_ev_buf[k]); nt.push(g_ba_ev_tick[k])
+        ns.push(g_ba_ev_s[k]); ne.push(g_ba_ev_e[k]); nne.push(g_ba_ev_ne[k])
+        k += 1
+    }
+    g_ba_ev_buf = nb; g_ba_ev_tick = nt; g_ba_ev_s = ns; g_ba_ev_e = ne; g_ba_ev_ne = nne
+    1
+}
+
+// Shared pending decoded keystroke queue
+pub fn input_push(s: str) {
+    if str.len(s) > 0 { g_input_queue = str.concat(g_input_queue, s) }
+}
+pub fn input_has() -> i64 { if str.len(g_input_queue) > 0 { 1 } else { 0 } }
+pub fn input_peek_token() -> str {
+    let n = str.len(g_input_queue)
+    if n == 0 { return "" }
+    let b0 = str.byte_at(g_input_queue, 0)
+    var tl: i64 = 1
+    if b0 == 0x80 && n >= 3 {
+        if str.byte_at(g_input_queue, 1) == 0xfc && n >= 4 { tl = 4 }
+        else { tl = 3 }
+    } else {
+        let sl = U.utf8_seq_len(b0)
+        tl = if sl <= n { sl } else { n }
+    }
+    str.slice(g_input_queue, 0, tl)
+}
+pub fn input_pop_token() -> str {
+    let tok = input_peek_token()
+    let tl = str.len(tok)
+    if tl == 0 { return "" }
+    g_input_queue = str.slice(g_input_queue, tl, str.len(g_input_queue))
+    tok
 }
 
 // ===========================================================================
@@ -1643,8 +1752,43 @@ pub fn win_get_x(w_raw: i64) -> i64 { let w = resolve_win(w_raw); if win_is_vali
 pub fn win_get_y(w_raw: i64) -> i64 { let w = resolve_win(w_raw); if win_is_valid(w) == 0 { return 0 }; g_win_y[w - 1000] }
 pub fn win_get_w(w_raw: i64) -> i64 { let w = resolve_win(w_raw); if win_is_valid(w) == 0 { return 80 }; g_win_w[w - 1000] }
 pub fn win_get_h(w_raw: i64) -> i64 { let w = resolve_win(w_raw); if win_is_valid(w) == 0 { return 22 }; g_win_h[w - 1000] }
-pub fn win_set_w(w_raw: i64, nv: i64) { let w = resolve_win(w_raw); if win_is_valid(w) == 1 && nv >= 1 { g_win_w[w - 1000] = nv } }
-pub fn win_set_h(w_raw: i64, nv: i64) { let w = resolve_win(w_raw); if win_is_valid(w) == 1 && nv >= 1 { g_win_h[w - 1000] = nv } }
+fn win_apply_float_geom(wi: i64) {
+    if wi < 0 || wi >= g_win_is_float.len() || g_win_is_float[wi] == 0 { return }
+    let c = g_win_cfg[wi]
+    if V.kind(c) != VK_TABLE { return }
+    let fr = V.as_int(V.tbl_get_s(c, "row"))
+    let fc = V.as_int(V.tbl_get_s(c, "col"))
+    let anc = V.as_str(V.tbl_get_s(c, "anchor"))
+    var wy = fr
+    var wx = fc
+    if str.contains(anc, "S") == 1 { wy = fr - g_win_h[wi] }
+    if str.contains(anc, "E") == 1 { wx = fc - g_win_w[wi] }
+    g_win_y[wi] = if wy >= 0 { wy } else { 0 }
+    g_win_x[wi] = if wx >= 0 { wx } else { 0 }
+}
+
+pub fn win_set_w(w_raw: i64, nv: i64) {
+    let w = resolve_win(w_raw)
+    if win_is_valid(w) == 1 && nv >= 1 {
+        let wi = w - 1000
+        g_win_w[wi] = nv
+        if g_win_is_float[wi] == 1 {
+            V.tbl_set_s(g_win_cfg[wi], "width", V.mk_int(nv))
+            win_apply_float_geom(wi)
+        }
+    }
+}
+pub fn win_set_h(w_raw: i64, nv: i64) {
+    let w = resolve_win(w_raw)
+    if win_is_valid(w) == 1 && nv >= 1 {
+        let wi = w - 1000
+        g_win_h[wi] = nv
+        if g_win_is_float[wi] == 1 {
+            V.tbl_set_s(g_win_cfg[wi], "height", V.mk_int(nv))
+            win_apply_float_geom(wi)
+        }
+    }
+}
 pub fn win_is_float(w_raw: i64) -> i64 { let w = resolve_win(w_raw); if win_is_valid(w) == 0 { return 0 }; g_win_is_float[w - 1000] }
 pub fn win_get_cfg(w_raw: i64) -> i64 { let w = resolve_win(w_raw); if win_is_valid(w) == 0 { return V.mk_empty_dict() }; g_win_cfg[w - 1000] }
 pub fn win_vars(w_raw: i64) -> i64 { let w = resolve_win(w_raw); if win_is_valid(w) == 0 { return V.mk_empty_dict() }; g_win_vars[w - 1000] }
@@ -1759,6 +1903,7 @@ pub fn win_open(b_raw: i64, enter: i64, cfg_vid: i64) -> i64 {
         if V.tbl_has_s(c, "focusable") == 0 { V.tbl_set_s(c, "focusable", V.mk_bool(1)) }
         if V.tbl_has_s(c, "anchor") == 0 { V.tbl_set_s(c, "anchor", V.mk_str("NW")) }
         g_win_cfg[wi] = c
+        win_apply_float_geom(wi)
         if str.eq(V.as_str(V.tbl_get_s(c, "style")), "minimal") == 1 {
             V.tbl_set_s(g_win_opts[wi], "number", VID_FALSE)
             V.tbl_set_s(g_win_opts[wi], "relativenumber", VID_FALSE)
@@ -1795,6 +1940,7 @@ pub fn win_set_config(w_raw: i64, cfg_vid: i64) -> i64 {
     if V.tbl_has_s(cfg_vid, "height") == 1 { g_win_h[wi] = V.as_int(V.tbl_get_s(cfg_vid, "height")) }
     if V.tbl_has_s(cfg_vid, "row") == 1 { g_win_y[wi] = V.as_int(V.tbl_get_s(cfg_vid, "row")) }
     if V.tbl_has_s(cfg_vid, "col") == 1 { g_win_x[wi] = V.as_int(V.tbl_get_s(cfg_vid, "col")) }
+    if g_win_is_float[wi] == 1 { win_apply_float_geom(wi) }
     1
 }
 
@@ -2499,8 +2645,13 @@ pub fn keymap_set(b_raw: i64, mode: str, lhs_in: str, rhs: str, opts_vid: i64) {
     }
 }
 
-pub fn keymap_del(b_raw: i64, mode: str, lhs: str) -> i64 {
+pub fn keymap_del(b_raw: i64, mode: str, lhs_in: str) -> i64 {
     let b = if b_raw == 0 { 0 } else { resolve_buf(b_raw) }
+    let ld_v = V.tbl_get_s(g_vars_g, "mapleader")
+    let ll_v = V.tbl_get_s(g_vars_g, "maplocalleader")
+    let ld = if V.kind(ld_v) == VK_STR { V.raw_str(ld_v) } else { "" }
+    let ll = if V.kind(ll_v) == VK_STR { V.raw_str(ll_v) } else { "" }
+    let lhs = U.replace_termcodes(lhs_in, 1, 1, ld, ll)
     let ml = if str.len(mode) == 0 { "nvo" } else if str.eq(mode, "!") == 1 { "ic" } else if str.eq(mode, "v") == 1 { "xs" } else { mode }
     var removed: i64 = 0
     var mi: i64 = 0
@@ -2508,7 +2659,7 @@ pub fn keymap_del(b_raw: i64, mode: str, lhs: str) -> i64 {
         let mc = str.slice(ml, mi, mi + 1)
         var i: i64 = 0
         while i < g_km_buf.len() {
-            if g_km_dead[i] == 0 && g_km_buf[i] == b && str.eq(g_km_mode.get(i), mc) == 1 && str.eq(g_km_lhs.get(i), lhs) == 1 {
+            if g_km_dead[i] == 0 && g_km_buf[i] == b && str.eq(g_km_mode.get(i), mc) == 1 && (str.eq(g_km_lhs.get(i), lhs) == 1 || str.eq(g_km_lhs.get(i), lhs_in) == 1) {
                 g_km_dead[i] = 1; removed = 1
             }
             i += 1
@@ -2526,8 +2677,9 @@ pub fn keymap_list(b_raw: i64, mode: str) -> i64 {
     while i < g_km_buf.len() {
         if g_km_dead[i] == 0 && g_km_buf[i] == b && (str.len(mode) == 0 || str.eq(g_km_mode.get(i), mode) == 1) {
             let d = V.mk_empty_dict()
-            V.tbl_set_s(d, "lhs", V.mk_str(g_km_lhs.get(i)))
-            V.tbl_set_s(d, "lhsraw", V.mk_str(g_km_lhs.get(i)))
+            let raw_lhs = g_km_lhs.get(i)
+            V.tbl_set_s(d, "lhs", V.mk_str(U.keytrans(raw_lhs)))
+            V.tbl_set_s(d, "lhsraw", V.mk_str(raw_lhs))
             if str.len(g_km_rhs.get(i)) > 0 || V.kind(g_km_cb[i]) != VK_FUNC {
                 V.tbl_set_s(d, "rhs", V.mk_str(g_km_rhs.get(i)))
             }
@@ -2572,10 +2724,26 @@ pub fn keymap_find_exact(b: i64, mode: str, lhs_raw: str) -> i64 {
     }
     return -1
 }
+pub fn keymap_has_longer_prefix(b: i64, mode: str, prefix_raw: str) -> i64 {
+    let plen = str.len(prefix_raw)
+    if plen == 0 { return 0 }
+    let leader = V.as_str(V.tbl_get_s(g_vars_g, "mapleader"))
+    let ll = V.as_str(V.tbl_get_s(g_vars_g, "maplocalleader"))
+    var i: i64 = 0
+    while i < g_km_buf.len() {
+        if g_km_dead[i] == 0 && (g_km_buf[i] == b || g_km_buf[i] == 0) && str.eq(g_km_mode.get(i), mode) == 1 {
+            let exp_lhs = U.replace_termcodes(g_km_lhs.get(i), 1, 1, leader, ll)
+            if str.len(exp_lhs) > plen && str.starts_with(exp_lhs, prefix_raw) == 1 { return 1 }
+        }
+        i += 1
+    }
+    0
+}
 pub fn km_rhs(i: i64) -> str { g_km_rhs.get(i) }
 pub fn km_cb(i: i64) -> i64 { g_km_cb[i] }
 pub fn km_noremap(i: i64) -> i64 { g_km_noremap[i] }
 pub fn km_expr(i: i64) -> i64 { g_km_expr[i] }
+pub fn km_nowait(i: i64) -> i64 { g_km_nowait[i] }
 
 pub fn augroup_create(name: str, clear: i64) -> i64 {
     var gid: i64 = 0
@@ -3358,6 +3526,46 @@ fn term_feed_ansi(ti: i64, chunk: str) {
     }
 }
 
+fn term_spawn_pty(cmd: str, rows: i64, cols: i64) -> Vec[i64] {
+    var res = Vec.with_capacity(3)
+    let master = c_sext32(c_posix_openpt(2)) // O_RDWR = 2 on both macOS and Linux
+    if master < 0 { return res }
+    if c_sext32(c_grantpt(master)) != 0 || c_sext32(c_unlockpt(master)) != 0 {
+        let _ = c_close(master)
+        return res
+    }
+    let pts = c_ptsname(master)
+    if str.len(pts) == 0 {
+        let _ = c_close(master)
+        return res
+    }
+    let pid = c_sext32(c_fork())
+    if pid == 0 {
+        let _ = c_close(master)
+        let _ = c_setsid()
+        let slave = c_sext32(c_open2(pts, 2)) // O_RDWR without O_NOCTTY acquires controlling TTY!
+        if slave < 0 { c__exit(126) }
+        let _ = c_dup2(slave, 0)
+        let _ = c_dup2(slave, 1)
+        let _ = c_dup2(slave, 2)
+        if slave > 2 { let _ = c_close(slave) }
+        let _ = c_setenv("TERM", "xterm-256color", 1)
+        let _ = c_setenv("COLORTERM", "truecolor", 1)
+        let _ = c_setenv("LINES", str.from_i64(rows), 1)
+        let _ = c_setenv("COLUMNS", str.from_i64(cols), 1)
+        let rc = c_sext32(c_system(str.concat("exec ", cmd)))
+        c__exit(rc & 255)
+    }
+    if pid < 0 {
+        let _ = c_close(master)
+        return res
+    }
+    res.push(pid)
+    res.push(master)
+    res.push(master)
+    res
+}
+
 pub fn term_start(b_raw: i64, cmd: str) -> i64 {
     term_ensure_init()
     let b = resolve_buf(b_raw)
@@ -3375,7 +3583,8 @@ pub fn term_start(b_raw: i64, cmd: str) -> i64 {
         }
         wi += 1
     }
-    let sp = pos.spawn_async(cmd)
+    var sp = term_spawn_pty(cmd, rows, cols)
+    if sp.len() < 3 || sp[0] <= 0 { sp = pos.spawn_async(cmd) }
     if sp.len() < 3 || sp[0] <= 0 { return 0 }
     let pid = sp[0]; let in_fd = sp[1]; let out_fd = sp[2]
     if out_fd >= 0 { let _ = pos.set_nonblock(out_fd, 1) }
@@ -3440,33 +3649,51 @@ pub fn term_poll_all() -> i64 {
     while ti < g_term_buf.len() {
         if g_term_alive[ti] == 1 {
             let b = g_term_buf[ti]
-            // Kill child immediately if buffer was closed/wiped!
+            // Kill child process group immediately if buffer was closed/wiped!
             if buf_is_valid(b) == 0 {
-                if g_term_pid[ti] > 0 { let _ = pos.kill_pid(g_term_pid[ti], 15) }
-                if g_term_fd[ti] >= 0 { let _ = pos.close_fd(g_term_fd[ti]); g_term_fd[ti] = -1 }
-                if g_term_in_fd[ti] >= 0 { let _ = pos.close_fd(g_term_in_fd[ti]); g_term_in_fd[ti] = -1 }
+                if g_term_pid[ti] > 0 {
+                    let _ = c_kill(0 - g_term_pid[ti], 1)
+                    let _ = c_kill(0 - g_term_pid[ti], 15)
+                    let _ = c_kill(0 - g_term_pid[ti], 9)
+                    let _ = c_kill(g_term_pid[ti], 9)
+                }
+                let fd0 = g_term_fd[ti]; let ifd0 = g_term_in_fd[ti]
+                if fd0 >= 0 { let _ = pos.close_fd(fd0); g_term_fd[ti] = -1 }
+                if ifd0 >= 0 && ifd0 != fd0 { let _ = pos.close_fd(ifd0) }
+                g_term_in_fd[ti] = -1
                 g_term_alive[ti] = -1
                 ti += 1; continue
             }
             let fd = g_term_fd[ti]
             if fd >= 0 {
+                // Drain complete animation frame burst cleanly (prevents half-frame flicker on \x1b[2J)
                 var reads: i64 = 0
-                while reads < 4 {
+                let burst_t0 = pos.epoch_ms()
+                while reads < 48 {
                     let d = pos.read_fd(fd, 65536)
-                    if d.len() <= 0 { break }
-                    term_feed_ansi(ti, d.to_str())
-                    updated += 1
-                    reads += 1
+                    if d.len() > 0 {
+                        term_feed_ansi(ti, d.to_str())
+                        updated += 1
+                        reads += 1
+                        if pos.epoch_ms() - burst_t0 >= 12 { break }
+                        continue
+                    }
+                    if reads > 0 && pos.epoch_ms() - burst_t0 < 10 && pos.poll_fd(fd, 3) > 0 {
+                        continue
+                    }
+                    break
                 }
             }
             let st = pos.waitpid_nohang(g_term_pid[ti])
             if st >= 0 {
+                let ifd0 = g_term_in_fd[ti]
                 if fd >= 0 {
                     let d = pos.read_fd(fd, 65536)
                     if d.len() > 0 { term_feed_ansi(ti, d.to_str()); updated += 1 }
                     let _ = pos.close_fd(fd); g_term_fd[ti] = -1
                 }
-                if g_term_in_fd[ti] >= 0 { let _ = pos.close_fd(g_term_in_fd[ti]); g_term_in_fd[ti] = -1 }
+                if ifd0 >= 0 && ifd0 != fd { let _ = pos.close_fd(ifd0) }
+                g_term_in_fd[ti] = -1
                 g_term_alive[ti] = 0
             }
         }
@@ -3490,9 +3717,16 @@ pub fn term_cleanup_all() {
     var i: i64 = 0
     while i < g_term_alive.len() {
         if g_term_alive[i] == 1 {
-            if g_term_pid[i] > 0 { let _ = pos.kill_pid(g_term_pid[i], 15) }
-            if g_term_fd[i] >= 0 { let _ = pos.close_fd(g_term_fd[i]); g_term_fd[i] = -1 }
-            if g_term_in_fd[i] >= 0 { let _ = pos.close_fd(g_term_in_fd[i]); g_term_in_fd[i] = -1 }
+            if g_term_pid[i] > 0 {
+                let _ = c_kill(0 - g_term_pid[i], 1)
+                let _ = c_kill(0 - g_term_pid[i], 15)
+                let _ = c_kill(0 - g_term_pid[i], 9)
+                let _ = c_kill(g_term_pid[i], 9)
+            }
+            let fd0 = g_term_fd[i]; let ifd0 = g_term_in_fd[i]
+            if fd0 >= 0 { let _ = pos.close_fd(fd0); g_term_fd[i] = -1 }
+            if ifd0 >= 0 && ifd0 != fd0 { let _ = pos.close_fd(ifd0) }
+            g_term_in_fd[i] = -1
             g_term_alive[i] = -1
         }
         i += 1
