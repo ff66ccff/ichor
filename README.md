@@ -82,6 +82,14 @@ See [`docs/SPEC.md`](docs/SPEC.md) for the full language specification and [`exa
 | **Wasm32 UI & Website** | [`std/ui.ichor`](std/ui.ichor), [`site/app.ichor`](site/app.ichor) | Declarative binary-DOM Wasm32 UI library powering [ichorlang.org](https://ichorlang.org). |
 | **Web Browser Engine** | [`browser/`](browser/), [`docs/BROWSER.md`](docs/BROWSER.md) | Pure-Ichor browser engine (TLS 1.3, HTML5, CSS4/Flex/Grid/Tables, JS/Wasm32 VM, TrueType CJK, macOS AppKit GUI). |
 
+<p align="center">
+  <a href="https://ichorlang.org">
+    <img src="site/poster.jpg" alt="ICHOR [REEL 01] — 4K Constructivist Clockwork Noir Promo Film & Pure-Ichor std.ui Wasm32 Homepage" width="100%" />
+  </a>
+  <br />
+  <sub><a href="https://ichorlang.org"><strong>ichorlang.org — Rendered Directly by <code>std/ui.ichor</code> in WebAssembly</strong></a> · <a href="https://ichorlang.org/ichor_promo.mp4">Direct 4K MP4</a></sub>
+</p>
+
 ## Verification & Reproducible Builds (`v0.3.2`)
 
 Every commit runs on `ubuntu-latest` and `macos-latest` with zero Clang/LLVM installed:
