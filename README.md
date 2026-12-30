@@ -19,7 +19,9 @@
 
 ---
 
-## Overview
+## Overview & Purpose
+
+**Why Ichor?** Modern systems toolchains typically require multi-gigabyte C/C++/LLVM stacks just to compile a binary, and leave memory-safety/effect boundaries either unchecked or split across separate tools. Ichor's goal is to prove that a **single, small, 100% self-hosted systems language** with **zero external toolchain dependencies** (`PATH=/nonexistent`) and **compile-time static verification** can build real, demanding systems software end to end — from a multi-target native compiler and encrypted TLS/database clients to a full Neovim-compatible editor (`ivim`) and web browser engine.
 
 Ichor compiles directly to native **macOS ARM64 (Mach-O with embedded SHA-256 ad-hoc code signature)**, **Linux x86-64 / ARM64 (ELF64)**, **Windows x86-64 (PE32+ `.exe`)**, and **WebAssembly (`wasm32`)** without LLVM, Clang, GCC, MSVC, MinGW, or system linkers (`PATH=/nonexistent` works end-to-end).
 
@@ -89,6 +91,27 @@ See [`docs/SPEC.md`](docs/SPEC.md) for the full language specification and [`exa
 | **POSIX OS &amp; Terminal** | [`std/os.ichor`](std/os.ichor) | Capability-gated POSIX terminal raw mode &amp; `TIOCGWINSZ`, `poll`, filesystem (`stat`/`lstat`/`realpath`/`readlink`/`listdir`), pipes, `spawn_argv`, Unix domain sockets (`macos-arm64`, `linux-x64`, `linux-arm64`). |
 | **`ivim` Editor** | [`ivim/`](ivim/), [`docs/IVIM.md`](docs/IVIM.md) | 100% pure-Ichor modal editor (`20,214` LOC) with **Neovim v0.13.0 (API Level 15)** parity + **LuaJIT/FFI compatibility layer (`require("ffi")`)**: pure-Ichor Lua 5.1/LuaJIT VM, `ffi.cdef`/`cdata`/`ffi.C.*`, `vim.*` stdlib, Vimscript, **379/379 options**, **169 API functions**, **69/69 UI events**, modal editing + v0.13.0 Multiple Cursors, 24-bit TrueColor TUI, and two-way Msgpack-RPC (`--embed`, `--listen`, `--server --remote*`). Verified **62/62 differentially against official Neovim v0.13.0** and runs real unmodified **`lazy.nvim`** (including `:Lazy` Home & Profile UI). |
 | **Web Browser Engine** | [`browser/`](browser/), [`docs/BROWSER.md`](docs/BROWSER.md) | Pure-Ichor browser engine (TLS 1.3, HTML5, CSS4/Flex/Grid/Tables, JS/Wasm32 VM, TrueType CJK, macOS AppKit GUI). |
+
+## `ivim` — Pure-Ichor Modal Editor (Neovim v0.13.0 + LuaJIT/FFI)
+
+[`ivim`](docs/IVIM.md) is a standalone modal text editor written in **100% pure `.ichor`** (`20,214` LOC across 17 modules in [`ivim/`](ivim/), 0% C/C++/LuaJIT/libuv/msgpack-c/LLVM) that compiles under `PATH=/nonexistent` in ~0.5 s into a single **1.2–1.6 MB** native executable.
+
+- **Purpose**:
+  1. **Real-world systems showcase for Ichor**: Exercises the entire self-hosted language and compiler stack on an interactive, latency-sensitive application — combining a custom Lua 5.1/LuaJIT VM, pure-Ichor LuaJIT FFI layer (`require("ffi")`), Vimscript & regex engines, 24-bit TrueColor TUI compositor, POSIX terminal/socket/subprocess runtime (`std/os.ichor`), and streaming Msgpack-RPC server/client.
+  2. **Zero-dependency Neovim ecosystem compatibility**: Preserves **Neovim v0.13.0 (API Level 15)** wire/API parity (**379/379 options**, **169 API functions**, **69/69 UI events**, **62/62 differential tests** against official `NVIM v0.13.0`) plus a pure-Ichor LuaJIT/FFI runtime so real user configs (`~/.config/nvim/init.lua`) and **`lazy.nvim`** (including its interactive `:Lazy` dashboard and FFI `clock_gettime` profiler) run directly out of the box.
+- **Build & Run**:
+
+```sh
+# Build standalone native ivim binary (~0.5 s, zero external tools)
+PATH=/nonexistent ./build/ichor build ivim/main.ichor -o build/ivim
+
+# Open interactively (loads ~/.config/nvim/init.lua & lazy.nvim automatically; try :Lazy)
+./build/ivim README.md
+
+# Or download pre-built macOS ARM64 / Linux x86-64 / Linux ARM64 binaries from GitHub Releases (v0.5.1)
+```
+
+See [`docs/IVIM.md`](docs/IVIM.md) for architecture, differential parity details, and honest scope boundaries.
 
 <p align="center">
   <a href="https://ichorlang.org">

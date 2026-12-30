@@ -9,6 +9,13 @@ Builds directly under `PATH=/nonexistent` into a standalone native executable:
 
 ---
 
+## Purpose & Design Goals
+
+1. **Full-stack proof of Ichor's systems capability**: Demonstrate that a 100% pure-`.ichor`, zero-LLVM, zero-C codebase can build and sustain a large (~20k LOC), latency-sensitive interactive editor with an embedded Lua 5.1/LuaJIT + FFI VM, Vimscript engine, regex/glob matchers, TrueColor terminal compositor, and two-way Msgpack-RPC server/client.
+2. **Practical, zero-dependency Neovim compatibility**: Provide a tiny (~1.2–1.6 MB), sub-second-compile drop-in modal editor that speaks **Neovim v0.13.0 API Level 15**, passes **62/62 differential checks** against official upstream Neovim, and runs real-world Lua configs and **`lazy.nvim`** (including `:Lazy` Home & Profile UI) without shipping C, libuv, msgpack-c, or LuaJIT.
+
+---
+
 ## Build & Run
 
 ```sh
