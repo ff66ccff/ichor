@@ -35,6 +35,7 @@ const HB_GETCHAR: i64    = 1092
 const HB_GETCHARSTR: i64 = 1093
 const HB_REDRAW: i64     = 1094
 const HB_EDIT_FILE: i64  = 1095
+const HB_DOAUTOCMD: i64  = 1110
 
 // User-defined Vimscript functions
 static mut g_vs_init: i64 = 0
@@ -395,6 +396,24 @@ fn ve_atom(s: str, pv: Vec[i64], host: fn(i64, i64) -> i64) -> i64 {
             if ch == 92 && p + 1 < n {
                 p += 1
                 let e = str.byte_at(s, p)
+                if e == 60 { // \<Key> or \<*Key> Vim termcode escape
+                    var j = p + 1
+                    while j < n && str.byte_at(s, j) != 62 && str.byte_at(s, j) != 34 && j - p < 32 { j += 1 }
+                    if j < n && str.byte_at(s, j) == 62 {
+                        var inner = str.slice(s, p + 1, j)
+                        if str.len(inner) > 1 && str.byte_at(inner, 0) == 42 {
+                            inner = str.slice(inner, 1, str.len(inner))
+                        }
+                        let ld = V.as_str(V.tbl_get_s(ST.vars_g(), "mapleader"))
+                        let ll = V.as_str(V.tbl_get_s(ST.vars_g(), "maplocalleader"))
+                        sb.push_str(U.replace_termcodes(str.concat("<", str.concat(inner, ">")), 1, 1, ld, ll))
+                        p = j + 1
+                        continue
+                    }
+                    sb.push_byte(60)
+                    p += 1
+                    continue
+                }
                 if e == 110 { sb.push_byte(10) } else if e == 114 { sb.push_byte(13) }
                 else if e == 116 { sb.push_byte(9) } else if e == 101 { sb.push_byte(27) }
                 else if e == 98 { sb.push_byte(8) } else { sb.push_byte(e) }
@@ -945,15 +964,21 @@ pub fn exec_ex_line(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
     let cur_l = ST.win_get_crow(w)
     let max_l = ST.buf_line_count(b)
 
-    // Strip command modifiers (silent, silent!, noautocmd, keeppatterns, vertical, tab, etc.)
+    // Strip command modifiers (silent, silent!, noautocmd, keeppatterns, vertical, topleft, botright, etc.)
     var mod_vert: i64 = 0
+    var mod_side: i64 = 0 // 0=default, 1=top/left, 2=bot/right
     loop {
         let mw = first_word(s)
         if str.eq(mw, "silent") == 1 || str.eq(mw, "silent!") == 1 || str.eq(mw, "sil") == 1 || str.eq(mw, "sil!") == 1 ||
            str.eq(mw, "noautocmd") == 1 || str.eq(mw, "noa") == 1 || str.eq(mw, "keeppatterns") == 1 ||
            str.eq(mw, "keepjumps") == 1 || str.eq(mw, "keepmarks") == 1 || str.eq(mw, "unsilent") == 1 ||
-           str.eq(mw, "topleft") == 1 || str.eq(mw, "botright") == 1 || str.eq(mw, "aboveleft") == 1 || str.eq(mw, "belowright") == 1 {
+           str.eq(mw, "noswapfile") == 1 || str.eq(mw, "nos") == 1 || str.eq(mw, "lockmarks") == 1 ||
+           str.eq(mw, "keepalt") == 1 || str.eq(mw, "hide") == 1 {
             s = AC.trim_ws(after_word(s))
+        } else if str.eq(mw, "topleft") == 1 || str.eq(mw, "to") == 1 || str.eq(mw, "aboveleft") == 1 || str.eq(mw, "abo") == 1 {
+            mod_side = 1; s = AC.trim_ws(after_word(s))
+        } else if str.eq(mw, "botright") == 1 || str.eq(mw, "bo") == 1 || str.eq(mw, "belowright") == 1 || str.eq(mw, "bel") == 1 {
+            mod_side = 2; s = AC.trim_ws(after_word(s))
         } else if str.eq(mw, "vertical") == 1 || str.eq(mw, "vert") == 1 {
             mod_vert = 1; s = AC.trim_ws(after_word(s))
         } else { break }
@@ -1207,6 +1232,7 @@ pub fn exec_ex_line(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
         return 0
     }
     if str.eq(cname, "u") == 1 || str.eq(cname, "undo") == 1 { let _ = ST.buf_undo(b); return 0 }
+    if str.eq(cname, "undojoin") == 1 { return 0 }
     if str.eq(cname, "red") == 1 || str.eq(cname, "redo") == 1 { let _ = ST.buf_redo(b); return 0 }
     if str.eq(cname, "noh") == 1 || str.eq(cname, "nohl") == 1 || str.eq(cname, "nohlsearch") == 1 { ST.set_hlsearch_active(0); return 0 }
 
@@ -1331,9 +1357,27 @@ pub fn exec_ex_line(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
        str.eq(cname, "vs") == 1 || str.eq(cname, "vsp") == 1 || str.eq(cname, "vspl") == 1 || str.eq(cname, "vspli") == 1 || str.eq(cname, "vsplit") == 1 ||
        str.eq(cname, "new") == 1 || str.eq(cname, "vnew") == 1 {
         let vert = if mod_vert == 1 || str.eq(cname, "vs") == 1 || str.eq(cname, "vsp") == 1 || str.eq(cname, "vspl") == 1 || str.eq(cname, "vspli") == 1 || str.eq(cname, "vsplit") == 1 || str.eq(cname, "vnew") == 1 { 1 } else { 0 }
+        let side = if mod_side == 1 { if vert == 1 { 1 } else { 3 } }
+                   else if mod_side == 2 { if vert == 1 { 2 } else { 4 } }
+                   else { 0 }
         let nb = if str.eq(cname, "new") == 1 || str.eq(cname, "vnew") == 1 || str.len(arg) > 0 { ST.buf_create(1, 0) } else { b }
-        let _ = ST.win_split(vert, nb, 1)
+        let nw = ST.win_split_ex(vert, side, nb, 1)
+        if has_range == 1 && r1 > 0 {
+            if vert == 1 { ST.win_set_w(nw, r1) } else { ST.win_set_h(nw, r1) }
+        }
         if str.len(arg) > 0 { let _ = ST.buf_load_file(nb, OPT.expand_env_tilde(arg)) }
+        return 0
+    }
+    if str.eq(cname, "resize") == 1 || str.eq(cname, "res") == 1 {
+        if str.len(arg) > 0 {
+            let cur_sz = if mod_vert == 1 { ST.win_get_w(w) } else { ST.win_get_h(w) }
+            var nv = cur_sz
+            if str.starts_with(arg, "+") == 1 { nv = cur_sz + str.to_i64(str.slice(arg, 1, str.len(arg))) }
+            else if str.starts_with(arg, "-") == 1 { nv = cur_sz - str.to_i64(str.slice(arg, 1, str.len(arg))) }
+            else { nv = str.to_i64(arg) }
+            if nv < 1 { nv = 1 }
+            if mod_vert == 1 { ST.win_set_w(w, nv) } else { ST.win_set_h(w, nv) }
+        }
         return 0
     }
     if str.eq(cname, "wincmd") == 1 || str.eq(cname, "winc") == 1 {
@@ -1341,6 +1385,10 @@ pub fn exec_ex_line(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
             let wc = str.byte_at(arg, 0)
             if wc == 118 { let _ = ST.win_split(1, 0, 1) }
             else if wc == 115 { let _ = ST.win_split(0, 0, 1) }
+            else if wc == 72 { ST.win_move_side(w, 1, 1) } // H: far left
+            else if wc == 76 { ST.win_move_side(w, 1, 2) } // L: far right
+            else if wc == 75 { ST.win_move_side(w, 0, 3) } // K: top
+            else if wc == 74 { ST.win_move_side(w, 0, 4) } // J: bottom
             else if wc == 99 || wc == 113 { let _ = ST.win_close(w, bang) }
             else if wc == 111 { let _ = exec_ex_line("only", host) }
             else if wc == 112 { let _ = ST.set_cur_win(ST.prev_win()) }
@@ -1506,7 +1554,32 @@ pub fn exec_ex_line(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
         }
         return 0
     }
-    if str.eq(cname, "startinsert") == 1 { ST.set_mode("i"); return 0 }
+    if str.eq(cname, "terminal") == 1 || str.eq(cname, "term") == 1 || str.eq(cname, "te") == 1 {
+        var tcmd = arg
+        if str.len(tcmd) == 0 {
+            tcmd = V.as_str(ST.get_option_val("shell", 0, 0))
+            if str.len(tcmd) == 0 { tcmd = pos.getenv("SHELL") }
+            if str.len(tcmd) == 0 { tcmd = "/bin/sh" }
+        }
+        let tb = ST.buf_create(1, 0)
+        let _ = ST.win_set_buf(w, tb)
+        let _ = ST.term_start(tb, tcmd)
+        let _ = exec_ex_line("doautocmd <nomodeline> TermOpen", host)
+        ST.set_mode("t")
+        return 0
+    }
+    if str.eq(cname, "startinsert") == 1 {
+        let bt = V.as_str(ST.get_option_val("buftype", 1, b))
+        if str.eq(bt, "terminal") == 1 { ST.set_mode("t") }
+        else {
+            ST.set_mode("i")
+            if bang == 1 || str.eq(bt, "prompt") == 1 {
+                let r = ST.win_get_crow(w)
+                ST.win_set_cursor_insert(w, r, str.len(ST.buf_get_line(b, r - 1)))
+            }
+        }
+        return 0
+    }
     if str.eq(cname, "stopinsert") == 1 { ST.set_mode("n"); return 0 }
     if str.eq(cname, "sleep") == 1 { sys.sleep_ms(str.to_i64(arg) * 1000); return 0 }
     if str.eq(cname, "colorscheme") == 1 || str.eq(cname, "colo") == 1 {
@@ -1537,9 +1610,15 @@ pub fn exec_ex_line(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
         let _ = host(HB_REDRAW, V.mk_list())
         return 0
     }
+    if str.eq(cname, "doautocmd") == 1 || str.eq(cname, "doau") == 1 || str.eq(cname, "doautoall") == 1 {
+        let ha = V.mk_list()
+        V.tbl_set_i(ha, 1, V.mk_str(arg))
+        let _ = host(HB_DOAUTOCMD, ha)
+        return 0
+    }
     if str.eq(cname, "syntax") == 1 || str.eq(cname, "filetype") == 1 ||
        str.eq(cname, "helptags") == 1 || str.eq(cname, "checktime") == 1 ||
-       str.eq(cname, "packadd") == 1 || str.eq(cname, "doautocmd") == 1 || str.eq(cname, "doautoall") == 1 ||
+       str.eq(cname, "packadd") == 1 ||
        str.eq(cname, "cabbrev") == 1 || str.eq(cname, "iabbrev") == 1 || str.eq(cname, "abbrev") == 1 ||
        str.eq(cname, "sign") == 1 || str.eq(cname, "match") == 1 {
         return 0

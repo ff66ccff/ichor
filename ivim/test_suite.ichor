@@ -562,6 +562,99 @@ pub fn main() -> i64 {
       assert(ffi.string(sq.sqlite3_column_name(stp2[0], 1)) == 'last_open', 'sq_col_name')
       sq.sqlite3_finalize(stp2[0])
       sq.sqlite3_close(dbp[0])
+
+      -- 10. v0.7.0 Deep IDE & Plugin Core: chained __index cur, cyclic deepcopy, vim.str_utfindex 2-arg,
+      --     VimScript \<Cmd> escape, \h regex, os.date/strftime, file:lines, vim.fs.find(fn),
+      --     uv.new_check repeat, uv.spawn stdin pipe + /dev/null, relative='cursor' & split='left',
+      --     interactive :terminal PTY (TIOCSWINSZ + 't' mode + <C-\><C-n>), real libffi dlopen call, LSP & diagnostics!
+      local base_tbl = {}
+      setmetatable(base_tbl, { __index = function(t, k) assert(t == base_tbl, 'chained_idx_cur'); return 'hit_' .. k end })
+      local child_tbl = setmetatable({}, { __index = base_tbl })
+      assert(child_tbl.foo == 'hit_foo', 'chained_idx_val')
+
+      local v1, v2 = { name = 'v1', out = {}, inc = {} }, { name = 'v2', out = {}, inc = {} }
+      v1.out[v2] = true; v2.inc[v1] = true
+      local g = { verts = { v1, v2 } }
+      local gc = vim.deepcopy(g)
+      assert(gc.verts[1] ~= v1 and gc.verts[1].out[gc.verts[2]] == true and gc.verts[2].inc[gc.verts[1]] == true, 'cyclic_deepcopy')
+
+      local u32, u16 = vim.str_utfindex('héllo', 3)
+      assert(u32 == 2 and u16 == 2, 'utfindex_2arg')
+      assert(vim.str_utfindex('héllo', 'utf-16', 3) == 2, 'utfindex_3arg')
+      local bs = string.char(92)
+      local nl = string.char(10)
+      local cr = string.char(13)
+      assert(vim.regex(bs .. 'h' .. bs .. 'w*'):match_str('  foo_1') == 2, 'vim_regex_h')
+      local ev_cmd = vim.api.nvim_eval(string.char(34) .. bs .. '<Cmd>' .. string.char(34))
+      assert(#ev_cmd == 3 and ev_cmd:byte(1) == 0x80 and ev_cmd:byte(2) == 0xfd and ev_cmd:byte(3) == 0x70, 'vimscript_termcode')
+      assert(os.date('!%Y-%m-%d', 1735689600) == '2025-01-01' and vim.fn.strftime('!%Y-%m-%d', 1735689600) == '2025-01-01', 'os_date_strftime')
+
+      local lf = vim.fn.tempname()
+      local fh = assert(io.open(lf, 'w')); fh:write('lineA' .. nl .. 'lineB' .. nl); fh:close()
+      local fls = {}
+      local fh2 = assert(io.open(lf, 'r'))
+      for l in fh2:lines() do fls[#fls + 1] = l end
+      fh2:close()
+      assert(#fls == 2 and fls[1] == 'lineA' and fls[2] == 'lineB', 'file_lines')
+      vim.uv.fs_unlink(lf)
+
+      local fn_found = vim.fs.find(function(nm) return nm == 'ivim' end, { path = '.', type = 'directory' })
+      assert(#fn_found >= 1, 'fs_find_fn')
+      assert(vim.fn.reg_executing() == '' and vim.fn.pumvisible() == 0 and vim.fn.buflisted(0) == 1, 'cmp_tel_fns')
+      assert(vim.fn.winline() >= 1 and vim.fn.wincol() >= 1 and #vim.fn.win_screenpos(0) == 2, 'win_screen_fns')
+
+      local chk_hits = 0
+      local chk = vim.uv.new_check()
+      chk:start(function()
+        chk_hits = chk_hits + 1
+        if chk_hits >= 3 then chk:stop() end
+      end)
+      vim.wait(300, function() return chk_hits >= 3 end, 10)
+      assert(chk_hits >= 3 and not chk:is_active(), 'uv_check_repeat')
+      chk:close()
+
+      -- Bidirectional uv.spawn stdin pipe + handle:is_active()
+      local p_in, p_out = vim.uv.new_pipe(false), vim.uv.new_pipe(false)
+      local pipe_got, pipe_done = '', false
+      local ph = vim.uv.spawn('/bin/cat', { stdio = { p_in, p_out, nil } }, function() pipe_done = true end)
+      assert(ph ~= nil and ph:is_active() == true, 'uv_spawn_active')
+      p_out:read_start(function(_, d) if d then pipe_got = pipe_got .. d end end)
+      p_in:write('IVIM_PIPE_OK' .. nl)
+      p_in:close()
+      vim.wait(1000, function() return pipe_done end, 10)
+      assert(pipe_done and pipe_got:find('IVIM_PIPE_OK') ~= nil and not ph:is_active(), 'uv_spawn_bidir')
+
+      -- Interactive :terminal PTY + TIOCSWINSZ + 't' mode + <C-\><C-n>
+      local tbuf_prev = vim.api.nvim_get_current_buf()
+      vim.cmd('terminal /bin/sh')
+      assert(vim.api.nvim_get_mode().mode == 't' and vim.bo.buftype == 'terminal', 'term_mode')
+      assert(type(vim.b.terminal_job_id) == 'number' and vim.b.terminal_job_pid > 0, 'term_vars')
+      vim.wait(150, function() return false end, 30)
+      vim.api.nvim_feedkeys('echo IVIM_TS_PTY_99' .. cr, 'ntx', false)
+      vim.wait(2500, function()
+        return table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), nl):find('IVIM_TS_PTY_99') ~= nil
+      end, 50)
+      assert(table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), nl):find('IVIM_TS_PTY_99') ~= nil, 'term_pty_io')
+      vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<C-' .. bs .. '><C-n>', true, false, true), 'ntx', false)
+      assert(vim.api.nvim_get_mode().mode == 'n', 'term_exit_mode')
+      vim.fn.jobstop(vim.b.terminal_job_id)
+      vim.api.nvim_set_current_buf(tbuf_prev)
+
+      -- Real libffi dlopen + dlsym native C call (portable across macOS & Linux)
+      local libc = ffi.load(ffi.os == 'OSX' and '/usr/lib/libSystem.B.dylib' or 'libc.so.6')
+      ffi.cdef([[ int abs(int x); ]])
+      assert(libc.abs(-42) == 42, 'libffi_libc_abs')
+
+      -- Diagnostics signs + EOL virtual text + underline extmarks
+      local dns = vim.api.nvim_create_namespace('ivim_diag_test')
+      local dbuf = vim.api.nvim_create_buf(false, true)
+      vim.api.nvim_buf_set_lines(dbuf, 0, -1, false, { 'local x = broken_var' })
+      vim.diagnostic.config({ virtual_text = true, signs = true, underline = true })
+      vim.diagnostic.set(dns, dbuf, { { lnum = 0, col = 10, end_col = 20, message = 'undef', severity = vim.diagnostic.severity.ERROR } })
+      assert(#vim.diagnostic.get(dbuf) == 1, 'diag_get')
+      local dems = vim.api.nvim_buf_get_extmarks(dbuf, -1, 0, -1, { details = true })
+      assert(#dems >= 1, 'diag_extmarks')
+      assert(type(vim.treesitter.get_parser) == 'function' and type(vim.lsp.start) == 'function', 'ts_lsp_apis')
       return 1
     ", 0)
     if LUA.has_err() == 1 { eprintln(str.concat("L12 ERR: ", LUA.err_str())) }

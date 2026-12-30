@@ -15,6 +15,7 @@ use ivim.val as V
 use ivim.utf8 as U
 use ivim.regex as RX
 use ivim.options as OPT
+use ivim.native_dl as NDL
 
 // Native POSIX PTY bridge via Ichor declarative extern "C" (zero variadic calls -> ARM64 & x86-64 ABI safe)
 extern "C" {
@@ -161,6 +162,9 @@ static mut g_win_dir: StrVec = 0       // :lcd window-local dir
 static mut g_win_is_float: Vec[i64] = 0
 static mut g_win_cfg: Vec[i64] = 0     // floating config dict vid
 static mut g_win_split_dir: Vec[i64] = 0 // 0=horiz, 1=vert
+static mut g_win_req_w: Vec[i64] = 0     // requested fixed width (0=auto)
+static mut g_win_req_h: Vec[i64] = 0     // requested fixed height (0=auto)
+static mut g_win_side: Vec[i64] = 0      // 0=default, 1=left, 2=right, 3=above, 4=below
 
 // Multiple Cursors (Neovim v0.13.0!)
 static mut g_mc_win: Vec[i64] = 0
@@ -433,6 +437,9 @@ pub fn init() {
     g_win_is_float = Vec.with_capacity(32)
     g_win_cfg = Vec.with_capacity(32)
     g_win_split_dir = Vec.with_capacity(32)
+    g_win_req_w = Vec.with_capacity(32)
+    g_win_req_h = Vec.with_capacity(32)
+    g_win_side = Vec.with_capacity(32)
 
     g_mc_win = Vec.with_capacity(32)
     g_mc_row = Vec.with_capacity(32)
@@ -1571,18 +1578,18 @@ pub fn ba_ev_pop(out: Vec[i64]) -> i64 {
     out[2] = g_ba_ev_s[0]
     out[3] = g_ba_ev_e[0]
     out[4] = g_ba_ev_ne[0]
-    var nb = Vec.with_capacity(g_ba_ev_buf.len())
-    var nt = Vec.with_capacity(g_ba_ev_buf.len())
-    var ns = Vec.with_capacity(g_ba_ev_buf.len())
-    var ne = Vec.with_capacity(g_ba_ev_buf.len())
-    var nne = Vec.with_capacity(g_ba_ev_buf.len())
+    let n = g_ba_ev_buf.len()
     var k: i64 = 1
-    while k < g_ba_ev_buf.len() {
-        nb.push(g_ba_ev_buf[k]); nt.push(g_ba_ev_tick[k])
-        ns.push(g_ba_ev_s[k]); ne.push(g_ba_ev_e[k]); nne.push(g_ba_ev_ne[k])
+    while k < n {
+        g_ba_ev_buf[k - 1] = g_ba_ev_buf[k]
+        g_ba_ev_tick[k - 1] = g_ba_ev_tick[k]
+        g_ba_ev_s[k - 1] = g_ba_ev_s[k]
+        g_ba_ev_e[k - 1] = g_ba_ev_e[k]
+        g_ba_ev_ne[k - 1] = g_ba_ev_ne[k]
         k += 1
     }
-    g_ba_ev_buf = nb; g_ba_ev_tick = nt; g_ba_ev_s = ns; g_ba_ev_e = ne; g_ba_ev_ne = nne
+    let _ = g_ba_ev_buf.pop(); let _ = g_ba_ev_tick.pop()
+    let _ = g_ba_ev_s.pop(); let _ = g_ba_ev_e.pop(); let _ = g_ba_ev_ne.pop()
     1
 }
 
@@ -1648,6 +1655,9 @@ fn win_create_raw(tab: i64, buf: i64, is_float: i64) -> i64 {
     g_win_is_float.push(is_float)
     g_win_cfg.push(V.mk_empty_dict())
     g_win_split_dir.push(0)
+    g_win_req_w.push(0)
+    g_win_req_h.push(0)
+    g_win_side.push(0)
     handle
 }
 
@@ -1756,15 +1766,42 @@ fn win_apply_float_geom(wi: i64) {
     if wi < 0 || wi >= g_win_is_float.len() || g_win_is_float[wi] == 0 { return }
     let c = g_win_cfg[wi]
     if V.kind(c) != VK_TABLE { return }
+    let rel = V.as_str(V.tbl_get_s(c, "relative"))
     let fr = V.as_int(V.tbl_get_s(c, "row"))
     let fc = V.as_int(V.tbl_get_s(c, "col"))
     let anc = V.as_str(V.tbl_get_s(c, "anchor"))
-    var wy = fr
-    var wx = fc
-    if str.contains(anc, "S") == 1 { wy = fr - g_win_h[wi] }
-    if str.contains(anc, "E") == 1 { wx = fc - g_win_w[wi] }
-    g_win_y[wi] = if wy >= 0 { wy } else { 0 }
-    g_win_x[wi] = if wx >= 0 { wx } else { 0 }
+    var base_y: i64 = 0
+    var base_x: i64 = 0
+    if str.eq(rel, "cursor") == 1 {
+        let tw = if V.tbl_has_s(c, "win") == 1 { resolve_win(V.as_int(V.tbl_get_s(c, "win"))) } else { cur_win() }
+        if win_is_valid(tw) == 1 {
+            let twi = tw - 1000
+            let rel_r = g_win_crow[twi] - g_win_top[twi]
+            base_y = g_win_y[twi] + (if rel_r > 0 { rel_r } else { 0 })
+            var gutter: i64 = 0
+            let sc_o = V.as_str(get_option_val("signcolumn", 2, tw))
+            if str.starts_with(sc_o, "yes") == 1 { gutter += 2 }
+            if V.as_bool_i64(get_option_val("number", 2, tw)) == 1 || V.as_bool_i64(get_option_val("relativenumber", 2, tw)) == 1 {
+                let nwo = V.as_int(get_option_val("numberwidth", 2, tw))
+                gutter += if nwo > 0 { nwo } else { 4 }
+            }
+            base_x = g_win_x[twi] + gutter + g_win_ccol[twi]
+        }
+    } else if str.eq(rel, "win") == 1 {
+        let tw = if V.tbl_has_s(c, "win") == 1 { resolve_win(V.as_int(V.tbl_get_s(c, "win"))) } else { cur_win() }
+        if win_is_valid(tw) == 1 {
+            base_y = g_win_y[tw - 1000]
+            base_x = g_win_x[tw - 1000]
+        }
+    }
+    var wy = base_y + fr
+    var wx = base_x + fc
+    if str.contains(anc, "S") == 1 { wy = wy - g_win_h[wi] }
+    if str.contains(anc, "E") == 1 { wx = wx - g_win_w[wi] }
+    if wy < 0 { wy = 0 }
+    if wx < 0 { wx = 0 }
+    g_win_y[wi] = wy
+    g_win_x[wi] = wx
 }
 
 pub fn win_set_w(w_raw: i64, nv: i64) {
@@ -1775,6 +1812,10 @@ pub fn win_set_w(w_raw: i64, nv: i64) {
         if g_win_is_float[wi] == 1 {
             V.tbl_set_s(g_win_cfg[wi], "width", V.mk_int(nv))
             win_apply_float_geom(wi)
+            term_sync_all_sizes()
+        } else {
+            g_win_req_w[wi] = nv
+            win_layout_recompute()
         }
     }
 }
@@ -1786,6 +1827,10 @@ pub fn win_set_h(w_raw: i64, nv: i64) {
         if g_win_is_float[wi] == 1 {
             V.tbl_set_s(g_win_cfg[wi], "height", V.mk_int(nv))
             win_apply_float_geom(wi)
+            term_sync_all_sizes()
+        } else {
+            g_win_req_h[wi] = nv
+            win_layout_recompute()
         }
     }
 }
@@ -1872,13 +1917,29 @@ pub fn tab_close(t_raw: i64) -> i64 {
     1
 }
 
-pub fn win_split(vert: i64, b_raw: i64, enter: i64) -> i64 {
+pub fn win_split_ex(vert: i64, side: i64, b_raw: i64, enter: i64) -> i64 {
     let b = if b_raw > 0 && buf_is_valid(b_raw) == 1 { b_raw } else { cur_buf() }
     let w = win_create_raw(g_cur_tab, b, 0)
-    g_win_split_dir[w - 1000] = vert
+    let wi = w - 1000
+    g_win_split_dir[wi] = vert
+    g_win_side[wi] = side
     if enter != 0 { let _ = set_cur_win(w) }
     win_layout_recompute()
     w
+}
+
+pub fn win_split(vert: i64, b_raw: i64, enter: i64) -> i64 {
+    win_split_ex(vert, 0, b_raw, enter)
+}
+
+pub fn win_move_side(w_raw: i64, vert: i64, side: i64) {
+    let w = resolve_win(w_raw)
+    if win_is_valid(w) == 0 { return }
+    let wi = w - 1000
+    if g_win_is_float[wi] == 1 { return }
+    g_win_split_dir[wi] = vert
+    g_win_side[wi] = side
+    win_layout_recompute()
 }
 
 pub fn win_open(b_raw: i64, enter: i64, cfg_vid: i64) -> i64 {
@@ -1912,9 +1973,17 @@ pub fn win_open(b_raw: i64, enter: i64, cfg_vid: i64) -> i64 {
             V.tbl_set_s(g_win_opts[wi], "fillchars", V.mk_str("eob: "))
         }
     } else {
-        if V.kind(sp) == VK_STR && (str.eq(V.raw_str(sp), "left") == 1 || str.eq(V.raw_str(sp), "right") == 1) {
-            g_win_split_dir[wi] = 1
+        if V.kind(sp) == VK_STR {
+            let sps = V.raw_str(sp)
+            if str.eq(sps, "left") == 1 { g_win_split_dir[wi] = 1; g_win_side[wi] = 1 }
+            else if str.eq(sps, "right") == 1 { g_win_split_dir[wi] = 1; g_win_side[wi] = 2 }
+            else if str.eq(sps, "above") == 1 { g_win_split_dir[wi] = 0; g_win_side[wi] = 3 }
+            else if str.eq(sps, "below") == 1 { g_win_split_dir[wi] = 0; g_win_side[wi] = 4 }
         }
+        let rw = V.as_int(V.tbl_get_s(c, "width"))
+        let rh = V.as_int(V.tbl_get_s(c, "height"))
+        if rw > 0 { g_win_req_w[wi] = rw }
+        if rh > 0 { g_win_req_h[wi] = rh }
         g_win_cfg[wi] = c
     }
     if enter != 0 { let _ = set_cur_win(w) }
@@ -1941,6 +2010,7 @@ pub fn win_set_config(w_raw: i64, cfg_vid: i64) -> i64 {
     if V.tbl_has_s(cfg_vid, "row") == 1 { g_win_y[wi] = V.as_int(V.tbl_get_s(cfg_vid, "row")) }
     if V.tbl_has_s(cfg_vid, "col") == 1 { g_win_x[wi] = V.as_int(V.tbl_get_s(cfg_vid, "col")) }
     if g_win_is_float[wi] == 1 { win_apply_float_geom(wi) }
+    term_sync_all_sizes()
     1
 }
 
@@ -1949,8 +2019,9 @@ pub fn win_resize_wh(w_raw: i64, nw: i64, nh: i64) -> i64 {
     let w = resolve_win(w_raw)
     if win_is_valid(w) == 0 { return 0 }
     let wi = w - 1000
-    if nw > 0 { g_win_w[wi] = nw }
-    if nh > 0 { g_win_h[wi] = nh }
+    if nw > 0 { g_win_w[wi] = nw; if g_win_is_float[wi] == 0 { g_win_req_w[wi] = nw } }
+    if nh > 0 { g_win_h[wi] = nh; if g_win_is_float[wi] == 0 { g_win_req_h[wi] = nh } }
+    if g_win_is_float[wi] == 0 { win_layout_recompute() } else { term_sync_all_sizes() }
     1
 }
 
@@ -1960,12 +2031,13 @@ pub fn win_resize(w_raw: i64, opts_vid: i64) -> i64 {
     let wi = w - 1000
     if V.tbl_has_s(opts_vid, "width") == 1 {
         let nw = V.as_int(V.tbl_get_s(opts_vid, "width"))
-        if nw > 0 { g_win_w[wi] = nw }
+        if nw > 0 { g_win_w[wi] = nw; if g_win_is_float[wi] == 0 { g_win_req_w[wi] = nw } }
     }
     if V.tbl_has_s(opts_vid, "height") == 1 {
         let nh = V.as_int(V.tbl_get_s(opts_vid, "height"))
-        if nh > 0 { g_win_h[wi] = nh }
+        if nh > 0 { g_win_h[wi] = nh; if g_win_is_float[wi] == 0 { g_win_req_h[wi] = nh } }
     }
+    if g_win_is_float[wi] == 0 { win_layout_recompute() } else { term_sync_all_sizes() }
     1
 }
 
@@ -2004,47 +2076,83 @@ pub fn win_layout_recompute() {
     let top_off = if stl == 2 || (stl == 1 && tab_valid_count() > 1) { 1 } else { 0 }
     let avail_h = if g_screen_rows > ch + top_off { g_screen_rows - ch - top_off } else { 1 }
     let ls = V.as_int(get_option_val("laststatus", 0, 0))
+    // Order windows: side=1/3 (left/above) first, side=0 middle, side=2/4 (right/below) last
     var wins = Vec.with_capacity(8)
     var has_vert: i64 = 0
-    var i: i64 = 0
-    while i < g_win_valid.len() {
-        if g_win_valid[i] == 1 && g_win_tab[i] == g_cur_tab && g_win_is_float[i] == 0 {
-            wins.push(i)
-            if g_win_split_dir[i] == 1 { has_vert = 1 }
+    var pass: i64 = 0
+    while pass < 3 {
+        var i: i64 = 0
+        while i < g_win_valid.len() {
+            if g_win_valid[i] == 1 && g_win_tab[i] == g_cur_tab && g_win_is_float[i] == 0 {
+                let sd = g_win_side[i]
+                let grp = if sd == 1 || sd == 3 { 0 } else if sd == 2 || sd == 4 { 2 } else { 1 }
+                if grp == pass {
+                    wins.push(i)
+                    if g_win_split_dir[i] == 1 { has_vert = 1 }
+                }
+            }
+            i += 1
         }
-        i += 1
+        pass += 1
     }
     let nw = wins.len()
     if nw == 0 { return }
     let want_sl = if ls >= 2 || (ls == 1 && nw > 1) { 1 } else { 0 }
     if has_vert == 1 {
-        let each_w = if g_screen_cols > nw { (g_screen_cols - (nw - 1)) / nw } else { 1 }
+        let total_w = if g_screen_cols > (nw - 1) { g_screen_cols - (nw - 1) } else { nw }
+        var fixed_sum: i64 = 0
+        var flex_cnt: i64 = 0
+        var i: i64 = 0
+        while i < nw {
+            let wi = wins[i]
+            if g_win_req_w[wi] > 0 && nw > 1 { fixed_sum += g_win_req_w[wi] } else { flex_cnt += 1 }
+            i += 1
+        }
+        let max_fixed = total_w - (if flex_cnt > 0 { flex_cnt * 4 } else { 0 })
+        let use_req = if fixed_sum > 0 && fixed_sum <= max_fixed && flex_cnt > 0 { 1 } else { 0 }
+        let flex_each = if use_req == 1 { (total_w - fixed_sum) / flex_cnt } else { total_w / nw }
         var cx: i64 = 0
         i = 0
         while i < nw {
             let wi = wins[i]
+            let w_this = if i == nw - 1 { g_screen_cols - cx }
+                         else if use_req == 1 && g_win_req_w[wi] > 0 { g_win_req_w[wi] }
+                         else { if flex_each > 0 { flex_each } else { 1 } }
             g_win_x[wi] = cx
             g_win_y[wi] = top_off
-            g_win_w[wi] = if i == nw - 1 { g_screen_cols - cx } else { each_w }
+            g_win_w[wi] = if w_this > 0 { w_this } else { 1 }
             g_win_h[wi] = if want_sl == 1 && avail_h > 1 { avail_h - 1 } else { avail_h }
-            cx += each_w + 1
+            cx += g_win_w[wi] + 1
             i += 1
         }
     } else {
-        let each_h = if avail_h > nw { avail_h / nw } else { 1 }
+        var fixed_sum: i64 = 0
+        var flex_cnt: i64 = 0
+        var i: i64 = 0
+        while i < nw {
+            let wi = wins[i]
+            if g_win_req_h[wi] > 0 && nw > 1 { fixed_sum += g_win_req_h[wi] + (if want_sl == 1 { 1 } else { 0 }) }
+            else { flex_cnt += 1 }
+            i += 1
+        }
+        let use_req = if fixed_sum > 0 && fixed_sum + flex_cnt * 2 <= avail_h && flex_cnt > 0 { 1 } else { 0 }
+        let flex_each = if use_req == 1 { (avail_h - fixed_sum) / flex_cnt } else { if avail_h > nw { avail_h / nw } else { 1 } }
         var cy = top_off
         i = 0
         while i < nw {
             let wi = wins[i]
-            let seg = if i == nw - 1 { top_off + avail_h - cy } else { each_h }
+            let seg = if i == nw - 1 { top_off + avail_h - cy }
+                      else if use_req == 1 && g_win_req_h[wi] > 0 { g_win_req_h[wi] + (if want_sl == 1 { 1 } else { 0 }) }
+                      else { if flex_each > 0 { flex_each } else { 1 } }
             g_win_x[wi] = 0
             g_win_y[wi] = cy
             g_win_w[wi] = g_screen_cols
-            g_win_h[wi] = if want_sl == 1 && seg > 1 { seg - 1 } else { seg }
+            g_win_h[wi] = if want_sl == 1 && seg > 1 { seg - 1 } else { if seg > 0 { seg } else { 1 } }
             cy += seg
             i += 1
         }
     }
+    term_sync_all_sizes()
 }
 
 pub fn tab_valid_count() -> i64 {
@@ -3235,11 +3343,12 @@ pub fn diff_lines(a_str: str, b_str: str, want_indices: i64) -> i64 {
 }
 
 // ===========================================================================
-// Live Embedded Terminal Buffers (`vim.fn.termopen` / `:terminal`, TrueColor ANSI!)
+// Live Embedded Terminal Buffers (`vim.fn.termopen` / `:terminal`, TrueColor ANSI + Interactive PTY!)
 // ===========================================================================
 static mut g_term_inited: i64 = 0
 static mut g_term_buf: Vec[i64] = 0
 static mut g_term_pid: Vec[i64] = 0
+static mut g_term_chan: Vec[i64] = 0
 static mut g_term_fd: Vec[i64] = 0
 static mut g_term_in_fd: Vec[i64] = 0
 static mut g_term_rows: Vec[i64] = 0
@@ -3251,6 +3360,17 @@ static mut g_term_bg: Vec[i64] = 0
 static mut g_term_at: Vec[i64] = 0
 static mut g_term_off: Vec[i64] = 0
 static mut g_term_alive: Vec[i64] = 0
+static mut g_term_exit_code: Vec[i64] = 0
+static mut g_term_on_exit: Vec[i64] = 0
+static mut g_term_exit_notified: Vec[i64] = 0
+static mut g_term_sr_top: Vec[i64] = 0
+static mut g_term_sr_bot: Vec[i64] = 0
+static mut g_term_saved_r: Vec[i64] = 0
+static mut g_term_saved_c: Vec[i64] = 0
+static mut g_term_alt_on: Vec[i64] = 0
+static mut g_term_alt_off: Vec[i64] = 0
+static mut g_term_alt_r: Vec[i64] = 0
+static mut g_term_alt_c: Vec[i64] = 0
 static mut g_term_esc: StrVec = 0
 static mut g_tc_ch: StrVec = 0
 static mut g_tc_fg: Vec[i64] = 0
@@ -3262,6 +3382,7 @@ fn term_ensure_init() {
     g_term_inited = 1
     g_term_buf = Vec.with_capacity(8)
     g_term_pid = Vec.with_capacity(8)
+    g_term_chan = Vec.with_capacity(8)
     g_term_fd = Vec.with_capacity(8)
     g_term_in_fd = Vec.with_capacity(8)
     g_term_rows = Vec.with_capacity(8)
@@ -3273,6 +3394,17 @@ fn term_ensure_init() {
     g_term_at = Vec.with_capacity(8)
     g_term_off = Vec.with_capacity(8)
     g_term_alive = Vec.with_capacity(8)
+    g_term_exit_code = Vec.with_capacity(8)
+    g_term_on_exit = Vec.with_capacity(8)
+    g_term_exit_notified = Vec.with_capacity(8)
+    g_term_sr_top = Vec.with_capacity(8)
+    g_term_sr_bot = Vec.with_capacity(8)
+    g_term_saved_r = Vec.with_capacity(8)
+    g_term_saved_c = Vec.with_capacity(8)
+    g_term_alt_on = Vec.with_capacity(8)
+    g_term_alt_off = Vec.with_capacity(8)
+    g_term_alt_r = Vec.with_capacity(8)
+    g_term_alt_c = Vec.with_capacity(8)
     g_term_esc = StrVec.with_capacity(8)
     g_tc_ch = StrVec.with_capacity(2048)
     g_tc_fg = Vec.with_capacity(2048)
@@ -3336,12 +3468,11 @@ fn term_clear_cells(ti: i64, r0: i64, c0: i64, r1: i64, c1: i64) {
     }
 }
 
-fn term_scroll_up(ti: i64) {
-    let rows = g_term_rows[ti]
+fn term_scroll_region_up(ti: i64, top: i64, bot: i64) {
     let cols = g_term_cols[ti]
     let base = g_term_off[ti]
-    var r: i64 = 1
-    while r < rows {
+    var r = top + 1
+    while r <= bot {
         var c: i64 = 0
         while c < cols {
             let dst = base + (r - 1) * cols + c
@@ -3354,7 +3485,80 @@ fn term_scroll_up(ti: i64) {
         }
         r += 1
     }
-    term_clear_cells(ti, rows - 1, 0, rows, cols)
+    term_clear_cells(ti, bot, 0, bot + 1, cols)
+}
+
+fn term_scroll_region_down(ti: i64, top: i64, bot: i64) {
+    let cols = g_term_cols[ti]
+    let base = g_term_off[ti]
+    var r = bot
+    while r > top {
+        var c: i64 = 0
+        while c < cols {
+            let dst = base + r * cols + c
+            let src = base + (r - 1) * cols + c
+            g_tc_ch.set(dst, g_tc_ch.get(src))
+            g_tc_fg[dst] = g_tc_fg[src]
+            g_tc_bg[dst] = g_tc_bg[src]
+            g_tc_at[dst] = g_tc_at[src]
+            c += 1
+        }
+        r -= 1
+    }
+    term_clear_cells(ti, top, 0, top + 1, cols)
+}
+
+fn term_scroll_up(ti: i64) {
+    let top = g_term_sr_top[ti]
+    let bot = g_term_sr_bot[ti]
+    term_scroll_region_up(ti, top, bot)
+}
+
+fn term_enter_alt_screen(ti: i64) {
+    if g_term_alt_on[ti] == 1 { return }
+    let rows = g_term_rows[ti]
+    let cols = g_term_cols[ti]
+    let total = rows * cols
+    let base = g_term_off[ti]
+    let save_off = g_tc_fg.len()
+    var k: i64 = 0
+    while k < total {
+        g_tc_ch.push(g_tc_ch.get(base + k))
+        g_tc_fg.push(g_tc_fg[base + k])
+        g_tc_bg.push(g_tc_bg[base + k])
+        g_tc_at.push(g_tc_at[base + k])
+        k += 1
+    }
+    g_term_alt_off[ti] = save_off
+    g_term_alt_r[ti] = g_term_cr[ti]
+    g_term_alt_c[ti] = g_term_cc[ti]
+    g_term_alt_on[ti] = 1
+    term_clear_cells(ti, 0, 0, rows, cols)
+    g_term_cr[ti] = 0; g_term_cc[ti] = 0
+    g_term_sr_top[ti] = 0; g_term_sr_bot[ti] = rows - 1
+}
+
+fn term_leave_alt_screen(ti: i64) {
+    if g_term_alt_on[ti] == 0 { return }
+    let rows = g_term_rows[ti]
+    let cols = g_term_cols[ti]
+    let total = rows * cols
+    let base = g_term_off[ti]
+    let save_off = g_term_alt_off[ti]
+    if save_off >= 0 && save_off + total <= g_tc_fg.len() {
+        var k: i64 = 0
+        while k < total {
+            g_tc_ch.set(base + k, g_tc_ch.get(save_off + k))
+            g_tc_fg[base + k] = g_tc_fg[save_off + k]
+            g_tc_bg[base + k] = g_tc_bg[save_off + k]
+            g_tc_at[base + k] = g_tc_at[save_off + k]
+            k += 1
+        }
+    }
+    g_term_cr[ti] = if g_term_alt_r[ti] < rows { g_term_alt_r[ti] } else { rows - 1 }
+    g_term_cc[ti] = if g_term_alt_c[ti] < cols { g_term_alt_c[ti] } else { cols - 1 }
+    g_term_alt_on[ti] = 0
+    g_term_sr_top[ti] = 0; g_term_sr_bot[ti] = rows - 1
 }
 
 fn term_apply_sgr(ti: i64, ps: Vec[i64]) {
@@ -3414,11 +3618,10 @@ fn term_feed_ansi(ti: i64, chunk: str) {
                     break
                 }
                 let fin = str.byte_at(s, j)
-                // Parse semicolon-separated integers (skip leading '?'/'<'/'>')
                 var pstart = i + 2
                 var is_priv: i64 = 0
                 if pstart < j && (str.byte_at(s, pstart) == 63 || str.byte_at(s, pstart) == 62 || str.byte_at(s, pstart) == 60) {
-                    is_priv = 1; pstart += 1
+                    is_priv = str.byte_at(s, pstart); pstart += 1
                 }
                 var ps = Vec.with_capacity(8)
                 if pstart < j {
@@ -3432,7 +3635,17 @@ fn term_feed_ansi(ti: i64, chunk: str) {
                         k += 1
                     }
                 }
-                if is_priv == 0 {
+                if is_priv == 63 { // DEC private modes (?1049h / ?1049l / ?47h / ?47l)
+                    var pk: i64 = 0
+                    while pk < ps.len() {
+                        let pm = ps[pk]
+                        if pm == 1049 || pm == 1047 || pm == 47 {
+                            if fin == 104 { term_enter_alt_screen(ti) }
+                            else if fin == 108 { term_leave_alt_screen(ti) }
+                        }
+                        pk += 1
+                    }
+                } else if is_priv == 0 {
                     if fin == 72 || fin == 102 { // H / f: CUP
                         let r1 = if ps.len() >= 1 && ps[0] > 0 { ps[0] } else { 1 }
                         let c1 = if ps.len() >= 2 && ps[1] > 0 { ps[1] } else { 1 }
@@ -3450,22 +3663,95 @@ fn term_feed_ansi(ti: i64, chunk: str) {
                     } else if fin == 68 { // D: CUB
                         let d = if ps.len() >= 1 && ps[0] > 0 { ps[0] } else { 1 }
                         g_term_cc[ti] = if g_term_cc[ti] >= d { g_term_cc[ti] - d } else { 0 }
-                    } else if fin == 71 { // G: CHA
+                    } else if fin == 71 || fin == 96 { // G / `: CHA
                         let c1 = if ps.len() >= 1 && ps[0] > 0 { ps[0] } else { 1 }
                         g_term_cc[ti] = if c1 - 1 >= cols { cols - 1 } else { c1 - 1 }
+                    } else if fin == 100 { // d: VPA
+                        let r1 = if ps.len() >= 1 && ps[0] > 0 { ps[0] } else { 1 }
+                        g_term_cr[ti] = if r1 - 1 >= rows { rows - 1 } else { r1 - 1 }
                     } else if fin == 74 { // J: ED
                         let m = if ps.len() >= 1 { ps[0] } else { 0 }
                         if m == 2 || m == 3 { term_clear_cells(ti, 0, 0, rows, cols) }
-                        else if m == 0 {
+                        else if m == 1 {
+                            term_clear_cells(ti, 0, 0, g_term_cr[ti], cols)
+                            term_clear_cells(ti, g_term_cr[ti], 0, g_term_cr[ti] + 1, g_term_cc[ti] + 1)
+                        } else {
                             term_clear_cells(ti, g_term_cr[ti], g_term_cc[ti], g_term_cr[ti] + 1, cols)
                             term_clear_cells(ti, g_term_cr[ti] + 1, 0, rows, cols)
                         }
                     } else if fin == 75 { // K: EL
                         let m = if ps.len() >= 1 { ps[0] } else { 0 }
                         if m == 2 { term_clear_cells(ti, g_term_cr[ti], 0, g_term_cr[ti] + 1, cols) }
-                        else if m == 0 { term_clear_cells(ti, g_term_cr[ti], g_term_cc[ti], g_term_cr[ti] + 1, cols) }
+                        else if m == 1 { term_clear_cells(ti, g_term_cr[ti], 0, g_term_cr[ti] + 1, g_term_cc[ti] + 1) }
+                        else { term_clear_cells(ti, g_term_cr[ti], g_term_cc[ti], g_term_cr[ti] + 1, cols) }
+                    } else if fin == 76 { // L: IL (insert lines)
+                        let cnt = if ps.len() >= 1 && ps[0] > 0 { ps[0] } else { 1 }
+                        let bot = g_term_sr_bot[ti]
+                        if g_term_cr[ti] >= g_term_sr_top[ti] && g_term_cr[ti] <= bot {
+                            var rep: i64 = 0
+                            while rep < cnt { term_scroll_region_down(ti, g_term_cr[ti], bot); rep += 1 }
+                        }
+                    } else if fin == 77 { // M: DL (delete lines)
+                        let cnt = if ps.len() >= 1 && ps[0] > 0 { ps[0] } else { 1 }
+                        let bot = g_term_sr_bot[ti]
+                        if g_term_cr[ti] >= g_term_sr_top[ti] && g_term_cr[ti] <= bot {
+                            var rep: i64 = 0
+                            while rep < cnt { term_scroll_region_up(ti, g_term_cr[ti], bot); rep += 1 }
+                        }
+                    } else if fin == 80 { // P: DCH (delete chars)
+                        let cnt = if ps.len() >= 1 && ps[0] > 0 { ps[0] } else { 1 }
+                        let r = g_term_cr[ti]; let c0 = g_term_cc[ti]
+                        var c = c0
+                        while c < cols {
+                            let dst = base + r * cols + c
+                            if c + cnt < cols {
+                                let src = base + r * cols + c + cnt
+                                g_tc_ch.set(dst, g_tc_ch.get(src)); g_tc_fg[dst] = g_tc_fg[src]; g_tc_bg[dst] = g_tc_bg[src]; g_tc_at[dst] = g_tc_at[src]
+                            } else {
+                                g_tc_ch.set(dst, " "); g_tc_fg[dst] = -1; g_tc_bg[dst] = -1; g_tc_at[dst] = 0
+                            }
+                            c += 1
+                        }
+                    } else if fin == 64 { // @: ICH (insert chars)
+                        let cnt = if ps.len() >= 1 && ps[0] > 0 { ps[0] } else { 1 }
+                        let r = g_term_cr[ti]; let c0 = g_term_cc[ti]
+                        var c = cols - 1
+                        while c >= c0 {
+                            let dst = base + r * cols + c
+                            if c - cnt >= c0 {
+                                let src = base + r * cols + (c - cnt)
+                                g_tc_ch.set(dst, g_tc_ch.get(src)); g_tc_fg[dst] = g_tc_fg[src]; g_tc_bg[dst] = g_tc_bg[src]; g_tc_at[dst] = g_tc_at[src]
+                            } else {
+                                g_tc_ch.set(dst, " "); g_tc_fg[dst] = -1; g_tc_bg[dst] = -1; g_tc_at[dst] = 0
+                            }
+                            c -= 1
+                        }
+                    } else if fin == 88 { // X: ECH (erase chars)
+                        let cnt = if ps.len() >= 1 && ps[0] > 0 { ps[0] } else { 1 }
+                        term_clear_cells(ti, g_term_cr[ti], g_term_cc[ti], g_term_cr[ti] + 1, g_term_cc[ti] + cnt)
+                    } else if fin == 83 { // S: SU (scroll up)
+                        let cnt = if ps.len() >= 1 && ps[0] > 0 { ps[0] } else { 1 }
+                        var rep: i64 = 0; while rep < cnt { term_scroll_up(ti); rep += 1 }
+                    } else if fin == 84 { // T: SD (scroll down)
+                        let cnt = if ps.len() >= 1 && ps[0] > 0 { ps[0] } else { 1 }
+                        var rep: i64 = 0; while rep < cnt { term_scroll_region_down(ti, g_term_sr_top[ti], g_term_sr_bot[ti]); rep += 1 }
+                    } else if fin == 114 { // r: DECSTBM (scroll region)
+                        let t1 = if ps.len() >= 1 && ps[0] > 0 { ps[0] - 1 } else { 0 }
+                        let b1 = if ps.len() >= 2 && ps[1] > 0 { ps[1] - 1 } else { rows - 1 }
+                        if t1 < b1 && b1 < rows { g_term_sr_top[ti] = t1; g_term_sr_bot[ti] = b1 }
+                        else { g_term_sr_top[ti] = 0; g_term_sr_bot[ti] = rows - 1 }
+                        g_term_cr[ti] = 0; g_term_cc[ti] = 0
+                    } else if fin == 115 { // s: SCP
+                        g_term_saved_r[ti] = g_term_cr[ti]; g_term_saved_c[ti] = g_term_cc[ti]
+                    } else if fin == 117 { // u: RCP
+                        g_term_cr[ti] = g_term_saved_r[ti]; g_term_cc[ti] = g_term_saved_c[ti]
                     } else if fin == 109 { // m: SGR
                         term_apply_sgr(ti, ps)
+                    } else if fin == 110 && ps.len() >= 1 && ps[0] == 6 { // DSR 6n: report cursor pos!
+                        if g_term_in_fd[ti] >= 0 {
+                            let rep_s = str.concat("\x1b[", str.concat(str.from_i64(g_term_cr[ti] + 1), str.concat(";", str.concat(str.from_i64(g_term_cc[ti] + 1), "R"))))
+                            let _ = pos.write_fd_str(g_term_in_fd[ti], rep_s)
+                        }
                     }
                 }
                 i = j + 1
@@ -3486,14 +3772,28 @@ fn term_feed_ansi(ti: i64, chunk: str) {
                 i = j
                 continue
             }
+            if b1 == 77 { // ESC M: RI (reverse index)
+                if g_term_cr[ti] == g_term_sr_top[ti] { term_scroll_region_down(ti, g_term_sr_top[ti], g_term_sr_bot[ti]) }
+                else if g_term_cr[ti] > 0 { g_term_cr[ti] = g_term_cr[ti] - 1 }
+                i += 2; continue
+            }
+            if b1 == 55 { g_term_saved_r[ti] = g_term_cr[ti]; g_term_saved_c[ti] = g_term_cc[ti]; i += 2; continue } // ESC 7
+            if b1 == 56 { g_term_cr[ti] = g_term_saved_r[ti]; g_term_cc[ti] = g_term_saved_c[ti]; i += 2; continue } // ESC 8
+            if b1 == 40 || b1 == 41 { i += 3; continue } // ESC ( X / ESC ) X charset designate
             i += 2
             continue
         }
         if b == 13 { g_term_cc[ti] = 0; i += 1; continue }
         if b == 10 {
             g_term_cc[ti] = 0
-            if g_term_cr[ti] + 1 < rows { g_term_cr[ti] = g_term_cr[ti] + 1 }
+            if g_term_cr[ti] == g_term_sr_bot[ti] { term_scroll_up(ti) }
+            else if g_term_cr[ti] + 1 < rows { g_term_cr[ti] = g_term_cr[ti] + 1 }
             else { term_scroll_up(ti) }
+            i += 1; continue
+        }
+        if b == 9 {
+            let nxt = ((g_term_cc[ti] / 8) + 1) * 8
+            g_term_cc[ti] = if nxt < cols { nxt } else { cols - 1 }
             i += 1; continue
         }
         if b == 8 {
@@ -3506,6 +3806,12 @@ fn term_feed_ansi(ti: i64, chunk: str) {
         let cp = U.utf8_decode_at(s, i)
         let cw0 = U.cp_width(cp)
         let cw = if cw0 <= 0 { 1 } else { cw0 }
+        if g_term_cc[ti] >= cols {
+            g_term_cc[ti] = 0
+            if g_term_cr[ti] == g_term_sr_bot[ti] { term_scroll_up(ti) }
+            else if g_term_cr[ti] + 1 < rows { g_term_cr[ti] = g_term_cr[ti] + 1 }
+            else { term_scroll_up(ti) }
+        }
         let cr = g_term_cr[ti]
         let cc = g_term_cc[ti]
         if cr >= 0 && cr < rows && cc >= 0 && cc < cols {
@@ -3526,7 +3832,38 @@ fn term_feed_ansi(ti: i64, chunk: str) {
     }
 }
 
-fn term_spawn_pty(cmd: str, rows: i64, cols: i64) -> Vec[i64] {
+fn term_sync_buf_lines(ti: i64) {
+    let b = g_term_buf[ti]
+    if buf_is_valid(b) == 0 { return }
+    let rows = g_term_rows[ti]
+    let cols = g_term_cols[ti]
+    let base = g_term_off[ti]
+    let lv = V.mk_list()
+    var r: i64 = 0
+    while r < rows {
+        var last_nb: i64 = -1
+        var c: i64 = 0
+        while c < cols {
+            let ch = g_tc_ch.get(base + r * cols + c)
+            if str.len(ch) > 0 && str.eq(ch, " ") == 0 { last_nb = c }
+            c += 1
+        }
+        var sb = StringBuilder.with_capacity(if last_nb >= 0 { last_nb + 4 } else { 2 })
+        c = 0
+        while c <= last_nb {
+            let ch = g_tc_ch.get(base + r * cols + c)
+            if str.len(ch) > 0 { sb.push_str(ch) }
+            c += 1
+        }
+        V.tbl_set_i(lv, r + 1, V.mk_str(sb.finish()))
+        r += 1
+    }
+    let bi = b - 1
+    g_buf_lines_vid[bi] = lv
+    g_buf_lcnt[bi] = rows
+}
+
+fn term_spawn_pty(cmd: str, rows: i64, cols: i64, cwd: str) -> Vec[i64] {
     var res = Vec.with_capacity(3)
     let master = c_sext32(c_posix_openpt(2)) // O_RDWR = 2 on both macOS and Linux
     if master < 0 { return res }
@@ -3534,27 +3871,32 @@ fn term_spawn_pty(cmd: str, rows: i64, cols: i64) -> Vec[i64] {
         let _ = c_close(master)
         return res
     }
+    let _ = NDL.ioctl_set_winsize(master, rows, cols)
     let pts = c_ptsname(master)
     if str.len(pts) == 0 {
         let _ = c_close(master)
         return res
     }
+    let is_compound = if str.contains(cmd, ";") == 1 || str.contains(cmd, "&&") == 1 || str.contains(cmd, "||") == 1 || str.contains(cmd, "|") == 1 || str.contains(cmd, "\n") == 1 { 1 } else { 0 }
+    let run_cmd = if is_compound == 1 { cmd } else { str.concat("exec ", cmd) }
     let pid = c_sext32(c_fork())
     if pid == 0 {
         let _ = c_close(master)
         let _ = c_setsid()
         let slave = c_sext32(c_open2(pts, 2)) // O_RDWR without O_NOCTTY acquires controlling TTY!
         if slave < 0 { c__exit(126) }
+        let _ = NDL.ioctl_set_winsize(slave, rows, cols)
         let _ = c_dup2(slave, 0)
         let _ = c_dup2(slave, 1)
         let _ = c_dup2(slave, 2)
         if slave > 2 { let _ = c_close(slave) }
+        if str.len(cwd) > 0 { let _ = pos.chdir(cwd) }
         let _ = c_setenv("TERM", "xterm-256color", 1)
         let _ = c_setenv("COLORTERM", "truecolor", 1)
         let _ = c_setenv("LINES", str.from_i64(rows), 1)
         let _ = c_setenv("COLUMNS", str.from_i64(cols), 1)
-        let rc = c_sext32(c_system(str.concat("exec ", cmd)))
-        c__exit(rc & 255)
+        let rc = c_sext32(c_system(run_cmd))
+        c__exit((rc >> 8) & 255)
     }
     if pid < 0 {
         let _ = c_close(master)
@@ -3566,12 +3908,12 @@ fn term_spawn_pty(cmd: str, rows: i64, cols: i64) -> Vec[i64] {
     res
 }
 
-pub fn term_start(b_raw: i64, cmd: str) -> i64 {
+pub fn term_start_opts(b_raw: i64, cmd: str, cwd: str, on_exit: i64) -> i64 {
     term_ensure_init()
     let b = resolve_buf(b_raw)
     if buf_is_valid(b) == 0 { return 0 }
-    // Avoid spawning infinite animation processes in headless/non-TUI mode
-    if g_headless == 1 { return 1 }
+    // Avoid spawning infinite chafa GIF animation loops in headless/non-TUI mode
+    if g_headless == 1 && str.contains(cmd, "chafa") == 1 { return 1 }
     var rows: i64 = 24
     var cols: i64 = 80
     var wi: i64 = 0
@@ -3583,11 +3925,12 @@ pub fn term_start(b_raw: i64, cmd: str) -> i64 {
         }
         wi += 1
     }
-    var sp = term_spawn_pty(cmd, rows, cols)
+    var sp = term_spawn_pty(cmd, rows, cols, cwd)
     if sp.len() < 3 || sp[0] <= 0 { sp = pos.spawn_async(cmd) }
     if sp.len() < 3 || sp[0] <= 0 { return 0 }
     let pid = sp[0]; let in_fd = sp[1]; let out_fd = sp[2]
     if out_fd >= 0 { let _ = pos.set_nonblock(out_fd, 1) }
+    let cid = chan_create("job", "terminal", out_fd, in_fd, -1, pid)
     let off = g_tc_fg.len()
     let total = rows * cols
     var k: i64 = 0
@@ -3601,6 +3944,7 @@ pub fn term_start(b_raw: i64, cmd: str) -> i64 {
     let ti = g_term_buf.len()
     g_term_buf.push(b)
     g_term_pid.push(pid)
+    g_term_chan.push(cid)
     g_term_fd.push(out_fd)
     g_term_in_fd.push(in_fd)
     g_term_rows.push(rows)
@@ -3612,16 +3956,33 @@ pub fn term_start(b_raw: i64, cmd: str) -> i64 {
     g_term_at.push(0)
     g_term_off.push(off)
     g_term_alive.push(1)
+    g_term_exit_code.push(0)
+    g_term_on_exit.push(on_exit)
+    g_term_exit_notified.push(0)
+    g_term_sr_top.push(0)
+    g_term_sr_bot.push(if rows > 0 { rows - 1 } else { 0 })
+    g_term_saved_r.push(0)
+    g_term_saved_c.push(0)
+    g_term_alt_on.push(0)
+    g_term_alt_off.push(-1)
+    g_term_alt_r.push(0)
+    g_term_alt_c.push(0)
     g_term_esc.push("")
-    buf_set_name(b, str.concat("term://", str.concat(g_cur_cwd, str.concat("//", str.concat(str.from_i64(pid), str.concat(":", cmd))))))
+    let disp_dir = if str.len(cwd) > 0 { cwd } else { g_cur_cwd }
+    buf_set_name(b, str.concat("term://", str.concat(disp_dir, str.concat("//", str.concat(str.from_i64(pid), str.concat(":", cmd))))))
     V.tbl_set_s(g_buf_opts[b - 1], "buftype", V.mk_str("terminal"))
-    // Give buffer `rows` lines so buffer height queries match real Neovim terminal
+    V.tbl_set_s(g_buf_vars[b - 1], "terminal_job_id", V.mk_int(cid))
+    V.tbl_set_s(g_buf_vars[b - 1], "terminal_job_pid", V.mk_int(pid))
     let blines = V.mk_list()
     var r: i64 = 1
     while r <= rows { V.tbl_set_i(blines, r, V.mk_str("")); r += 1 }
     let _ = buf_set_lines(b, 0, -1, blines, 0)
     buf_set_modified(b, 0)
-    ti + 1
+    cid
+}
+
+pub fn term_start(b_raw: i64, cmd: str) -> i64 {
+    term_start_opts(b_raw, cmd, "", VID_NIL)
 }
 
 pub fn term_find_by_buf(b_raw: i64) -> i64 {
@@ -3635,8 +3996,124 @@ pub fn term_find_by_buf(b_raw: i64) -> i64 {
     return -1
 }
 
+pub fn term_find_by_chan(cid: i64) -> i64 {
+    if g_term_inited == 0 { return -1 }
+    var i = g_term_chan.len() - 1
+    while i >= 0 {
+        if g_term_chan[i] == cid && g_term_alive[i] >= 0 { return i }
+        i -= 1
+    }
+    return -1
+}
+
+pub fn term_is_alive(ti: i64) -> i64 {
+    if ti < 0 || ti >= g_term_alive.len() { return 0 }
+    if g_term_alive[ti] == 1 { 1 } else { 0 }
+}
+
+pub fn term_send(ti: i64, data: str) -> i64 {
+    if ti < 0 || ti >= g_term_in_fd.len() || g_term_alive[ti] != 1 { return 0 }
+    let fd = g_term_in_fd[ti]
+    if fd < 0 || str.len(data) == 0 { return 0 }
+    let _ = pos.write_fd_str(fd, data)
+    1
+}
+
+pub fn term_stop_chan(cid: i64) -> i64 {
+    let ti = term_find_by_chan(cid)
+    if ti < 0 { return 0 }
+    if g_term_pid[ti] > 0 {
+        let _ = c_kill(0 - g_term_pid[ti], 1)
+        let _ = c_kill(0 - g_term_pid[ti], 15)
+    }
+    let fd0 = g_term_fd[ti]; let ifd0 = g_term_in_fd[ti]
+    if fd0 >= 0 { let _ = pos.close_fd(fd0); g_term_fd[ti] = -1 }
+    if ifd0 >= 0 && ifd0 != fd0 { let _ = pos.close_fd(ifd0) }
+    g_term_in_fd[ti] = -1
+    g_term_alive[ti] = 0
+    1
+}
+
+pub fn term_resize_ti(ti: i64, nrows: i64, ncols: i64) {
+    if ti < 0 || ti >= g_term_rows.len() || g_term_alive[ti] != 1 { return }
+    if nrows < 1 || ncols < 1 { return }
+    let orows = g_term_rows[ti]
+    let ocols = g_term_cols[ti]
+    if orows == nrows && ocols == ncols { return }
+    let obase = g_term_off[ti]
+    let nbase = g_tc_fg.len()
+    let total = nrows * ncols
+    var k: i64 = 0
+    while k < total {
+        g_tc_ch.push(" "); g_tc_fg.push(-1); g_tc_bg.push(-1); g_tc_at.push(0)
+        k += 1
+    }
+    let cp_r = if orows < nrows { orows } else { nrows }
+    let cp_c = if ocols < ncols { ocols } else { ncols }
+    var r: i64 = 0
+    while r < cp_r {
+        var c: i64 = 0
+        while c < cp_c {
+            let src = obase + r * ocols + c
+            let dst = nbase + r * ncols + c
+            g_tc_ch.set(dst, g_tc_ch.get(src))
+            g_tc_fg[dst] = g_tc_fg[src]
+            g_tc_bg[dst] = g_tc_bg[src]
+            g_tc_at[dst] = g_tc_at[src]
+            c += 1
+        }
+        r += 1
+    }
+    g_term_off[ti] = nbase
+    g_term_rows[ti] = nrows
+    g_term_cols[ti] = ncols
+    g_term_sr_top[ti] = 0
+    g_term_sr_bot[ti] = nrows - 1
+    if g_term_cr[ti] >= nrows { g_term_cr[ti] = nrows - 1 }
+    if g_term_cc[ti] >= ncols { g_term_cc[ti] = ncols - 1 }
+    if g_term_fd[ti] >= 0 {
+        let _ = NDL.ioctl_set_winsize(g_term_fd[ti], nrows, ncols)
+    }
+    if g_term_pid[ti] > 0 {
+        let _ = c_kill(0 - g_term_pid[ti], 28) // SIGWINCH = 28 on macOS & Linux
+    }
+}
+
+pub fn term_sync_all_sizes() {
+    if g_term_inited == 0 { return }
+    var wi: i64 = 0
+    while wi < g_win_valid.len() {
+        if g_win_valid[wi] == 1 {
+            let ti = term_find_by_buf(g_win_buf[wi])
+            if ti >= 0 && g_term_alive[ti] == 1 {
+                term_resize_ti(ti, g_win_h[wi], g_win_w[wi])
+            }
+        }
+        wi += 1
+    }
+}
+
+pub fn term_pop_exited(out: Vec[i64]) -> i64 {
+    if g_term_inited == 0 { return 0 }
+    var ti: i64 = 0
+    while ti < g_term_alive.len() {
+        if g_term_alive[ti] == 0 && g_term_exit_notified[ti] == 0 {
+            g_term_exit_notified[ti] = 1
+            out[0] = g_term_chan[ti]
+            out[1] = g_term_exit_code[ti]
+            out[2] = g_term_on_exit[ti]
+            out[3] = g_term_buf[ti]
+            return 1
+        }
+        ti += 1
+    }
+    0
+}
+
 pub fn term_rows(ti: i64) -> i64 { if ti < 0 || ti >= g_term_rows.len() { return 0 }; g_term_rows[ti] }
 pub fn term_cols(ti: i64) -> i64 { if ti < 0 || ti >= g_term_cols.len() { return 0 }; g_term_cols[ti] }
+pub fn term_cur_row(ti: i64) -> i64 { if ti < 0 || ti >= g_term_cr.len() { return 0 }; g_term_cr[ti] }
+pub fn term_cur_col(ti: i64) -> i64 { if ti < 0 || ti >= g_term_cc.len() { return 0 }; g_term_cc[ti] }
 pub fn term_cell_ch(ti: i64, r: i64, c: i64) -> str { g_tc_ch.get(g_term_off[ti] + r * g_term_cols[ti] + c) }
 pub fn term_cell_fg(ti: i64, r: i64, c: i64) -> i64 { g_tc_fg[g_term_off[ti] + r * g_term_cols[ti] + c] }
 pub fn term_cell_bg(ti: i64, r: i64, c: i64) -> i64 { g_tc_bg[g_term_off[ti] + r * g_term_cols[ti] + c] }
@@ -3662,17 +4139,19 @@ pub fn term_poll_all() -> i64 {
                 if ifd0 >= 0 && ifd0 != fd0 { let _ = pos.close_fd(ifd0) }
                 g_term_in_fd[ti] = -1
                 g_term_alive[ti] = -1
+                let _ = chan_close(g_term_chan[ti])
                 ti += 1; continue
             }
             let fd = g_term_fd[ti]
+            var this_upd: i64 = 0
             if fd >= 0 {
-                // Drain complete animation frame burst cleanly (prevents half-frame flicker on \x1b[2J)
                 var reads: i64 = 0
                 let burst_t0 = pos.epoch_ms()
                 while reads < 48 {
                     let d = pos.read_fd(fd, 65536)
                     if d.len() > 0 {
                         term_feed_ansi(ti, d.to_str())
+                        this_upd += 1
                         updated += 1
                         reads += 1
                         if pos.epoch_ms() - burst_t0 >= 12 { break }
@@ -3688,13 +4167,25 @@ pub fn term_poll_all() -> i64 {
             if st >= 0 {
                 let ifd0 = g_term_in_fd[ti]
                 if fd >= 0 {
-                    let d = pos.read_fd(fd, 65536)
-                    if d.len() > 0 { term_feed_ansi(ti, d.to_str()); updated += 1 }
+                    var dr: i64 = 0
+                    while dr < 16 {
+                        let d = pos.read_fd(fd, 65536)
+                        if d.len() <= 0 { break }
+                        term_feed_ansi(ti, d.to_str()); this_upd += 1; updated += 1; dr += 1
+                    }
                     let _ = pos.close_fd(fd); g_term_fd[ti] = -1
                 }
                 if ifd0 >= 0 && ifd0 != fd { let _ = pos.close_fd(ifd0) }
                 g_term_in_fd[ti] = -1
+                g_term_exit_code[ti] = st
                 g_term_alive[ti] = 0
+                let _ = chan_close(g_term_chan[ti])
+            }
+            if this_upd > 0 {
+                // Keep buffer text synchronized for interactive shells / fzf / toggleterm (skip high-FPS chafa!)
+                if str.contains(buf_get_name(b), "chafa") == 0 {
+                    term_sync_buf_lines(ti)
+                }
             }
         }
         ti += 1

@@ -4,6 +4,35 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.7.0] - 2026-12-31
+
+### Summary — `ivim`: Complete Deep IDE & Native Plugin Runtime Closure (Real `dlopen`/`libffi` + Lua 5.1 C ABI Bridge, Native `libtree-sitter`, Full Async LSP + `nvim-cmp` + `lspsaga`, Interactive PTY `:terminal` & Heavy Plugin End-to-End Parity)
+
+- **Pillar 1 — Real Native `.so`/`.dylib` Dynamic Loading (`dlopen`/`dlsym`/`libffi`) & Lua 5.1 C-Module ABI Bridge ([`ivim/native_dl.ichor`](ivim/native_dl.ichor), [`ivim/ffi.ichor`](ivim/ffi.ichor), [`ivim/lua_vm.ichor`](ivim/lua_vm.ichor), [`ivim/engine.ichor`](ivim/engine.ichor))**:
+  - Added a 100% Pure-Ichor universal `libffi` dynamic C ABI engine (`ensure_libffi`, by-value struct `ffi_type` descriptors, scalar/pointer/struct calls, variadic `ffi_prep_cif_var` bootstrap for ABI-safe `ioctl(TIOCSWINSZ)` across ARM64 & x86-64) with zero compiler or bootstrap changes.
+  - Wired real `ffi.load(path)` (`libfzf.so` native fuzzy scoring/positions in `telescope-fzf-native.nvim`) and a real Lua 5.1 / LuaJIT C-module ABI bridge (`package.loadlib` + `package.loaders[3]` via `libluajit-5.1` `RTLD_GLOBAL`), dynamically loading and executing real native Rust `.dylib` modules (`avante_templates`, `avante_tokenizers`, `avante_repo_map`, `avante_html2md`) and C modules (`luasnip-jsregexp.so`) with `type(fn) == "function"`.
+- **Pillar 2 — Real Native `libtree-sitter` AST Parsing, S-expression Queries & Semantic Highlighting ([`ivim/treesitter.ichor`](ivim/treesitter.ichor), [`ivim/engine.ichor`](ivim/engine.ichor), [`ivim/api_core.ichor`](ivim/api_core.ichor), [`ivim/ui.ichor`](ivim/ui.ichor))**:
+  - Dynamically loads `libtree-sitter` and any `nvim-treesitter/parser/<lang>.so`, passing and returning 32-byte `TSNode` and 8-byte `TSPoint` structs by value via `libffi`.
+  - Implemented `vim.treesitter`, `vim.treesitter.language`, `vim.treesitter.query` (including `; inherits:` and predicates), `vim.treesitter.highlighter`, `vim._ts_*` internals, multi-language injections (`markdown` → `markdown_inline`), `FileType` auto-highlighting, `win_findbuf`/`winbufnr`/`foldclosed`/`win_screenpos`, table-of-hl-groups `virt_text` merging (`render-markdown.nvim` rendering 70+ live extmarks automatically), and multi-line `virt_lines` overlays.
+- **Pillar 3 — Full Async LSP JSON-RPC 2.0, Diagnostics, `nvim-cmp` Auto-Completion & `lspsaga` ([`ivim/engine.ichor`](ivim/engine.ichor), [`ivim/lua_vm.ichor`](ivim/lua_vm.ichor), [`ivim/val.ichor`](ivim/val.ichor), [`ivim/vimscript.ichor`](ivim/vimscript.ichor), [`ivim/normal.ichor`](ivim/normal.ichor), [`ivim/regex.ichor`](ivim/regex.ichor), [`ivim/state.ichor`](ivim/state.ichor))**:
+  - Built non-blocking async LSP JSON-RPC 2.0 transport (`initialize`/`initialized`/`didOpen`/`didChange`/`didSave`/`didClose`, server request replies, `vim.lsp.buf.*`, `vim.lsp.util.*`, `vim.lsp.rpc.start`, inlay hints, live diagnostics signs + EOL virtual text + underlines) and bidirectional `uv.spawn` writable stdin pipes (plus `/dev/null` non-FIFO stdin when `stdio[1] == nil`).
+  - Fixed chained `__index` metatable `cur` passing (Lua 5.1 §2.8), O(N) cycle-preserving `vim.deepcopy` (Kahn's topological sort in `LuaSnip`), coroutine-safe lexical env pool reclamation (`g_co_alive` + `g_co_yield_epoch`), repeating `uv.new_check`/`uv.new_idle` handles, real `nvim_feedkeys` typeahead queue (`'i'` prepend / `'x'` drain), VimScript `"\\<Cmd>"` termcode escapes, 2-arg `vim.str_utfindex`, Vim regex `\h`/`\H`/`\I`/`\K`, `relative = "cursor"`/`"win"` float positioning, `<C-g>u` insert undo-break handling, `:doautocmd`, automatic live interactive autocmds (`InsertEnter`/`TextChangedI`/`CursorMoved`/`ModeChanged`/`TermEnter`), and `vim.fn.{reg_executing,pumvisible,winline,wincol,getmousepos}` — verified live with `lua-language-server`, automatic `nvim-cmp` popup + confirm, and `Lspsaga hover_doc`.
+- **Pillar 4 — Full Interactive `:terminal` PTY & Heavy Interactive Plugin End-to-End Closure ([`ivim/state.ichor`](ivim/state.ichor), [`ivim/normal.ichor`](ivim/normal.ichor), [`ivim/vimscript.ichor`](ivim/vimscript.ichor), [`ivim/api_core.ichor`](ivim/api_core.ichor), [`ivim/ui.ichor`](ivim/ui.ichor), [`ivim/main.ichor`](ivim/main.ichor))**:
+  - Upgraded `:terminal` / `vim.fn.termopen` into a complete interactive PTY emulator with initial + live-resize `TIOCSWINSZ` + `SIGWINCH`, `"t"` terminal mode keyboard forwarding + `<C-\><C-n>` exit, full VT100/xterm `DECSTBM` scroll regions + alt-screen (`?1049h`/`l`), live buffer-line sync, `b:terminal_job_id`/`pid`, `chansend`/`jobstop`/`jobpid`/`jobwait`, and `on_exit`/`TermClose` callbacks (`toggleterm.nvim` running interactive `zsh` end-to-end).
+  - Closed end-to-end workflows across `nvim-tree.lua` (`wincmd H/J/K/L`, `:resize`, custom split widths/sides), `Telescope` (`prompt_setprompt`, `buflisted`, `find_files`, `live_grep` with `rg`, `buffers`, `smart_open` with real `libfzf.so`), `supermaven-nvim` (`sm-agent` live running via `uv.spawn` `handle:is_active()` + bidirectional pipes), `avante.nvim` (all 4 Rust `.dylib` modules + `:AvanteAsk` 4-window sidebar via `vim.fs.find(fn)`, `file:lines()`, `vim.fn.glob`), and `gitsigns.nvim` (async `vim.system` + `cwd` + list `stdin` + real civil-calendar `os.date`/`strftime`, rendering live formatted `current_line_blame` EOL virtual text & hunk diff preview).
+
+### Verified Cross-Platform `ivim` Release Binaries (`v0.7.0`)
+
+Cross-arch bit-identical reproducibility verified between **macOS ARM64** cross-compile (`PATH=/nonexistent`) and **Linux x86-64** native build (`02708b78e4479a444e9d45d36831fd64a88a7abf815f61c582263b29b5bbb86d`), with all Pure-Ichor Neovim v0.13.0 + LuaJIT/FFI + Deep IDE conformance layers passing natively on both macOS ARM64 and Linux x86-64:
+
+```text
+71ab9f66c292bf93f64d2e0266dfb004e0baaa9e11907575c7ba436ad8003507  ivim-0.7.0-darwin-arm64 (1,487,495 B)
+02708b78e4479a444e9d45d36831fd64a88a7abf815f61c582263b29b5bbb86d  ivim-0.7.0-linux-x64    (1,734,744 B)
+05e85030271bcfe201edcb55f665d926807498ef2479329e2f12a32cda8e6c43  ivim-0.7.0-linux-arm64  (1,448,024 B)
+```
+
+---
+
 ## [0.6.3] - 2026-12-31
 
 ### Summary — `ivim`: Real POSIX PTY (`termopen` Infinite Hero GIF Loop), True Stackful Lua 5.1/LuaJIT Coroutines & Full `<Space><Space>` (`which-key` + `Telescope smart_open`) Parity

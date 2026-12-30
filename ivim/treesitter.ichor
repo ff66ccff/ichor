@@ -1,0 +1,707 @@
+// ivim/treesitter.ichor — 100% Pure-Ichor Real Native `libtree-sitter` Runtime Bridge
+//
+// Dynamically loads `libtree-sitter` (macOS/Linux) and any `nvim-treesitter/parser/<lang>.so`
+// via `ivim.native_dl` (`dlopen`/`dlsym`/`libffi`), passing & returning 32-byte `TSNode` and
+// 8-byte `TSPoint` structs by value across ARM64 & x86-64 ABIs.
+// Powers:
+//   - Real Tree-sitter AST parsing (`TSParser`, `TSTree`, `TSNode`) for 100+ languages
+//   - Real Tree-sitter S-expression queries (`TSQuery`, `TSQueryCursor`, predicates & captures)
+//   - Real `render-markdown.nvim`, `nvim-treesitter` syntax highlighting, textobjects,
+//     `indent-blankline`, `nvim-navic`, `lspsaga`, and `flash.nvim`
+
+use std.os as pos
+use ivim.val as V
+use ivim.native_dl as NDL
+
+const VK_NIL: i64   = 0
+const VK_INT: i64   = 3
+const VK_STR: i64   = 5
+const VK_TABLE: i64 = 7
+const VID_NIL: i64  = 0
+
+// libffi type IDs (matching native_dl.ichor)
+const FT_VOID: i64 = 0
+const FT_U8: i64   = 2
+const FT_U16: i64  = 4
+const FT_I32: i64  = 5
+const FT_U32: i64  = 6
+const FT_I64: i64  = 7
+const FT_U64: i64  = 8
+const FT_PTR: i64  = 11
+
+static mut g_ts_ready: i64 = 0 // 0=uninit, 1=ok, -1=unavailable
+static mut g_ts_node_ft: i64 = 0
+static mut g_ts_point_ft: i64 = 0
+
+// libtree-sitter C function pointers
+static mut g_fp_parser_new: i64 = 0
+static mut g_fp_parser_delete: i64 = 0
+static mut g_fp_parser_set_lang: i64 = 0
+static mut g_fp_parser_parse_str: i64 = 0
+static mut g_fp_tree_delete: i64 = 0
+static mut g_fp_tree_copy: i64 = 0
+static mut g_fp_tree_root: i64 = 0
+static mut g_fp_node_type: i64 = 0
+static mut g_fp_node_symbol: i64 = 0
+static mut g_fp_node_start_byte: i64 = 0
+static mut g_fp_node_end_byte: i64 = 0
+static mut g_fp_node_start_pt: i64 = 0
+static mut g_fp_node_end_pt: i64 = 0
+static mut g_fp_node_is_null: i64 = 0
+static mut g_fp_node_is_named: i64 = 0
+static mut g_fp_node_is_missing: i64 = 0
+static mut g_fp_node_is_extra: i64 = 0
+static mut g_fp_node_has_error: i64 = 0
+static mut g_fp_node_is_error: i64 = 0
+static mut g_fp_node_string: i64 = 0
+static mut g_fp_node_parent: i64 = 0
+static mut g_fp_node_child: i64 = 0
+static mut g_fp_node_named_child: i64 = 0
+static mut g_fp_node_child_cnt: i64 = 0
+static mut g_fp_node_named_child_cnt: i64 = 0
+static mut g_fp_node_field_name_child: i64 = 0
+static mut g_fp_node_child_by_field: i64 = 0
+static mut g_fp_node_next_sib: i64 = 0
+static mut g_fp_node_prev_sib: i64 = 0
+static mut g_fp_node_next_named_sib: i64 = 0
+static mut g_fp_node_prev_named_sib: i64 = 0
+static mut g_fp_node_desc_pt: i64 = 0
+static mut g_fp_node_named_desc_pt: i64 = 0
+static mut g_fp_node_eq: i64 = 0
+static mut g_fp_query_new: i64 = 0
+static mut g_fp_query_delete: i64 = 0
+static mut g_fp_query_pat_cnt: i64 = 0
+static mut g_fp_query_cap_cnt: i64 = 0
+static mut g_fp_query_cap_name: i64 = 0
+static mut g_fp_query_str_val: i64 = 0
+static mut g_fp_query_preds: i64 = 0
+static mut g_fp_qcur_new: i64 = 0
+static mut g_fp_qcur_delete: i64 = 0
+static mut g_fp_qcur_exec: i64 = 0
+static mut g_fp_qcur_set_pt: i64 = 0
+static mut g_fp_qcur_next_match: i64 = 0
+static mut g_fp_lang_ver: i64 = 0
+static mut g_fp_free: i64 = 0
+
+// Registries
+static mut g_lang_ptrs: StrMap = 0  // lang_name -> const TSLanguage*
+static mut g_trees: Vec[i64] = 0    // 1-based tree_id -> TSTree*
+static mut g_tree_langs: StrVec = 0 // 1-based tree_id -> lang_name
+static mut g_queries: Vec[i64] = 0  // 1-based qid -> TSQuery*
+static mut g_parser: i64 = 0        // reusable TSParser*
+
+// Flat native slab of 32-byte TSNode structs (node_id -> addr = g_node_ptrs[node_id - 1])
+static mut g_node_ptrs: Vec[i64] = 0
+static mut g_node_tree: Vec[i64] = 0
+static mut g_node_slabs: Vec[i64] = 0
+static mut g_cur_slab: i64 = 0
+static mut g_cur_slab_used: i64 = 0
+const SLAB_NODES: i64 = 4096
+
+pub fn ensure_ts() -> i64 {
+    if g_ts_ready == 1 { return 1 }
+    if g_ts_ready == -1 { return 0 }
+    if NDL.ensure_libffi() == 0 { g_ts_ready = -1; return 0 }
+
+    var h: i64 = 0
+    if NDL.is_macos() == 1 {
+        h = NDL.dl_open("/opt/homebrew/lib/libtree-sitter.dylib", 0)
+        if h == 0 { h = NDL.dl_open("/usr/local/lib/libtree-sitter.dylib", 0) }
+        if h == 0 { h = NDL.dl_open("libtree-sitter.dylib", 0) }
+    } else {
+        h = NDL.dl_open("libtree-sitter.so.0", 0)
+        if h == 0 { h = NDL.dl_open("libtree-sitter.so", 0) }
+        if h == 0 { h = NDL.dl_open("/usr/lib/x86_64-linux-gnu/libtree-sitter.so.0", 0) }
+        if h == 0 { h = NDL.dl_open("/usr/lib/aarch64-linux-gnu/libtree-sitter.so.0", 0) }
+        if h == 0 { h = NDL.dl_open("/usr/local/lib/libtree-sitter.so", 0) }
+    }
+    if h == 0 { g_ts_ready = -1; return 0 }
+
+    g_fp_parser_new          = NDL.dl_sym(h, "ts_parser_new")
+    g_fp_parser_delete       = NDL.dl_sym(h, "ts_parser_delete")
+    g_fp_parser_set_lang     = NDL.dl_sym(h, "ts_parser_set_language")
+    g_fp_parser_parse_str    = NDL.dl_sym(h, "ts_parser_parse_string")
+    g_fp_tree_delete         = NDL.dl_sym(h, "ts_tree_delete")
+    g_fp_tree_copy           = NDL.dl_sym(h, "ts_tree_copy")
+    g_fp_tree_root           = NDL.dl_sym(h, "ts_tree_root_node")
+    g_fp_node_type           = NDL.dl_sym(h, "ts_node_type")
+    g_fp_node_symbol         = NDL.dl_sym(h, "ts_node_symbol")
+    g_fp_node_start_byte     = NDL.dl_sym(h, "ts_node_start_byte")
+    g_fp_node_end_byte       = NDL.dl_sym(h, "ts_node_end_byte")
+    g_fp_node_start_pt       = NDL.dl_sym(h, "ts_node_start_point")
+    g_fp_node_end_pt         = NDL.dl_sym(h, "ts_node_end_point")
+    g_fp_node_is_null        = NDL.dl_sym(h, "ts_node_is_null")
+    g_fp_node_is_named       = NDL.dl_sym(h, "ts_node_is_named")
+    g_fp_node_is_missing     = NDL.dl_sym(h, "ts_node_is_missing")
+    g_fp_node_is_extra       = NDL.dl_sym(h, "ts_node_is_extra")
+    g_fp_node_has_error      = NDL.dl_sym(h, "ts_node_has_error")
+    g_fp_node_is_error       = NDL.dl_sym(h, "ts_node_is_error")
+    g_fp_node_string         = NDL.dl_sym(h, "ts_node_string")
+    g_fp_node_parent         = NDL.dl_sym(h, "ts_node_parent")
+    g_fp_node_child          = NDL.dl_sym(h, "ts_node_child")
+    g_fp_node_named_child    = NDL.dl_sym(h, "ts_node_named_child")
+    g_fp_node_child_cnt      = NDL.dl_sym(h, "ts_node_child_count")
+    g_fp_node_named_child_cnt = NDL.dl_sym(h, "ts_node_named_child_count")
+    g_fp_node_field_name_child = NDL.dl_sym(h, "ts_node_field_name_for_child")
+    g_fp_node_child_by_field = NDL.dl_sym(h, "ts_node_child_by_field_name")
+    g_fp_node_next_sib       = NDL.dl_sym(h, "ts_node_next_sibling")
+    g_fp_node_prev_sib       = NDL.dl_sym(h, "ts_node_prev_sibling")
+    g_fp_node_next_named_sib = NDL.dl_sym(h, "ts_node_next_named_sibling")
+    g_fp_node_prev_named_sib = NDL.dl_sym(h, "ts_node_prev_named_sibling")
+    g_fp_node_desc_pt        = NDL.dl_sym(h, "ts_node_descendant_for_point_range")
+    g_fp_node_named_desc_pt  = NDL.dl_sym(h, "ts_node_named_descendant_for_point_range")
+    g_fp_node_eq             = NDL.dl_sym(h, "ts_node_eq")
+    g_fp_query_new           = NDL.dl_sym(h, "ts_query_new")
+    g_fp_query_delete        = NDL.dl_sym(h, "ts_query_delete")
+    g_fp_query_pat_cnt       = NDL.dl_sym(h, "ts_query_pattern_count")
+    g_fp_query_cap_cnt       = NDL.dl_sym(h, "ts_query_capture_count")
+    g_fp_query_cap_name      = NDL.dl_sym(h, "ts_query_capture_name_for_id")
+    g_fp_query_str_val       = NDL.dl_sym(h, "ts_query_string_value_for_id")
+    g_fp_query_preds         = NDL.dl_sym(h, "ts_query_predicates_for_pattern")
+    g_fp_qcur_new            = NDL.dl_sym(h, "ts_query_cursor_new")
+    g_fp_qcur_delete         = NDL.dl_sym(h, "ts_query_cursor_delete")
+    g_fp_qcur_exec           = NDL.dl_sym(h, "ts_query_cursor_exec")
+    g_fp_qcur_set_pt         = NDL.dl_sym(h, "ts_query_cursor_set_point_range")
+    g_fp_qcur_next_match     = NDL.dl_sym(h, "ts_query_cursor_next_match")
+    g_fp_lang_ver            = NDL.dl_sym(h, "ts_language_version")
+    g_fp_free                = NDL.dl_sym(NDL.dl_open("", 0), "free")
+
+    if g_fp_parser_new == 0 || g_fp_tree_root == 0 || g_fp_query_new == 0 {
+        g_ts_ready = -1; return 0
+    }
+
+    // Build exact libffi struct descriptors for TSNode (32 B) and TSPoint (8 B)
+    var nf = Vec.with_capacity(6)
+    nf.push(FT_U32); nf.push(FT_U32); nf.push(FT_U32); nf.push(FT_U32); nf.push(FT_PTR); nf.push(FT_PTR)
+    g_ts_node_ft = NDL.make_struct_ffi_type(nf)
+
+    var pf = Vec.with_capacity(2)
+    pf.push(FT_U32); pf.push(FT_U32)
+    g_ts_point_ft = NDL.make_struct_ffi_type(pf)
+
+    g_lang_ptrs = StrMap.with_capacity(64)
+    g_trees = Vec.with_capacity(64)
+    g_tree_langs = StrVec.with_capacity(64)
+    g_queries = Vec.with_capacity(64)
+    g_node_ptrs = Vec.with_capacity(4096)
+    g_node_tree = Vec.with_capacity(4096)
+    g_node_slabs = Vec.with_capacity(8)
+    g_cur_slab = 0
+    g_cur_slab_used = SLAB_NODES
+
+    var e0 = Vec.with_capacity(1); var v0 = Vec.with_capacity(1)
+    g_parser = NDL.call_scalars(g_fp_parser_new, FT_PTR, e0, v0)
+    if g_parser == 0 { g_ts_ready = -1; return 0 }
+
+    g_ts_ready = 1
+    1
+}
+
+fn alloc_node_slot(tree_id: i64) -> i64 {
+    if g_cur_slab_used >= SLAB_NODES {
+        g_cur_slab = NDL.alloc_bytes(SLAB_NODES * 32)
+        g_node_slabs.push(g_cur_slab)
+        g_cur_slab_used = 0
+    }
+    let addr = g_cur_slab + g_cur_slab_used * 32
+    g_cur_slab_used += 1
+    g_node_ptrs.push(addr)
+    g_node_tree.push(tree_id)
+    g_node_ptrs.len()
+}
+
+fn node_addr(nid: i64) -> i64 {
+    if nid <= 0 || nid > g_node_ptrs.len() { return 0 }
+    g_node_ptrs[nid - 1]
+}
+
+fn node_is_null_addr(addr: i64) -> i64 {
+    if addr == 0 { return 1 }
+    // TSNode.id is at offset 16 (NULL iff node is null!)
+    if NDL.mem_load64(addr, 16) == 0 { return 1 }
+    0
+}
+
+fn copy_node_32(dst: i64, src: i64) {
+    NDL.mem_store64(dst, 0, NDL.mem_load64(src, 0))
+    NDL.mem_store64(dst, 8, NDL.mem_load64(src, 8))
+    NDL.mem_store64(dst, 16, NDL.mem_load64(src, 16))
+    NDL.mem_store64(dst, 24, NDL.mem_load64(src, 24))
+}
+
+fn store_node_or_zero(buf32: i64, tree_id: i64) -> i64 {
+    if node_is_null_addr(buf32) == 1 { return 0 }
+    let nid = alloc_node_slot(tree_id)
+    copy_node_32(g_node_ptrs[nid - 1], buf32)
+    nid
+}
+
+fn call_node_scalar(fp: i64, rtype: i64, nid: i64) -> i64 {
+    let na = node_addr(nid)
+    if fp == 0 || na == 0 { return 0 }
+    var at = Vec.with_capacity(1); at.push(g_ts_node_ft)
+    var av = Vec.with_capacity(1); av.push(na)
+    let rbuf = NDL.alloc_bytes(16)
+    let rc = NDL.call_raw(fp, rtype, at, av, rbuf)
+    var res: i64 = 0
+    if rc == 0 {
+        if rtype == FT_U8 { res = NDL.mem_load8(rbuf, 0) }
+        else if rtype == FT_U16 { res = NDL.mem_load16(rbuf, 0) }
+        else if rtype == FT_U32 || rtype == FT_I32 { res = NDL.mem_load32(rbuf, 0) }
+        else { res = NDL.mem_load64(rbuf, 0) }
+    }
+    NDL.free_ptr(rbuf)
+    res
+}
+
+fn call_node_to_node(fp: i64, nid: i64) -> i64 {
+    let na = node_addr(nid)
+    if fp == 0 || na == 0 { return 0 }
+    let tid = g_node_tree[nid - 1]
+    var at = Vec.with_capacity(1); at.push(g_ts_node_ft)
+    var av = Vec.with_capacity(1); av.push(na)
+    let rbuf = NDL.alloc_bytes(32)
+    let rc = NDL.call_raw(fp, g_ts_node_ft, at, av, rbuf)
+    let out = if rc == 0 { store_node_or_zero(rbuf, tid) } else { 0 }
+    NDL.free_ptr(rbuf)
+    out
+}
+
+fn call_node_u32_to_node(fp: i64, nid: i64, idx: i64) -> i64 {
+    let na = node_addr(nid)
+    if fp == 0 || na == 0 { return 0 }
+    let tid = g_node_tree[nid - 1]
+    let ibuf = NDL.alloc_bytes(8)
+    NDL.mem_store32(ibuf, 0, idx)
+    var at = Vec.with_capacity(2); at.push(g_ts_node_ft); at.push(FT_U32)
+    var av = Vec.with_capacity(2); av.push(na); av.push(ibuf)
+    let rbuf = NDL.alloc_bytes(32)
+    let rc = NDL.call_raw(fp, g_ts_node_ft, at, av, rbuf)
+    let out = if rc == 0 { store_node_or_zero(rbuf, tid) } else { 0 }
+    NDL.free_ptr(rbuf)
+    NDL.free_ptr(ibuf)
+    out
+}
+
+fn call_node_point(fp: i64, nid: i64, out_rc: Vec[i64]) {
+    out_rc[0] = 0; out_rc[1] = 0
+    let na = node_addr(nid)
+    if fp == 0 || na == 0 { return }
+    var at = Vec.with_capacity(1); at.push(g_ts_node_ft)
+    var av = Vec.with_capacity(1); av.push(na)
+    let rbuf = NDL.alloc_bytes(16)
+    let rc = NDL.call_raw(fp, g_ts_point_ft, at, av, rbuf)
+    if rc == 0 {
+        out_rc[0] = NDL.mem_load32(rbuf, 0)
+        out_rc[1] = NDL.mem_load32(rbuf, 4)
+    }
+    NDL.free_ptr(rbuf)
+}
+
+// ===========================================================================
+// Public API Exposed to `ivim/engine.ichor` (`vim.treesitter`)
+// ===========================================================================
+
+// Load a language parser `.so`/`.dylib` and register `const TSLanguage*`.
+// Returns 1 on success, 0 on failure.
+pub fn load_lang(lang: str, so_path: str) -> i64 {
+    if ensure_ts() == 0 { return 0 }
+    if g_lang_ptrs.contains(lang) == 1 && g_lang_ptrs.get_or(lang, 0) != 0 { return 1 }
+    let h = NDL.dl_open(so_path, 0)
+    if h == 0 { return 0 }
+    var sym_name = str.concat("tree_sitter_", lang)
+    var fp = NDL.dl_sym(h, sym_name)
+    if fp == 0 {
+        // Fallback: replace '-' with '_' (e.g. markdown-inline -> markdown_inline)
+        var sb = StringBuilder.with_capacity(str.len(sym_name))
+        var i: i64 = 0
+        while i < str.len(sym_name) {
+            let b = str.byte_at(sym_name, i)
+            sb.push_byte(if b == 45 { 95 } else { b })
+            i += 1
+        }
+        fp = NDL.dl_sym(h, sb.finish())
+    }
+    if fp == 0 { return 0 }
+    var at = Vec.with_capacity(1); var av = Vec.with_capacity(1)
+    let lptr = NDL.call_scalars(fp, FT_PTR, at, av)
+    if lptr == 0 { return 0 }
+    g_lang_ptrs.insert(lang, lptr)
+    1
+}
+
+pub fn has_lang(lang: str) -> i64 {
+    if ensure_ts() == 0 { return 0 }
+    if g_lang_ptrs.contains(lang) == 1 && g_lang_ptrs.get_or(lang, 0) != 0 { return 1 }
+    0
+}
+
+// Parse source string with loaded language; returns { tree_id, root_nid } (or nil on failure)
+pub fn parse_string(lang: str, src: str) -> i64 {
+    if ensure_ts() == 0 { return VID_NIL }
+    let lptr = g_lang_ptrs.get_or(lang, 0)
+    if lptr == 0 { return VID_NIL }
+
+    var at1 = Vec.with_capacity(2); at1.push(FT_PTR); at1.push(FT_PTR)
+    var av1 = Vec.with_capacity(2); av1.push(g_parser); av1.push(lptr)
+    let ok = NDL.call_scalars(g_fp_parser_set_lang, FT_U8, at1, av1)
+    if ok == 0 { return VID_NIL }
+
+    let slen = str.len(src)
+    let cp = NDL.alloc_cstr(src)
+    var at2 = Vec.with_capacity(4); at2.push(FT_PTR); at2.push(FT_PTR); at2.push(FT_PTR); at2.push(FT_U32)
+    var av2 = Vec.with_capacity(4); av2.push(g_parser); av2.push(0); av2.push(cp); av2.push(slen)
+    let tptr = NDL.call_scalars(g_fp_parser_parse_str, FT_PTR, at2, av2)
+    NDL.free_ptr(cp)
+    if tptr == 0 { return VID_NIL }
+
+    g_trees.push(tptr)
+    g_tree_langs.push(lang)
+    let tid = g_trees.len()
+
+    // Fetch root TSNode
+    let tp_buf = NDL.alloc_bytes(8); NDL.mem_store64(tp_buf, 0, tptr)
+    var atr = Vec.with_capacity(1); atr.push(FT_PTR)
+    var avr = Vec.with_capacity(1); avr.push(tp_buf)
+    let rbuf = NDL.alloc_bytes(32)
+    let rc = NDL.call_raw(g_fp_tree_root, g_ts_node_ft, atr, avr, rbuf)
+    let root_nid = if rc == 0 { store_node_or_zero(rbuf, tid) } else { 0 }
+    NDL.free_ptr(rbuf)
+    NDL.free_ptr(tp_buf)
+    if root_nid == 0 { return VID_NIL }
+
+    let out = V.mk_list()
+    V.tbl_set_i(out, 1, V.mk_int(tid))
+    V.tbl_set_i(out, 2, V.mk_int(root_nid))
+    out
+}
+
+pub fn tree_copy(tid: i64) -> i64 {
+    if ensure_ts() == 0 || tid <= 0 || tid > g_trees.len() { return VID_NIL }
+    let tptr = g_trees[tid - 1]
+    if tptr == 0 { return VID_NIL }
+    var at = Vec.with_capacity(1); at.push(FT_PTR)
+    var av = Vec.with_capacity(1); av.push(tptr)
+    let cp = NDL.call_scalars(g_fp_tree_copy, FT_PTR, at, av)
+    if cp == 0 { return VID_NIL }
+    g_trees.push(cp)
+    g_tree_langs.push(g_tree_langs.get(tid - 1))
+    let ntid = g_trees.len()
+    let tp_buf = NDL.alloc_bytes(8); NDL.mem_store64(tp_buf, 0, cp)
+    var atr = Vec.with_capacity(1); atr.push(FT_PTR)
+    var avr = Vec.with_capacity(1); avr.push(tp_buf)
+    let rbuf = NDL.alloc_bytes(32)
+    let rc = NDL.call_raw(g_fp_tree_root, g_ts_node_ft, atr, avr, rbuf)
+    let root_nid = if rc == 0 { store_node_or_zero(rbuf, ntid) } else { 0 }
+    NDL.free_ptr(rbuf); NDL.free_ptr(tp_buf)
+    let out = V.mk_list()
+    V.tbl_set_i(out, 1, V.mk_int(ntid))
+    V.tbl_set_i(out, 2, V.mk_int(root_nid))
+    out
+}
+
+// Dispatch any TSNode method cleanly by op name
+pub fn node_op(nid: i64, op: str, a1: i64, a2: i64, a3: i64, a4: i64) -> i64 {
+    if ensure_ts() == 0 || nid <= 0 || nid > g_node_ptrs.len() { return VID_NIL }
+    if str.eq(op, "type") == 1 {
+        let sp = call_node_scalar(g_fp_node_type, FT_PTR, nid)
+        return V.mk_str(NDL.read_cstr(sp, -1))
+    }
+    if str.eq(op, "symbol") == 1 {
+        return V.mk_int(call_node_scalar(g_fp_node_symbol, FT_U16, nid))
+    }
+    if str.eq(op, "named") == 1 {
+        return V.mk_bool(call_node_scalar(g_fp_node_is_named, FT_U8, nid))
+    }
+    if str.eq(op, "missing") == 1 {
+        return V.mk_bool(call_node_scalar(g_fp_node_is_missing, FT_U8, nid))
+    }
+    if str.eq(op, "extra") == 1 {
+        return V.mk_bool(call_node_scalar(g_fp_node_is_extra, FT_U8, nid))
+    }
+    if str.eq(op, "has_error") == 1 {
+        return V.mk_bool(call_node_scalar(g_fp_node_has_error, FT_U8, nid))
+    }
+    if str.eq(op, "is_error") == 1 {
+        return V.mk_bool(call_node_scalar(g_fp_node_is_error, FT_U8, nid))
+    }
+    if str.eq(op, "sexpr") == 1 {
+        let sp = call_node_scalar(g_fp_node_string, FT_PTR, nid)
+        let s = NDL.read_cstr(sp, -1)
+        if sp != 0 && g_fp_free != 0 {
+            var at = Vec.with_capacity(1); at.push(FT_PTR)
+            var av = Vec.with_capacity(1); av.push(sp)
+            let _ = NDL.call_scalars(g_fp_free, FT_VOID, at, av)
+        }
+        return V.mk_str(s)
+    }
+    if str.eq(op, "range") == 1 {
+        var sp = Vec.with_capacity(2); sp.push(0); sp.push(0)
+        var ep = Vec.with_capacity(2); ep.push(0); ep.push(0)
+        call_node_point(g_fp_node_start_pt, nid, sp)
+        call_node_point(g_fp_node_end_pt, nid, ep)
+        let sb = call_node_scalar(g_fp_node_start_byte, FT_U32, nid)
+        let eb = call_node_scalar(g_fp_node_end_byte, FT_U32, nid)
+        let r = V.mk_list()
+        V.tbl_set_i(r, 1, V.mk_int(sp[0]))
+        V.tbl_set_i(r, 2, V.mk_int(sp[1]))
+        V.tbl_set_i(r, 3, V.mk_int(ep[0]))
+        V.tbl_set_i(r, 4, V.mk_int(ep[1]))
+        V.tbl_set_i(r, 5, V.mk_int(sb))
+        V.tbl_set_i(r, 6, V.mk_int(eb))
+        return r
+    }
+    if str.eq(op, "child_count") == 1 {
+        return V.mk_int(call_node_scalar(g_fp_node_child_cnt, FT_U32, nid))
+    }
+    if str.eq(op, "named_child_count") == 1 {
+        return V.mk_int(call_node_scalar(g_fp_node_named_child_cnt, FT_U32, nid))
+    }
+    if str.eq(op, "child") == 1 {
+        return V.mk_int(call_node_u32_to_node(g_fp_node_child, nid, V.as_int(a1)))
+    }
+    if str.eq(op, "named_child") == 1 {
+        return V.mk_int(call_node_u32_to_node(g_fp_node_named_child, nid, V.as_int(a1)))
+    }
+    if str.eq(op, "field_name_for_child") == 1 {
+        let na = node_addr(nid)
+        let ibuf = NDL.alloc_bytes(8); NDL.mem_store32(ibuf, 0, V.as_int(a1))
+        var at = Vec.with_capacity(2); at.push(g_ts_node_ft); at.push(FT_U32)
+        var av = Vec.with_capacity(2); av.push(na); av.push(ibuf)
+        let rbuf = NDL.alloc_bytes(8)
+        let rc = NDL.call_raw(g_fp_node_field_name_child, FT_PTR, at, av, rbuf)
+        let sp = if rc == 0 { NDL.mem_load64(rbuf, 0) } else { 0 }
+        NDL.free_ptr(rbuf); NDL.free_ptr(ibuf)
+        if sp == 0 { return VID_NIL }
+        return V.mk_str(NDL.read_cstr(sp, -1))
+    }
+    if str.eq(op, "field") == 1 {
+        let na = node_addr(nid)
+        let fnm = V.as_str(a1)
+        let cp = NDL.alloc_cstr(fnm)
+        let slots = NDL.alloc_bytes(16)
+        NDL.mem_store64(slots, 0, cp)
+        NDL.mem_store32(slots, 8, str.len(fnm))
+        var at = Vec.with_capacity(3); at.push(g_ts_node_ft); at.push(FT_PTR); at.push(FT_U32)
+        var av = Vec.with_capacity(3); av.push(na); av.push(slots); av.push(slots + 8)
+        let rbuf = NDL.alloc_bytes(32)
+        let rc = NDL.call_raw(g_fp_node_child_by_field, g_ts_node_ft, at, av, rbuf)
+        let out = if rc == 0 { store_node_or_zero(rbuf, g_node_tree[nid - 1]) } else { 0 }
+        NDL.free_ptr(rbuf); NDL.free_ptr(slots); NDL.free_ptr(cp)
+        return V.mk_int(out)
+    }
+    if str.eq(op, "parent") == 1 { return V.mk_int(call_node_to_node(g_fp_node_parent, nid)) }
+    if str.eq(op, "next_sibling") == 1 { return V.mk_int(call_node_to_node(g_fp_node_next_sib, nid)) }
+    if str.eq(op, "prev_sibling") == 1 { return V.mk_int(call_node_to_node(g_fp_node_prev_sib, nid)) }
+    if str.eq(op, "next_named_sibling") == 1 { return V.mk_int(call_node_to_node(g_fp_node_next_named_sib, nid)) }
+    if str.eq(op, "prev_named_sibling") == 1 { return V.mk_int(call_node_to_node(g_fp_node_prev_named_sib, nid)) }
+    if str.eq(op, "desc_pt") == 1 || str.eq(op, "named_desc_pt") == 1 {
+        let na = node_addr(nid)
+        let fp = if str.eq(op, "named_desc_pt") == 1 { g_fp_node_named_desc_pt } else { g_fp_node_desc_pt }
+        let pts = NDL.alloc_bytes(16)
+        NDL.mem_store32(pts, 0, V.as_int(a1))
+        NDL.mem_store32(pts, 4, V.as_int(a2))
+        NDL.mem_store32(pts, 8, V.as_int(a3))
+        NDL.mem_store32(pts, 12, V.as_int(a4))
+        var at = Vec.with_capacity(3); at.push(g_ts_node_ft); at.push(g_ts_point_ft); at.push(g_ts_point_ft)
+        var av = Vec.with_capacity(3); av.push(na); av.push(pts); av.push(pts + 8)
+        let rbuf = NDL.alloc_bytes(32)
+        let rc = NDL.call_raw(fp, g_ts_node_ft, at, av, rbuf)
+        let out = if rc == 0 { store_node_or_zero(rbuf, g_node_tree[nid - 1]) } else { 0 }
+        NDL.free_ptr(rbuf); NDL.free_ptr(pts)
+        return V.mk_int(out)
+    }
+    if str.eq(op, "equal") == 1 {
+        let na = node_addr(nid); let nb = node_addr(V.as_int(a1))
+        if na == 0 || nb == 0 { return V.mk_bool(0) }
+        var at = Vec.with_capacity(2); at.push(g_ts_node_ft); at.push(g_ts_node_ft)
+        var av = Vec.with_capacity(2); av.push(na); av.push(nb)
+        let rbuf = NDL.alloc_bytes(8)
+        let rc = NDL.call_raw(g_fp_node_eq, FT_U8, at, av, rbuf)
+        let eq = if rc == 0 && NDL.mem_load8(rbuf, 0) != 0 { 1 } else { 0 }
+        NDL.free_ptr(rbuf)
+        return V.mk_bool(eq)
+    }
+    if str.eq(op, "id") == 1 {
+        let na = node_addr(nid)
+        return V.mk_str(str.from_i64(NDL.mem_load64(na, 16)))
+    }
+    if str.eq(op, "tree_id") == 1 {
+        return V.mk_int(g_node_tree[nid - 1])
+    }
+    VID_NIL
+}
+
+// ===========================================================================
+// Real Native `TSQuery` Compilation & Batched Execution
+// ===========================================================================
+// Compiles an S-expression query for `lang`.
+// Returns `{ qid, captures = { [1]=name, ... }, patterns = { [1]={ { "#eq?", 1, "foo" }, ... }, ... } }` or nil.
+pub fn query_compile(lang: str, src: str) -> i64 {
+    if ensure_ts() == 0 { return VID_NIL }
+    let lptr = g_lang_ptrs.get_or(lang, 0)
+    if lptr == 0 { return VID_NIL }
+
+    let cp = NDL.alloc_cstr(src)
+    let err_off = NDL.alloc_bytes(8)
+    let err_typ = NDL.alloc_bytes(8)
+    var at = Vec.with_capacity(5)
+    at.push(FT_PTR); at.push(FT_PTR); at.push(FT_U32); at.push(FT_PTR); at.push(FT_PTR)
+    var av = Vec.with_capacity(5)
+    av.push(lptr); av.push(cp); av.push(str.len(src)); av.push(err_off); av.push(err_typ)
+    let qp = NDL.call_scalars(g_fp_query_new, FT_PTR, at, av)
+    let eo = NDL.mem_load32(err_off, 0)
+    let et = NDL.mem_load32(err_typ, 0)
+    NDL.free_ptr(err_typ); NDL.free_ptr(err_off); NDL.free_ptr(cp)
+    if qp == 0 {
+        let er = V.mk_table()
+        V.tbl_set_s(er, "err_off", V.mk_int(eo))
+        V.tbl_set_s(er, "err_type", V.mk_int(et))
+        return er
+    }
+
+    g_queries.push(qp)
+    let qid = g_queries.len()
+
+    var a1 = Vec.with_capacity(1); a1.push(FT_PTR)
+    var v1 = Vec.with_capacity(1); v1.push(qp)
+    let ncap = NDL.call_scalars(g_fp_query_cap_cnt, FT_U32, a1, v1)
+    let npat = NDL.call_scalars(g_fp_query_pat_cnt, FT_U32, a1, v1)
+
+    // Extract capture names (1-based Lua array matching Neovim query.captures!)
+    let caps = V.mk_list()
+    let len_p = NDL.alloc_bytes(8)
+    var ci: i64 = 0
+    while ci < ncap {
+        var atc = Vec.with_capacity(3); atc.push(FT_PTR); atc.push(FT_U32); atc.push(FT_PTR)
+        var avc = Vec.with_capacity(3); avc.push(qp); avc.push(ci); avc.push(len_p)
+        let sp = NDL.call_scalars(g_fp_query_cap_name, FT_PTR, atc, avc)
+        let ln = NDL.mem_load32(len_p, 0)
+        V.tbl_set_i(caps, ci + 1, V.mk_str(NDL.read_cstr(sp, ln)))
+        ci += 1
+    }
+
+    // Extract per-pattern predicate lists (1-based Lua array!)
+    let pats = V.mk_list()
+    let step_cnt_p = NDL.alloc_bytes(8)
+    var pi: i64 = 0
+    while pi < npat {
+        var atp = Vec.with_capacity(3); atp.push(FT_PTR); atp.push(FT_U32); atp.push(FT_PTR)
+        var avp = Vec.with_capacity(3); avp.push(qp); avp.push(pi); avp.push(step_cnt_p)
+        let steps_p = NDL.call_scalars(g_fp_query_preds, FT_PTR, atp, avp)
+        let nsteps = NDL.mem_load32(step_cnt_p, 0)
+        if nsteps > 0 && steps_p != 0 {
+            let plist = V.mk_list()
+            var pcur = V.mk_list()
+            var pcur_n: i64 = 0
+            var si: i64 = 0
+            while si < nsteps {
+                let stype = NDL.mem_load32(steps_p, si * 8)
+                let sval  = NDL.mem_load32(steps_p, si * 8 + 4)
+                if stype == 0 { // Done
+                    if pcur_n > 0 {
+                        V.tbl_push(plist, pcur)
+                        pcur = V.mk_list(); pcur_n = 0
+                    }
+                } else if stype == 1 { // Capture (1-based capture id!)
+                    pcur_n += 1
+                    V.tbl_set_i(pcur, pcur_n, V.mk_int(sval + 1))
+                } else if stype == 2 { // String
+                    var ats = Vec.with_capacity(3); ats.push(FT_PTR); ats.push(FT_U32); ats.push(FT_PTR)
+                    var avs = Vec.with_capacity(3); avs.push(qp); avs.push(sval); avs.push(len_p)
+                    let sp = NDL.call_scalars(g_fp_query_str_val, FT_PTR, ats, avs)
+                    let ln = NDL.mem_load32(len_p, 0)
+                    pcur_n += 1
+                    V.tbl_set_i(pcur, pcur_n, V.mk_str(NDL.read_cstr(sp, ln)))
+                }
+                si += 1
+            }
+            if pcur_n > 0 { V.tbl_push(plist, pcur) }
+            V.tbl_set_i(pats, pi + 1, plist)
+        }
+        pi += 1
+    }
+    NDL.free_ptr(step_cnt_p)
+    NDL.free_ptr(len_p)
+
+    let out = V.mk_table()
+    V.tbl_set_s(out, "qid", V.mk_int(qid))
+    V.tbl_set_s(out, "captures", caps)
+    V.tbl_set_s(out, "patterns", pats)
+    out
+}
+
+// Execute compiled query on `nid` in optional row range [start_row, end_row) (end_row < 0 = full tree).
+// Returns list of matches: `{ { pat = pat_idx_1based, caps = { cid1, nid1, cid2, nid2, ... } }, ... }`
+pub fn query_exec(qid: i64, nid: i64, start_row: i64, end_row: i64) -> i64 {
+    let out = V.mk_list()
+    if ensure_ts() == 0 || qid <= 0 || qid > g_queries.len() { return out }
+    let qp = g_queries[qid - 1]
+    let na = node_addr(nid)
+    if qp == 0 || na == 0 { return out }
+    let tid = g_node_tree[nid - 1]
+
+    var e0 = Vec.with_capacity(1); var v0 = Vec.with_capacity(1)
+    let cur = NDL.call_scalars(g_fp_qcur_new, FT_PTR, e0, v0)
+    if cur == 0 { return out }
+
+    if end_row > start_row && start_row >= 0 {
+        let slots = NDL.alloc_bytes(24)
+        NDL.mem_store64(slots, 0, cur)
+        NDL.mem_store32(slots, 8, start_row)
+        NDL.mem_store32(slots, 12, 0)
+        NDL.mem_store32(slots, 16, end_row)
+        NDL.mem_store32(slots, 20, 0)
+        var atp = Vec.with_capacity(3); atp.push(FT_PTR); atp.push(g_ts_point_ft); atp.push(g_ts_point_ft)
+        var avp = Vec.with_capacity(3); avp.push(slots); avp.push(slots + 8); avp.push(slots + 16)
+        let rb = NDL.alloc_bytes(8)
+        let _ = NDL.call_raw(g_fp_qcur_set_pt, FT_VOID, atp, avp, rb)
+        NDL.free_ptr(rb); NDL.free_ptr(slots)
+    }
+
+    // ts_query_cursor_exec(cur, qp, node)
+    let eslots = NDL.alloc_bytes(16)
+    NDL.mem_store64(eslots, 0, cur)
+    NDL.mem_store64(eslots, 8, qp)
+    var ate = Vec.with_capacity(3); ate.push(FT_PTR); ate.push(FT_PTR); ate.push(g_ts_node_ft)
+    var ave = Vec.with_capacity(3); ave.push(eslots); ave.push(eslots + 8); ave.push(na)
+    let erb = NDL.alloc_bytes(8)
+    let _ = NDL.call_raw(g_fp_qcur_exec, FT_VOID, ate, ave, erb)
+    NDL.free_ptr(erb); NDL.free_ptr(eslots)
+
+    // Loop ts_query_cursor_next_match(cur, &match)
+    let match_buf = NDL.alloc_bytes(24)
+    var atm = Vec.with_capacity(2); atm.push(FT_PTR); atm.push(FT_PTR)
+    var avm = Vec.with_capacity(2); avm.push(cur); avm.push(match_buf)
+    var mcnt: i64 = 0
+    while mcnt < 30000 {
+        let has = NDL.call_scalars(g_fp_qcur_next_match, FT_U8, atm, avm)
+        if has == 0 { break }
+        let pat_idx = NDL.mem_load16(match_buf, 4) + 1 // 1-based!
+        let cap_cnt = NDL.mem_load16(match_buf, 6)
+        let caps_ptr = NDL.mem_load64(match_buf, 8)
+        let m_tbl = V.mk_list()
+        V.tbl_set_i(m_tbl, 1, V.mk_int(pat_idx))
+        var ci: i64 = 0
+        var wi: i64 = 2
+        while ci < cap_cnt && caps_ptr != 0 {
+            let cap_addr = caps_ptr + ci * 40 // sizeof(TSQueryCapture) == 40
+            let cnid = store_node_or_zero(cap_addr, tid)
+            let cid = NDL.mem_load32(cap_addr, 32) + 1 // 1-based!
+            if cnid > 0 {
+                V.tbl_set_i(m_tbl, wi, V.mk_int(cid))
+                V.tbl_set_i(m_tbl, wi + 1, V.mk_int(cnid))
+                wi += 2
+            }
+            ci += 1
+        }
+        mcnt += 1
+        V.tbl_set_i(out, mcnt, m_tbl)
+    }
+
+    NDL.free_ptr(match_buf)
+    var atd = Vec.with_capacity(1); atd.push(FT_PTR)
+    var avd = Vec.with_capacity(1); avd.push(cur)
+    let _ = NDL.call_scalars(g_fp_qcur_delete, FT_VOID, atd, avd)
+    out
+}

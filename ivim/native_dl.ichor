@@ -1,0 +1,785 @@
+// ivim/native_dl.ichor — 100% Pure-Ichor Native Dynamic Library (`dlopen`/`dlsym`),
+// Universal `libffi` Dynamic C ABI Engine, `ioctl(TIOCSWINSZ)`, and Lua 5.1 C-Module ABI Bridge
+//
+// Zero compiler/bootstrap changes needed: uses Ichor's built-in `__libc.dlopen`,
+// `__libc.dlsym`, `__raw.call_c4_i32`, `__raw.call_c5_i32`, and raw memory loads/stores.
+// Enables real execution of:
+//   - Arbitrary C/Rust `.so`/`.dylib` libraries via `ffi.load()` (e.g. `libfzf.so`)
+//   - Real `libtree-sitter` + all 100+ `nvim-treesitter/parser/*.so` (with by-value `TSNode` structs!)
+//   - Real Lua 5.1 C/Rust modules via `package.loadlib` / `package.cpath` (e.g. `avante_templates`,
+//     `avante_tokenizers`, `avante_repo_map`, `avante_html2md`, `luasnip-jsregexp`)
+//   - Real variadic `ioctl(fd, TIOCSWINSZ, &winsize)` for interactive PTY window resizing
+
+use std.os as pos
+use ivim.val as V
+
+const VK_NIL: i64   = 0
+const VK_BOOL: i64  = 2
+const VK_INT: i64   = 3
+const VK_FLOAT: i64 = 4
+const VK_STR: i64   = 5
+const VK_TABLE: i64 = 7
+const VK_FUNC: i64  = 8
+
+const VID_NIL: i64   = 0
+const VID_FALSE: i64 = 2
+const VID_TRUE: i64  = 3
+
+// Abstract libffi type IDs
+pub const FT_VOID: i64 = 0
+pub const FT_I8: i64   = 1
+pub const FT_U8: i64   = 2
+pub const FT_I16: i64  = 3
+pub const FT_U16: i64  = 4
+pub const FT_I32: i64  = 5
+pub const FT_U32: i64  = 6
+pub const FT_I64: i64  = 7
+pub const FT_U64: i64  = 8
+pub const FT_F32: i64  = 9
+pub const FT_F64: i64  = 10
+pub const FT_PTR: i64  = 11
+
+// Lua 5.1 C API type constants
+const LUA_REGISTRYINDEX: i64 = -10000
+const LUA_TNIL: i64          = 0
+const LUA_TBOOLEAN: i64      = 1
+const LUA_TLIGHTUSERDATA: i64 = 2
+const LUA_TNUMBER: i64       = 3
+const LUA_TSTRING: i64       = 4
+const LUA_TTABLE: i64        = 5
+const LUA_TFUNCTION: i64     = 6
+const LUA_TUSERDATA: i64     = 7
+
+// libffi runtime state
+static mut g_ffi_ready: i64 = 0 // 0=uninit, 1=ok, -1=unavailable
+static mut g_ffi_abi: i64 = 1
+static mut g_fp_prep_cif: Ptr = 0
+static mut g_fp_prep_cif_var: Ptr = 0
+static mut g_fp_ffi_call: Ptr = 0
+static mut g_ft_void: i64 = 0
+static mut g_ft_i8: i64 = 0
+static mut g_ft_u8: i64 = 0
+static mut g_ft_i16: i64 = 0
+static mut g_ft_u16: i64 = 0
+static mut g_ft_i32: i64 = 0
+static mut g_ft_u32: i64 = 0
+static mut g_ft_i64: i64 = 0
+static mut g_ft_u64: i64 = 0
+static mut g_ft_f32: i64 = 0
+static mut g_ft_f64: i64 = 0
+static mut g_ft_ptr: i64 = 0
+
+// libc ioctl symbol cache
+static mut g_fp_ioctl: i64 = 0
+
+// Lua 5.1 / LuaJIT C-module bridge state
+static mut g_l51_ready: i64 = 0 // 0=uninit, 1=ok, -1=unavailable
+static mut g_l51_L: i64 = 0
+static mut g_l51_newstate: i64 = 0
+static mut g_l51_openlibs: i64 = 0
+static mut g_l51_gettop: i64 = 0
+static mut g_l51_settop: i64 = 0
+static mut g_l51_type: i64 = 0
+static mut g_l51_toboolean: i64 = 0
+static mut g_l51_tonumber: i64 = 0
+static mut g_l51_tointeger: i64 = 0
+static mut g_l51_tolstring: i64 = 0
+static mut g_l51_pushnil: i64 = 0
+static mut g_l51_pushboolean: i64 = 0
+static mut g_l51_pushinteger: i64 = 0
+static mut g_l51_pushnumber: i64 = 0
+static mut g_l51_pushlstring: i64 = 0
+static mut g_l51_pushcclosure: i64 = 0
+static mut g_l51_createtable: i64 = 0
+static mut g_l51_rawset: i64 = 0
+static mut g_l51_rawgeti: i64 = 0
+static mut g_l51_next: i64 = 0
+static mut g_l51_pcall: i64 = 0
+static mut g_l51_getmetatable: i64 = 0
+static mut g_l51_getfield: i64 = 0
+static mut g_l51_pushvalue: i64 = 0
+static mut g_l51_remove: i64 = 0
+static mut g_l51_ref: i64 = 0
+static mut g_l51_unref: i64 = 0
+static mut g_l51_objlen: i64 = 0
+static mut g_l51_call_hb: i64 = 0 // Host builtin fid for calling native Lua refs
+static mut g_l51_idx_hb: i64 = 0  // Host builtin fid for indexing native Lua refs
+static mut g_l51_str_hb: i64 = 0  // Host builtin fid for tostring on native Lua refs
+static mut g_l51_last_err: str = ""
+
+// ===========================================================================
+// Low-Level Pointer & C-String Utilities
+// ===========================================================================
+pub fn alloc_cstr(s: str) -> i64 {
+    let n = str.len(s)
+    let p = __raw.alloc(n + 1)
+    var i: i64 = 0
+    while i < n {
+        __raw.store8(p, i, str.byte_at(s, i))
+        i += 1
+    }
+    __raw.store8(p, n, 0)
+    __raw.ptr_to_i64(p)
+}
+
+pub fn alloc_bytes(n: i64) -> i64 {
+    let sz = if n <= 0 { 8 } else { n }
+    __raw.ptr_to_i64(__raw.calloc(1, sz))
+}
+
+pub fn free_ptr(addr: i64) {
+    if addr != 0 { __raw.free(__raw.i64_to_ptr(addr)) }
+}
+
+pub fn read_cstr(addr: i64, max_len: i64) -> str {
+    if addr == 0 { return "" }
+    let p = __raw.i64_to_ptr(addr)
+    if max_len >= 0 {
+        var sb = StringBuilder.with_capacity(if max_len > 0 { max_len } else { 16 })
+        var i: i64 = 0
+        while i < max_len {
+            sb.push_byte(__raw.load8(p, i) & 255)
+            i += 1
+        }
+        return sb.finish()
+    }
+    var sb = StringBuilder.with_capacity(64)
+    var i: i64 = 0
+    while i < 16777216 {
+        let b = __raw.load8(p, i) & 255
+        if b == 0 { break }
+        sb.push_byte(b)
+        i += 1
+    }
+    sb.finish()
+}
+
+pub fn mem_load8(addr: i64, off: i64) -> i64 {
+    if addr == 0 { return 0 }
+    __raw.load8(__raw.i64_to_ptr(addr), off) & 255
+}
+
+pub fn mem_store8(addr: i64, off: i64, v: i64) {
+    if addr == 0 { return }
+    __raw.store8(__raw.i64_to_ptr(addr), off, v & 255)
+}
+
+pub fn mem_load16(addr: i64, off: i64) -> i64 {
+    if addr == 0 { return 0 }
+    __raw.load16(__raw.i64_to_ptr(addr), off) & 65535
+}
+
+pub fn mem_store16(addr: i64, off: i64, v: i64) {
+    if addr == 0 { return }
+    __raw.store16(__raw.i64_to_ptr(addr), off, v & 65535)
+}
+
+pub fn mem_load32(addr: i64, off: i64) -> i64 {
+    if addr == 0 { return 0 }
+    __raw.load32(__raw.i64_to_ptr(addr), off) & 4294967295
+}
+
+pub fn mem_store32(addr: i64, off: i64, v: i64) {
+    if addr == 0 { return }
+    __raw.store32(__raw.i64_to_ptr(addr), off, v)
+}
+
+pub fn mem_load64(addr: i64, off: i64) -> i64 {
+    if addr == 0 { return 0 }
+    __raw.load64(__raw.i64_to_ptr(addr), off)
+}
+
+pub fn mem_store64(addr: i64, off: i64, v: i64) {
+    if addr == 0 { return }
+    __raw.store64(__raw.i64_to_ptr(addr), off, v)
+}
+
+pub fn is_macos() -> i64 {
+    if pos.stat_kind("/System/Library") == 2 { 1 } else { 0 }
+}
+
+pub fn is_x64_linux() -> i64 {
+    if is_macos() == 1 { return 0 }
+    if pos.stat_kind("/lib64/ld-linux-x86-64.so.2") == 1 || pos.stat_kind("/usr/lib/x86_64-linux-gnu") == 2 { return 1 }
+    0
+}
+
+pub fn dl_open(path: str, global: i64) -> i64 {
+    let flags = if global == 1 {
+        if is_macos() == 1 { 9 } else { 257 } // RTLD_LAZY | RTLD_GLOBAL
+    } else {
+        1 // RTLD_LAZY
+    }
+    if str.len(path) == 0 {
+        let h = __libc.dlopen(__raw.i64_to_ptr(0), flags)
+        return __raw.ptr_to_i64(h)
+    }
+    let cp = alloc_cstr(path)
+    let h = __libc.dlopen(__raw.i64_to_ptr(cp), flags)
+    free_ptr(cp)
+    __raw.ptr_to_i64(h)
+}
+
+pub fn dl_sym(handle: i64, sym: str) -> i64 {
+    if str.len(sym) == 0 { return 0 }
+    let cp = alloc_cstr(sym)
+    let p = __libc.dlsym(__raw.i64_to_ptr(handle), __raw.i64_to_ptr(cp))
+    free_ptr(cp)
+    __raw.ptr_to_i64(p)
+}
+
+// ===========================================================================
+// Universal `libffi` Dynamic C ABI Engine
+// ===========================================================================
+pub fn ensure_libffi() -> i64 {
+    if g_ffi_ready == 1 { return 1 }
+    if g_ffi_ready == -1 { return 0 }
+    var h: i64 = 0
+    if is_macos() == 1 {
+        h = dl_open("/usr/lib/libffi.dylib", 0)
+        if h == 0 { h = dl_open("libffi.dylib", 0) }
+    } else {
+        h = dl_open("libffi.so.8", 0)
+        if h == 0 { h = dl_open("libffi.so.7", 0) }
+        if h == 0 { h = dl_open("libffi.so.6", 0) }
+        if h == 0 { h = dl_open("/usr/lib/x86_64-linux-gnu/libffi.so.8", 0) }
+        if h == 0 { h = dl_open("/usr/lib/aarch64-linux-gnu/libffi.so.8", 0) }
+        if h == 0 { h = dl_open("libffi.so", 0) }
+    }
+    if h == 0 { g_ffi_ready = -1; return 0 }
+
+    let p_prep = dl_sym(h, "ffi_prep_cif")
+    let p_pvar = dl_sym(h, "ffi_prep_cif_var")
+    let p_call = dl_sym(h, "ffi_call")
+    if p_prep == 0 || p_call == 0 { g_ffi_ready = -1; return 0 }
+
+    g_fp_prep_cif = __raw.i64_to_ptr(p_prep)
+    g_fp_prep_cif_var = __raw.i64_to_ptr(p_pvar)
+    g_fp_ffi_call = __raw.i64_to_ptr(p_call)
+    g_ft_void = dl_sym(h, "ffi_type_void")
+    g_ft_i8   = dl_sym(h, "ffi_type_sint8")
+    g_ft_u8   = dl_sym(h, "ffi_type_uint8")
+    g_ft_i16  = dl_sym(h, "ffi_type_sint16")
+    g_ft_u16  = dl_sym(h, "ffi_type_uint16")
+    g_ft_i32  = dl_sym(h, "ffi_type_sint32")
+    g_ft_u32  = dl_sym(h, "ffi_type_uint32")
+    g_ft_i64  = dl_sym(h, "ffi_type_sint64")
+    g_ft_u64  = dl_sym(h, "ffi_type_uint64")
+    g_ft_f32  = dl_sym(h, "ffi_type_float")
+    g_ft_f64  = dl_sym(h, "ffi_type_double")
+    g_ft_ptr  = dl_sym(h, "ffi_type_pointer")
+    if g_ft_void == 0 || g_ft_ptr == 0 { g_ffi_ready = -1; return 0 }
+
+    // Exact FFI_DEFAULT_ABI: ARM64 (macOS & Linux) = FFI_SYSV (1); x86-64 Linux = FFI_UNIX64 (2)
+    g_ffi_abi = if is_x64_linux() == 1 { 2 } else { 1 }
+    g_ffi_ready = 1
+    1
+}
+
+pub fn ffi_type_ptr(ft_id: i64) -> i64 {
+    if ensure_libffi() == 0 { return 0 }
+    if ft_id == FT_VOID { return g_ft_void }
+    if ft_id == FT_I8   { return g_ft_i8 }
+    if ft_id == FT_U8   { return g_ft_u8 }
+    if ft_id == FT_I16  { return g_ft_i16 }
+    if ft_id == FT_U16  { return g_ft_u16 }
+    if ft_id == FT_I32  { return g_ft_i32 }
+    if ft_id == FT_U32  { return g_ft_u32 }
+    if ft_id == FT_I64  { return g_ft_i64 }
+    if ft_id == FT_U64  { return g_ft_u64 }
+    if ft_id == FT_F32  { return g_ft_f32 }
+    if ft_id == FT_F64  { return g_ft_f64 }
+    if ft_id == FT_PTR  { return g_ft_ptr }
+    // Custom struct ffi_type* pointer passed directly (address > 4096)
+    if ft_id > 4096 { return ft_id }
+    g_ft_ptr
+}
+
+// Allocate a persistent `ffi_type` struct descriptor (FFI_TYPE_STRUCT = 13)
+pub fn make_struct_ffi_type(elem_types: Vec[i64]) -> i64 {
+    if ensure_libffi() == 0 { return 0 }
+    let n = elem_types.len()
+    let elems_p = alloc_bytes((n + 1) * 8)
+    var i: i64 = 0
+    while i < n {
+        mem_store64(elems_p, i * 8, ffi_type_ptr(elem_types[i]))
+        i += 1
+    }
+    mem_store64(elems_p, n * 8, 0)
+    let st_p = alloc_bytes(24)
+    mem_store64(st_p, 0, 0)          // size = 0 (computed by ffi_prep_cif)
+    mem_store16(st_p, 8, 0)          // alignment = 0
+    mem_store16(st_p, 10, 13)        // type = FFI_TYPE_STRUCT (13)
+    mem_store64(st_p, 16, elems_p)   // elements
+    st_p
+}
+
+// Generic libffi call:
+//   atypes[i]: FT_* constant or custom struct ffi_type* ptr
+//   aval_ptrs[i]: pointer to the i-th argument value buffer (caller stores scalar or struct there!)
+//   rbuf_ptr: pointer to return value buffer (at least 8 bytes, or struct size for struct returns)
+pub fn call_raw(fp: i64, rtype: i64, atypes: Vec[i64], aval_ptrs: Vec[i64], rbuf_ptr: i64) -> i64 {
+    if fp == 0 || ensure_libffi() == 0 { return -1 }
+    let n = atypes.len()
+    let cif_p = alloc_bytes(128)
+    let at_arr = if n > 0 { alloc_bytes(n * 8) } else { 0 }
+    let av_arr = if n > 0 { alloc_bytes(n * 8) } else { 0 }
+    var i: i64 = 0
+    while i < n {
+        mem_store64(at_arr, i * 8, ffi_type_ptr(atypes[i]))
+        mem_store64(av_arr, i * 8, aval_ptrs[i])
+        i += 1
+    }
+    let rc = __raw.call_c5_i32(g_fp_prep_cif, cif_p, g_ffi_abi, n, ffi_type_ptr(rtype), at_arr)
+    if rc == 0 {
+        let _ = __raw.call_c4_i32(g_fp_ffi_call, cif_p, fp, rbuf_ptr, av_arr)
+    }
+    if av_arr != 0 { free_ptr(av_arr) }
+    if at_arr != 0 { free_ptr(at_arr) }
+    free_ptr(cif_p)
+    rc
+}
+
+// Variadic libffi call using ffi_prep_cif_var (bootstrapped via call_raw!)
+pub fn call_var_raw(fp: i64, nfixed: i64, rtype: i64, atypes: Vec[i64], aval_ptrs: Vec[i64], rbuf_ptr: i64) -> i64 {
+    if fp == 0 || ensure_libffi() == 0 { return -1 }
+    let pvar = __raw.ptr_to_i64(g_fp_prep_cif_var)
+    if pvar == 0 { return call_raw(fp, rtype, atypes, aval_ptrs, rbuf_ptr) }
+    let n = atypes.len()
+    let cif_p = alloc_bytes(128)
+    let at_arr = if n > 0 { alloc_bytes(n * 8) } else { 0 }
+    let av_arr = if n > 0 { alloc_bytes(n * 8) } else { 0 }
+    var i: i64 = 0
+    while i < n {
+        mem_store64(at_arr, i * 8, ffi_type_ptr(atypes[i]))
+        mem_store64(av_arr, i * 8, aval_ptrs[i])
+        i += 1
+    }
+    // Call ffi_prep_cif_var(cif_p, g_ffi_abi, nfixed, n, rtype_ptr, at_arr) via call_raw!
+    let slots = alloc_bytes(6 * 8)
+    mem_store64(slots, 0, cif_p)
+    mem_store32(slots, 8, g_ffi_abi)
+    mem_store32(slots, 16, nfixed)
+    mem_store32(slots, 24, n)
+    mem_store64(slots, 32, ffi_type_ptr(rtype))
+    mem_store64(slots, 40, at_arr)
+    var p_at = Vec.with_capacity(6)
+    p_at.push(FT_PTR); p_at.push(FT_I32); p_at.push(FT_U32); p_at.push(FT_U32); p_at.push(FT_PTR); p_at.push(FT_PTR)
+    var p_av = Vec.with_capacity(6)
+    p_av.push(slots); p_av.push(slots + 8); p_av.push(slots + 16); p_av.push(slots + 24); p_av.push(slots + 32); p_av.push(slots + 40)
+    let rc_buf = alloc_bytes(8)
+    let ok = call_raw(pvar, FT_I32, p_at, p_av, rc_buf)
+    let rc = if ok == 0 { mem_load32(rc_buf, 0) } else { -1 }
+    free_ptr(rc_buf)
+    free_ptr(slots)
+    if rc == 0 {
+        let _ = __raw.call_c4_i32(g_fp_ffi_call, cif_p, fp, rbuf_ptr, av_arr)
+    }
+    if av_arr != 0 { free_ptr(av_arr) }
+    if at_arr != 0 { free_ptr(at_arr) }
+    free_ptr(cif_p)
+    rc
+}
+
+// High-level scalar-argument call helper (0..8 scalar/pointer/f64-bits args -> i64/ptr/i32/f64-bits)
+pub fn call_scalars(fp: i64, rtype: i64, atypes: Vec[i64], avals: Vec[i64]) -> i64 {
+    if fp == 0 || ensure_libffi() == 0 { return 0 }
+    let n = atypes.len()
+    let slots = if n > 0 { alloc_bytes(n * 8) } else { 0 }
+    var av_ptrs = Vec.with_capacity(n + 1)
+    var i: i64 = 0
+    while i < n {
+        let t = atypes[i]
+        let v = avals[i]
+        let sp = slots + i * 8
+        if t == FT_I8 || t == FT_U8 { mem_store8(sp, 0, v) }
+        else if t == FT_I16 || t == FT_U16 { mem_store16(sp, 0, v) }
+        else if t == FT_I32 || t == FT_U32 { mem_store32(sp, 0, v) }
+        else { mem_store64(sp, 0, v) }
+        av_ptrs.push(sp)
+        i += 1
+    }
+    let rbuf = alloc_bytes(16)
+    let rc = call_raw(fp, rtype, atypes, av_ptrs, rbuf)
+    var out: i64 = 0
+    if rc == 0 && rtype != FT_VOID {
+        if rtype == FT_I8 {
+            out = mem_load8(rbuf, 0)
+            if (out & 128) != 0 { out = out | (0 - 256) }
+        } else if rtype == FT_U8 {
+            out = mem_load8(rbuf, 0)
+        } else if rtype == FT_I16 {
+            out = mem_load16(rbuf, 0)
+            if (out & 32768) != 0 { out = out | (0 - 65536) }
+        } else if rtype == FT_U16 {
+            out = mem_load16(rbuf, 0)
+        } else if rtype == FT_I32 {
+            out = mem_load32(rbuf, 0)
+            if (out & 2147483648) != 0 { out = out | (0 - 4294967296) }
+        } else if rtype == FT_U32 {
+            out = mem_load32(rbuf, 0)
+        } else {
+            out = mem_load64(rbuf, 0)
+        }
+    }
+    free_ptr(rbuf)
+    if slots != 0 { free_ptr(slots) }
+    out
+}
+
+// ===========================================================================
+// Real ABI-Safe `ioctl(fd, TIOCSWINSZ, &winsize)` (macOS ARM64 & Linux x64/ARM64!)
+// ===========================================================================
+pub fn ioctl_set_winsize(fd: i64, rows: i64, cols: i64) -> i64 {
+    if fd < 0 { return -1 }
+    if ensure_libffi() == 0 { return -1 }
+    if g_fp_ioctl == 0 {
+        let hc = dl_open("", 0)
+        g_fp_ioctl = dl_sym(hc, "ioctl")
+    }
+    if g_fp_ioctl == 0 { return -1 }
+    let req = if is_macos() == 1 { 0x80087467 } else { 0x5414 } // TIOCSWINSZ
+    let ws = alloc_bytes(8)
+    let r = if rows < 1 { 1 } else { rows }
+    let c = if cols < 1 { 1 } else { cols }
+    mem_store16(ws, 0, r) // ws_row
+    mem_store16(ws, 2, c) // ws_col
+    mem_store16(ws, 4, 0) // ws_xpixel
+    mem_store16(ws, 6, 0) // ws_ypixel
+    let slots = alloc_bytes(24)
+    mem_store32(slots, 0, fd)
+    mem_store64(slots, 8, req)
+    mem_store64(slots, 16, ws)
+    var at = Vec.with_capacity(3)
+    at.push(FT_I32); at.push(FT_U64); at.push(FT_PTR)
+    var av = Vec.with_capacity(3)
+    av.push(slots); av.push(slots + 8); av.push(slots + 16)
+    let rbuf = alloc_bytes(8)
+    let ok = call_var_raw(g_fp_ioctl, 2, FT_I32, at, av, rbuf)
+    var res: i64 = -1
+    if ok == 0 {
+        res = mem_load32(rbuf, 0)
+        if (res & 2147483648) != 0 { res = res | (0 - 4294967296) }
+    }
+    free_ptr(rbuf)
+    free_ptr(slots)
+    free_ptr(ws)
+    res
+}
+
+// ===========================================================================
+// Real Lua 5.1 / LuaJIT C-Module ABI Bridge (`package.loadlib` / `package.cpath`)
+// ===========================================================================
+pub fn set_lua51_callbacks(call_hb: i64, idx_hb: i64, str_hb: i64) {
+    g_l51_call_hb = call_hb
+    g_l51_idx_hb = idx_hb
+    g_l51_str_hb = str_hb
+}
+
+pub fn lua51_last_error() -> str { g_l51_last_err }
+
+fn l51_call0(fp: i64, rtype: i64) -> i64 {
+    var at = Vec.with_capacity(1); var av = Vec.with_capacity(1)
+    call_scalars(fp, rtype, at, av)
+}
+fn l51_call1(fp: i64, rtype: i64, t0: i64, v0: i64) -> i64 {
+    var at = Vec.with_capacity(1); at.push(t0)
+    var av = Vec.with_capacity(1); av.push(v0)
+    call_scalars(fp, rtype, at, av)
+}
+fn l51_call2(fp: i64, rtype: i64, t0: i64, v0: i64, t1: i64, v1: i64) -> i64 {
+    var at = Vec.with_capacity(2); at.push(t0); at.push(t1)
+    var av = Vec.with_capacity(2); av.push(v0); av.push(v1)
+    call_scalars(fp, rtype, at, av)
+}
+fn l51_call3(fp: i64, rtype: i64, t0: i64, v0: i64, t1: i64, v1: i64, t2: i64, v2: i64) -> i64 {
+    var at = Vec.with_capacity(3); at.push(t0); at.push(t1); at.push(t2)
+    var av = Vec.with_capacity(3); av.push(v0); av.push(v1); av.push(v2)
+    call_scalars(fp, rtype, at, av)
+}
+fn l51_call4(fp: i64, rtype: i64, t0: i64, v0: i64, t1: i64, v1: i64, t2: i64, v2: i64, t3: i64, v3: i64) -> i64 {
+    var at = Vec.with_capacity(4); at.push(t0); at.push(t1); at.push(t2); at.push(t3)
+    var av = Vec.with_capacity(4); av.push(v0); av.push(v1); av.push(v2); av.push(v3)
+    call_scalars(fp, rtype, at, av)
+}
+
+pub fn ensure_lua51_bridge() -> i64 {
+    if g_l51_ready == 1 { return 1 }
+    if g_l51_ready == -1 { return 0 }
+    if ensure_libffi() == 0 { g_l51_ready = -1; return 0 }
+    var h: i64 = 0
+    if is_macos() == 1 {
+        h = dl_open("/opt/homebrew/lib/libluajit-5.1.dylib", 1)
+        if h == 0 { h = dl_open("/opt/homebrew/opt/luajit/lib/libluajit-5.1.dylib", 1) }
+        if h == 0 { h = dl_open("/usr/local/lib/libluajit-5.1.dylib", 1) }
+        if h == 0 { h = dl_open("libluajit-5.1.dylib", 1) }
+        if h == 0 { h = dl_open("/opt/homebrew/lib/liblua5.1.dylib", 1) }
+    } else {
+        h = dl_open("libluajit-5.1.so.2", 1)
+        if h == 0 { h = dl_open("libluajit-5.1.so", 1) }
+        if h == 0 { h = dl_open("/usr/lib/x86_64-linux-gnu/libluajit-5.1.so.2", 1) }
+        if h == 0 { h = dl_open("/usr/lib/aarch64-linux-gnu/libluajit-5.1.so.2", 1) }
+        if h == 0 { h = dl_open("liblua5.1.so.0", 1) }
+        if h == 0 { h = dl_open("liblua5.1.so", 1) }
+    }
+    if h == 0 { g_l51_ready = -1; g_l51_last_err = "libluajit-5.1/liblua5.1 not installed"; return 0 }
+
+    g_l51_newstate     = dl_sym(h, "luaL_newstate")
+    g_l51_openlibs     = dl_sym(h, "luaL_openlibs")
+    g_l51_gettop       = dl_sym(h, "lua_gettop")
+    g_l51_settop       = dl_sym(h, "lua_settop")
+    g_l51_type         = dl_sym(h, "lua_type")
+    g_l51_toboolean    = dl_sym(h, "lua_toboolean")
+    g_l51_tonumber     = dl_sym(h, "lua_tonumber")
+    g_l51_tointeger    = dl_sym(h, "lua_tointeger")
+    g_l51_tolstring    = dl_sym(h, "lua_tolstring")
+    g_l51_pushnil      = dl_sym(h, "lua_pushnil")
+    g_l51_pushboolean  = dl_sym(h, "lua_pushboolean")
+    g_l51_pushinteger  = dl_sym(h, "lua_pushinteger")
+    g_l51_pushnumber   = dl_sym(h, "lua_pushnumber")
+    g_l51_pushlstring  = dl_sym(h, "lua_pushlstring")
+    g_l51_pushcclosure = dl_sym(h, "lua_pushcclosure")
+    g_l51_createtable  = dl_sym(h, "lua_createtable")
+    g_l51_rawset       = dl_sym(h, "lua_rawset")
+    g_l51_rawgeti      = dl_sym(h, "lua_rawgeti")
+    g_l51_next         = dl_sym(h, "lua_next")
+    g_l51_pcall        = dl_sym(h, "lua_pcall")
+    g_l51_getmetatable = dl_sym(h, "lua_getmetatable")
+    g_l51_getfield     = dl_sym(h, "lua_getfield")
+    g_l51_pushvalue    = dl_sym(h, "lua_pushvalue")
+    g_l51_remove       = dl_sym(h, "lua_remove")
+    g_l51_ref          = dl_sym(h, "luaL_ref")
+    g_l51_unref        = dl_sym(h, "luaL_unref")
+    g_l51_objlen       = dl_sym(h, "lua_objlen")
+    if g_l51_newstate == 0 || g_l51_pcall == 0 || g_l51_tolstring == 0 {
+        g_l51_ready = -1; g_l51_last_err = "incomplete Lua 5.1 C API symbols"; return 0
+    }
+    g_l51_L = l51_call0(g_l51_newstate, FT_PTR)
+    if g_l51_L == 0 { g_l51_ready = -1; return 0 }
+    if g_l51_openlibs != 0 { let _ = l51_call1(g_l51_openlibs, FT_VOID, FT_PTR, g_l51_L) }
+    g_l51_ready = 1
+    1
+}
+
+fn l51_pop(n: i64) {
+    let _ = l51_call2(g_l51_settop, FT_VOID, FT_PTR, g_l51_L, FT_I32, 0 - n - 1)
+}
+
+fn l51_get_lstring(idx: i64) -> str {
+    let lp = alloc_bytes(8)
+    let sp = l51_call3(g_l51_tolstring, FT_PTR, FT_PTR, g_l51_L, FT_I32, idx, FT_PTR, lp)
+    let ln = mem_load64(lp, 0)
+    free_ptr(lp)
+    if sp == 0 { return "" }
+    read_cstr(sp, ln)
+}
+
+fn l51_push_str(s: str) {
+    let n = str.len(s)
+    let cp = alloc_cstr(s)
+    let _ = l51_call3(g_l51_pushlstring, FT_VOID, FT_PTR, g_l51_L, FT_PTR, cp, FT_U64, n)
+    free_ptr(cp)
+}
+
+fn l51_wrap_ref_proxy(ref_id: i64, is_func: i64) -> i64 {
+    if is_func == 1 {
+        return V.mk_func(100000 + ref_id, "__nlua_fn")
+    }
+    let t = V.mk_table()
+    V.tbl_set_s(t, "__nlua_ref", V.mk_int(ref_id))
+    let mt = V.mk_table()
+    if g_l51_call_hb > 0 { V.tbl_set_s(mt, "__call", V.mk_func(g_l51_call_hb, "__nlua_call")) }
+    if g_l51_idx_hb > 0 { V.tbl_set_s(mt, "__index", V.mk_func(g_l51_idx_hb, "__nlua_index")) }
+    if g_l51_str_hb > 0 { V.tbl_set_s(mt, "__tostring", V.mk_func(g_l51_str_hb, "__nlua_tostring")) }
+    V.tbl_set_mt(t, mt)
+    t
+}
+
+fn l51_to_ivim(idx_in: i64, depth: i64) -> i64 {
+    let top = l51_call1(g_l51_gettop, FT_I32, FT_PTR, g_l51_L)
+    let idx = if idx_in < 0 && idx_in > LUA_REGISTRYINDEX { top + idx_in + 1 } else { idx_in }
+    let ty = l51_call2(g_l51_type, FT_I32, FT_PTR, g_l51_L, FT_I32, idx)
+    if ty == LUA_TNIL { return VID_NIL }
+    if ty == LUA_TBOOLEAN {
+        let b = l51_call2(g_l51_toboolean, FT_I32, FT_PTR, g_l51_L, FT_I32, idx)
+        return V.mk_bool(if b != 0 { 1 } else { 0 })
+    }
+    if ty == LUA_TNUMBER {
+        let dbits = l51_call2(g_l51_tonumber, FT_F64, FT_PTR, g_l51_L, FT_I32, idx)
+        let fv = pos.f64_from_bits(dbits)
+        let iv = fv as i64
+        if (iv as f64) == fv { return V.mk_int(iv) }
+        return V.mk_float(fv)
+    }
+    if ty == LUA_TSTRING {
+        return V.mk_str(l51_get_lstring(idx))
+    }
+    if ty == LUA_TFUNCTION {
+        let _ = l51_call2(g_l51_pushvalue, FT_VOID, FT_PTR, g_l51_L, FT_I32, idx)
+        let ref_id = l51_call2(g_l51_ref, FT_I32, FT_PTR, g_l51_L, FT_I32, LUA_REGISTRYINDEX)
+        return l51_wrap_ref_proxy(ref_id, 1)
+    }
+    if ty == LUA_TUSERDATA || ty == LUA_TLIGHTUSERDATA {
+        let _ = l51_call2(g_l51_pushvalue, FT_VOID, FT_PTR, g_l51_L, FT_I32, idx)
+        let ref_id = l51_call2(g_l51_ref, FT_I32, FT_PTR, g_l51_L, FT_I32, LUA_REGISTRYINDEX)
+        return l51_wrap_ref_proxy(ref_id, 0)
+    }
+    if ty == LUA_TTABLE {
+        if depth > 12 {
+            let _ = l51_call2(g_l51_pushvalue, FT_VOID, FT_PTR, g_l51_L, FT_I32, idx)
+            let ref_id = l51_call2(g_l51_ref, FT_I32, FT_PTR, g_l51_L, FT_I32, LUA_REGISTRYINDEX)
+            return l51_wrap_ref_proxy(ref_id, 0)
+        }
+        // Check if table has a metatable; if so, also pin a native ref for __call/__index fallback
+        let has_mt = l51_call2(g_l51_getmetatable, FT_I32, FT_PTR, g_l51_L, FT_I32, idx)
+        if has_mt != 0 { l51_pop(1) }
+        let out = V.mk_table()
+        let _ = l51_call1(g_l51_pushnil, FT_VOID, FT_PTR, g_l51_L)
+        while l51_call2(g_l51_next, FT_I32, FT_PTR, g_l51_L, FT_I32, idx) != 0 {
+            let kty = l51_call2(g_l51_type, FT_I32, FT_PTR, g_l51_L, FT_I32, -2)
+            let vv = l51_to_ivim(-1, depth + 1)
+            if kty == LUA_TSTRING {
+                let ks = l51_get_lstring(-2)
+                V.tbl_set_s(out, ks, vv)
+            } else if kty == LUA_TNUMBER {
+                let ki = l51_call2(g_l51_tointeger, FT_I64, FT_PTR, g_l51_L, FT_I32, -2)
+                V.tbl_set_i(out, ki, vv)
+            }
+            l51_pop(1) // pop value, keep key for next iteration
+        }
+        if has_mt != 0 {
+            let _ = l51_call2(g_l51_pushvalue, FT_VOID, FT_PTR, g_l51_L, FT_I32, idx)
+            let ref_id = l51_call2(g_l51_ref, FT_I32, FT_PTR, g_l51_L, FT_I32, LUA_REGISTRYINDEX)
+            V.tbl_set_s(out, "__nlua_ref", V.mk_int(ref_id))
+            let mt = V.mk_table()
+            if g_l51_call_hb > 0 { V.tbl_set_s(mt, "__call", V.mk_func(g_l51_call_hb, "__nlua_call")) }
+            if g_l51_idx_hb > 0 { V.tbl_set_s(mt, "__index", V.mk_func(g_l51_idx_hb, "__nlua_index")) }
+            V.tbl_set_mt(out, mt)
+        }
+        return out
+    }
+    VID_NIL
+}
+
+fn l51_push_ivim(vid: i64, depth: i64) {
+    let k = V.kind(vid)
+    if k == VK_NIL {
+        let _ = l51_call1(g_l51_pushnil, FT_VOID, FT_PTR, g_l51_L); return
+    }
+    if k == VK_BOOL {
+        let _ = l51_call2(g_l51_pushboolean, FT_VOID, FT_PTR, g_l51_L, FT_I32, V.as_bool_i64(vid)); return
+    }
+    if k == VK_INT {
+        let _ = l51_call2(g_l51_pushinteger, FT_VOID, FT_PTR, g_l51_L, FT_I64, V.as_int(vid)); return
+    }
+    if k == VK_FLOAT {
+        let _ = l51_call2(g_l51_pushnumber, FT_VOID, FT_PTR, g_l51_L, FT_F64, pos.f64_to_bits(V.as_float(vid))); return
+    }
+    if k == VK_STR {
+        l51_push_str(V.raw_str(vid)); return
+    }
+    if k == VK_FUNC {
+        let fid = V.func_id(vid)
+        if fid >= 100000 {
+            let _ = l51_call3(g_l51_rawgeti, FT_VOID, FT_PTR, g_l51_L, FT_I32, LUA_REGISTRYINDEX, FT_I32, fid - 100000)
+            return
+        }
+    }
+    if k == VK_TABLE {
+        if V.tbl_has_s(vid, "__nlua_ref") == 1 {
+            let ref_id = V.as_int(V.tbl_get_s(vid, "__nlua_ref"))
+            let _ = l51_call3(g_l51_rawgeti, FT_VOID, FT_PTR, g_l51_L, FT_I32, LUA_REGISTRYINDEX, FT_I32, ref_id)
+            return
+        }
+        if depth > 12 {
+            let _ = l51_call1(g_l51_pushnil, FT_VOID, FT_PTR, g_l51_L); return
+        }
+        let n = V.tbl_count(vid)
+        let _ = l51_call3(g_l51_createtable, FT_VOID, FT_PTR, g_l51_L, FT_I32, n, FT_I32, n)
+        var e = V.tbl_first_ent(vid)
+        while e >= 0 {
+            let kv = V.ent_key(e)
+            let vv = V.ent_val(e)
+            l51_push_ivim(kv, depth + 1)
+            l51_push_ivim(vv, depth + 1)
+            let _ = l51_call2(g_l51_rawset, FT_VOID, FT_PTR, g_l51_L, FT_I32, -3)
+            e = V.tbl_next_ent(e)
+        }
+        return
+    }
+    let _ = l51_call1(g_l51_pushnil, FT_VOID, FT_PTR, g_l51_L)
+}
+
+// Load a real native Lua 5.1 C/Rust shared library (`.so`/`.dylib`) and run `luaopen_*`!
+// Returns an ivim.val representing the loaded module (or a loader function if run_now==0), or -1 on error.
+pub fn load_lua_c_module(so_path: str, init_sym: str, modname: str, run_now: i64) -> i64 {
+    g_l51_last_err = ""
+    if ensure_lua51_bridge() == 0 { return -1 }
+    let h = dl_open(so_path, 0)
+    if h == 0 { g_l51_last_err = str.concat("dlopen failed: ", so_path); return -1 }
+    let sym = dl_sym(h, init_sym)
+    if sym == 0 { g_l51_last_err = str.concat("symbol not found: ", init_sym); return -1 }
+
+    let base_top = l51_call1(g_l51_gettop, FT_I32, FT_PTR, g_l51_L)
+    let _ = l51_call3(g_l51_pushcclosure, FT_VOID, FT_PTR, g_l51_L, FT_PTR, sym, FT_I32, 0)
+    if run_now == 0 {
+        let ref_id = l51_call2(g_l51_ref, FT_I32, FT_PTR, g_l51_L, FT_I32, LUA_REGISTRYINDEX)
+        let _ = l51_call2(g_l51_settop, FT_VOID, FT_PTR, g_l51_L, FT_I32, base_top)
+        return l51_wrap_ref_proxy(ref_id, 1)
+    }
+    l51_push_str(modname)
+    let rc = l51_call4(g_l51_pcall, FT_I32, FT_PTR, g_l51_L, FT_I32, 1, FT_I32, 1, FT_I32, 0)
+    if rc != 0 {
+        g_l51_last_err = l51_get_lstring(-1)
+        let _ = l51_call2(g_l51_settop, FT_VOID, FT_PTR, g_l51_L, FT_I32, base_top)
+        return -1
+    }
+    let res = l51_to_ivim(-1, 0)
+    let _ = l51_call2(g_l51_settop, FT_VOID, FT_PTR, g_l51_L, FT_I32, base_top)
+    res
+}
+
+// Call a pinned native Lua function/callable-object ref from Pure-Ichor Lua VM!
+// Returns number of results pushed into `out_mret`, or -1 on Lua error (message in g_l51_last_err).
+pub fn call_native_lua_ref(ref_id: i64, args_vid: i64, start_arg: i64, out_mret: Vec[i64]) -> i64 {
+    g_l51_last_err = ""
+    if ensure_lua51_bridge() == 0 { g_l51_last_err = "Lua 5.1 bridge unavailable"; return -1 }
+    let base_top = l51_call1(g_l51_gettop, FT_I32, FT_PTR, g_l51_L)
+    let _ = l51_call3(g_l51_rawgeti, FT_VOID, FT_PTR, g_l51_L, FT_I32, LUA_REGISTRYINDEX, FT_I32, ref_id)
+    let argc = V.tbl_get_argn(args_vid)
+    var nargs: i64 = 0
+    var i = start_arg
+    while i <= argc {
+        l51_push_ivim(V.tbl_get_i(args_vid, i), 0)
+        nargs += 1
+        i += 1
+    }
+    let rc = l51_call4(g_l51_pcall, FT_I32, FT_PTR, g_l51_L, FT_I32, nargs, FT_I32, -1, FT_I32, 0)
+    if rc != 0 {
+        g_l51_last_err = l51_get_lstring(-1)
+        let _ = l51_call2(g_l51_settop, FT_VOID, FT_PTR, g_l51_L, FT_I32, base_top)
+        return -1
+    }
+    let new_top = l51_call1(g_l51_gettop, FT_I32, FT_PTR, g_l51_L)
+    let nret = new_top - base_top
+    var r: i64 = 1
+    while r <= nret {
+        out_mret.push(l51_to_ivim(base_top + r, 0))
+        r += 1
+    }
+    let _ = l51_call2(g_l51_settop, FT_VOID, FT_PTR, g_l51_L, FT_I32, base_top)
+    nret
+}
+
+// Index a pinned native Lua userdata/table ref (`obj[key]`)
+pub fn index_native_lua_ref(ref_id: i64, key_s: str) -> i64 {
+    if ensure_lua51_bridge() == 0 { return VID_NIL }
+    let base_top = l51_call1(g_l51_gettop, FT_I32, FT_PTR, g_l51_L)
+    let _ = l51_call3(g_l51_rawgeti, FT_VOID, FT_PTR, g_l51_L, FT_I32, LUA_REGISTRYINDEX, FT_I32, ref_id)
+    let ck = alloc_cstr(key_s)
+    let _ = l51_call3(g_l51_getfield, FT_VOID, FT_PTR, g_l51_L, FT_I32, -1, FT_PTR, ck)
+    free_ptr(ck)
+    let res = l51_to_ivim(-1, 0)
+    let _ = l51_call2(g_l51_settop, FT_VOID, FT_PTR, g_l51_L, FT_I32, base_top)
+    res
+}

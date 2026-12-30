@@ -16,6 +16,7 @@ use ivim.utf8 as U
 use ivim.regex as RX
 use ivim.state as ST
 use ivim.lua_parse as LP
+use ivim.native_dl as NDL
 
 const VK_NIL: i64     = 0
 const VK_VIM_NIL: i64 = 1
@@ -191,6 +192,8 @@ const BI_IO_FLINES: i64   = 214
 const BI_IO_TYPE: i64     = 215
 const BI_IO_WRITE: i64    = 216
 const BI_IO_FSEEK: i64    = 217
+const BI_IO_FLINES_ITER: i64 = 218
+const BI_IO_LINES: i64    = 219
 
 // coroutine.* 230..239
 const BI_CO_CREATE: i64   = 230
@@ -212,6 +215,7 @@ const BI_DBG_NOOP: i64    = 245
 const BI_PKG_LOAD_PRE: i64 = 250
 const BI_PKG_LOAD_LUA: i64 = 251
 const BI_PKG_LOADLIB: i64  = 252
+const BI_PKG_LOAD_C: i64   = 255
 const BI_JIT_STATUS: i64   = 253
 const BI_JIT_NOOP: i64     = 254
 const BI_STR_DUMP: i64     = 114
@@ -258,6 +262,7 @@ static mut g_co_xfer: Vec[i64] = 0     // transfer list vid (resume args or yiel
 static mut g_co_xerr: Vec[i64] = 0     // 1 if child terminated with Lua error
 static mut g_co_thr: Vec[i64] = 0      // raw OS thread handle
 static mut g_co_yield_epoch: i64 = 0   // incremented on any yield to protect live env frames
+static mut g_co_alive: i64 = 0         // count of non-dead coroutines (prevents premature env reclamation)
 static mut g_co_cap_done: i64 = 0
 static mut g_co_cap_vals: Vec[i64] = 0
 
@@ -417,6 +422,7 @@ pub fn init() {
     g_co_xerr = Vec.with_capacity(32)
     g_co_thr = Vec.with_capacity(32)
     g_co_yield_epoch = 0
+    g_co_alive = 0
     g_co_cap_done = 0
     g_co_cap_vals = Vec.with_capacity(16)
     g_mret = Vec.with_capacity(16)
@@ -538,6 +544,7 @@ pub fn init() {
     let itbl = V.mk_table()
     reg_bi(itbl, "open", BI_IO_OPEN); reg_bi(itbl, "type", BI_IO_TYPE)
     reg_bi(itbl, "write", BI_IO_WRITE); reg_bi(itbl, "close", BI_IO_FCLOSE)
+    reg_bi(itbl, "lines", BI_IO_LINES)
     reg_bi(itbl, "flush", BI_COLLECT)
     V.tbl_set_s(g_G, "io", itbl)
     g_fh_mt = V.mk_table()
@@ -584,10 +591,12 @@ pub fn init() {
     let loaders = V.mk_list()
     V.tbl_set_i(loaders, 1, V.mk_func(BI_PKG_LOAD_PRE, "package.loaders[1]"))
     V.tbl_set_i(loaders, 2, V.mk_func(BI_PKG_LOAD_LUA, "package.loaders[2]"))
+    V.tbl_set_i(loaders, 3, V.mk_func(BI_PKG_LOAD_C, "package.loaders[3]"))
     V.tbl_set_s(g_pkg_tbl, "loaders", loaders)
     V.tbl_set_s(g_pkg_tbl, "searchers", loaders)
     V.tbl_set_s(g_pkg_tbl, "path", V.mk_str("./?.lua;./?/init.lua"))
-    V.tbl_set_s(g_pkg_tbl, "cpath", V.mk_str("./?.so"))
+    let default_cpath = if NDL.is_macos() == 1 { "./?.dylib;./?.so" } else { "./?.so" }
+    V.tbl_set_s(g_pkg_tbl, "cpath", V.mk_str(default_cpath))
     V.tbl_set_s(g_pkg_tbl, "config", V.mk_str("/\n;\n?\n!\n-\n"))
     reg_bi(g_pkg_tbl, "loadlib", BI_PKG_LOADLIB)
     V.tbl_set_s(g_G, "package", g_pkg_tbl)
@@ -643,7 +652,7 @@ pub fn lua_index_s(obj: i64, key: str, host: fn(i64, i64) -> i64) -> i64 {
         if V.kind(mm) == VK_NIL { return VID_NIL }
         if V.kind(mm) == VK_FUNC {
             let args = V.mk_list()
-            V.tbl_set_i(args, 1, obj)
+            V.tbl_set_i(args, 1, cur)
             V.tbl_set_i(args, 2, V.mk_str(key))
             V.tbl_set_argn(args, 2)
             return call_val(mm, args, host)
@@ -696,8 +705,9 @@ pub fn lua_index(obj: i64, key: i64, host: fn(i64, i64) -> i64) -> i64 {
         if V.kind(mm) == VK_NIL { return VID_NIL }
         if V.kind(mm) == VK_FUNC {
             let args = V.mk_list()
-            V.tbl_set_i(args, 1, obj)
+            V.tbl_set_i(args, 1, cur)
             V.tbl_set_i(args, 2, key)
+            V.tbl_set_argn(args, 2)
             return call_val(mm, args, host)
         }
         cur = mm
@@ -1169,6 +1179,7 @@ fn assign_lhs(lhs_node: i64, val: i64, eid: i64, host: fn(i64, i64) -> i64) {
 fn eval_block(blk: i64, parent_eid: i64, own_env: i64, host: fn(i64, i64) -> i64) {
     let need_new = if own_env >= 0 { 0 } else { blk_has_local(blk) }
     let saved_cl = g_cl_ast.len()
+    let saved_cye = g_co_yield_epoch
     let saved_env = g_env_parent.len()
     let saved_eb = g_eb_val.len()
     let eid = if own_env >= 0 { own_env } else if need_new == 1 { new_env(parent_eid, g_env_va[parent_eid]) } else { parent_eid }
@@ -1191,7 +1202,7 @@ fn eval_block(blk: i64, parent_eid: i64, own_env: i64, host: fn(i64, i64) -> i64
         eval_stmt(LP.nch(blk, i), eid, host)
         i += 1
     }
-    if need_new == 1 && g_cl_ast.len() == saved_cl {
+    if need_new == 1 && g_cl_ast.len() == saved_cl && g_co_yield_epoch == saved_cye && g_co_alive == 0 {
         while g_env_parent.len() > saved_env {
             let _ = g_env_parent.pop(); let _ = g_env_bhead.pop(); let _ = g_env_va.pop()
         }
@@ -1335,6 +1346,7 @@ fn eval_stmt(st: i64, eid: i64, host: fn(i64, i64) -> i64) {
             let lim = V.as_int(lv)
             let step = V.as_int(tv)
             let saved_cl0 = g_cl_ast.len()
+            let saved_cye0 = g_co_yield_epoch
             let saved_env0 = g_env_parent.len()
             let saved_eb0 = g_eb_val.len()
             var le = new_env(eid, g_env_va[eid])
@@ -1343,9 +1355,10 @@ fn eval_stmt(st: i64, eid: i64, host: fn(i64, i64) -> i64) {
             var base_eb = g_eb_val.len()
             while (step > 0 && cur <= lim) || (step < 0 && cur >= lim) {
                 let iter_cl = g_cl_ast.len()
+                let iter_cye = g_co_yield_epoch
                 g_eb_val[var_slot] = V.mk_int(cur)
                 eval_block(blk, eid, le, host)
-                if g_cl_ast.len() == iter_cl {
+                if g_cl_ast.len() == iter_cl && g_co_yield_epoch == iter_cye && g_co_alive == 0 {
                     g_env_bhead[le] = var_slot
                     while g_eb_val.len() > base_eb {
                         let _ = g_eb_name.pop(); let _ = g_eb_val.pop(); let _ = g_eb_next.pop()
@@ -1360,7 +1373,7 @@ fn eval_stmt(st: i64, eid: i64, host: fn(i64, i64) -> i64) {
                 if g_brk_flag == 1 { g_brk_flag = 0; break }
                 cur += step
             }
-            if g_cl_ast.len() == saved_cl0 {
+            if g_cl_ast.len() == saved_cl0 && g_co_yield_epoch == saved_cye0 && g_co_alive == 0 {
                 while g_env_parent.len() > saved_env0 {
                     let _ = g_env_parent.pop(); let _ = g_env_bhead.pop(); let _ = g_env_va.pop()
                 }
@@ -1396,6 +1409,7 @@ fn eval_stmt(st: i64, eid: i64, host: fn(i64, i64) -> i64) {
         V.tbl_set_i(ca, 1, s)
         V.tbl_set_argn(ca, 2)
         let saved_cl0 = g_cl_ast.len()
+        let saved_cye0 = g_co_yield_epoch
         let saved_env0 = g_env_parent.len()
         let saved_eb0 = g_eb_val.len()
         var le = new_env(eid, g_env_va[eid])
@@ -1406,6 +1420,7 @@ fn eval_stmt(st: i64, eid: i64, host: fn(i64, i64) -> i64) {
             if g_err_flag == 1 || g_yield_flag == 1 || V.kind(r0) == VK_NIL { break }
             ctrl = r0
             let iter_cl = g_cl_ast.len()
+            let iter_cye = g_co_yield_epoch
             g_env_bhead[le] = -1
             var i: i64 = 0
             while i < nn {
@@ -1415,7 +1430,7 @@ fn eval_stmt(st: i64, eid: i64, host: fn(i64, i64) -> i64) {
                 i += 1
             }
             eval_block(blk, eid, le, host)
-            if g_cl_ast.len() == iter_cl {
+            if g_cl_ast.len() == iter_cl && g_co_yield_epoch == iter_cye && g_co_alive == 0 {
                 g_env_bhead[le] = -1
                 while g_eb_val.len() > le_eb0 {
                     let _ = g_eb_name.pop(); let _ = g_eb_val.pop(); let _ = g_eb_next.pop()
@@ -1427,7 +1442,7 @@ fn eval_stmt(st: i64, eid: i64, host: fn(i64, i64) -> i64) {
             if g_err_flag == 1 || g_ret_flag == 1 || g_yield_flag == 1 { break }
             if g_brk_flag == 1 { g_brk_flag = 0; break }
         }
-        if g_cl_ast.len() == saved_cl0 {
+        if g_cl_ast.len() == saved_cl0 && g_co_yield_epoch == saved_cye0 && g_co_alive == 0 {
             while g_env_parent.len() > saved_env0 {
                 let _ = g_env_parent.pop(); let _ = g_env_bhead.pop(); let _ = g_env_va.pop()
             }
@@ -1517,7 +1532,7 @@ pub fn call_val(fn_vid: i64, args_vid: i64, host: fn(i64, i64) -> i64) -> i64 {
         else if g_ret_flag == 0 && g_yield_flag == 0 { g_mret.clear(); res = VID_NIL }
         g_ret_flag = saved_ret
         g_brk_flag = saved_brk
-        if g_cl_ast.len() == saved_cl && g_co_yield_epoch == saved_cye {
+        if g_cl_ast.len() == saved_cl && g_co_yield_epoch == saved_cye && g_co_alive == 0 {
             while g_env_parent.len() > saved_env {
                 let _ = g_env_parent.pop(); let _ = g_env_bhead.pop(); let _ = g_env_va.pop()
             }
@@ -1756,8 +1771,38 @@ fn call_stdlib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
         let msg = V.mk_str(str.concat("\n\tno file '", str.concat(rel, ".lua'")))
         set_mret1(msg); return msg
     }
+    if fid == BI_PKG_LOAD_C {
+        let mod = V.as_str(a1)
+        let rel = replace_char(mod, 46, 47)
+        let cpath = V.as_str(V.tbl_get_s(g_pkg_tbl, "cpath"))
+        let found = search_lua_module(rel, cpath)
+        if str.len(found) > 0 {
+            var sym_base = mod
+            var dash: i64 = -1
+            var di: i64 = 0
+            while di < str.len(mod) { if str.byte_at(mod, di) == 45 { dash = di; break }; di += 1 }
+            if dash >= 0 { sym_base = str.slice(mod, dash + 1, str.len(mod)) }
+            let sym = str.concat("luaopen_", replace_char(sym_base, 46, 95))
+            let ldr = NDL.load_lua_c_module(found, sym, mod, 0)
+            if ldr >= 0 {
+                g_mret.clear(); g_mret.push(ldr); g_mret.push(V.mk_str(found))
+                return ldr
+            }
+            let em = V.mk_str(str.concat("\n\tfailed native C module '", str.concat(found, str.concat("': ", NDL.lua51_last_error()))))
+            set_mret1(em); return em
+        }
+        let msg = V.mk_str(str.concat("\n\tno C file '", str.concat(rel, "'")))
+        set_mret1(msg); return msg
+    }
     if fid == BI_PKG_LOADLIB {
-        g_mret.clear(); g_mret.push(VID_NIL); g_mret.push(V.mk_str("dynamic C libraries not supported in pure-Ichor VM")); g_mret.push(V.mk_str("absent"))
+        let path = V.as_str(a1)
+        let init_sym = V.as_str(a2)
+        let ldr = NDL.load_lua_c_module(path, init_sym, "", 0)
+        if ldr >= 0 {
+            set_mret1(ldr); return ldr
+        }
+        let err_s = NDL.lua51_last_error()
+        g_mret.clear(); g_mret.push(VID_NIL); g_mret.push(V.mk_str(if str.len(err_s) > 0 { err_s } else { "loadlib failed" })); g_mret.push(V.mk_str("open"))
         return VID_NIL
     }
     if fid == BI_REQUIRE {
@@ -2497,6 +2542,76 @@ fn call_bit_lib(fid: i64, args: i64) -> i64 {
     set_mret1(r); r
 }
 
+fn pad2(v: i64) -> str {
+    if v < 10 && v >= 0 { str.concat("0", str.from_i64(v)) } else { str.from_i64(v) }
+}
+
+fn format_epoch_date(fmt_in: str, ts: i64) -> i64 {
+    var fmt = if str.len(fmt_in) > 0 { fmt_in } else { "%c" }
+    if str.starts_with(fmt, "!") == 1 { fmt = str.slice(fmt, 1, str.len(fmt)) }
+    // Howard Hinnant civil_from_days (exact proleptic Gregorian calendar, zero libc dependency)
+    var secs = ts
+    var days = secs / 86400
+    var rem = secs % 86400
+    if rem < 0 { rem += 86400; days -= 1 }
+    let hour = rem / 3600
+    let min = (rem % 3600) / 60
+    let sec = rem % 60
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y0 = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let mon = mp + (if mp < 10 { 3 } else { -9 })
+    let year = y0 + (if mon <= 2 { 1 } else { 0 })
+    let wday0 = ((days + 4) % 7 + 7) % 7 // 0=Sun..6=Sat
+    if str.eq(fmt, "*t") == 1 {
+        let t = V.mk_table()
+        V.tbl_set_s(t, "year", V.mk_int(year))
+        V.tbl_set_s(t, "month", V.mk_int(mon))
+        V.tbl_set_s(t, "day", V.mk_int(day))
+        V.tbl_set_s(t, "hour", V.mk_int(hour))
+        V.tbl_set_s(t, "min", V.mk_int(min))
+        V.tbl_set_s(t, "sec", V.mk_int(sec))
+        V.tbl_set_s(t, "wday", V.mk_int(wday0 + 1))
+        V.tbl_set_s(t, "yday", V.mk_int(doy + 1))
+        V.tbl_set_s(t, "isdst", VID_FALSE)
+        return t
+    }
+    var sb = StringBuilder.with_capacity(str.len(fmt) + 24)
+    var i: i64 = 0
+    let n = str.len(fmt)
+    while i < n {
+        let ch = str.byte_at(fmt, i)
+        if ch == 37 && i + 1 < n {
+            let sp = str.byte_at(fmt, i + 1)
+            i += 2
+            if sp == 89 { sb.push_str(str.from_i64(year)) } // %Y
+            else if sp == 121 { sb.push_str(pad2(year % 100)) } // %y
+            else if sp == 109 { sb.push_str(pad2(mon)) } // %m
+            else if sp == 100 || sp == 101 { sb.push_str(pad2(day)) } // %d / %e
+            else if sp == 72 { sb.push_str(pad2(hour)) } // %H
+            else if sp == 73 { let h12 = hour % 12; sb.push_str(pad2(if h12 == 0 { 12 } else { h12 })) } // %I
+            else if sp == 77 { sb.push_str(pad2(min)) } // %M
+            else if sp == 83 { sb.push_str(pad2(sec)) } // %S
+            else if sp == 70 { sb.push_str(str.from_i64(year)); sb.push_byte(45); sb.push_str(pad2(mon)); sb.push_byte(45); sb.push_str(pad2(day)) } // %F
+            else if sp == 84 { sb.push_str(pad2(hour)); sb.push_byte(58); sb.push_str(pad2(min)); sb.push_byte(58); sb.push_str(pad2(sec)) } // %T
+            else if sp == 82 { sb.push_str(pad2(hour)); sb.push_byte(58); sb.push_str(pad2(min)) } // %R
+            else if sp == 112 { sb.push_str(if hour < 12 { "AM" } else { "PM" }) } // %p
+            else if sp == 99 || sp == 120 { sb.push_str(str.from_i64(year)); sb.push_byte(45); sb.push_str(pad2(mon)); sb.push_byte(45); sb.push_str(pad2(day)); if sp == 99 { sb.push_byte(32); sb.push_str(pad2(hour)); sb.push_byte(58); sb.push_str(pad2(min)); sb.push_byte(58); sb.push_str(pad2(sec)) } }
+            else if sp == 88 { sb.push_str(pad2(hour)); sb.push_byte(58); sb.push_str(pad2(min)); sb.push_byte(58); sb.push_str(pad2(sec)) }
+            else if sp == 37 { sb.push_byte(37) }
+            else { sb.push_byte(37); sb.push_byte(sp) }
+        } else {
+            sb.push_byte(ch); i += 1
+        }
+    }
+    V.mk_str(sb.finish())
+}
+
 fn call_os_lib(fid: i64, args: i64) -> i64 {
     let a1 = V.tbl_get_i(args, 1)
     let a2 = V.tbl_get_i(args, 2)
@@ -2504,7 +2619,11 @@ fn call_os_lib(fid: i64, args: i64) -> i64 {
     if fid == BI_OS_CLOCK { r = V.mk_float(((pos.epoch_ms() - g_boot_ms) as f64) / 1000.0) }
     else if fid == BI_OS_TIME { r = V.mk_int(pos.epoch_ms() / 1000) }
     else if fid == BI_OS_DIFF { r = V.mk_int(V.as_int(a1) - V.as_int(a2)) }
-    else if fid == BI_OS_DATE { r = V.mk_str(str.from_i64(pos.epoch_ms() / 1000)) }
+    else if fid == BI_OS_DATE {
+        let fmt = if V.kind(a1) == VK_STR { V.raw_str(a1) } else { "%c" }
+        let ts = if V.kind(a2) == VK_INT || V.kind(a2) == VK_FLOAT { V.as_int(a2) } else { pos.epoch_ms() / 1000 }
+        r = format_epoch_date(fmt, ts)
+    }
     else if fid == BI_OS_GETENV {
         let nm = V.as_str(a1)
         r = if pos.has_env(nm) == 1 { V.mk_str(pos.getenv(nm)) } else { VID_NIL }
@@ -2557,8 +2676,39 @@ fn call_io_lib(fid: i64, args: i64) -> i64 {
         } else { VID_NIL }
         set_mret1(r); return r
     }
+    if fid == BI_IO_LINES {
+        let p = V.as_str(a1)
+        let id = g_fh_path.len()
+        g_fh_path.push(p); g_fh_mode.push("r")
+        g_fh_buf.push(if pos.stat_kind(p) == 1 { fs.read_text(p) } else { "" })
+        g_fh_pos.push(0); g_fh_open.push(1)
+        let fh = V.mk_table()
+        V.tbl_set_s(fh, "__fh", V.mk_int(id))
+        V.tbl_set_mt(fh, g_fh_mt)
+        let itf = V.mk_func(BI_IO_FLINES_ITER, "io.lines")
+        g_mret.clear(); g_mret.push(itf); g_mret.push(fh); g_mret.push(VID_NIL)
+        return itf
+    }
     if V.kind(a1) == VK_TABLE && V.tbl_has_s(a1, "__fh") == 1 {
         let id = V.as_int(V.tbl_get_s(a1, "__fh"))
+        if fid == BI_IO_FLINES {
+            let itf = V.mk_func(BI_IO_FLINES_ITER, "file:lines")
+            g_mret.clear(); g_mret.push(itf); g_mret.push(a1); g_mret.push(VID_NIL)
+            return itf
+        }
+        if fid == BI_IO_FLINES_ITER {
+            let buf = g_fh_buf.get(id)
+            let p = g_fh_pos[id]
+            let bl = str.len(buf)
+            if p >= bl { set_mret1(VID_NIL); return VID_NIL }
+            var e = p
+            while e < bl && str.byte_at(buf, e) != 10 { e += 1 }
+            var e_trim = e
+            if e_trim > p && str.byte_at(buf, e_trim - 1) == 13 { e_trim -= 1 }
+            let ln = str.slice(buf, p, e_trim)
+            g_fh_pos[id] = if e < bl { e + 1 } else { bl }
+            let r = V.mk_str(ln); set_mret1(r); return r
+        }
         if fid == BI_IO_FREAD {
             let fmt = if n >= 2 { V.as_str(a2) } else { "*l" }
             let buf = g_fh_buf.get(id)
@@ -2657,6 +2807,7 @@ fn call_co_lib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
         g_co_xfer.push(0)
         g_co_xerr.push(0)
         g_co_thr.push(0)
+        g_co_alive += 1
         let r = V.mk_thread(cid); set_mret1(r); return r
     }
     if fid == BI_CO_STATUS {
@@ -2738,6 +2889,7 @@ fn call_co_lib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
 
         // Reap finished coroutine OS thread & sync primitives immediately
         if g_co_status[cid] == 2 {
+            if g_co_alive > 0 { g_co_alive -= 1 }
             if g_co_thr[cid] != 0 { let _ = thread.join(g_co_thr[cid]); g_co_thr[cid] = 0 }
             if g_co_cv_go[cid] != 0 { sync.cond_free(g_co_cv_go[cid]); g_co_cv_go[cid] = 0 }
             if g_co_cv_back[cid] != 0 { sync.cond_free(g_co_cv_back[cid]); g_co_cv_back[cid] = 0 }
