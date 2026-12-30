@@ -1,6 +1,6 @@
-# Ichor 0.2.0 — Honest Zero-LLVM Benchmarks, Before → After & 28/28 Soundness + Fuzzing Audit
+# Ichor 0.3.0 — Honest Zero-LLVM Benchmarks, Before → After & 30/30 Soundness + Fuzzing + Stdlib Audit
 
-Every claim on this page is backed by runnable pure-Ichor source code in this repository, verified by [`tests/run_all.ichor`](../tests/run_all.ichor), [`tests/soundness_audit.ichor`](../tests/soundness_audit.ichor) (**28/28**), [`tests/compiler_fuzz.ichor`](../tests/compiler_fuzz.ichor), [`tests/diff_fuzz.ichor`](../tests/diff_fuzz.ichor), [`tests/wasm_verify.ichor`](../tests/wasm_verify.ichor), and [`bench/run_vs_grace.ichor`](../bench/run_vs_grace.ichor).
+Every claim on this page is backed by runnable pure-Ichor source code in this repository, verified by [`tests/run_all.ichor`](../tests/run_all.ichor), [`tests/soundness_audit.ichor`](../tests/soundness_audit.ichor) (**30/30**), [`tests/compiler_fuzz.ichor`](../tests/compiler_fuzz.ichor), [`tests/diff_fuzz.ichor`](../tests/diff_fuzz.ichor), [`tests/stdlib_db_http_test.ichor`](../tests/stdlib_db_http_test.ichor), [`tests/live_db_ci_test.ichor`](../tests/live_db_ci_test.ichor), [`tests/wasm_verify.ichor`](../tests/wasm_verify.ichor), and [`bench/run_vs_grace.ichor`](../bench/run_vs_grace.ichor).
 
 ---
 
@@ -109,7 +109,7 @@ Measured live on **Apple M4 Pro (`Darwin 25.2.0 arm64`)** by [`bench/run_3way_be
 
 ---
 
-## 4. 28 / 28 Anti-Cheat Soundness, Fuzzing & Zero-LLVM Audit (CI-Enforced)
+## 4. 30 / 30 Anti-Cheat Soundness, Fuzzing & Stdlib Client Audit (CI-Enforced)
 
 [`tests/soundness_audit.ichor`](../tests/soundness_audit.ichor) runs in GitHub Actions on every commit (`ubuntu-latest` + `macos-latest`, **zero Clang installed**) in **100% pure Ichor**:
 
@@ -141,6 +141,8 @@ Measured live on **Apple M4 Pro (`Darwin 25.2.0 arm64`)** by [`bench/run_3way_be
 26. **Cross-Arch Defined `i64::MIN / -1` & Strict IEEE-754 `NaN`**: Verifies `i64::MIN / -1 == i64::MIN` and `i64::MIN % -1 == 0` without x86-64 hardware `SIGFPE`, plus `NaN != NaN == 1` and `NaN == NaN == 0`.
 27. **Adversarial Compiler Crash/Hang Fuzzer ([`tests/compiler_fuzz.ichor`](../tests/compiler_fuzz.ichor))**: 211 crafted pathological, 320-deep nested, PRNG-token, and byte-mutated inputs — **0 crashes, 0 hangs, 0 silent accepts**.
 28. **Differential Codegen & ABI Fuzzer ([`tests/diff_fuzz.ichor`](../tests/diff_fuzz.ichor))**: 20-arg mixed GPR/FPR stack-arg ABI, 32 simultaneously live variables across calls & loops, 50,000-step 8-arg & 10-arg stack-arg `become` self-tailcalls, and 256 randomized generated kernels matching an independent pure-Ichor reference interpreter bit-for-bit (`8222573548489961324`) on both ARM64 and x86-64.
+29. **Type-Directed Stdlib DB/Net Capability Enforcement**: Tracks local/parameter struct types during transitive capability analysis; rejects `sqlite.open`, `net.tcp_listen`, and transitive `pg.connect` under `with pure` while cleanly accepting `with fs.Read, fs.Write` / `with net.Connect` with zero cross-struct false positives.
+30. **Real Stdlib Database, HTTP/1.1 & Crypto Client Suite ([`tests/stdlib_db_http_test.ichor`](../tests/stdlib_db_http_test.ichor))**: Verifies real `libsqlite3` (WAL, on-disk persistence, BLOB/NULL/f64, rollback, SQLi defense), real loopback TCP `std.pg` (RFC 7677 SCRAM-SHA-256 + Extended Parse/Bind/Execute), `std.mysql` (`caching_sha2_password` + result sets/NULL/ERR), `std.redis` (RESP2/RESP3), `std.http` (POST JSON + chunked encoding + server), and RFC/FIPS crypto vectors — complemented in CI by [`tests/live_db_ci_test.ichor`](../tests/live_db_ci_test.ichor) running against live official `postgres:16`, `mysql:8.0`, and `redis:7` containers.
 
 ---
 
@@ -149,8 +151,8 @@ Measured live on **Apple M4 Pro (`Darwin 25.2.0 arm64`)** by [`bench/run_3way_be
 ```text
 $ PATH=/nonexistent ./build/ichor_stage0 build bootstrap/bootstrap.ichor -o build/bootstrap
 $ PATH=/nonexistent ./build/bootstrap --verify
-  stage1 binary sha256: 6488166b2ab1889bcbe2d87cf7f5210e351e5d04321355ccec6a3a156fc53813
-  stage2 binary sha256: 6488166b2ab1889bcbe2d87cf7f5210e351e5d04321355ccec6a3a156fc53813
+  stage1 binary sha256: f3a0541d350384aff2939bca44d12a377d7e9a3c79b931575d19f4c8c06a1051
+  stage2 binary sha256: f3a0541d350384aff2939bca44d12a377d7e9a3c79b931575d19f4c8c06a1051
 [ichor bootstrap] FIXED POINT VERIFIED: Stage-1 == Stage-2 (bit-for-bit identical native executable!)
 ```
 
@@ -160,15 +162,15 @@ To verify that the gzipped native bootstrap seeds (`bootstrap/ichor_stage0.*.gz`
 
 1. Check out the text-only LLVM IR seed preserved permanently on git tag `v0.1.1`: `git show v0.1.1:bootstrap/ichor_stage0.ll.gz | gzip -dc > /tmp/v011.ll`.
 2. Build `v0.1.1` with any independent C/LLVM compiler: `clang -O3 -Wno-override-module /tmp/v011.ll -o /tmp/ichor_v011 -lm`.
-3. Compile `v0.2.0`'s `compiler/ichorc.ichor` through three stages:
+3. Compile `compiler/ichorc.ichor` through three stages:
    ```sh
    /tmp/ichor_v011 build --no-lto compiler/ichorc.ichor -o /tmp/ddc_s1
    /tmp/ddc_s1 build --target macos-arm64 compiler/ichorc.ichor -o /tmp/ddc_s2 && chmod +x /tmp/ddc_s2
    PATH=/nonexistent /tmp/ddc_s2 build compiler/ichorc.ichor -o /tmp/ddc_s3
    ```
-4. Verify SHA-256 of `/tmp/ddc_s2`, `/tmp/ddc_s3`, and cross-compiled targets (`--target linux-x64`, `--target linux-arm64`):
-   - `macos-arm64`: `6488166b2ab1889bcbe2d87cf7f5210e351e5d04321355ccec6a3a156fc53813`
-   - `linux-x64`:   `012099b8cac1bf7e68e43739ae56cca914666afe1ba2ab87edb2e690c351155c`
-   - `linux-arm64`: `e968edb345cbb9eb7ad4e25fd19c7d70004b889efc4370c4282d0b1910bb30e2`
+4. Verify SHA-256 of `v0.3.0` binaries across macOS ARM64 & Linux x86-64 (`PATH=/nonexistent`):
+   - `macos-arm64`: `f3a0541d350384aff2939bca44d12a377d7e9a3c79b931575d19f4c8c06a1051`
+   - `linux-x64`:   `a25f6a943754d3bf15f9b32510636a65179a30c6023c78848452cd0393aaf223`
+   - `linux-arm64`: `3619bc6d40e7798ebb9c72882497afd2b558446fee0325512e33a6c6a50ea907`
 
 Every byte matches the committed seeds AND matches cross-compilation from Linux x86-64 (`PATH=/nonexistent`) identically.

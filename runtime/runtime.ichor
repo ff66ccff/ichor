@@ -2648,6 +2648,128 @@ fn ichor_sys_sleep_ms(ms: i64) {
     if ms > 0 { let _ = __libc.usleep(ms * 1000) }
 }
 
+fn ichor_sys_fork() -> i64 { __libc.fork() }
+
+fn ichor_sys_wait_pid(pid: i64) -> i64 {
+    if pid <= 0 { return -1 }
+    let st = __raw.stack_alloc(8)
+    __raw.store32(st, 0, 0)
+    let r = __libc.waitpid(pid, st, 0)
+    if r < 0 { return -1 }
+    (__raw.load32(st, 0) >> 8) & 255
+}
+
+fn ichor_sys_exit_now(code: i64) { __libc._exit(code) }
+
+fn rt_parse_ipv4_octets(host: Ptr, out4: Ptr) {
+    __raw.store8(out4, 0, 127); __raw.store8(out4, 1, 0); __raw.store8(out4, 2, 0); __raw.store8(out4, 3, 1)
+    if __raw.is_null(host) == 1 { return }
+    let n = ichor_str_len(host)
+    if n == 0 {
+        __raw.store8(out4, 0, 0); __raw.store8(out4, 1, 0); __raw.store8(out4, 2, 0); __raw.store8(out4, 3, 0)
+        return
+    }
+    var oi: i64 = 0
+    var cur: i64 = 0
+    var has_dig: i64 = 0
+    var i: i64 = 0
+    while i <= n && oi < 4 {
+        let ch = if i < n { __raw.load8(host, i) } else { 46 }
+        if ch >= 48 && ch <= 57 {
+            cur = cur * 10 + (ch - 48)
+            has_dig = 1
+        } else if ch == 46 {
+            if has_dig == 0 { return }
+            __raw.store8(out4, oi, cur & 255)
+            oi += 1
+            cur = 0
+            has_dig = 0
+        } else {
+            return
+        }
+        i += 1
+    }
+}
+
+fn ichor_net_tcp_listen(host: Ptr, port: i64) -> i64 {
+    if port < 0 || port > 65535 { return -1 }
+    let s = __libc.socket(2, 1, 0) // AF_INET, SOCK_STREAM
+    if s < 0 { return -1 }
+    let is_macos = if __raw.target_os() == 1 { 1 } else { 0 }
+    let sol_sock = if is_macos == 1 { 0xffff } else { 1 }
+    let so_reuse = if is_macos == 1 { 4 } else { 2 }
+    let one = __raw.stack_alloc(8)
+    __raw.store32(one, 0, 1)
+    let _ = __libc.setsockopt(s, sol_sock, so_reuse, one, 4)
+    let addr = __raw.stack_alloc(16)
+    __raw.memset(addr, 0, 16)
+    if is_macos == 1 {
+        __raw.store8(addr, 0, 16) // sin_len
+        __raw.store8(addr, 1, 2)  // AF_INET
+    } else {
+        __raw.store8(addr, 0, 2)  // AF_INET (LE u16)
+        __raw.store8(addr, 1, 0)
+    }
+    __raw.store8(addr, 2, (port >> 8) & 255)
+    __raw.store8(addr, 3, port & 255)
+    rt_parse_ipv4_octets(host, __raw.add(addr, 4))
+    if __libc.bind(s, addr, 16) != 0 {
+        let _ = __libc.close_fd(s)
+        return -1
+    }
+    if __libc.listen(s, 64) != 0 {
+        let _ = __libc.close_fd(s)
+        return -1
+    }
+    s
+}
+
+fn ichor_net_tcp_accept(listen_fd: i64) -> i64 {
+    if listen_fd < 0 { return -1 }
+    let addr = __raw.stack_alloc(32)
+    let alen = __raw.stack_alloc(8)
+    __raw.store32(alen, 0, 32)
+    __libc.accept(listen_fd, addr, alen)
+}
+
+fn ichor_net_tcp_local_port(fd: i64) -> i64 {
+    if fd < 0 { return -1 }
+    let addr = __raw.stack_alloc(32)
+    __raw.memset(addr, 0, 32)
+    let alen = __raw.stack_alloc(8)
+    __raw.store32(alen, 0, 32)
+    if __libc.getsockname(fd, addr, alen) != 0 { return -1 }
+    ((__raw.load8(addr, 2) & 255) << 8) | (__raw.load8(addr, 3) & 255)
+}
+
+fn ichor_net_tcp_send_str(fd: i64, s: Ptr) -> i64 {
+    if fd < 0 || __raw.is_null(s) == 1 { return -1 }
+    let n = ichor_str_len(s)
+    var sent: i64 = 0
+    while sent < n {
+        let r = __libc.send(fd, __raw.add(s, sent), n - sent, 0)
+        if r <= 0 { return -1 }
+        sent += r
+    }
+    sent
+}
+
+fn ichor_net_tcp_recv_exact(fd: i64, n: i64) -> Ptr {
+    if fd < 0 || n <= 0 { return ichor_bytes_new(16) }
+    let b = __raw.alloc(24)
+    let buf = __raw.alloc(n)
+    var got: i64 = 0
+    while got < n {
+        let r = __libc.recv(fd, __raw.add(buf, got), n - got, 0)
+        if r <= 0 { break }
+        got += r
+    }
+    __raw.store_hdr_ptr(b, 0, buf)
+    __raw.store_hdr64(b, 8, got)
+    __raw.store_hdr64(b, 16, n)
+    b
+}
+
 fn ichor_net_tcp_connect(host: Ptr, port: i64) -> i64 {
     if __raw.is_null(host) == 1 || port <= 0 || port > 65535 { return -1 }
     let pbuf = __raw.stack_alloc(16)
@@ -2894,3 +3016,235 @@ fn ichor_gui_event_x() -> i64 { g_rt_gui_ev_x }
 fn ichor_gui_event_y() -> i64 { g_rt_gui_ev_y }
 fn ichor_gui_event_delta() -> i64 { g_rt_gui_ev_d }
 fn ichor_gui_event_char() -> i64 { g_rt_gui_ev_ch }
+
+// ===========================================================================
+// 12. Zero-Header Dynamic SQLite3 Bindings (`dlopen` libsqlite3, macOS & Linux)
+// ===========================================================================
+static mut g_rt_sq_init: i64 = 0
+static mut g_sq_libver: Ptr = 0
+static mut g_sq_open_v2: Ptr = 0
+static mut g_sq_close: Ptr = 0
+static mut g_sq_exec: Ptr = 0
+static mut g_sq_prep: Ptr = 0
+static mut g_sq_bi64: Ptr = 0
+static mut g_sq_bf64: Ptr = 0
+static mut g_sq_btxt: Ptr = 0
+static mut g_sq_bblb: Ptr = 0
+static mut g_sq_bnul: Ptr = 0
+static mut g_sq_step: Ptr = 0
+static mut g_sq_rst: Ptr = 0
+static mut g_sq_fin: Ptr = 0
+static mut g_sq_ccnt: Ptr = 0
+static mut g_sq_ctyp: Ptr = 0
+static mut g_sq_cnam: Ptr = 0
+static mut g_sq_ci64: Ptr = 0
+static mut g_sq_cf64: Ptr = 0
+static mut g_sq_ctxt: Ptr = 0
+static mut g_sq_cblb: Ptr = 0
+static mut g_sq_cbyt: Ptr = 0
+static mut g_sq_chg: Ptr = 0
+static mut g_sq_lrid: Ptr = 0
+static mut g_sq_err: Ptr = 0
+static mut g_sq_busy: Ptr = 0
+
+fn rt_sqlite_ensure() -> i64 {
+    if g_rt_sq_init == 1 { return 1 }
+    if g_rt_sq_init == -1 { return 0 }
+    var h: Ptr = 0
+    if __raw.target_os() == 1 {
+        h = __libc.dlopen("/usr/lib/libsqlite3.dylib", 1)
+    } else {
+        h = __libc.dlopen("libsqlite3.so.0", 1)
+        if __raw.is_null(h) == 1 { h = __libc.dlopen("libsqlite3.so", 1) }
+        if __raw.is_null(h) == 1 { h = __libc.dlopen("/usr/lib/x86_64-linux-gnu/libsqlite3.so.0", 1) }
+        if __raw.is_null(h) == 1 { h = __libc.dlopen("/usr/lib/aarch64-linux-gnu/libsqlite3.so.0", 1) }
+    }
+    if __raw.is_null(h) == 1 { g_rt_sq_init = -1; return 0 }
+    g_sq_libver  = __libc.dlsym(h, "sqlite3_libversion")
+    g_sq_open_v2 = __libc.dlsym(h, "sqlite3_open_v2")
+    g_sq_close   = __libc.dlsym(h, "sqlite3_close_v2")
+    if __raw.is_null(g_sq_close) == 1 { g_sq_close = __libc.dlsym(h, "sqlite3_close") }
+    g_sq_exec    = __libc.dlsym(h, "sqlite3_exec")
+    g_sq_prep    = __libc.dlsym(h, "sqlite3_prepare_v2")
+    g_sq_bi64    = __libc.dlsym(h, "sqlite3_bind_int64")
+    g_sq_bf64    = __libc.dlsym(h, "sqlite3_bind_double")
+    g_sq_btxt    = __libc.dlsym(h, "sqlite3_bind_text")
+    g_sq_bblb    = __libc.dlsym(h, "sqlite3_bind_blob")
+    g_sq_bnul    = __libc.dlsym(h, "sqlite3_bind_null")
+    g_sq_step    = __libc.dlsym(h, "sqlite3_step")
+    g_sq_rst     = __libc.dlsym(h, "sqlite3_reset")
+    g_sq_fin     = __libc.dlsym(h, "sqlite3_finalize")
+    g_sq_ccnt    = __libc.dlsym(h, "sqlite3_column_count")
+    g_sq_ctyp    = __libc.dlsym(h, "sqlite3_column_type")
+    g_sq_cnam    = __libc.dlsym(h, "sqlite3_column_name")
+    g_sq_ci64    = __libc.dlsym(h, "sqlite3_column_int64")
+    g_sq_cf64    = __libc.dlsym(h, "sqlite3_column_double")
+    g_sq_ctxt    = __libc.dlsym(h, "sqlite3_column_text")
+    g_sq_cblb    = __libc.dlsym(h, "sqlite3_column_blob")
+    g_sq_cbyt    = __libc.dlsym(h, "sqlite3_column_bytes")
+    g_sq_chg     = __libc.dlsym(h, "sqlite3_changes")
+    g_sq_lrid    = __libc.dlsym(h, "sqlite3_last_insert_rowid")
+    g_sq_err     = __libc.dlsym(h, "sqlite3_errmsg")
+    g_sq_busy    = __libc.dlsym(h, "sqlite3_busy_timeout")
+    if __raw.is_null(g_sq_open_v2) == 1 || __raw.is_null(g_sq_prep) == 1 || __raw.is_null(g_sq_step) == 1 {
+        g_rt_sq_init = -1
+        return 0
+    }
+    g_rt_sq_init = 1
+    1
+}
+
+fn ichor_sqlite_version() -> Ptr {
+    if rt_sqlite_ensure() == 0 || __raw.is_null(g_sq_libver) == 1 { return "" }
+    rt_str_from_cstr(__raw.call_c0_ptr(g_sq_libver))
+}
+
+fn ichor_sqlite_open(path: Ptr) -> i64 {
+    if rt_sqlite_ensure() == 0 || __raw.is_null(path) == 1 { return -1 }
+    let out = __raw.stack_alloc(8)
+    __raw.store64(out, 0, 0)
+    // SQLITE_OPEN_READWRITE (2) | SQLITE_OPEN_CREATE (4) = 6
+    let rc = __raw.call_c4_i32(g_sq_open_v2, path, out, 6, 0)
+    let db = __raw.load64(out, 0)
+    if rc != 0 {
+        if db != 0 { let _ = __raw.call_c1_i32(g_sq_close, db) }
+        return 0 - rc
+    }
+    db
+}
+
+fn ichor_sqlite_close(db: i64) -> i64 {
+    if db <= 0 || rt_sqlite_ensure() == 0 { return 0 }
+    __raw.call_c1_i32(g_sq_close, db)
+}
+
+fn ichor_sqlite_exec(db: i64, sql: Ptr) -> i64 {
+    if db <= 0 || __raw.is_null(sql) == 1 || rt_sqlite_ensure() == 0 { return -1 }
+    __raw.call_c5_i32(g_sq_exec, db, sql, 0, 0, 0)
+}
+
+fn ichor_sqlite_prepare(db: i64, sql: Ptr) -> i64 {
+    if db <= 0 || __raw.is_null(sql) == 1 || rt_sqlite_ensure() == 0 { return -1 }
+    let out = __raw.stack_alloc(8)
+    __raw.store64(out, 0, 0)
+    let n = ichor_str_len(sql)
+    let rc = __raw.call_c5_i32(g_sq_prep, db, sql, n, out, 0)
+    if rc != 0 { return 0 - rc }
+    __raw.load64(out, 0)
+}
+
+fn ichor_sqlite_bind_i64(stmt: i64, idx: i64, v: i64) -> i64 {
+    if stmt <= 0 || rt_sqlite_ensure() == 0 { return -1 }
+    __raw.call_c3_i32(g_sq_bi64, stmt, idx, v)
+}
+
+fn ichor_sqlite_bind_f64(stmt: i64, idx: i64, v: f64) -> i64 {
+    if stmt <= 0 || rt_sqlite_ensure() == 0 { return -1 }
+    __raw.call_c3_f64_i32(g_sq_bf64, stmt, idx, v)
+}
+
+fn ichor_sqlite_bind_str(stmt: i64, idx: i64, s: Ptr) -> i64 {
+    if stmt <= 0 || rt_sqlite_ensure() == 0 { return -1 }
+    let p = if __raw.is_null(s) == 1 { "" } else { s }
+    let n = ichor_str_len(p)
+    // -1 = SQLITE_TRANSIENT so SQLite makes a safe internal copy
+    __raw.call_c5_i32(g_sq_btxt, stmt, idx, p, n, -1)
+}
+
+fn ichor_sqlite_bind_blob(stmt: i64, idx: i64, b: Ptr) -> i64 {
+    if stmt <= 0 || __raw.is_null(b) == 1 || rt_sqlite_ensure() == 0 { return -1 }
+    let p = __raw.load_hdr_ptr(b, 0)
+    let n = __raw.load_hdr64(b, 8)
+    __raw.call_c5_i32(g_sq_bblb, stmt, idx, p, n, -1)
+}
+
+fn ichor_sqlite_bind_null(stmt: i64, idx: i64) -> i64 {
+    if stmt <= 0 || rt_sqlite_ensure() == 0 { return -1 }
+    __raw.call_c2_i32(g_sq_bnul, stmt, idx)
+}
+
+fn ichor_sqlite_step(stmt: i64) -> i64 {
+    if stmt <= 0 || rt_sqlite_ensure() == 0 { return -1 }
+    __raw.call_c1_i32(g_sq_step, stmt)
+}
+
+fn ichor_sqlite_reset(stmt: i64) -> i64 {
+    if stmt <= 0 || rt_sqlite_ensure() == 0 { return -1 }
+    __raw.call_c1_i32(g_sq_rst, stmt)
+}
+
+fn ichor_sqlite_finalize(stmt: i64) -> i64 {
+    if stmt <= 0 || rt_sqlite_ensure() == 0 { return 0 }
+    __raw.call_c1_i32(g_sq_fin, stmt)
+}
+
+fn ichor_sqlite_col_count(stmt: i64) -> i64 {
+    if stmt <= 0 || rt_sqlite_ensure() == 0 { return 0 }
+    __raw.call_c1_i32(g_sq_ccnt, stmt)
+}
+
+fn ichor_sqlite_col_type(stmt: i64, col: i64) -> i64 {
+    if stmt <= 0 || rt_sqlite_ensure() == 0 { return 5 }
+    __raw.call_c2_i32(g_sq_ctyp, stmt, col)
+}
+
+fn ichor_sqlite_col_name(stmt: i64, col: i64) -> Ptr {
+    if stmt <= 0 || rt_sqlite_ensure() == 0 { return "" }
+    rt_str_from_cstr(__raw.call_c2_ptr(g_sq_cnam, stmt, col))
+}
+
+fn ichor_sqlite_col_i64(stmt: i64, col: i64) -> i64 {
+    if stmt <= 0 || rt_sqlite_ensure() == 0 { return 0 }
+    __raw.call_c2_i64(g_sq_ci64, stmt, col)
+}
+
+fn ichor_sqlite_col_f64(stmt: i64, col: i64) -> f64 {
+    if stmt <= 0 || rt_sqlite_ensure() == 0 { return 0.0 }
+    __raw.call_c2_f64(g_sq_cf64, stmt, col)
+}
+
+fn ichor_sqlite_col_str(stmt: i64, col: i64) -> Ptr {
+    if stmt <= 0 || rt_sqlite_ensure() == 0 { return "" }
+    let p = __raw.call_c2_ptr(g_sq_ctxt, stmt, col)
+    if __raw.is_null(p) == 1 { return "" }
+    let n = __raw.call_c2_i32(g_sq_cbyt, stmt, col)
+    if n <= 0 { return "" }
+    let out = rt_str_alloc(n, 1)
+    __raw.memcpy(out, p, n)
+    __raw.store8(out, n, 0)
+    out
+}
+
+fn ichor_sqlite_col_blob(stmt: i64, col: i64) -> Ptr {
+    if stmt <= 0 || rt_sqlite_ensure() == 0 { return ichor_bytes_new(16) }
+    let p = __raw.call_c2_ptr(g_sq_cblb, stmt, col)
+    let n = __raw.call_c2_i32(g_sq_cbyt, stmt, col)
+    if __raw.is_null(p) == 1 || n <= 0 { return ichor_bytes_new(16) }
+    let b = __raw.alloc(24)
+    let buf = __raw.alloc(n)
+    __raw.memcpy(buf, p, n)
+    __raw.store_hdr_ptr(b, 0, buf)
+    __raw.store_hdr64(b, 8, n)
+    __raw.store_hdr64(b, 16, n)
+    b
+}
+
+fn ichor_sqlite_changes(db: i64) -> i64 {
+    if db <= 0 || rt_sqlite_ensure() == 0 { return 0 }
+    __raw.call_c1_i32(g_sq_chg, db)
+}
+
+fn ichor_sqlite_last_insert_rowid(db: i64) -> i64 {
+    if db <= 0 || rt_sqlite_ensure() == 0 { return 0 }
+    __raw.call_c1_i64(g_sq_lrid, db)
+}
+
+fn ichor_sqlite_errmsg(db: i64) -> Ptr {
+    if db <= 0 || rt_sqlite_ensure() == 0 { return "" }
+    rt_str_from_cstr(__raw.call_c1_ptr(g_sq_err, db))
+}
+
+fn ichor_sqlite_busy_timeout(db: i64, ms: i64) -> i64 {
+    if db <= 0 || rt_sqlite_ensure() == 0 { return -1 }
+    __raw.call_c2_i32(g_sq_busy, db, ms)
+}

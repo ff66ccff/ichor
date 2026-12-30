@@ -345,6 +345,7 @@ static mut g_ens_op: Vec = 0
 static mut g_ens_val: Vec = 0
 static mut g_fn_caps: StrMap = 0
 static mut g_fn_req_caps: StrMap = 0
+static mut g_oct_loc_st: StrMap = 0
 static mut g_fn_names_all: StrVec = 0
 static mut g_fn_nodes_all: Vec = 0
 static mut g_cg_edge_from: StrVec = 0
@@ -534,6 +535,7 @@ fn init_pools() {
     g_ens_val = Vec.with_capacity(64)
     g_fn_caps = StrMap.with_capacity(64)
     g_fn_req_caps = StrMap.with_capacity(256)
+    g_oct_loc_st = StrMap.with_capacity(64)
     g_fn_names_all = StrVec.with_capacity(256)
     g_fn_nodes_all = Vec.with_capacity(256)
     g_cg_edge_from = StrVec.with_capacity(1024)
@@ -2674,7 +2676,7 @@ fn oct_is_pure_stdlib_ns(ns: str) -> i64 {
        str.eq(ns, "Map") == 1 || str.eq(ns, "HashMap") == 1 || str.eq(ns, "BinaryHeap") == 1 ||
        str.eq(ns, "Arena") == 1 || str.eq(ns, "fs") == 1 || str.eq(ns, "sys") == 1 ||
        str.eq(ns, "net") == 1 || str.eq(ns, "gui") == 1 || str.eq(ns, "mem") == 1 ||
-       str.eq(ns, "sort") == 1 {
+       str.eq(ns, "sqlite") == 1 || str.eq(ns, "sort") == 1 {
         return 1
     }
     0
@@ -3345,13 +3347,21 @@ fn cap_bit_for_mcall(rnm: str, m: str) -> i64 {
     if str.eq(rnm, "sys") == 1 {
         if str.eq(m, "argc") == 1 || str.eq(m, "arg") == 1 { return 8 }
         if str.eq(m, "exec") == 1 || str.eq(m, "exec_timed") == 1 || str.eq(m, "sleep_ms") == 1 ||
-           str.eq(m, "last_time_ns") == 1 || str.eq(m, "last_rss_kib") == 1 { return 4 }
+           str.eq(m, "last_time_ns") == 1 || str.eq(m, "last_rss_kib") == 1 ||
+           str.eq(m, "fork") == 1 || str.eq(m, "wait_pid") == 1 || str.eq(m, "exit_now") == 1 { return 4 }
         return 0
     }
     if str.eq(rnm, "net") == 1 {
         if str.eq(m, "tcp_connect") == 1 || str.eq(m, "tcp_send") == 1 ||
-           str.eq(m, "tcp_recv") == 1 || str.eq(m, "tcp_close") == 1 { return 16 }
+           str.eq(m, "tcp_send_str") == 1 || str.eq(m, "tcp_recv") == 1 ||
+           str.eq(m, "tcp_recv_exact") == 1 || str.eq(m, "tcp_close") == 1 ||
+           str.eq(m, "tcp_listen") == 1 || str.eq(m, "tcp_accept") == 1 ||
+           str.eq(m, "tcp_local_port") == 1 { return 16 }
         return 0
+    }
+    if str.eq(rnm, "sqlite") == 1 {
+        if str.eq(m, "version") == 1 { return 0 }
+        return 3
     }
     if str.eq(rnm, "gui") == 1 {
         if str.eq(m, "open") == 1 || str.eq(m, "present") == 1 || str.eq(m, "poll_event") == 1 ||
@@ -3363,6 +3373,98 @@ fn cap_bit_for_mcall(rnm: str, m: str) -> i64 {
     0
 }
 
+fn self_struct_of_fn(fname: str) -> str {
+    let n = str.len(fname)
+    var i: i64 = 0
+    while i + 1 < n {
+        if str.byte_at(fname, i) == 95 && str.byte_at(fname, i + 1) == 95 {
+            let pref = str.slice(fname, 0, i)
+            if g_st_map.contains(pref) == 1 { return pref }
+            return ""
+        }
+        i += 1
+    }
+    ""
+}
+
+fn struct_name_from_vt(vt: i64) -> str {
+    if vt >= VT_STRUCT_BASE && vt < VT_ENUM_BASE {
+        let sid = vt - VT_STRUCT_BASE
+        if sid >= 0 && sid < g_st_names.len() { return g_st_names.get(sid) }
+    }
+    ""
+}
+
+fn infer_struct_of_expr(e: i64, fname: str, cur_mod: str) -> str {
+    if e < 0 { return "" }
+    let k = g_nk[e]
+    if k == NK_STRUCT_LIT { return g_ns0.get(e) }
+    if k == NK_IDENT {
+        let nm = g_ns0.get(e)
+        if str.eq(nm, "self") == 1 { return self_struct_of_fn(fname) }
+        if g_oct_loc_st.contains(nm) == 1 {
+            let sid = g_oct_loc_st.get_or(nm, -1)
+            if sid >= 0 && sid < g_st_names.len() { return g_st_names.get(sid) }
+        }
+        return ""
+    }
+    if k == NK_CALL {
+        let cn = oct_resolve_callee_name(g_ni0[e], cur_mod)
+        if str.len(cn) > 0 && g_fn_ret.contains(cn) == 1 {
+            return struct_name_from_vt(g_fn_ret.get_or(cn, 0))
+        }
+        return ""
+    }
+    if k == NK_MCALL {
+        let r = g_ni0[e]
+        let m = g_ns0.get(e)
+        if r >= 0 && g_nk[r] == NK_IDENT {
+            let rnm = g_ns0.get(r)
+            if g_mod_alias.contains(rnm) == 1 {
+                let mpref = g_mod_prefix_v.get(g_mod_alias.get_or(rnm, 0))
+                let tgt = str.concat(mpref, str.concat("__", m))
+                if g_fn_ret.contains(tgt) == 1 { return struct_name_from_vt(g_fn_ret.get_or(tgt, 0)) }
+            }
+            if g_st_map.contains(rnm) == 1 {
+                let tgt = str.concat(rnm, str.concat("__", m))
+                if g_fn_ret.contains(tgt) == 1 { return struct_name_from_vt(g_fn_ret.get_or(tgt, 0)) }
+            }
+        }
+        let rs = infer_struct_of_expr(r, fname, cur_mod)
+        if str.len(rs) > 0 {
+            let tgt = str.concat(rs, str.concat("__", m))
+            if g_fn_ret.contains(tgt) == 1 { return struct_name_from_vt(g_fn_ret.get_or(tgt, 0)) }
+        }
+    }
+    ""
+}
+
+fn oct_record_let_struct(st: i64, fname: str, cur_mod: str) {
+    let nm = g_ns0.get(st)
+    let ann_vt = g_ni0[st]
+    var sn = struct_name_from_vt(ann_vt)
+    if str.len(sn) == 0 { sn = infer_struct_of_expr(g_ni1[st], fname, cur_mod) }
+    if str.len(sn) > 0 && g_st_map.contains(sn) == 1 {
+        g_oct_loc_st.insert(nm, g_st_map.get_or(sn, -1))
+    } else if g_oct_loc_st.contains(nm) == 1 {
+        g_oct_loc_st.insert(nm, -1)
+    }
+}
+
+fn oct_seed_fn_param_structs(fn_id: i64) {
+    g_oct_loc_st.clear()
+    let np = g_nc_len[fn_id]
+    var pi: i64 = 0
+    while pi < np {
+        let p = child_at(fn_id, pi)
+        let pvt = g_ni0[p]
+        if pvt >= VT_STRUCT_BASE && pvt < VT_ENUM_BASE {
+            g_oct_loc_st.insert(g_ns0.get(p), pvt - VT_STRUCT_BASE)
+        }
+        pi += 1
+    }
+}
+
 fn cap_scan_expr(fname: str, cur_mod: str, e: i64, bits_out: Vec[i64]) {
     if e < 0 { return }
     let k = g_nk[e]
@@ -3371,8 +3473,10 @@ fn cap_scan_expr(fname: str, cur_mod: str, e: i64, bits_out: Vec[i64]) {
         while i < g_nc_len[e] {
             let st = child_at(e, i)
             let sk = g_nk[st]
-            if sk == NK_LET || sk == NK_VAR { cap_scan_expr(fname, cur_mod, g_ni1[st], bits_out) }
-            else if sk == NK_EXPR_STMT || sk == NK_ASSERT { cap_scan_expr(fname, cur_mod, g_ni0[st], bits_out) }
+            if sk == NK_LET || sk == NK_VAR {
+                cap_scan_expr(fname, cur_mod, g_ni1[st], bits_out)
+                oct_record_let_struct(st, fname, cur_mod)
+            } else if sk == NK_EXPR_STMT || sk == NK_ASSERT { cap_scan_expr(fname, cur_mod, g_ni0[st], bits_out) }
             i += 1
         }
         if g_ni0[e] >= 0 { cap_scan_expr(fname, cur_mod, g_ni0[e], bits_out) }
@@ -3402,6 +3506,14 @@ fn cap_scan_expr(fname: str, cur_mod: str, e: i64, bits_out: Vec[i64]) {
                 g_cg_edge_from.push(fname); g_cg_edge_to.push(tgt)
                 return
             }
+        }
+        let rs = infer_struct_of_expr(recv, fname, cur_mod)
+        if str.len(rs) > 0 {
+            let tgt = str.concat(rs, str.concat("__", m))
+            if g_fn_ret.contains(tgt) == 1 {
+                g_cg_edge_from.push(fname); g_cg_edge_to.push(tgt)
+            }
+            return
         }
         if oct_is_builtin_container_method(m) == 0 {
             var si: i64 = 0
@@ -3508,6 +3620,7 @@ fn compute_transitive_caps(prog: i64) {
                 let cmod = if g_fn_mod.contains(fnm) == 1 { g_fn_mod_v.get(g_fn_mod.get_or(fnm, 0)) } else { "" }
                 g_fn_names_all.push(fnm)
                 g_fn_nodes_all.push(it)
+                oct_seed_fn_param_structs(it)
                 var bits: Vec[i64] = Vec.with_capacity(1); bits.push(0)
                 cap_scan_expr(fnm, cmod, g_ni1[it], bits)
                 g_fn_req_caps.insert(fnm, bits[0])
@@ -3880,7 +3993,7 @@ fn oct_verify_expr_ex(e: i64, check_ret_ens: i64) {
             if oct_is_pure_stdlib_ns(rnm) == 1 { is_pure_ns = 1 }
             let cb = cap_bit_for_mcall(rnm, m)
             if cb != 0 {
-                if str.eq(rnm, "fs") == 1 || str.eq(rnm, "sys") == 1 || str.eq(rnm, "net") == 1 || str.eq(rnm, "gui") == 1 {
+                if str.eq(rnm, "fs") == 1 || str.eq(rnm, "sys") == 1 || str.eq(rnm, "net") == 1 || str.eq(rnm, "gui") == 1 || str.eq(rnm, "sqlite") == 1 {
                     let eff_call = str.concat(rnm, str.concat(".", m))
                     g_ambient_effects.push(str.concat(g_cur_fn_name, str.concat(" -> ", eff_call)))
                 }
@@ -3898,6 +4011,7 @@ fn oct_verify_expr_ex(e: i64, check_ret_ens: i64) {
                 }
             }
             if g_mod_alias.contains(rnm) == 1 {
+                is_pure_ns = 1
                 let mpref = g_mod_prefix_v.get(g_mod_alias.get_or(rnm, 0))
                 let tgt = str.concat(mpref, str.concat("__", m))
                 oct_check_call_requires(tgt, e, 0)
@@ -3906,9 +4020,24 @@ fn oct_verify_expr_ex(e: i64, check_ret_ens: i64) {
                 while ai < g_nc_len[e] { oct_mark_val_aliases(child_at(e, ai)); ai += 1 }
                 oct_forget_aliased_containers(1, 1)
             } else if g_st_map.contains(rnm) == 1 {
+                is_pure_ns = 1
                 let tgt = str.concat(rnm, str.concat("__", m))
                 oct_check_call_requires(tgt, e, 0)
                 oct_check_callee_caps(tgt)
+                var ai: i64 = 0
+                while ai < g_nc_len[e] { oct_mark_val_aliases(child_at(e, ai)); ai += 1 }
+                oct_forget_aliased_containers(1, 1)
+            }
+        }
+        if is_pure_ns == 0 && oct_is_builtin_container_method(m) == 0 {
+            let rs = infer_struct_of_expr(recv, g_cur_fn_name, g_cur_mod)
+            if str.len(rs) > 0 {
+                is_pure_ns = 1
+                let tgt = str.concat(rs, str.concat("__", m))
+                if g_fn_ret.contains(tgt) == 1 {
+                    oct_check_call_requires(tgt, e, 0)
+                    oct_check_callee_caps(tgt)
+                }
                 var ai: i64 = 0
                 while ai < g_nc_len[e] { oct_mark_val_aliases(child_at(e, ai)); ai += 1 }
                 oct_forget_aliased_containers(1, 1)
@@ -4158,6 +4287,7 @@ fn oct_verify_block_ex(b: i64, check_ret_ens: i64) {
             let val = g_ni1[st]
             oct_verify_expr_ex(val, 0)
             oct_mark_val_aliases(val)
+            oct_record_let_struct(st, g_cur_fn_name, g_cur_mod)
             let nm = g_ns0.get(st)
             oct_forget(nm)
             oct_forget(str.concat("len:", nm))
@@ -4235,6 +4365,7 @@ fn oct_verify_fn(fn_id: i64) {
     g_cur_fn_caps = if g_fn_caps.contains(fname) == 1 { g_fn_caps.get_or(fname, 0) } else { -1 }
     g_cur_mod = if g_fn_mod.contains(fname) == 1 { g_fn_mod_v.get(g_fn_mod.get_or(fname, 0)) } else { "" }
     oct_reset()
+    oct_seed_fn_param_structs(fn_id)
     var ri: i64 = 0
     while ri < g_req_fn.len() {
         if str.eq(g_req_fn.get(ri), fname) == 1 {
@@ -4999,7 +5130,8 @@ fn is_owned_ctor(e: i64) -> i64 {
         if str.eq(ns, "enc") == 1 && str.eq(m, "base64_decode") == 1 { return 1 }
         if str.eq(ns, "fs") == 1 && str.eq(m, "read_bytes") == 1 { return 1 }
         if str.eq(ns, "crypto") == 1 && (str.eq(m, "sha256_raw") == 1 || str.eq(m, "random_bytes") == 1) { return 1 }
-        if str.eq(ns, "net") == 1 && str.eq(m, "tcp_recv") == 1 { return 1 }
+        if str.eq(ns, "net") == 1 && (str.eq(m, "tcp_recv") == 1 || str.eq(m, "tcp_recv_exact") == 1) { return 1 }
+        if str.eq(ns, "sqlite") == 1 && str.eq(m, "col_blob") == 1 { return 1 }
     }
     0
 }
@@ -6937,6 +7069,109 @@ fn cg_raw_call(m: str, e: i64) {
         let d = mir.emit_call_ind(fp, MTY_F64, a, t, -1)
         g_last_vr = mir.emit_un(MOP_FPTOSI, MTY_I64, d); g_last_vt = VT_I64; return
     }
+    if str.eq(m, "call_c0_ptr") == 1 {
+        cg_expr(child_at(e, 0)); let fp = g_last_vr
+        var a = Vec.with_capacity(1); var t = Vec.with_capacity(1)
+        g_last_vr = mir.emit_call_ind(fp, MTY_PTR, a, t, -1); g_last_vt = VT_PTR; return
+    }
+    if str.eq(m, "call_c1_i32") == 1 {
+        cg_expr(child_at(e, 0)); let fp = g_last_vr
+        cg_expr(child_at(e, 1)); let a0 = g_last_vr
+        var a = Vec.with_capacity(1); a.push(a0)
+        var t = Vec.with_capacity(1); t.push(MTY_I64)
+        let raw = mir.emit_call_ind(fp, MTY_I64, a, t, -1)
+        g_last_vr = mir.emit_un(MOP_SEXT32, MTY_I64, raw); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "call_c1_i64") == 1 {
+        cg_expr(child_at(e, 0)); let fp = g_last_vr
+        cg_expr(child_at(e, 1)); let a0 = g_last_vr
+        var a = Vec.with_capacity(1); a.push(a0)
+        var t = Vec.with_capacity(1); t.push(MTY_I64)
+        g_last_vr = mir.emit_call_ind(fp, MTY_I64, a, t, -1); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "call_c1_ptr") == 1 {
+        cg_expr(child_at(e, 0)); let fp = g_last_vr
+        cg_expr(child_at(e, 1)); let a0 = g_last_vr
+        var a = Vec.with_capacity(1); a.push(a0)
+        var t = Vec.with_capacity(1); t.push(MTY_I64)
+        g_last_vr = mir.emit_call_ind(fp, MTY_PTR, a, t, -1); g_last_vt = VT_PTR; return
+    }
+    if str.eq(m, "call_c2_i32") == 1 {
+        cg_expr(child_at(e, 0)); let fp = g_last_vr
+        cg_expr(child_at(e, 1)); let a0 = g_last_vr
+        cg_expr(child_at(e, 2)); let a1 = g_last_vr
+        var a = Vec.with_capacity(2); a.push(a0); a.push(a1)
+        var t = Vec.with_capacity(2); t.push(MTY_I64); t.push(MTY_I64)
+        let raw = mir.emit_call_ind(fp, MTY_I64, a, t, -1)
+        g_last_vr = mir.emit_un(MOP_SEXT32, MTY_I64, raw); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "call_c2_i64") == 1 {
+        cg_expr(child_at(e, 0)); let fp = g_last_vr
+        cg_expr(child_at(e, 1)); let a0 = g_last_vr
+        cg_expr(child_at(e, 2)); let a1 = g_last_vr
+        var a = Vec.with_capacity(2); a.push(a0); a.push(a1)
+        var t = Vec.with_capacity(2); t.push(MTY_I64); t.push(MTY_I64)
+        g_last_vr = mir.emit_call_ind(fp, MTY_I64, a, t, -1); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "call_c2_f64") == 1 {
+        cg_expr(child_at(e, 0)); let fp = g_last_vr
+        cg_expr(child_at(e, 1)); let a0 = g_last_vr
+        cg_expr(child_at(e, 2)); let a1 = g_last_vr
+        var a = Vec.with_capacity(2); a.push(a0); a.push(a1)
+        var t = Vec.with_capacity(2); t.push(MTY_I64); t.push(MTY_I64)
+        g_last_vr = mir.emit_call_ind(fp, MTY_F64, a, t, -1); g_last_vt = VT_F64; return
+    }
+    if str.eq(m, "call_c2_ptr") == 1 {
+        cg_expr(child_at(e, 0)); let fp = g_last_vr
+        cg_expr(child_at(e, 1)); let a0 = g_last_vr
+        cg_expr(child_at(e, 2)); let a1 = g_last_vr
+        var a = Vec.with_capacity(2); a.push(a0); a.push(a1)
+        var t = Vec.with_capacity(2); t.push(MTY_I64); t.push(MTY_I64)
+        g_last_vr = mir.emit_call_ind(fp, MTY_PTR, a, t, -1); g_last_vt = VT_PTR; return
+    }
+    if str.eq(m, "call_c3_i32") == 1 {
+        cg_expr(child_at(e, 0)); let fp = g_last_vr
+        cg_expr(child_at(e, 1)); let a0 = g_last_vr
+        cg_expr(child_at(e, 2)); let a1 = g_last_vr
+        cg_expr(child_at(e, 3)); let a2 = g_last_vr
+        var a = Vec.with_capacity(3); a.push(a0); a.push(a1); a.push(a2)
+        var t = Vec.with_capacity(3); t.push(MTY_I64); t.push(MTY_I64); t.push(MTY_I64)
+        let raw = mir.emit_call_ind(fp, MTY_I64, a, t, -1)
+        g_last_vr = mir.emit_un(MOP_SEXT32, MTY_I64, raw); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "call_c3_f64_i32") == 1 {
+        cg_expr(child_at(e, 0)); let fp = g_last_vr
+        cg_expr(child_at(e, 1)); let a0 = g_last_vr
+        cg_expr(child_at(e, 2)); let a1 = g_last_vr
+        cg_expr(child_at(e, 3)); let a2 = g_last_vr
+        var a = Vec.with_capacity(3); a.push(a0); a.push(a1); a.push(a2)
+        var t = Vec.with_capacity(3); t.push(MTY_I64); t.push(MTY_I64); t.push(MTY_F64)
+        let raw = mir.emit_call_ind(fp, MTY_I64, a, t, -1)
+        g_last_vr = mir.emit_un(MOP_SEXT32, MTY_I64, raw); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "call_c4_i32") == 1 {
+        cg_expr(child_at(e, 0)); let fp = g_last_vr
+        cg_expr(child_at(e, 1)); let a0 = g_last_vr
+        cg_expr(child_at(e, 2)); let a1 = g_last_vr
+        cg_expr(child_at(e, 3)); let a2 = g_last_vr
+        cg_expr(child_at(e, 4)); let a3 = g_last_vr
+        var a = Vec.with_capacity(4); a.push(a0); a.push(a1); a.push(a2); a.push(a3)
+        var t = Vec.with_capacity(4); t.push(MTY_I64); t.push(MTY_I64); t.push(MTY_I64); t.push(MTY_I64)
+        let raw = mir.emit_call_ind(fp, MTY_I64, a, t, -1)
+        g_last_vr = mir.emit_un(MOP_SEXT32, MTY_I64, raw); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "call_c5_i32") == 1 {
+        cg_expr(child_at(e, 0)); let fp = g_last_vr
+        cg_expr(child_at(e, 1)); let a0 = g_last_vr
+        cg_expr(child_at(e, 2)); let a1 = g_last_vr
+        cg_expr(child_at(e, 3)); let a2 = g_last_vr
+        cg_expr(child_at(e, 4)); let a3 = g_last_vr
+        cg_expr(child_at(e, 5)); let a4 = g_last_vr
+        var a = Vec.with_capacity(5); a.push(a0); a.push(a1); a.push(a2); a.push(a3); a.push(a4)
+        var t = Vec.with_capacity(5); t.push(MTY_I64); t.push(MTY_I64); t.push(MTY_I64); t.push(MTY_I64); t.push(MTY_I64)
+        let raw = mir.emit_call_ind(fp, MTY_I64, a, t, -1)
+        g_last_vr = mir.emit_un(MOP_SEXT32, MTY_I64, raw); g_last_vt = VT_I64; return
+    }
     g_last_vr = mir.emit_const_i64(0); g_last_vt = VT_I64
 }
 
@@ -7111,6 +7346,44 @@ fn cg_libc_call(m: str, e: i64) {
         cg_expr(child_at(e, 1)); let a1 = g_last_vr
         g_last_vr = mir_call2("dlsym", MTY_PTR, a0, MTY_PTR, a1, MTY_PTR); g_last_vt = VT_PTR; return
     }
+    if str.eq(m, "bind") == 1 {
+        cg_expr(child_at(e, 0)); let a0 = g_last_vr
+        cg_expr(child_at(e, 1)); let a1 = g_last_vr
+        cg_expr(child_at(e, 2)); let a2 = g_last_vr
+        g_last_vr = mir_call_i32_3("bind", a0, MTY_I64, a1, MTY_PTR, a2, MTY_I64); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "listen") == 1 {
+        cg_expr(child_at(e, 0)); let a0 = g_last_vr
+        cg_expr(child_at(e, 1)); let a1 = g_last_vr
+        g_last_vr = mir_call_i32_2("listen", a0, MTY_I64, a1, MTY_I64); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "accept") == 1 {
+        cg_expr(child_at(e, 0)); let a0 = g_last_vr
+        cg_expr(child_at(e, 1)); let a1 = g_last_vr
+        cg_expr(child_at(e, 2)); let a2 = g_last_vr
+        g_last_vr = mir_call_i32_3("accept", a0, MTY_I64, a1, MTY_PTR, a2, MTY_PTR); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "getsockname") == 1 {
+        cg_expr(child_at(e, 0)); let a0 = g_last_vr
+        cg_expr(child_at(e, 1)); let a1 = g_last_vr
+        cg_expr(child_at(e, 2)); let a2 = g_last_vr
+        g_last_vr = mir_call_i32_3("getsockname", a0, MTY_I64, a1, MTY_PTR, a2, MTY_PTR); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "fork") == 1 {
+        let raw = mir_call0("fork", MTY_I64)
+        g_last_vr = mir.emit_un(MOP_SEXT32, MTY_I64, raw); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "waitpid") == 1 {
+        cg_expr(child_at(e, 0)); let a0 = g_last_vr
+        cg_expr(child_at(e, 1)); let a1 = g_last_vr
+        cg_expr(child_at(e, 2)); let a2 = g_last_vr
+        g_last_vr = mir_call_i32_3("waitpid", a0, MTY_I64, a1, MTY_PTR, a2, MTY_I64); g_last_vt = VT_I64; return
+    }
+    if str.eq(m, "_exit") == 1 {
+        cg_expr(child_at(e, 0))
+        let _ = mir_call1("_exit", MTY_VOID, g_last_vr, MTY_I64)
+        g_last_vr = -1; g_last_vt = VT_VOID; return
+    }
     g_last_vr = mir.emit_const_i64(0); g_last_vt = VT_I64
 }
 
@@ -7204,12 +7477,10 @@ fn cg_mcall(e: i64) {
                 g_last_vt = VT_I64; return
             }
             if str.eq(ns, "crypto") == 1 {
-                cg_expr(child_at(e, 0))
-                if str.eq(m, "sha256_raw") == 1 { g_last_vr = mir_call1("ichor_sha256_raw", MTY_PTR, g_last_vr, MTY_PTR); g_last_vt = VT_BYTES; return }
-                if str.eq(m, "random_bytes") == 1 { g_last_vr = mir_call1("ichor_random_bytes", MTY_PTR, g_last_vr, MTY_I64); g_last_vt = VT_BYTES; return }
-                if str.eq(m, "sha256_bytes") == 1 { g_last_vr = mir_call1("ichor_sha256_bytes", MTY_PTR, g_last_vr, MTY_PTR) }
-                else { g_last_vr = mir_call1("ichor_sha256_str", MTY_PTR, g_last_vr, MTY_PTR) }
-                g_last_vt = VT_STR; return
+                if str.eq(m, "sha256_raw") == 1 { cg_expr(child_at(e, 0)); g_last_vr = mir_call1("ichor_sha256_raw", MTY_PTR, g_last_vr, MTY_PTR); g_last_vt = VT_BYTES; return }
+                if str.eq(m, "random_bytes") == 1 { cg_expr(child_at(e, 0)); g_last_vr = mir_call1("ichor_random_bytes", MTY_PTR, g_last_vr, MTY_I64); g_last_vt = VT_BYTES; return }
+                if str.eq(m, "sha256_bytes") == 1 { cg_expr(child_at(e, 0)); g_last_vr = mir_call1("ichor_sha256_bytes", MTY_PTR, g_last_vr, MTY_PTR); g_last_vt = VT_STR; return }
+                if str.eq(m, "sha256_str") == 1 { cg_expr(child_at(e, 0)); g_last_vr = mir_call1("ichor_sha256_str", MTY_PTR, g_last_vr, MTY_PTR); g_last_vt = VT_STR; return }
             }
             if str.eq(ns, "enc") == 1 {
                 cg_expr(child_at(e, 0))
@@ -7334,6 +7605,18 @@ fn cg_mcall(e: i64) {
                     let _ = mir_call1("ichor_sys_sleep_ms", MTY_VOID, g_last_vr, MTY_I64)
                     g_last_vr = -1; g_last_vt = VT_VOID; return
                 }
+                if str.eq(m, "fork") == 1 {
+                    g_last_vr = mir_call0("ichor_sys_fork", MTY_I64); g_last_vt = VT_I64; return
+                }
+                if str.eq(m, "wait_pid") == 1 {
+                    cg_expr(child_at(e, 0))
+                    g_last_vr = mir_call1("ichor_sys_wait_pid", MTY_I64, g_last_vr, MTY_I64); g_last_vt = VT_I64; return
+                }
+                if str.eq(m, "exit_now") == 1 {
+                    cg_expr(child_at(e, 0))
+                    let _ = mir_call1("ichor_sys_exit_now", MTY_VOID, g_last_vr, MTY_I64)
+                    g_last_vr = -1; g_last_vt = VT_VOID; return
+                }
             }
             if str.eq(ns, "net") == 1 {
                 if str.eq(m, "tcp_connect") == 1 {
@@ -7346,14 +7629,123 @@ fn cg_mcall(e: i64) {
                     cg_expr(child_at(e, 1)); let a1 = g_last_vr
                     g_last_vr = mir_call2("ichor_net_tcp_send", MTY_I64, a0, MTY_I64, a1, MTY_PTR); g_last_vt = VT_I64; return
                 }
+                if str.eq(m, "tcp_send_str") == 1 {
+                    cg_expr(child_at(e, 0)); let a0 = g_last_vr
+                    cg_expr(child_at(e, 1)); let a1 = g_last_vr
+                    g_last_vr = mir_call2("ichor_net_tcp_send_str", MTY_I64, a0, MTY_I64, a1, MTY_PTR); g_last_vt = VT_I64; return
+                }
                 if str.eq(m, "tcp_recv") == 1 {
                     cg_expr(child_at(e, 0)); let a0 = g_last_vr
                     cg_expr(child_at(e, 1)); let a1 = g_last_vr
                     g_last_vr = mir_call2("ichor_net_tcp_recv", MTY_PTR, a0, MTY_I64, a1, MTY_I64); g_last_vt = VT_BYTES; return
                 }
+                if str.eq(m, "tcp_recv_exact") == 1 {
+                    cg_expr(child_at(e, 0)); let a0 = g_last_vr
+                    cg_expr(child_at(e, 1)); let a1 = g_last_vr
+                    g_last_vr = mir_call2("ichor_net_tcp_recv_exact", MTY_PTR, a0, MTY_I64, a1, MTY_I64); g_last_vt = VT_BYTES; return
+                }
                 if str.eq(m, "tcp_close") == 1 {
                     cg_expr(child_at(e, 0))
                     g_last_vr = mir_call1("ichor_net_tcp_close", MTY_I64, g_last_vr, MTY_I64); g_last_vt = VT_I64; return
+                }
+                if str.eq(m, "tcp_listen") == 1 {
+                    cg_expr(child_at(e, 0)); let a0 = g_last_vr
+                    cg_expr(child_at(e, 1)); let a1 = g_last_vr
+                    g_last_vr = mir_call2("ichor_net_tcp_listen", MTY_I64, a0, MTY_PTR, a1, MTY_I64); g_last_vt = VT_I64; return
+                }
+                if str.eq(m, "tcp_accept") == 1 {
+                    cg_expr(child_at(e, 0))
+                    g_last_vr = mir_call1("ichor_net_tcp_accept", MTY_I64, g_last_vr, MTY_I64); g_last_vt = VT_I64; return
+                }
+                if str.eq(m, "tcp_local_port") == 1 {
+                    cg_expr(child_at(e, 0))
+                    g_last_vr = mir_call1("ichor_net_tcp_local_port", MTY_I64, g_last_vr, MTY_I64); g_last_vt = VT_I64; return
+                }
+            }
+            if str.eq(ns, "sqlite") == 1 {
+                if str.eq(m, "version") == 1 { g_last_vr = mir_call0("ichor_sqlite_version", MTY_PTR); g_last_vt = VT_STR; return }
+                if str.eq(m, "open") == 1 { cg_expr(child_at(e, 0)); g_last_vr = mir_call1("ichor_sqlite_open", MTY_I64, g_last_vr, MTY_PTR); g_last_vt = VT_I64; return }
+                if str.eq(m, "close") == 1 { cg_expr(child_at(e, 0)); g_last_vr = mir_call1("ichor_sqlite_close", MTY_I64, g_last_vr, MTY_I64); g_last_vt = VT_I64; return }
+                if str.eq(m, "exec") == 1 {
+                    cg_expr(child_at(e, 0)); let a0 = g_last_vr
+                    cg_expr(child_at(e, 1)); let a1 = g_last_vr
+                    g_last_vr = mir_call2("ichor_sqlite_exec", MTY_I64, a0, MTY_I64, a1, MTY_PTR); g_last_vt = VT_I64; return
+                }
+                if str.eq(m, "prepare") == 1 {
+                    cg_expr(child_at(e, 0)); let a0 = g_last_vr
+                    cg_expr(child_at(e, 1)); let a1 = g_last_vr
+                    g_last_vr = mir_call2("ichor_sqlite_prepare", MTY_I64, a0, MTY_I64, a1, MTY_PTR); g_last_vt = VT_I64; return
+                }
+                if str.eq(m, "bind_i64") == 1 {
+                    cg_expr(child_at(e, 0)); let a0 = g_last_vr
+                    cg_expr(child_at(e, 1)); let a1 = g_last_vr
+                    cg_expr(child_at(e, 2)); let a2 = g_last_vr
+                    g_last_vr = mir_call3("ichor_sqlite_bind_i64", MTY_I64, a0, MTY_I64, a1, MTY_I64, a2, MTY_I64); g_last_vt = VT_I64; return
+                }
+                if str.eq(m, "bind_f64") == 1 {
+                    cg_expr(child_at(e, 0)); let a0 = g_last_vr
+                    cg_expr(child_at(e, 1)); let a1 = g_last_vr
+                    cg_expr(child_at(e, 2)); let a2 = g_last_vr
+                    g_last_vr = mir_call3("ichor_sqlite_bind_f64", MTY_I64, a0, MTY_I64, a1, MTY_I64, a2, MTY_F64); g_last_vt = VT_I64; return
+                }
+                if str.eq(m, "bind_str") == 1 {
+                    cg_expr(child_at(e, 0)); let a0 = g_last_vr
+                    cg_expr(child_at(e, 1)); let a1 = g_last_vr
+                    cg_expr(child_at(e, 2)); let a2 = g_last_vr
+                    g_last_vr = mir_call3("ichor_sqlite_bind_str", MTY_I64, a0, MTY_I64, a1, MTY_I64, a2, MTY_PTR); g_last_vt = VT_I64; return
+                }
+                if str.eq(m, "bind_blob") == 1 {
+                    cg_expr(child_at(e, 0)); let a0 = g_last_vr
+                    cg_expr(child_at(e, 1)); let a1 = g_last_vr
+                    cg_expr(child_at(e, 2)); let a2 = g_last_vr
+                    g_last_vr = mir_call3("ichor_sqlite_bind_blob", MTY_I64, a0, MTY_I64, a1, MTY_I64, a2, MTY_PTR); g_last_vt = VT_I64; return
+                }
+                if str.eq(m, "bind_null") == 1 {
+                    cg_expr(child_at(e, 0)); let a0 = g_last_vr
+                    cg_expr(child_at(e, 1)); let a1 = g_last_vr
+                    g_last_vr = mir_call2("ichor_sqlite_bind_null", MTY_I64, a0, MTY_I64, a1, MTY_I64); g_last_vt = VT_I64; return
+                }
+                if str.eq(m, "step") == 1 { cg_expr(child_at(e, 0)); g_last_vr = mir_call1("ichor_sqlite_step", MTY_I64, g_last_vr, MTY_I64); g_last_vt = VT_I64; return }
+                if str.eq(m, "reset") == 1 { cg_expr(child_at(e, 0)); g_last_vr = mir_call1("ichor_sqlite_reset", MTY_I64, g_last_vr, MTY_I64); g_last_vt = VT_I64; return }
+                if str.eq(m, "finalize") == 1 { cg_expr(child_at(e, 0)); g_last_vr = mir_call1("ichor_sqlite_finalize", MTY_I64, g_last_vr, MTY_I64); g_last_vt = VT_I64; return }
+                if str.eq(m, "col_count") == 1 { cg_expr(child_at(e, 0)); g_last_vr = mir_call1("ichor_sqlite_col_count", MTY_I64, g_last_vr, MTY_I64); g_last_vt = VT_I64; return }
+                if str.eq(m, "col_type") == 1 {
+                    cg_expr(child_at(e, 0)); let a0 = g_last_vr
+                    cg_expr(child_at(e, 1)); let a1 = g_last_vr
+                    g_last_vr = mir_call2("ichor_sqlite_col_type", MTY_I64, a0, MTY_I64, a1, MTY_I64); g_last_vt = VT_I64; return
+                }
+                if str.eq(m, "col_name") == 1 {
+                    cg_expr(child_at(e, 0)); let a0 = g_last_vr
+                    cg_expr(child_at(e, 1)); let a1 = g_last_vr
+                    g_last_vr = mir_call2("ichor_sqlite_col_name", MTY_PTR, a0, MTY_I64, a1, MTY_I64); g_last_vt = VT_STR; return
+                }
+                if str.eq(m, "col_i64") == 1 {
+                    cg_expr(child_at(e, 0)); let a0 = g_last_vr
+                    cg_expr(child_at(e, 1)); let a1 = g_last_vr
+                    g_last_vr = mir_call2("ichor_sqlite_col_i64", MTY_I64, a0, MTY_I64, a1, MTY_I64); g_last_vt = VT_I64; return
+                }
+                if str.eq(m, "col_f64") == 1 {
+                    cg_expr(child_at(e, 0)); let a0 = g_last_vr
+                    cg_expr(child_at(e, 1)); let a1 = g_last_vr
+                    g_last_vr = mir_call2("ichor_sqlite_col_f64", MTY_F64, a0, MTY_I64, a1, MTY_I64); g_last_vt = VT_F64; return
+                }
+                if str.eq(m, "col_str") == 1 {
+                    cg_expr(child_at(e, 0)); let a0 = g_last_vr
+                    cg_expr(child_at(e, 1)); let a1 = g_last_vr
+                    g_last_vr = mir_call2("ichor_sqlite_col_str", MTY_PTR, a0, MTY_I64, a1, MTY_I64); g_last_vt = VT_STR; return
+                }
+                if str.eq(m, "col_blob") == 1 {
+                    cg_expr(child_at(e, 0)); let a0 = g_last_vr
+                    cg_expr(child_at(e, 1)); let a1 = g_last_vr
+                    g_last_vr = mir_call2("ichor_sqlite_col_blob", MTY_PTR, a0, MTY_I64, a1, MTY_I64); g_last_vt = VT_BYTES; return
+                }
+                if str.eq(m, "changes") == 1 { cg_expr(child_at(e, 0)); g_last_vr = mir_call1("ichor_sqlite_changes", MTY_I64, g_last_vr, MTY_I64); g_last_vt = VT_I64; return }
+                if str.eq(m, "last_insert_rowid") == 1 { cg_expr(child_at(e, 0)); g_last_vr = mir_call1("ichor_sqlite_last_insert_rowid", MTY_I64, g_last_vr, MTY_I64); g_last_vt = VT_I64; return }
+                if str.eq(m, "errmsg") == 1 { cg_expr(child_at(e, 0)); g_last_vr = mir_call1("ichor_sqlite_errmsg", MTY_PTR, g_last_vr, MTY_I64); g_last_vt = VT_STR; return }
+                if str.eq(m, "busy_timeout") == 1 {
+                    cg_expr(child_at(e, 0)); let a0 = g_last_vr
+                    cg_expr(child_at(e, 1)); let a1 = g_last_vr
+                    g_last_vr = mir_call2("ichor_sqlite_busy_timeout", MTY_I64, a0, MTY_I64, a1, MTY_I64); g_last_vt = VT_I64; return
                 }
             }
             if str.eq(ns, "gui") == 1 {
@@ -9435,16 +9827,16 @@ fn compile_to_wasm(src: str) -> Bytes {
 pub fn main() -> i64 {
     let argc = sys.argc()
     if argc < 2 {
-        println("ichor 0.2.0 (100% pure-ichor self-hosted, 0% LLVM, 0% Clang, 0% Go, 0% C, octagon-dbm, arm64, x86-64, wasm32)")
+        println("ichor 0.3.0 (100% pure-ichor self-hosted, 0% LLVM, 0% Clang, 0% Go, 0% C, octagon-dbm, arm64, x86-64, wasm32)")
         return 0
     }
     let cmd = sys.arg(1)
     if str.eq(cmd, "--version") == 1 || str.eq(cmd, "-V") == 1 || str.eq(cmd, "version") == 1 {
-        println("ichor 0.2.0 (100% pure-ichor self-hosted, 0% LLVM, 0% Clang, 0% Go, 0% C, octagon-dbm, arm64, x86-64, wasm32)")
+        println("ichor 0.3.0 (100% pure-ichor self-hosted, 0% LLVM, 0% Clang, 0% Go, 0% C, octagon-dbm, arm64, x86-64, wasm32)")
         return 0
     }
     if str.eq(cmd, "--help") == 1 || str.eq(cmd, "-h") == 1 || str.eq(cmd, "help") == 1 {
-        println("Ichor 0.2.0 — 100% Pure-Ichor Zero-LLVM Self-Hosted Systems Compiler (0% LLVM, 0% Clang, 0% C)")
+        println("Ichor 0.3.0 — 100% Pure-Ichor Zero-LLVM Self-Hosted Systems Compiler (0% LLVM, 0% Clang, 0% C)")
         println("  ichor build <file.ichor> [--target native|macos-arm64|linux-x64|linux-arm64|wasm32] [--emit-mir] [-o out]")
         println("  ichor run <file.ichor>        Compile and execute natively (zero external toolchain)")
         println("  ichor test <file.ichor>       Compile and run all `test \"...\" { ... }` blocks")

@@ -1,25 +1,40 @@
 <p align="center">
   <a href="https://ichorlang.org">
-    <img src="assets/ichor-logo.png" alt="ICHOR [0.2] — 0% LLVM, 0% Clang, 100% Pure-Ichor Self-Hosted Zero-GC Systems Language" width="100%" />
+    <img src="assets/ichor-logo.png" alt="ICHOR [0.3] — 0% LLVM, Batteries-Included DB/HTTP Stdlib, 100% Pure-Ichor Self-Hosted Zero-GC Systems Language" width="100%" />
   </a>
 </p>
 
 <p align="center">
-  <strong>0% LLVM · 0% Clang · 0% <code>ld</code>/<code>as</code>/<code>codesign</code> · 100% Pure-Ichor Repository (0% Go · C · Rust · Python · Shell · JS/HTML/CSS) · Direct ARM64 Mach-O + SHA-256 Code Signing &amp; Linux ELF64 + Wasm32 · Cross-Arch Bit-Identical · 28/28 Soundness &amp; Fuzzing Suite</strong>
+  <strong>0% LLVM · 0% Clang · 0% <code>ld</code>/<code>as</code>/<code>codesign</code> · 100% Pure-Ichor Repository (0% Go · C · Rust · Python · Shell · JS/HTML/CSS) · Built-In <code>std.sqlite</code> / <code>std.pg</code> (SCRAM-SHA-256) / <code>std.mysql</code> / <code>std.redis</code> / <code>std.http</code> · Cross-Arch Bit-Identical · 30/30 Soundness &amp; Fuzzing Suite</strong>
 </p>
 
 <p align="center">
   <a href="https://ichorlang.org"><strong>Official Website — ichorlang.org (Rendered Live by <code>std/ui.ichor</code> in Wasm32)</strong></a> ·
   <a href="docs/BROWSER.md"><strong>100% Pure-Ichor Web Browser</strong></a> ·
   <a href="std/ui.ichor"><code>std/ui.ichor</code> Wasm32 UI Lib</a> ·
-  <a href="docs/SPEC.md">Language Spec (v0.2.0)</a> ·
-  <a href="docs/VS_GRACE.md">Honest Benchmarks &amp; 28/28 Audit</a> ·
+  <a href="docs/SPEC.md">Language Spec (v0.3.0)</a> ·
+  <a href="docs/VS_GRACE.md">Honest Benchmarks &amp; 30/30 Audit</a> ·
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
 ---
 
-## v0.2.0 — 100% Pure-Ichor Zero-LLVM Native Compiler (`PATH=/nonexistent`)
+## v0.3.0 — Batteries-Included Standard Library (SQLite3, PostgreSQL, MySQL, Redis, HTTP/1.1)
+
+Every database and network client ships directly in [`std/`](std/) with **zero C files, zero header files, zero Clang**, capability enforcement (`with fs.Read, fs.Write` / `with net.Connect`), and **live real-server CI** ([`tests/live_db_ci_test.ichor`](tests/live_db_ci_test.ichor) against official `postgres:16`, `mysql:8.0`, `redis:7`, and `libsqlite3` + offline loopback TCP integration in [`tests/stdlib_db_http_test.ichor`](tests/stdlib_db_http_test.ichor)):
+
+| Module | Implementation | Highlights |
+|---|---|---|
+| **[`std/sqlite.ichor`](std/sqlite.ichor)** | Zero-header runtime `dlopen` (`libsqlite3.dylib` / `libsqlite3.so.0`) | Parameterized `SqliteStmt` (`bind_i64/f64/str/blob/null`), WAL mode, transactions/rollback, `last_insert_rowid`, `changes`, `errmsg`, SQLi-safe |
+| **[`std/pg.ichor`](std/pg.ichor)** | 100% Pure-Ichor **PostgreSQL Wire Protocol v3.0** | Trust, Cleartext, MD5, & full **RFC 7677 `SCRAM-SHA-256`** (w/ `ServerSignature` verification), Simple Query & **Extended `Parse/Bind/Describe/Execute/Sync`** (`$1`, `$2`...), NULLs, SQLSTATE, transactions |
+| **[`std/mysql.ichor`](std/mysql.ichor)** | 100% Pure-Ichor **MySQL / MariaDB Protocol v10** | `HandshakeV10`, **`caching_sha2_password`** (MySQL 8 default) + `mysql_native_password` + `AuthSwitchRequest`, `COM_PING`, `COM_QUERY`, `OK`/`ERR`/`EOF`, `last_insert_id`, `0xFB` NULLs |
+| **[`std/redis.ichor`](std/redis.ichor)** | 100% Pure-Ichor **Redis / Valkey RESP2 & RESP3** | Binary-safe RESP encoder/decoder (`+`, `-`, `:`, `$`, `*`, `_`, `#`, `,`, `%`, `~`), `AUTH`, `PING`, `SET`/`SET EX`/`GET`, `INCR`/`INCRBY`, `DEL`, `HSET`/`HGET`, `LPUSH`/`RPUSH`/`LRANGE`, `SADD`/`SMEMBERS`, `exec` |
+| **[`std/http.ichor`](std/http.ichor)** | 100% Pure-Ichor **HTTP/1.1 Client & Server** | `http.get`, `http.post`, `http.request`, case-insensitive headers, `Content-Length`, **`Transfer-Encoding: chunked`**, plus server `http.read_request` / `http.write_response` |
+| **[`std/net.ichor`](std/net.ichor)** & **[`std/crypto.ichor`](std/crypto.ichor)** | POSIX TCP Client/Server + Pure-Ichor RFC/FIPS Crypto | `tcp_connect/listen/accept/local_port/send/recv/recv_exact`, `sha256_raw`, `hmac_sha256`, `pbkdf2_hmac_sha256`, `sha1_raw/hex`, `md5_raw/hex`, CSPRNG `random_bytes` |
+
+---
+
+## Zero-LLVM Native Compiler (`PATH=/nonexistent`)
 
 Ichor v0.2.0 replaces LLVM/Clang entirely with a **15,373-line pure-`.ichor` native compiler backend** (plus 2,896-line pure-`.ichor` runtime = **18,269 LOC total** across 11 files) that compiles, optimizes, encodes machine code, links, and signs standalone executables with **zero external tools** (`PATH=/nonexistent` works end-to-end):
 
@@ -36,9 +51,9 @@ Every v0.2.0 compiler binary is **bit-for-bit identical** regardless of whether 
 
 | Target | Raw Binary | Gzip Seed (`bootstrap/`) | Verified SHA-256 (Identical Across macOS ARM64, Linux x86-64 & v0.1.1 DDC) |
 |---|---:|---:|---|
-| **`macos-arm64`** | 793,337 B | 199 KiB (`ichor_stage0.macos-arm64.gz`) | `6488166b2ab1889bcbe2d87cf7f5210e351e5d04321355ccec6a3a156fc53813` |
-| **`linux-x64`** | 1,116,872 B | 225 KiB (`ichor_stage0.linux-x64.gz`) | `012099b8cac1bf7e68e43739ae56cca914666afe1ba2ab87edb2e690c351155c` |
-| **`linux-arm64`** | 789,192 B | 193 KiB (`ichor_stage0.linux-arm64.gz`) | `e968edb345cbb9eb7ad4e25fd19c7d70004b889efc4370c4282d0b1910bb30e2` |
+| **`macos-arm64`** | 842,937 B | 207 KiB (`ichor_stage0.macos-arm64.gz`) | `f3a0541d350384aff2939bca44d12a377d7e9a3c79b931575d19f4c8c06a1051` |
+| **`linux-x64`** | 1,182,672 B | 237 KiB (`ichor_stage0.linux-x64.gz`) | `a25f6a943754d3bf15f9b32510636a65179a30c6023c78848452cd0393aaf223` |
+| **`linux-arm64`** | 854,992 B | 201 KiB (`ichor_stage0.linux-arm64.gz`) | `3619bc6d40e7798ebb9c72882497afd2b558446fee0325512e33a6c6a50ea907` |
 
 ---
 
@@ -65,7 +80,7 @@ Measured live on **Apple Silicon (`mica`, macOS arm64)** under `PATH=/nonexisten
 
 ---
 
-## Zero Cheats, Zero Silent Parser Holes — 28 / 28 Soundness & Fuzzing Audit
+## Zero Cheats, Zero Silent Parser Holes — 30 / 30 Soundness, Fuzzing & Stdlib Audit
 
 [`tests/soundness_audit.ichor`](tests/soundness_audit.ichor) runs on every CI commit (`ubuntu-latest` + `macos-latest`, **zero Clang installed**) in **100% pure Ichor**:
 
@@ -75,6 +90,7 @@ Measured live on **Apple Silicon (`mica`, macOS arm64)** under `PATH=/nonexisten
 - **Audit 26 (Cross-Arch Defined Arithmetic & Strict IEEE-754)**: Verifies `i64::MIN / -1 == i64::MIN` and `i64::MIN % -1 == 0` (zero x86-64 hardware `SIGFPE`), all 4 signed div/mod quadrants, and strict IEEE-754 `NaN != NaN == 1`, `NaN == NaN == 0`, `NaN < 1.0 == 0` on both ARM64 and x86-64.
 - **Audit 27 (Adversarial Compiler Crash/Hang Fuzzer — [`tests/compiler_fuzz.ichor`](tests/compiler_fuzz.ichor))**: Feeds **211 crafted pathological, deeply-nested (320-deep `(((`, `{{{`, `---`, `if`), PRNG-token, and byte-mutated programs** to `PATH=/nonexistent ./build/ichor check` — **0 crashes, 0 hangs, 0 silent accepts**.
 - **Audit 28 (Differential Codegen & ABI Fuzzer — [`tests/diff_fuzz.ichor`](tests/diff_fuzz.ichor))**: Stress-tests 20-arg mixed GPR/FPR stack-arg ABI, 32 simultaneously live variables across calls & loops, 50,000-step 8-arg & 10-arg stack-arg `become` self-tailcalls, and **256 randomized generated loop/bitwise/div/mod kernels** against an independent pure-Ichor reference interpreter — **identical checksum `8222573548489961324` on both macOS ARM64 and Linux x86-64**.
+- **Audits 29–30 (Stdlib Database & HTTP Clients + Capability Enforcement — [`tests/stdlib_db_http_test.ichor`](tests/stdlib_db_http_test.ichor))**: Type-directed capability enforcement rejecting `sqlite.open`/`net.tcp_listen`/`pg.connect` inside `with pure` (with zero cross-struct false positives), plus real `libsqlite3` (WAL, BLOB/NULL/f64, rollback, SQLi defense), real loopback TCP PostgreSQL v3 SCRAM-SHA-256 + Extended Query, MySQL v10 `caching_sha2_password`, Redis RESP2/3, HTTP/1.1 client/server chunked encoding, and RFC/FIPS crypto vectors — plus a dedicated CI job ([`tests/live_db_ci_test.ichor`](tests/live_db_ci_test.ichor)) against **live official `postgres:16`, `mysql:8.0`, and `redis:7` containers**.
 
 ---
 
@@ -114,9 +130,9 @@ Want to verify the seed without trusting any binary (Ken Thompson Diverse Double
 
 ---
 
-## Verified Capabilities & Honest Scope (v0.2.0)
+## Verified Capabilities & Honest Scope (v0.3.0)
 
-| Dimension | Ichor 0.2.0 (100% Pure `.ichor` Repository) |
+| Dimension | Ichor 0.3.0 (100% Pure `.ichor` Repository) |
 |---|---|
 | **Zero-Dependency Backend** | Pure-Ichor SSA MIR + MIR Optimizer + ARM64 & x86-64 encoders/regalloc/hot-slot promotion + direct Mach-O (embedded SHA-256 `LC_CODE_SIGNATURE`) + direct Linux ELF64 dynamic linker + zero-dep Wasm32 — **0% LLVM, 0% Clang, 0% `ld`/`as`/`codesign`** |
 | **Language Purity** | Compiler, runtime, `std.ui` Wasm32 UI lib, bootstrapper, test runner, Wasm32 VM, 28/28 soundness + fuzzers, benchmark suites, site generator, and web browser — **0 `.go`, 0 `.c`, 0 `.h`, 0 `.rs`, 0 `.py`, 0 `.sh`, 0 `.js`, 0 `.html`, 0 `.css`** |

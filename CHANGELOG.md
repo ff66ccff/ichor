@@ -4,6 +4,37 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.3.0] - 2026-12-30
+
+### Summary — Batteries-Included Database, HTTP/1.1 & Crypto Standard Library + Live DB CI (30/30 Audit)
+
+Closes the "no real database / HTTP clients in stdlib" gap completely with **zero `.c`/`.h` files and zero Clang**, verified offline on macOS ARM64 & Linux x86-64 AND live against real official **`postgres:16`**, **`mysql:8.0`**, **`redis:7`**, and **`libsqlite3`** in GitHub Actions CI.
+
+### Added Standard Library Modules
+
+- **[`std/sqlite.ichor`](std/sqlite.ichor)** — Production SQLite3 client via zero-header runtime `dlopen` (`/usr/lib/libsqlite3.dylib` on macOS, `libsqlite3.so.0` on Linux): `SqliteDb`, `SqliteStmt`, parameterized `bind_i64/f64/str/blob/null`, `step/reset/finalize`, typed column readers (`col_i64/f64/str/blob/name/type/is_null`), `enable_wal`, `busy_timeout`, `begin/commit/rollback`, `changes`, `last_insert_rowid`, `errmsg`, capability-gated under `with fs.Read, fs.Write`.
+- **[`std/pg.ichor`](std/pg.ichor)** — 100% pure-Ichor **PostgreSQL Wire Protocol v3.0** client (`PgClient`, `PgResult`): Startup, Trust/Cleartext/MD5/**full RFC 7677 `SCRAM-SHA-256`** (CSPRNG nonce, PBKDF2-HMAC-SHA256, ClientProof & `ServerSignature` verification), Simple Query (`'Q'`) and SQL-injection-proof **Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Sync`)**, `RowDescription`, `DataRow` (NULL `-1`), `ErrorResponse` (SQLSTATE + message), transactions, capability-gated under `with net.Connect`.
+- **[`std/mysql.ichor`](std/mysql.ichor)** — 100% pure-Ichor **MySQL / MariaDB Protocol v10** client (`MysqlClient`, `MysqlResult`): `HandshakeV10`, **`caching_sha2_password`** (MySQL 8.0/8.4 default) + `mysql_native_password` + `AuthSwitchRequest`, `COM_PING`, `COM_QUERY`, `COM_QUIT`, `OK`/`ERR`/`EOF` packets, `affected_rows`, `last_insert_id`, `ColumnDefinition41`, `TextResultsetRow` (`0xFB` NULL).
+- **[`std/redis.ichor`](std/redis.ichor)** — 100% pure-Ichor **Redis / Valkey RESP2 & RESP3** client (`RedisClient`, `RedisVal`): binary-safe RESP encoder & buffered decoder (`+`, `-`, `:`, `$`, `*`, `_`, `#`, `,`, `%`, `~`), `auth`, `auth_user`, `ping`, `select`, `set`, `set_ex`, `get`, `del`, `exists`, `incr`, `incrby`, `hset`/`hget`/`hdel`, `lpush`/`rpush`/`lpop`/`rpop`/`lrange`, `sadd`/`smembers`, and generic `exec`.
+- **[`std/http.ichor`](std/http.ichor)** — 100% pure-Ichor **HTTP/1.1 Client & Server** (`HttpResponse`, `HttpRequest`): `http.get`, `http.post`, `http.request`, case-insensitive headers, `Content-Length`, **`Transfer-Encoding: chunked`**, plus server `http.read_request` / `http.write_response`.
+- **[`std/net.ichor`](std/net.ichor) & [`std/crypto.ichor`](std/crypto.ichor)**: Added POSIX TCP server/framing primitives (`net.tcp_listen`, `tcp_accept`, `tcp_local_port`, `tcp_recv_exact`, `tcp_send_str`), process primitives (`sys.fork`, `wait_pid`, `exit_now`), and pure-Ichor RFC/FIPS crypto (`hmac_sha256`, `pbkdf2_hmac_sha256`, `sha1_raw/hex`, `md5_raw/hex`, `random_bytes`).
+
+### Compiler & Verification Upgrades
+
+- **Type-directed local/param struct capability resolution** in [`compiler/ichorc.ichor`](compiler/ichorc.ichor): tracks struct types of locals & parameters (`g_oct_loc_st`) so methods with shared names across different stdlib structs (`SqliteDb.close` vs `PgClient.close` vs `MysqlClient.exec`) resolve with **zero cross-struct capability false positives** while keeping full soundness.
+- **30/30 Soundness & Stdlib Audit** ([`tests/soundness_audit.ichor`](tests/soundness_audit.ichor)): Audit 29 verifies capability rejection of `sqlite.open`/`net.tcp_listen`/`pg.connect` inside `with pure`; Audit 30 runs [`tests/stdlib_db_http_test.ichor`](tests/stdlib_db_http_test.ichor) (6/6 suites across real `libsqlite3` + real loopback TCP servers).
+- **Live Official Database CI Job** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)): Runs [`tests/live_db_ci_test.ichor`](tests/live_db_ci_test.ichor) against real `postgres:16-alpine` (enforced `scram-sha-256`), `mysql:8.0`, `redis:7-alpine`, and `libsqlite3.so.0` on every commit.
+
+### Verified Cross-Arch Bit-Identical SHA-256 Checksums (`v0.3.0`)
+
+```text
+f3a0541d350384aff2939bca44d12a377d7e9a3c79b931575d19f4c8c06a1051  ichor-0.3.0-darwin-arm64 (842,937 B)
+a25f6a943754d3bf15f9b32510636a65179a30c6023c78848452cd0393aaf223  ichor-0.3.0-linux-x64    (1,182,672 B)
+3619bc6d40e7798ebb9c72882497afd2b558446fee0325512e33a6c6a50ea907  ichor-0.3.0-linux-arm64  (854,992 B)
+```
+
+---
+
 ## [0.2.0] - 2026-12-30
 
 ### Summary — 0% LLVM, 0% Clang, Strict Frontend Hardening & 28/28 Fuzzing Audit

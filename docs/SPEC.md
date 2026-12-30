@@ -1,6 +1,6 @@
-# Ichor Language Specification (v0.2.0 — 0% LLVM, 100% Pure-Ichor Self-Hosted)
+# Ichor Language Specification (v0.3.0 — 0% LLVM, 100% Pure-Ichor Self-Hosted)
 
-**Every single feature documented below is implemented, self-hosted (`Stage-1 == Stage-2` native executables under `PATH=/nonexistent`), and machine-verified in [`compiler/ichorc.ichor`](../compiler/ichorc.ichor), [`runtime/runtime.ichor`](../runtime/runtime.ichor), [`tests/run_all.ichor`](../tests/run_all.ichor), [`tests/soundness_audit.ichor`](../tests/soundness_audit.ichor) (28/28), [`tests/compiler_fuzz.ichor`](../tests/compiler_fuzz.ichor), and [`tests/diff_fuzz.ichor`](../tests/diff_fuzz.ichor). Zero unimplemented claims, zero LLVM/Clang, zero Go/C/Rust/Python/Shell/JS/HTML/CSS files in the repository.**
+**Every single feature documented below is implemented, self-hosted (`Stage-1 == Stage-2` native executables under `PATH=/nonexistent`), and machine-verified in [`compiler/ichorc.ichor`](../compiler/ichorc.ichor), [`runtime/runtime.ichor`](../runtime/runtime.ichor), [`tests/run_all.ichor`](../tests/run_all.ichor), [`tests/soundness_audit.ichor`](../tests/soundness_audit.ichor) (30/30), [`tests/compiler_fuzz.ichor`](../tests/compiler_fuzz.ichor), [`tests/diff_fuzz.ichor`](../tests/diff_fuzz.ichor), [`tests/stdlib_db_http_test.ichor`](../tests/stdlib_db_http_test.ichor), and [`tests/live_db_ci_test.ichor`](../tests/live_db_ci_test.ichor). Zero unimplemented claims, zero LLVM/Clang, zero Go/C/Rust/Python/Shell/JS/HTML/CSS files in the repository.**
 
 ## 1. Architecture & Six Guarantees
 
@@ -38,13 +38,17 @@
 - **Collections (`std.collections`, `std.bytes`)**: Bounds-checked & Octagon-elided `Vec[T]` and `Bytes`, 16-way SIMD SwissTable `Map`, 8-ary Floyd `BinaryHeap`, `StrVec`, `StrMap`, `StringBuilder`, bump `Arena`.
 - **Math (`std.math`)**: `math.{sqrt, sin, cos, abs, floor, ceil, exp, log, pow, min, max}` lowered directly to native ARM64/x86-64 `f64` instructions & `libm`, plus `math.clamp_f64`, `math.hypot`.
 - **Sorting (`std.sort`)**: `sort.asc` (128-way IPS4o block-buffered LSD Radix Sort), `sort.is_sorted`, `sort.binary_search`.
-- **Hashing, Crypto & Codecs (`std.hash`, `std.crypto`, `std.enc`)**: Native HW CRC-32C (`CRC32CX` on ARM64, `CRC32` SSE4.2 on x86-64), NIST FIPS 180-4 SHA-256, Base64 codec.
-- **Strict RFC 8259 JSON (`std.json`)**: Rejects leading zeros (`01`), trailing dots (`1.`), incomplete exponents (`1e+`), invalid escapes (`\q`, short `\u123`), trailing commas, empty input, and trailing tokens; provides `doc.is_valid()`, `doc.len()`, `doc.get_i64(key, def)`, `doc.get_str(key)`, `doc.at_get_i64(idx, key, def)`, `doc.at_get_str(idx, key)`.
-- **Networking, UI & OS (`std.net`, `std.ui`, `std.str`, `std.fs`, `std.sys`, `std.time`)**: POSIX TCP sockets (`net.tcp_connect`), declarative Wasm32 binary DOM UI (`std/ui.ichor`), `str.{len, eq, byte_at, slice, concat, from_i64, to_i64, from_f64, to_f64, starts_with, contains}`, `fs.{read_text, write_text, write_bytes, write_exec}`, `sys.{argc, arg, exec, exec_timed, last_time_ns, last_rss_kib}`, `time.now_ns()`.
+- **Hashing, Crypto & Codecs (`std.hash`, `std.crypto`, `std.enc`)**: Native HW CRC-32C (`CRC32CX` on ARM64, `CRC32` SSE4.2 on x86-64), NIST FIPS 180-4 SHA-256 (`sha256_raw/bytes/str`) & SHA-1 (`sha1_raw/hex`), RFC 2104 `hmac_sha256`, RFC 2898 / 7677 `pbkdf2_hmac_sha256`, RFC 1321 `md5_raw/hex`, CSPRNG `random_bytes`, and Base64 codec.
+- **Database Clients (`std.sqlite`, `std.pg`, `std.mysql`, `std.redis`)**:
+  - **`std.sqlite`**: Zero-header `dlopen("libsqlite3")` parameterized SQLite3 client (`SqliteDb`, `SqliteStmt`, `bind_i64/f64/str/blob/null`, WAL, transactions/rollback, `with fs.Read, fs.Write`).
+  - **`std.pg`**: 100% pure-Ichor PostgreSQL Wire Protocol v3.0 client (`PgClient`, `PgResult`, Trust/Cleartext/MD5/full RFC 7677 `SCRAM-SHA-256` w/ `ServerSignature` verification, Simple Query + Extended `Parse/Bind/Describe/Execute/Sync` parameterized queries, NULLs, SQLSTATE, transactions, `with net.Connect`).
+  - **`std.mysql`**: 100% pure-Ichor MySQL / MariaDB Protocol v10 client (`MysqlClient`, `MysqlResult`, `HandshakeV10`, `caching_sha2_password` + `mysql_native_password` + `AuthSwitchRequest`, `COM_PING`, `COM_QUERY`, `OK`/`ERR`/`EOF`, NULLs, `with net.Connect`).
+  - **`std.redis`**: 100% pure-Ichor Redis / Valkey RESP2 & RESP3 client (`RedisClient`, `RedisVal`, `AUTH`, `PING`, `SET`/`SET EX`/`GET`, `INCR`/`INCRBY`, `DEL`, `HSET`/`HGET`, `LPUSH`/`RPUSH`/`LRANGE`, `SADD`/`SMEMBERS`, `exec`, `with net.Connect`).
+- **Networking, HTTP, UI & OS (`std.net`, `std.http`, `std.ui`, `std.str`, `std.fs`, `std.sys`, `std.time`)**: POSIX TCP client & server (`net.tcp_connect/listen/accept/local_port/send/send_str/recv/recv_exact/close`), HTTP/1.1 client & server (`http.get/post/request/read_request/write_response`, `Transfer-Encoding: chunked`), declarative Wasm32 binary DOM UI (`std/ui.ichor`), `str.*`, `fs.*`, `sys.{argc, arg, exec, exec_timed, fork, wait_pid, exit_now, sleep_ms}`, `time.now_ns()`.
 
-## 4. Honest Current Scope & Non-Goals (v0.2.0)
+## 4. Honest Current Scope & Non-Goals (v0.3.0)
 
-To be completely transparent about what v0.2.0 does **not** yet include:
+To be completely transparent about what v0.3.0 does **not** yet include:
 - Single-threaded execution model (no threads, channels, or `async/await` runtime yet).
 - No package manager, DWARF debug info, or LSP yet.
 - Memory safety uses escape-aware lexical RAII + `take` move tracking rather than a full Rust-style lifetime/alias borrow checker; escaping heap strings (`str.concat`) and escaping cyclic graphs are not ref-counted or GC'd.
