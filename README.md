@@ -5,15 +5,15 @@
 </p>
 
 <p align="center">
-  <strong>0% LLVM · 0% Clang · 0% <code>ld</code>/<code>as</code>/<code>codesign</code> · 100% Pure-Ichor Repository (0% Go · C · Rust · Python · Shell · JS/HTML/CSS) · Built-In <code>std.sqlite</code> / <code>std.pg</code> (SCRAM-SHA-256) / <code>std.mysql</code> / <code>std.redis</code> / <code>std.http</code> · Cross-Arch Bit-Identical · 30/30 Soundness &amp; Fuzzing Suite</strong>
+  <strong>0% LLVM · 0% Clang · 0% <code>ld</code>/<code>as</code>/<code>codesign</code> · 100% Pure-Ichor Repository (0% Go · C · Rust · Python · Shell · JS/HTML/CSS) · Built-In <code>std.sqlite</code> / <code>std.pg</code> (SCRAM-SHA-256) / <code>std.mysql</code> / <code>std.redis</code> / <code>std.http</code> · Cross-Arch Bit-Identical · 31/31 Soundness &amp; Verifier Oracle Suite</strong>
 </p>
 
 <p align="center">
   <a href="https://ichorlang.org"><strong>Official Website — ichorlang.org (Rendered Live by <code>std/ui.ichor</code> in Wasm32)</strong></a> ·
   <a href="docs/BROWSER.md"><strong>100% Pure-Ichor Web Browser</strong></a> ·
   <a href="std/ui.ichor"><code>std/ui.ichor</code> Wasm32 UI Lib</a> ·
-  <a href="docs/SPEC.md">Language Spec (v0.3.0)</a> ·
-  <a href="docs/VS_GRACE.md">Honest Benchmarks &amp; 30/30 Audit</a> ·
+  <a href="docs/SPEC.md">Language Spec (v0.3.1)</a> ·
+  <a href="docs/VS_GRACE.md">Honest Benchmarks &amp; 31/31 Audit</a> ·
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
@@ -49,11 +49,11 @@ Ichor v0.2.0 replaces LLVM/Clang entirely with a **15,373-line pure-`.ichor` nat
 
 Every v0.2.0 compiler binary is **bit-for-bit identical** regardless of whether it was compiled natively on Apple Silicon macOS ARM64, cross-compiled on Linux x86-64 (`PATH=/nonexistent`, zero Clang), **or independently reproduced via Ken Thompson Diverse Double-Compiling (DDC) from the human-inspectable text-only `v0.1.1` LLVM IR seed** (`git show v0.1.1:bootstrap/ichor_stage0.ll.gz`):
 
-| Target | Raw Binary | Gzip Seed (`bootstrap/`) | Verified SHA-256 (Identical Across macOS ARM64, Linux x86-64 & v0.1.1 DDC) |
+| Target | Raw Binary | Gzip Seed (`bootstrap/`) | Verified `v0.3.1` SHA-256 (Bit-Identical Across macOS ARM64 & Linux x86-64) |
 |---|---:|---:|---|
-| **`macos-arm64`** | 842,937 B | 207 KiB (`ichor_stage0.macos-arm64.gz`) | `f3a0541d350384aff2939bca44d12a377d7e9a3c79b931575d19f4c8c06a1051` |
-| **`linux-x64`** | 1,182,672 B | 237 KiB (`ichor_stage0.linux-x64.gz`) | `a25f6a943754d3bf15f9b32510636a65179a30c6023c78848452cd0393aaf223` |
-| **`linux-arm64`** | 854,992 B | 201 KiB (`ichor_stage0.linux-arm64.gz`) | `3619bc6d40e7798ebb9c72882497afd2b558446fee0325512e33a6c6a50ea907` |
+| **`macos-arm64`** | 908,985 B | 226 KiB (`ichor_stage0.macos-arm64.gz`) | `6695770289e342aa6e015fc7ff9bcb32568218aa8ec24ae2d13bd229b430611f` |
+| **`linux-x64`** | 1,248,472 B | 257 KiB (`ichor_stage0.linux-x64.gz`) | `b63a3eb8539a3de2f4bb7b9332f6b1e10e6c4f7e72a48b1f0617af515921a85a` |
+| **`linux-arm64`** | 920,792 B | 219 KiB (`ichor_stage0.linux-arm64.gz`) | `0d36a8f4f92bcf6431b861b6c9cd0a1531a7221cd24eb3f932754f292e8a8545` |
 
 ---
 
@@ -80,7 +80,7 @@ Measured live on **Apple Silicon (`mica`, macOS arm64)** under `PATH=/nonexisten
 
 ---
 
-## Zero Cheats, Zero Silent Parser Holes — 30 / 30 Soundness, Fuzzing & Stdlib Audit
+## Zero Cheats, Zero Silent Parser Holes — 31 / 31 Soundness, Verifier Oracle, Fuzzing & Stdlib Audit
 
 [`tests/soundness_audit.ichor`](tests/soundness_audit.ichor) runs on every CI commit (`ubuntu-latest` + `macos-latest`, **zero Clang installed**) in **100% pure Ichor**:
 
@@ -91,6 +91,7 @@ Measured live on **Apple Silicon (`mica`, macOS arm64)** under `PATH=/nonexisten
 - **Audit 27 (Adversarial Compiler Crash/Hang Fuzzer — [`tests/compiler_fuzz.ichor`](tests/compiler_fuzz.ichor))**: Feeds **211 crafted pathological, deeply-nested (320-deep `(((`, `{{{`, `---`, `if`), PRNG-token, and byte-mutated programs** to `PATH=/nonexistent ./build/ichor check` — **0 crashes, 0 hangs, 0 silent accepts**.
 - **Audit 28 (Differential Codegen & ABI Fuzzer — [`tests/diff_fuzz.ichor`](tests/diff_fuzz.ichor))**: Stress-tests 20-arg mixed GPR/FPR stack-arg ABI, 32 simultaneously live variables across calls & loops, 50,000-step 8-arg & 10-arg stack-arg `become` self-tailcalls, and **256 randomized generated loop/bitwise/div/mod kernels** against an independent pure-Ichor reference interpreter — **identical checksum `8222573548489961324` on both macOS ARM64 and Linux x86-64**.
 - **Audits 29–30 (Stdlib Database & HTTP Clients + Capability Enforcement — [`tests/stdlib_db_http_test.ichor`](tests/stdlib_db_http_test.ichor))**: Type-directed capability enforcement rejecting `sqlite.open`/`net.tcp_listen`/`pg.connect` inside `with pure` (with zero cross-struct false positives), plus real `libsqlite3` (WAL, BLOB/NULL/f64, rollback, SQLi defense), real loopback TCP PostgreSQL v3 SCRAM-SHA-256 + Extended Query, MySQL v10 `caching_sha2_password`, Redis RESP2/3, HTTP/1.1 client/server chunked encoding, and RFC/FIPS crypto vectors — plus a dedicated CI job ([`tests/live_db_ci_test.ichor`](tests/live_db_ci_test.ichor)) against **live official `postgres:16`, `mysql:8.0`, and `redis:7` containers**.
+- **Audit 31 (Machine-Checkable Verifier Soundness Oracle & Fuzzer — [`tests/verifier_fuzz.ichor`](tests/verifier_fuzz.ichor))**: Closes [Issue #5](https://github.com/yetone/ichor/issues/5) and 27 verifier soundness bugs with **46 crafted exploit regressions** (exact `match`/`if`/`&&`/`||`/`break` joins, RHS-before-LHS assign & argument evaluation order, global mutation across calls/loops, `f64`/struct-`len()` spoofing, closure capture & first-class contract coercion, lexical shadowing, generic monomorphization re-verification) plus **256 randomized adversarial programs** where every compiler-accepted program is executed natively and verified against runtime `requires`/`ensures`/division assertions (**37 accepted & 100% runtime-verified, 219 rejected, 0 unsound accepts**).
 
 ---
 
@@ -130,14 +131,14 @@ Want to verify the seed without trusting any binary (Ken Thompson Diverse Double
 
 ---
 
-## Verified Capabilities & Honest Scope (v0.3.0)
+## Verified Capabilities & Honest Scope (v0.3.1)
 
-| Dimension | Ichor 0.3.0 (100% Pure `.ichor` Repository) |
+| Dimension | Ichor 0.3.1 (100% Pure `.ichor` Repository) |
 |---|---|
 | **Zero-Dependency Backend** | Pure-Ichor SSA MIR + MIR Optimizer + ARM64 & x86-64 encoders/regalloc/hot-slot promotion + direct Mach-O (embedded SHA-256 `LC_CODE_SIGNATURE`) + direct Linux ELF64 dynamic linker + zero-dep Wasm32 — **0% LLVM, 0% Clang, 0% `ld`/`as`/`codesign`** |
-| **Language Purity** | Compiler, runtime, `std.ui` Wasm32 UI lib, bootstrapper, test runner, Wasm32 VM, 28/28 soundness + fuzzers, benchmark suites, site generator, and web browser — **0 `.go`, 0 `.c`, 0 `.h`, 0 `.rs`, 0 `.py`, 0 `.sh`, 0 `.js`, 0 `.html`, 0 `.css`** |
-| **Type System & Diagnostics** | Strict lexer/parser (256-depth nesting guard, zero silent skips), multi-file `file:line:col` source-line + `^` caret diagnostics, duplicate-def & missing-return checking, `take` loop-move checking, `Ptr` user-code lockdown, exhaustive `match`, monomorphized generics, capturing closures, multi-file `use` modules |
-| **Sound Static Verifier** | $2n \times 2n$ Antoine Miné Integer Octagon DBM with `oct_forget`, overflow-safe clamping, alias-aware container bounds, closed-world `ensures`, relational `requires`, and fixed-point transitive `with` capabilities (native + Wasm32) |
+| **Language Purity** | Compiler, runtime, `std.ui` Wasm32 UI lib, bootstrapper, test runner, Wasm32 VM, 31/31 soundness + verifier oracle + fuzzers, benchmark suites, site generator, and web browser — **0 `.go`, 0 `.c`, 0 `.h`, 0 `.rs`, 0 `.py`, 0 `.sh`, 0 `.js`, 0 `.html`, 0 `.css`** |
+| **Type System & Diagnostics** | Strict lexer/parser (256-depth nesting guard, zero silent skips), multi-file `file:line:col` source-line + `^` caret diagnostics, duplicate-def & missing-return checking, `take` loop-move checking, `Ptr` user-code lockdown, true lexical block/arm scoping, exhaustive `match`, monomorphized generics, capturing closures, multi-file `use` modules |
+| **Sound Static Verifier** | $2n \times 2n$ Antoine Miné Integer Octagon abstract interpreter with exact LUB joins (`if`/`match`/`&&`/`||`/`break`), control-flow $\bot$, lexical alpha-renaming, exact evaluation-order snapshotting, overflow-safe clamping, alias-aware container bounds, closed-world `ensures`, relational `requires`, fixed-point transitive `with` capabilities (native + Wasm32), and a machine-checkable randomized soundness oracle (`tests/verifier_fuzz.ichor`) |
 | **Honest Current Non-Goals** | Single-threaded (no threads/async/LSP/DWARF yet); lexical escape-aware RAII + `take` move checking rather than a full Rust lifetime borrow checker; Windows PE/COFF target not yet implemented; hardware SHA-256 / NEON Base64 encoders not yet ported to the zero-LLVM backend (runs portable scalar); compute-bound scalar loops are ~1.3×–1.8× slower than LLVM `-O3` in exchange for 14–22 ms builds and zero external toolchain. |
 
 ## License

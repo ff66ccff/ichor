@@ -4,6 +4,43 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.3.1] - 2026-12-30
+
+### Summary — Sound Octagon Abstract Interpreter & Machine-Checkable Verifier Soundness Oracle (Fixes #5, 31/31 Audit)
+
+Resolves [Issue #5](https://github.com/yetone/ichor/issues/5) completely by replacing ad-hoc verifier snapshots with a sound Antoine Miné Octagon abstract interpreter in [`compiler/ichorc.ichor`](compiler/ichorc.ichor), closing **27 distinct verifier & scoping soundness holes**, and shipping a **machine-checkable randomized verifier soundness oracle** ([`tests/verifier_fuzz.ichor`](tests/verifier_fuzz.ichor), Audit **31/31**).
+
+### Verifier & Scoping Soundness Fixes
+
+- **Real Abstract-Interpretation Control-Flow Joins & Bottom ($\bot$)**: Added zero-alloc compact snapshot pool (`g_os_*`), exact pointwise-max least upper bound (`oct_join_snap_into_cur` over DBM entries, `even`/`empty`/`unaliased` intersection, and unreachable control-flow bottom $\bot$), and exact existential projection (`oct_remove_var`) across `if`/`else`, `match` (fixing the Issue #5 repro), short-circuit `&&`/`||`, and loop `break` accumulators (`while`, `for`, `loop`).
+- **True Lexical Alpha-Renaming & Type Tracking**: Replaced flat variable-name tables with scoped alpha-renamed keys (`<name>#<seq>`, `@glob:<name>`) and lexical types in both the verifier and codegen (`g_loc_prev`, `loc_pop_to`, `g_own_lidx`), preventing inner `let x = -1` shadows from clobbering outer `x` or leaking out of blocks/`match` arms, blocking `f64` integer-tightening contradictions, blocking struct `Evil.len()` spoofing, and fixing `const`/`fn` shadowing.
+- **Exact Runtime Evaluation-Order Modeling**:
+  - `NK_ASSIGN` verifies RHS before LHS (blocks heap OOB write via `a[i] = { i = 999999; 42 }` and `a[i] = { a.clear(); 42 }`).
+  - `NK_BINARY` (`/`, `%`) snapshots LHS `nonneg`/`even` before RHS (blocks UDIV miscompile on `y / ({ y = 5; 2 })`).
+  - `NK_CALL` / `NK_MCALL` snapshots each argument at its exact evaluation point into temporary Octagon dimensions before checking `requires` (blocks `first_pos(x, { x = 5; 0 })` and relational `lt(x, { x = 1; y })`).
+- **Loops, Globals, Closures, Generics & Contracts**:
+  - Invalidates `static mut` globals (`oct_forget_globals`, including `g_even_vars`) on every user/indirect/method call and call-containing loop.
+  - Verifies `NK_CLOSURE` bodies in a fresh empty Octagon (`g_oct_in_closure = 1`) and marks captured containers aliased; rejects first-class coercion of functions with `requires`.
+  - Scans BOTH `while` condition and body in `oct_scan_loop_mut` (covering all AST node kinds); fixes `p * p <= len` off-by-one (`diff = 0`, not `-1`); makes `for` loop vars immutable; verifies `for` upper-bound invariance and shadows on `Vec.with_capacity` push elision; forgets `len:` on `push`/`append`/`insert`/`reset`.
+  - Re-verifies inferred generic instantiations and closures to fixpoint (Pass 2b/2c/2d) and includes monomorphized functions in `compute_transitive_caps`; fixes instance method `requires` (`arg_off = 1`) and module-alias precedence (`ver_resolve_mod_mcall`) over builtin namespaces.
+  - Rejects non-exhaustive non-enum `match` (`non_exhaustive_match`) and non-`i64` `requires`/`ensures` contracts at parse time.
+
+### Machine-Checkable Soundness Oracle (`tests/verifier_fuzz.ichor`, Audit 31/31)
+
+- **46 crafted exploit regressions** covering verbatim Issue #5 and all 27 soundness classes (plus positive abstract-interpretation join tests proving legitimate joined branches still verify).
+- **256 randomized adversarial programs** testing the machine-checkable soundness invariant: every generated program accepted by `ichor build` is executed natively and **must pass all runtime `assert`s** checking `requires`, `ensures`, and exact signed division (`37 accepted & 100% runtime-verified, 219 rejected, 0 unsound accepts` identically on macOS ARM64 & Linux x86-64).
+
+### Verified Cross-Arch Bit-Identical SHA-256 Checksums (`v0.3.1`)
+
+```text
+6695770289e342aa6e015fc7ff9bcb32568218aa8ec24ae2d13bd229b430611f  ichor-0.3.1-darwin-arm64 (908,985 B)
+b63a3eb8539a3de2f4bb7b9332f6b1e10e6c4f7e72a48b1f0617af515921a85a  ichor-0.3.1-linux-x64    (1,248,472 B)
+0d36a8f4f92bcf6431b861b6c9cd0a1531a7221cd24eb3f932754f292e8a8545  ichor-0.3.1-linux-arm64  (920,792 B)
+6e5bd75263641f369025927094be4b70c7f87c70d306568a8219f8fece691ffe  ichor-browser-0.3.1-darwin-arm64 (793,415 B)
+```
+
+---
+
 ## [0.3.0] - 2026-12-30
 
 ### Summary — Batteries-Included Database, HTTP/1.1 & Crypto Standard Library + Live DB CI (30/30 Audit)

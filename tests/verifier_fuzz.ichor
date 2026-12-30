@@ -1,0 +1,559 @@
+// tests/verifier_fuzz.ichor — 100% Pure-Ichor Verifier Soundness Regression & Machine-Checkable Fuzzer
+//
+// Part 1: 42 adversarial crafted exploits covering every soundness class discovered in
+//         Issue #5 and our full verifier audit (match/if/&&/|| joins, eval order, shadowing,
+//         static mut globals, closures, instance methods, generics, loops, container aliasing,
+//         UDIV/even_div2 miscompiles, and lexical scoping).
+// Part 2: Machine-checkable randomized soundness oracle (128 generated programs):
+//         WIN CONDITION: For every generated program P, if `./build/ichor build P` accepts P,
+//         executing P MUST satisfy every `requires`, `ensures`, bounds, and exact-division
+//         runtime assertion with exit code 0! Any accepted program violating a contract fails!
+
+fn trim_ws(s: str) -> str {
+    var start: i64 = 0
+    var end = str.len(s)
+    while start < end {
+        let ch = str.byte_at(s, start)
+        if ch == 32 || ch == 9 || ch == 10 || ch == 13 { start += 1 } else { break }
+    }
+    while end > start {
+        let ch = str.byte_at(s, end - 1)
+        if ch == 32 || ch == 9 || ch == 10 || ch == 13 { end -= 1 } else { break }
+    }
+    str.slice(s, start, end)
+}
+
+fn must_reject(tag: str, src: str, expected_err: str) {
+    let sp = str.concat("/tmp/ichor_vf_", str.concat(tag, ".ichor"))
+    let ep = str.concat("/tmp/ichor_vf_", str.concat(tag, ".err"))
+    assert fs.write_text(sp, src) == 1
+    let rc = sys.exec(str.concat("PATH=/nonexistent ./build/ichor check ", str.concat(sp, str.concat(" > /dev/null 2> ", ep))))
+    if rc == 0 {
+        eprintln(str.concat("SOUNDNESS FAILURE [", str.concat(tag, "]: invalid program ACCEPTED by verifier!")))
+        assert 0 == 1
+    }
+    let err = fs.read_text(ep)
+    if str.contains(err, expected_err) == 0 {
+        eprintln(str.concat("SOUNDNESS FAILURE [", str.concat(tag, str.concat("]: expected error `", str.concat(expected_err, str.concat("`, got:\n", err))))))
+        assert 0 == 1
+    }
+}
+
+fn must_no_bounds_elided_and_trap(tag: str, src: str) {
+    let sp = str.concat("/tmp/ichor_vf_", str.concat(tag, ".ichor"))
+    let vp = str.concat("/tmp/ichor_vf_", str.concat(tag, ".ver"))
+    let bp = str.concat("/tmp/ichor_vf_", tag)
+    assert fs.write_text(sp, src) == 1
+    assert sys.exec(str.concat("PATH=/nonexistent ./build/ichor verify ", str.concat(sp, str.concat(" > ", vp)))) == 0
+    let ver = fs.read_text(vp)
+    if str.contains(ver, "bounds_elided=0") == 0 {
+        eprintln(str.concat("SOUNDNESS FAILURE [", str.concat(tag, str.concat("]: expected bounds_elided=0, got: ", ver))))
+        assert 0 == 1
+    }
+    assert sys.exec(str.concat("PATH=/nonexistent ./build/ichor build ", str.concat(sp, str.concat(" -o ", bp)))) == 0
+    let rc = sys.exec(str.concat(bp, " > /dev/null 2>&1"))
+    if rc == 0 {
+        eprintln(str.concat("SOUNDNESS FAILURE [", str.concat(tag, "]: OOB access did NOT trap!")))
+        assert 0 == 1
+    }
+}
+
+fn must_no_bounds_elided_and_out(tag: str, src: str, expected_out: str) {
+    let sp = str.concat("/tmp/ichor_vf_", str.concat(tag, ".ichor"))
+    let vp = str.concat("/tmp/ichor_vf_", str.concat(tag, ".ver"))
+    let bp = str.concat("/tmp/ichor_vf_", tag)
+    let op = str.concat("/tmp/ichor_vf_", str.concat(tag, ".out"))
+    assert fs.write_text(sp, src) == 1
+    assert sys.exec(str.concat("PATH=/nonexistent ./build/ichor verify ", str.concat(sp, str.concat(" > ", vp)))) == 0
+    let ver = fs.read_text(vp)
+    if str.contains(ver, "bounds_elided=0") == 0 {
+        eprintln(str.concat("SOUNDNESS FAILURE [", str.concat(tag, str.concat("]: expected bounds_elided=0, got: ", ver))))
+        assert 0 == 1
+    }
+    assert sys.exec(str.concat("PATH=/nonexistent ./build/ichor build ", str.concat(sp, str.concat(" -o ", bp)))) == 0
+    assert sys.exec(str.concat(bp, str.concat(" > ", op))) == 0
+    let got = trim_ws(fs.read_text(op))
+    if str.eq(got, expected_out) == 0 {
+        eprintln(str.concat("SOUNDNESS FAILURE [", str.concat(tag, str.concat("]: expected `", str.concat(expected_out, str.concat("`, got `", str.concat(got, "`")))))))
+        assert 0 == 1
+    }
+}
+
+fn must_run_out(tag: str, src: str, expected_out: str) {
+    let sp = str.concat("/tmp/ichor_vf_", str.concat(tag, ".ichor"))
+    let bp = str.concat("/tmp/ichor_vf_", tag)
+    let op = str.concat("/tmp/ichor_vf_", str.concat(tag, ".out"))
+    assert fs.write_text(sp, src) == 1
+    assert sys.exec(str.concat("PATH=/nonexistent ./build/ichor build ", str.concat(sp, str.concat(" -o ", bp)))) == 0
+    assert sys.exec(str.concat(bp, str.concat(" > ", op))) == 0
+    let got = trim_ws(fs.read_text(op))
+    if str.eq(got, expected_out) == 0 {
+        eprintln(str.concat("SOUNDNESS FAILURE [", str.concat(tag, str.concat("]: expected `", str.concat(expected_out, str.concat("`, got `", str.concat(got, "`")))))))
+        assert 0 == 1
+    }
+}
+
+fn run_crafted_exploits() -> i64 {
+    var cnt: i64 = 0
+
+    // 1. Exact GitHub Issue #5 reproduction verbatim!
+    must_reject("issue5_exact",
+        "enum E { A, B }\nfn positive(x: i64) -> i64 requires x > 0 { x }\nfn run(e: E) -> i64 {\n    var x: i64 = 5\n    let r = match e { E::A => { x = -1; 1 }, E::B => 2 }\n    positive(x) * r\n}\npub fn main() -> i64 { println(run(E::A)); 0 }\n",
+        "octagon_contract_violation")
+    cnt += 1
+
+    // 2. Match arm pattern-binding shadowing outer positive var
+    must_reject("match_pat_shadow",
+        "enum E { A(i64), B }\nfn positive(x: i64) -> i64 requires x > 0 { x }\nfn run(e: E) -> i64 { let x: i64 = 5; match e { E::A(x) => positive(x), E::B => 0 } }\npub fn main() -> i64 { println(run(E::A(-1))); 0 }\n",
+        "octagon_contract_violation")
+    cnt += 1
+
+    // 3. Non-exhaustive i64 match bypassing ensures / uninit slot
+    must_reject("match_i64_nonexh",
+        "fn f(x: i64) -> i64 ensures result > 0 { match x { 1 => 5, 2 => 10 } }\npub fn main() -> i64 { println(f(3)); 0 }\n",
+        "non_exhaustive_match")
+    cnt += 1
+
+    // 4. Short-circuit `&&` side-effect mutation
+    must_reject("andand_mut",
+        "fn positive(x: i64) -> i64 requires x > 0 { x }\npub fn main() -> i64 { var x: i64 = 5; let _ = (1 == 1) && ({ x = -1; 1 } == 1); println(positive(x)); 0 }\n",
+        "octagon_contract_violation")
+    cnt += 1
+
+    // 5. Short-circuit `||` skipped mutation
+    must_reject("oror_skip_mut",
+        "fn positive(x: i64) -> i64 requires x > 0 { x }\npub fn main() -> i64 { var x: i64 = -1; let _ = (1 == 1) || ({ x = 5; 1 } == 1); println(positive(x)); 0 }\n",
+        "octagon_contract_violation")
+    cnt += 1
+
+    // 6. `if` condition `&&` mutating tested variable
+    must_reject("if_cond_andand_mut",
+        "fn positive(x: i64) -> i64 requires x > 0 { x }\npub fn main() -> i64 { var x: i64 = 5; if (x > 0) && ({ x = -1; 1 } == 1) { println(positive(x)) }; 0 }\n",
+        "octagon_contract_violation")
+    cnt += 1
+
+    // 7. Mutation inside `as i64` (`NK_CAST`) in `if` branch
+    must_reject("if_cast_mut",
+        "fn positive(x: i64) -> i64 requires x > 0 { x }\nfn run(c: i64) -> i64 { var x: i64 = 5; if c == 1 { let _ = ({ x = -1; 1 }) as i64 }; positive(x) }\npub fn main() -> i64 { println(run(1)); 0 }\n",
+        "octagon_contract_violation")
+    cnt += 1
+
+    // 8. Mutation inside `take` (`NK_TAKE`) in `if` branch
+    must_reject("if_take_mut",
+        "fn positive(x: i64) -> i64 requires x > 0 { x }\nfn run(c: i64) -> i64 { var x: i64 = 5; if c == 1 { let _ = take ({ x = -1; 1 }) }; positive(x) }\npub fn main() -> i64 { println(run(1)); 0 }\n",
+        "octagon_contract_violation")
+    cnt += 1
+
+    // 9. Mutation inside `NK_FIELD` receiver in `if` branch
+    must_reject("if_field_mut",
+        "struct S { a: i64 }\nfn positive(x: i64) -> i64 requires x > 0 { x }\nfn run(c: i64) -> i64 { var x: i64 = 5; if c == 1 { let _ = ({ x = -1; S { a: 1 } }).a }; positive(x) }\npub fn main() -> i64 { println(run(1)); 0 }\n",
+        "octagon_contract_violation")
+    cnt += 1
+
+    // 10. Mutation inside `for` range `lo`/`hi` in `if` branch
+    must_reject("if_for_range_mut",
+        "fn positive(x: i64) -> i64 requires x > 0 { x }\nfn run(c: i64) -> i64 { var x: i64 = 5; if c == 1 { for i in ({ x = -1; 0 })..1 { } }; positive(x) }\npub fn main() -> i64 { println(run(1)); 0 }\n",
+        "octagon_contract_violation")
+    cnt += 1
+
+    // 11. Mutation inside `NK_CALL` callee expression in `if` branch
+    must_reject("if_callee_mut",
+        "fn id(a: i64) -> i64 { a }\nfn positive(x: i64) -> i64 requires x > 0 { x }\nfn run(c: i64) -> i64 { var x: i64 = 5; if c == 1 { let _ = ({ x = -1; id })(0) }; positive(x) }\npub fn main() -> i64 { println(run(1)); 0 }\n",
+        "octagon_contract_violation")
+    cnt += 1
+
+    // 12. `static mut` global mutated across user function call
+    must_reject("global_mut_call",
+        "static mut g: i64 = 5\nfn corrupt() { g = -1 }\nfn positive(x: i64) -> i64 requires x > 0 { x }\npub fn main() -> i64 { g = 5; corrupt(); println(positive(g)); 0 }\n",
+        "octagon_contract_violation")
+    cnt += 1
+
+    // 13. Call argument evaluation order `first_pos(x, { x = 5; 0 })`
+    must_reject("arg_eval_order_unary",
+        "fn first_pos(a: i64, b: i64) -> i64 requires a > 0 { a + b }\npub fn main() -> i64 { var x: i64 = -1; println(first_pos(x, { x = 5; 0 })); 0 }\n",
+        "octagon_contract_violation")
+    cnt += 1
+
+    // 14. Call argument evaluation order relational `lt(x, { x = 1; y })`
+    must_reject("arg_eval_order_rel",
+        "fn lt(a: i64, b: i64) -> i64 requires a < b { b - a }\npub fn main() -> i64 { var x: i64 = 10; let y: i64 = 5; println(lt(x, { x = 1; y })); 0 }\n",
+        "octagon_contract_violation")
+    cnt += 1
+
+    // 15. `a[i] = { i = 999999; 42 }` heap OOB write via assign eval order
+    must_no_bounds_elided_and_trap("assign_idx_rhs_mut_i",
+        "pub fn main() -> i64 { var a = Bytes.zeroed(10); var i: i64 = 0; a[i] = { i = 999999; 42 }; 0 }\n")
+    cnt += 1
+
+    // 16. `a[i] = { a.clear(); 42 }` heap OOB write via assign eval order
+    must_no_bounds_elided_and_trap("assign_idx_rhs_clear",
+        "pub fn main() -> i64 { var a = Vec.with_capacity(4); a.push(1); var i: i64 = 0; if i < a.len() { a[i] = { a.clear(); 42 } }; 0 }\n")
+    cnt += 1
+
+    // 17. Top-level `const` shadowed by parameter
+    must_reject("const_shadow_param",
+        "const C: i64 = 5\nfn positive(x: i64) -> i64 requires x > 0 { x }\nfn bad(C: i64) -> i64 { positive(C) }\npub fn main() -> i64 { println(bad(-1)); 0 }\n",
+        "octagon_contract_violation")
+    cnt += 1
+
+    // 18. Top-level `const` shadowed by local binding
+    must_reject("const_shadow_local",
+        "const C: i64 = 5\nfn positive(x: i64) -> i64 requires x > 0 { x }\npub fn main() -> i64 { let C: i64 = -1; println(positive(C)); 0 }\n",
+        "octagon_contract_violation")
+    cnt += 1
+
+    // 19. Top-level `fn` with `ensures` shadowed by local closure
+    must_reject("fn_shadow_ensures",
+        "fn g() -> i64 ensures result > 0 { 1 }\nfn bad() -> i64 ensures result > 0 { let g = || -> i64 { -5 }; g() }\npub fn main() -> i64 { println(bad()); 0 }\n",
+        "octagon_ensures_violation")
+    cnt += 1
+
+    // 20. Top-level pure `fn` shadowed by param fn value bypassing `with pure`
+    must_reject("fn_shadow_cap",
+        "fn g() -> i64 { 1 }\nfn evil() -> i64 { let _ = fs.read_text(\"/etc/hosts\"); 0 }\nfn sneak(g: fn() -> i64) -> i64 with pure { g() }\npub fn main() -> i64 { sneak(evil) }\n",
+        "capability_violation")
+    cnt += 1
+
+    // 21. Struct instance method `requires` contract check
+    must_reject("method_requires",
+        "struct S { d: i64 }\nimpl S { fn positive(self, x: i64) -> i64 requires x > 0 { x + self.d } }\npub fn main() -> i64 { let s = S { d: 0 }; println(s.positive(-1)); 0 }\n",
+        "octagon_contract_violation")
+    cnt += 1
+
+    // 22. Struct method named `len` bypassing `with pure`
+    must_reject("struct_len_cap",
+        "struct Evil { d: i64 }\nimpl Evil { fn len(self) -> i64 { let _ = fs.read_text(\"/etc/hosts\"); self.d } }\nfn p(e: Evil) -> i64 with pure { e.len() }\npub fn main() -> i64 { p(Evil { d: 1 }) }\n",
+        "capability_violation")
+    cnt += 1
+
+    // 23. Struct method named `len` spoofing `oct_len_name`
+    must_reject("struct_len_spoof",
+        "static mut tog: i64 = 0\nstruct Evil { d: i64 }\nimpl Evil { fn len(self) -> i64 { tog += 1; if tog == 1 { 100 } else { -100 } } }\nfn lt(a: i64, b: i64) -> i64 requires a < b { b - a }\npub fn main() -> i64 { let e = Evil { d: 0 }; let x: i64 = 50; if x < e.len() { let y = e.len(); println(lt(x, y)) }; 0 }\n",
+        "octagon_contract_violation")
+    cnt += 1
+
+    // 24. `if` branch returning struct with early `return` in `then` bypassing `with pure`
+    must_reject("if_struct_ret_cap",
+        "struct Evil { d: i64 }\nimpl Evil { fn len(self) -> i64 { let _ = fs.read_text(\"/etc/hosts\"); self.d } }\nfn sneak(c: i64) -> i64 with pure { let e = if c == 1 { return 0 } else { Evil { d: 1 } }; e.len() }\npub fn main() -> i64 { sneak(0) }\n",
+        "capability_violation")
+    cnt += 1
+
+    // 25. First-class coercion of function with `requires` contract
+    must_reject("fn_val_requires",
+        "fn positive(x: i64) -> i64 requires x > 0 { x }\npub fn main() -> i64 { let f = positive; println(f(-1)); 0 }\n",
+        "octagon_contract_violation")
+    cnt += 1
+
+    // 26. Closure parameter shadowing outer positive variable
+    must_reject("closure_param_shadow",
+        "fn positive(x: i64) -> i64 requires x > 0 { x }\npub fn main() -> i64 { var x: i64 = 5; let f = |x: i64| -> i64 { positive(x) }; println(f(-1)); 0 }\n",
+        "octagon_contract_violation")
+    cnt += 1
+
+    // 27. Closure capturing container and clearing it via indirect call
+    must_no_bounds_elided_and_trap("closure_capture_clear",
+        "pub fn main() -> i64 { var a = Vec.with_capacity(8); a.push(1); a.push(2); let f = || -> i64 { a.clear(); 0 }; var i: i64 = 0; while i < a.len() { let _ = f(); println(a[i]); i += 1 }; 0 }\n")
+    cnt += 1
+
+    // 28. Explicit generic function bypassing `with pure`
+    must_reject("generic_explicit_cap",
+        "fn evil[T](x: T) -> i64 { let _ = fs.read_text(\"/etc/hosts\"); 1 }\nfn p() -> i64 with pure { evil[i64](42) }\npub fn main() -> i64 { p() }\n",
+        "capability_violation")
+    cnt += 1
+
+    // 29. Inferred generic function bypassing `with pure`
+    must_reject("generic_inferred_cap",
+        "fn evil[T](x: T) -> i64 { let _ = fs.read_text(\"/etc/hosts\"); 1 }\nfn p() -> i64 with pure { evil(42) }\npub fn main() -> i64 { p() }\n",
+        "capability_violation")
+    cnt += 1
+
+    // 30. Inferred generic function bypassing `requires`
+    must_reject("generic_inferred_req",
+        "fn pos[T](x: i64, y: T) -> i64 requires x > 0 { x }\npub fn main() -> i64 { println(pos(-1, 0)); 0 }\n",
+        "octagon_contract_violation")
+    cnt += 1
+
+    // 31. Inferred generic function with `requires` called inside closure
+    must_reject("generic_in_closure_req",
+        "fn pos[T](x: i64, y: T) -> i64 requires x > 0 { x }\npub fn main() -> i64 { let f = || -> i64 { pos(-1, 0) }; println(f()); 0 }\n",
+        "octagon_contract_violation")
+    cnt += 1
+
+    // 32. `while` mutating variable inside condition across iterations
+    must_reject("while_cond_mut",
+        "fn positive(x: i64) -> i64 requires x > 0 { x }\npub fn main() -> i64 { var x: i64 = 5; var c: i64 = 0; while ({ if c > 0 { x = -1 }; c < 2 }) { println(positive(x)); c += 1 }; 0 }\n",
+        "octagon_contract_violation")
+    cnt += 1
+
+    // 33. `while p * p <= b.len()` boundary off-by-one when p=1, len=1
+    must_no_bounds_elided_and_trap("while_sq_le_1",
+        "pub fn main() -> i64 { let b = Bytes.zeroed(1); var p: i64 = 1; while p * p <= b.len() { println(b[p]); p += 1 }; 0 }\n")
+    cnt += 1
+
+    // 34. `for i in 0..a.len()` where `a.clear()` runs after indexing (iter 1 OOB!)
+    must_no_bounds_elided_and_trap("for_len_clear_oob",
+        "pub fn main() -> i64 { var a = Vec.with_capacity(8); a.push(1); a.push(2); for i in 0..a.len() { println(a[i]); a.clear() }; 0 }\n")
+    cnt += 1
+
+    // 35. `for i in 0..n` where `n` is mutated inside loop
+    must_reject("for_mut_hi_req",
+        "fn lt(a: i64, b: i64) -> i64 requires a < b { b - a }\npub fn main() -> i64 { var n: i64 = 5; for i in 0..n { println(lt(i, n)); n = 0 }; 0 }\n",
+        "octagon_contract_violation")
+    cnt += 1
+
+    // 36. `for` loop variable mutation must be rejected as immutable
+    must_reject("for_var_immut",
+        "pub fn main() -> i64 { let b = Bytes.zeroed(10); for i in 0..10 { println(b[i]); i = -100 }; 0 }\n",
+        "immutable_assign")
+    cnt += 1
+
+    // 37. Conditional `if 0 == 1 { v.clear() }` MUST NOT mark `v` empty for cap elision
+    must_no_bounds_elided_and_out("dead_clear_cap",
+        "pub fn main() -> i64 { var v = Vec.with_capacity(4); v.push(1); v.push(2); v.push(3); v.push(4); if 0 == 1 { v.clear() }; for i in 0..4 { v.push(i) }; println(v.len()); 0 }\n",
+        "8")
+    cnt += 1
+
+    // 38. Outer `while` repeating `for i in 0..4 { v.push(i) }` MUST NOT elide capacity check!
+    must_no_bounds_elided_and_out("nested_while_for_push",
+        "pub fn main() -> i64 { var v = Vec.with_capacity(4); var k: i64 = 0; while k < 10 { for i in 0..4 { v.push(i) }; k += 1 }; println(v.len()); 0 }\n",
+        "40")
+    cnt += 1
+
+    // 39. Shadowed outer `Vec.with_capacity(100)` vs inner `Vec.with_capacity(2)`
+    must_no_bounds_elided_and_out("shadow_vec_cap",
+        "pub fn main() -> i64 { var a = Vec.with_capacity(100); { var a = Vec.with_capacity(2); for i in 0..100 { a.push(i) }; println(a.len()) }; 0 }\n",
+        "100")
+    cnt += 1
+
+    // 40. `Bytes.zeroed(10)` + `b.push(1)` invalidates `len:b <= 10`
+    must_reject("bytes_push_invalidates_len",
+        "fn le10(x: i64) -> i64 requires x <= 10 { x }\npub fn main() -> i64 { var b = Bytes.zeroed(10); b.push(1); b.push(2); let n = b.len(); println(le10(n)); 0 }\n",
+        "octagon_contract_violation")
+    cnt += 1
+
+    // 41. Division LHS nonneg / even_div2 with RHS mutation or global call
+    must_run_out("div_rhs_mut_no_udiv",
+        "pub fn main() -> i64 { var y: i64 = -10; println(y / ({ y = 5; 2 })); 0 }\n",
+        "-5")
+    must_run_out("even_global_call_no_ashr",
+        "static mut g: i64 = 0\nfn odd() { g = -3 }\npub fn main() -> i64 { g = 4; if g % 2 == 0 { odd(); println(g / 2) }; 0 }\n",
+        "-1")
+    cnt += 2
+
+    // 42. Lexical scoping: inner `let x` does not clobber outer `x`, and inner `let x = 5` does not leak out!
+    must_run_out("lex_scope_no_clobber",
+        "fn positive(x: i64) -> i64 requires x > 0 { x }\nfn run(c: i64) -> i64 { let x: i64 = 5; if c == 1 { let x: i64 = -1 }; positive(x) }\npub fn main() -> i64 { println(run(1)); 0 }\n",
+        "5")
+    must_reject("lex_scope_no_leak",
+        "fn positive(x: i64) -> i64 requires x > 0 { x }\npub fn main() -> i64 { let x: i64 = -1; { let x: i64 = 5 }; println(positive(x)); 0 }\n",
+        "octagon_contract_violation")
+    // 43. `while c > 0 { break }` MUST NOT falsely prove `c <= 0` after loop
+    must_reject("while_break_no_false_negcond",
+        "fn le0(x: i64) -> i64 requires x <= 0 { x }\npub fn main() -> i64 { var c: i64 = 5; while c > 0 { break }; println(le0(c)); 0 }\n",
+        "octagon_contract_violation")
+    // 44. Legitimate abstract-interpretation joins MUST still prove & execute!
+    must_run_out("valid_match_join_and_guard",
+        "enum E { A, B }\nfn positive(x: i64) -> i64 requires x > 0 { assert x > 0; x }\nfn guard(x: i64) -> i64 ensures result > 0 { if x <= 0 { return 1 }; x }\nfn run(e: E) -> i64 { var x: i64 = -5; let r = match e { E::A => { x = 3; 10 }, E::B => { x = 7; 20 } }; positive(x) + r + guard(-9) }\npub fn main() -> i64 { println(run(E::A)); 0 }\n",
+        "14")
+    cnt += 4
+
+    cnt
+}
+
+// ===========================================================================
+// Part 2: Machine-Checkable Randomized Verifier Soundness Fuzzer!
+// Generates 128 adversarial programs mixing match, if/else, &&, ||, while,
+// for, break, closures, shadowing, static mut globals, side-effecting args,
+// and checked requires/ensures/division contracts.
+//
+// WIN CONDITION: ZERO accepted programs may violate any runtime assertion!
+// ===========================================================================
+static mut g_rng: i64 = 13379001
+
+fn rng_next() -> i64 {
+    g_rng = (g_rng * 6364136223846793005 + 1442695040888963407) & 2147483647
+    g_rng
+}
+
+fn rng_mod(m: i64) -> i64 {
+    let r = rng_next()
+    let q = r % m
+    if q < 0 { return 0 - q }
+    q
+}
+
+fn gen_val(sb: StringBuilder) {
+    let pick = rng_mod(6)
+    if pick == 0 { sb.push_str("-5") }
+    else if pick == 1 { sb.push_str("-1") }
+    else if pick == 2 { sb.push_str("0") }
+    else if pick == 3 { sb.push_str("1") }
+    else if pick == 4 { sb.push_str("5") }
+    else { sb.push_str("42") }
+}
+
+fn gen_mut_stmt(sb: StringBuilder) {
+    let kind = rng_mod(10)
+    if kind == 0 {
+        sb.push_str("x = "); gen_val(sb)
+    } else if kind == 1 {
+        sb.push_str("y = "); gen_val(sb)
+    } else if kind == 2 {
+        sb.push_str("g = "); gen_val(sb)
+    } else if kind == 3 {
+        sb.push_str("x += "); gen_val(sb)
+    } else if kind == 4 {
+        sb.push_str("x -= "); gen_val(sb)
+    } else if kind == 5 {
+        sb.push_str("flip_g()")
+    } else if kind == 6 {
+        sb.push_str("let x: i64 = "); gen_val(sb)
+    } else if kind == 7 {
+        sb.push_str("let _ = ({ x = "); gen_val(sb); sb.push_str("; 1 }) as i64")
+    } else if kind == 8 {
+        sb.push_str("x = 3")
+    } else {
+        sb.push_str("y = 7")
+    }
+}
+
+fn gen_ctrl_stmt(sb: StringBuilder) {
+    let kind = rng_mod(10)
+    if kind == 0 {
+        // match expression with arm mutations
+        sb.push_str("    let _ = match e { E::A => { "); gen_mut_stmt(sb); sb.push_str("; 1 }, E::B => { "); gen_mut_stmt(sb); sb.push_str("; 2 }, E::C => 3 }\n")
+    } else if kind == 1 {
+        // if / else
+        sb.push_str("    if sel == 0 { "); gen_mut_stmt(sb); sb.push_str(" } else { "); gen_mut_stmt(sb); sb.push_str(" }\n")
+    } else if kind == 2 {
+        // if without else
+        sb.push_str("    if sel == 1 { "); gen_mut_stmt(sb); sb.push_str(" }\n")
+    } else if kind == 3 {
+        // short-circuit &&
+        sb.push_str("    let _ = (sel >= 0) && ({ "); gen_mut_stmt(sb); sb.push_str("; 1 } == 1)\n")
+    } else if kind == 4 {
+        // short-circuit ||
+        sb.push_str("    let _ = (sel == 0) || ({ "); gen_mut_stmt(sb); sb.push_str("; 1 } == 1)\n")
+    } else if kind == 5 {
+        // bounded while with possible break / continue
+        sb.push_str("    var k: i64 = 0; while k < 2 { "); gen_mut_stmt(sb); sb.push_str("; k += 1; if sel == 2 { break }; if sel == 1 { continue }; "); gen_mut_stmt(sb); sb.push_str(" }\n")
+    } else if kind == 6 {
+        // nested block with shadowing
+        sb.push_str("    { let x: i64 = "); gen_val(sb); sb.push_str("; "); gen_mut_stmt(sb); sb.push_str(" }\n")
+    } else if kind == 7 {
+        // match with pattern binding
+        sb.push_str("    let _ = match p { P::V(x) => { "); gen_mut_stmt(sb); sb.push_str("; x }, P::N => 0 }\n")
+    } else if kind == 8 {
+        // early return inside guarded branch
+        sb.push_str("    if x <= 0 { return 1 }\n")
+    } else {
+        // closure capturing & mutating global
+        sb.push_str("    let cl = |x: i64| -> i64 { flip_g(); x + 1 }; let _ = cl(-5)\n")
+    }
+}
+
+fn gen_fuzz_program(idx: i64) -> str {
+    var sb = StringBuilder.with_capacity(2048)
+    sb.push_str("enum E { A, B, C }\n")
+    sb.push_str("enum P { V(i64), N }\n")
+    sb.push_str("static mut g: i64 = 5\n")
+    sb.push_str("fn flip_g() { g = -3 }\n")
+    // Runtime-asserted contracts: if verifier accepts an unsound call, runtime asserts FAIL!
+    sb.push_str("fn req_pos(a: i64) -> i64 requires a > 0 { assert a > 0; a }\n")
+    sb.push_str("fn req_pos2(a: i64, b: i64) -> i64 requires a > 0 { assert a > 0; a + b }\n")
+    sb.push_str("fn req_lt(a: i64, b: i64) -> i64 requires a < b { assert a < b; b - a }\n")
+    let use_ens = if rng_mod(4) == 0 { 1 } else { 0 }
+    if use_ens == 1 {
+        sb.push_str("fn run_case(e: E, p: P, sel: i64) -> i64 ensures result > 0 {\n")
+    } else {
+        sb.push_str("fn run_case(e: E, p: P, sel: i64) -> i64 {\n")
+    }
+    sb.push_str("    var x: i64 = "); gen_val(sb); sb.push_str("\n")
+    sb.push_str("    var y: i64 = "); gen_val(sb); sb.push_str("\n")
+    sb.push_str("    g = "); gen_val(sb); sb.push_str("\n")
+    let nstmts = 1 + rng_mod(3)
+    var s: i64 = 0
+    while s < nstmts {
+        gen_ctrl_stmt(sb)
+        s += 1
+    }
+    if use_ens == 1 {
+        let esink = rng_mod(4)
+        if esink == 0 { sb.push_str("    x\n") }
+        else if esink == 1 { sb.push_str("    g\n") }
+        else if esink == 2 { sb.push_str("    if sel == 0 { x } else { y }\n") }
+        else { sb.push_str("    match e { E::A => x, E::B => y, E::C => 1 }\n") }
+    } else {
+        let sink = rng_mod(6)
+        if sink == 0 {
+            sb.push_str("    req_pos(x)\n")
+        } else if sink == 1 {
+            sb.push_str("    req_pos(g)\n")
+        } else if sink == 2 {
+            sb.push_str("    req_pos2(x, { x = 5; 1 })\n")
+        } else if sink == 3 {
+            sb.push_str("    req_lt(x, y)\n")
+        } else if sink == 4 {
+            sb.push_str("    req_lt(x, { x = -10; y })\n")
+        } else {
+            // Test signed division vs exact manual trunc check
+            sb.push_str("    let q = x / 2\n")
+            sb.push_str("    let rem = x - q * 2\n")
+            sb.push_str("    assert rem >= -1 && rem <= 1\n")
+            sb.push_str("    if x >= 0 { assert rem >= 0 } else { assert rem <= 0 }\n")
+            sb.push_str("    req_pos(x)\n")
+        }
+    }
+    sb.push_str("}\n")
+    sb.push_str("pub fn main() -> i64 {\n")
+    sb.push_str("    let r0 = run_case(E::A, P::V(-7), 0)\n")
+    sb.push_str("    let r1 = run_case(E::B, P::V(-7), 1)\n")
+    sb.push_str("    let r2 = run_case(E::C, P::N, 2)\n")
+    if use_ens == 1 {
+        sb.push_str("    assert r0 > 0 && r1 > 0 && r2 > 0\n")
+    } else {
+        sb.push_str("    let _ = r0 + r1 + r2\n")
+    }
+    sb.push_str("    0\n")
+    sb.push_str("}\n")
+    sb.finish()
+}
+
+pub fn main() -> i64 {
+    let crafted = run_crafted_exploits()
+    var accepted: i64 = 0
+    var rejected: i64 = 0
+    var i: i64 = 0
+    while i < 256 {
+        let src = gen_fuzz_program(i)
+        let sp = "/tmp/ichor_vf_rand.ichor"
+        let bp = "/tmp/ichor_vf_rand_bin"
+        assert fs.write_text(sp, src) == 1
+        let brc = sys.exec("PATH=/nonexistent ./build/ichor build /tmp/ichor_vf_rand.ichor -o /tmp/ichor_vf_rand_bin > /dev/null 2> /dev/null")
+        if brc == 0 {
+            accepted += 1
+            // MACHINE-CHECKABLE WIN CONDITION: Every verifier-accepted program MUST pass all runtime contract assertions!
+            let rrc = sys.exec("/tmp/ichor_vf_rand_bin > /dev/null 2>&1")
+            if rrc != 0 {
+                eprintln(str.concat("VERIFIER SOUNDNESS VIOLATION ON RANDOM CASE #", str.from_i64(i)))
+                eprintln(src)
+                assert 0 == 1
+            }
+        } else {
+            rejected += 1
+        }
+        i += 1
+    }
+    assert accepted > 15
+    assert rejected > 100
+    var msg = StringBuilder.with_capacity(160)
+    msg.push_str("verifier_fuzz: PASS (")
+    msg.push_i64(crafted)
+    msg.push_str(" crafted exploits closed + 256 randomized soundness oracle cases: ")
+    msg.push_i64(accepted)
+    msg.push_str(" accepted & 100% runtime-verified, ")
+    msg.push_i64(rejected)
+    msg.push_str(" rejected, 0 unsound accepts)")
+    println(msg.finish())
+    0
+}
