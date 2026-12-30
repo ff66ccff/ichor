@@ -17,7 +17,7 @@
 //   [1048576 .. 1572863]     Dynamic UTF-8 String Formatting Arena (512 KiB, zero-GC)
 //   [1572864 .. 2097151]     Host-to-Wasm Bidirectional Text Sync Heap (512 KiB)
 
-const WASM_PAGES: i64 = 36
+const WASM_PAGES: i64 = 64
 
 // Public Constants (100% identical to std/nui.ichor)
 pub const NUI_EV_CLICK: i64  = 1
@@ -29,6 +29,13 @@ pub const NUI_EV_MENU: i64   = 6
 pub const NUI_EV_TIMER: i64  = 7
 pub const NUI_EV_RESIZE: i64 = 8
 pub const NUI_EV_CLOSE: i64  = 9
+pub const NUI_EV_KEY: i64    = 10
+
+pub const NUI_KEY_UP: i64    = 1
+pub const NUI_KEY_DOWN: i64  = 2
+pub const NUI_KEY_ENTER: i64 = 3
+pub const NUI_KEY_ESC: i64   = 4
+pub const NUI_KEY_CMD_K: i64 = 5
 
 pub const NUI_ALIGN_STRETCH: i64   = 0
 pub const NUI_ALIGN_START: i64     = 1
@@ -62,6 +69,12 @@ const REG_SYNC_POS: i64  = 608
 const REG_CLIP_STR: i64  = 616
 const REG_NEXT_TMR: i64  = 624
 const REG_NEXT_MNU: i64  = 632
+const REG_ARR_POS: i64   = 640
+const REG_ARR_CNT: i64   = 648
+const REG_SARR_CNT: i64  = 656
+const REG_STRP_POS: i64  = 664
+const REG_CLOCK_S: i64   = 672
+const REG_RNG_ST: i64    = 680
 
 const BASE_ST_I64: i64   = 2048
 const BASE_ST_STR: i64   = 10240
@@ -70,6 +83,9 @@ const BASE_WIDGETS: i64  = 34816
 const BASE_CMD: i64      = 524288
 const BASE_STR: i64      = 1048576
 const BASE_SYNC: i64     = 1572864
+const BASE_ARR_HDR: i64  = 2097152
+const BASE_ARR_DATA: i64 = 2105344
+const BASE_STR_PERM: i64 = 3145728
 
 // Binary Native-DOM Opcodes (u32 words)
 const WOP_WINDOW: i64       = 1   // (wid, w, h, title_ptr, title_len)
@@ -89,6 +105,8 @@ const WOP_ALERT: i64        = 14  // (title_ptr, title_len, msg_ptr, msg_len)
 const WOP_SET_TIMER: i64    = 15  // (tid, win, ms, ev_id)
 const WOP_STOP_TIMER: i64   = 16  // (tid)
 const WOP_CLIP_SET: i64     = 17  // (ptr, len)
+const WOP_FOCUS: i64        = 18  // (wid)
+const WOP_OPEN_URL: i64     = 19  // (ptr, len)
 
 // Widget Kind Tags (matching ui/layout.ichor!)
 const W_WINDOW: i64      = 1
@@ -146,6 +164,10 @@ fn ensure_init() {
     mem.store(REG_DARK, 1)
     mem.store(REG_NEXT_TMR, 1)
     mem.store(REG_NEXT_MNU, 1)
+    mem.store(REG_ARR_POS, BASE_ARR_DATA)
+    mem.store(REG_STRP_POS, BASE_STR_PERM)
+    mem.store(REG_CLOCK_S, 1767139200)
+    mem.store(REG_RNG_ST, 0x243F6A8885A308D3)
 }
 
 fn emit_u32(v: i64) {
@@ -201,6 +223,16 @@ pub fn sync_state(wid: i64, val: i64, checked: i64, selected: i64) {
     mem.store(m + 8, val)
     mem.store(m + 16, checked)
     mem.store(m + 24, selected)
+}
+
+pub fn sync_clock(epoch_sec: i64) {
+    ensure_init()
+    if epoch_sec > 0 { mem.store(REG_CLOCK_S, epoch_sec) }
+}
+
+pub fn sync_rand(seed: i64) {
+    ensure_init()
+    if seed != 0 { mem.store(REG_RNG_ST, seed) }
 }
 
 pub fn dispatch(ev_kind: i64, ev_id: i64, wid: i64, val: i64) {
@@ -282,13 +314,164 @@ pub fn fmt_begin() {
 }
 
 pub fn fmt_str(s: str) { arena_str(s) }
+pub fn fmt_byte(ch: i64) { arena_byte(ch) }
 pub fn fmt_i64(v: i64) { arena_i64(v) }
+pub fn fmt_f64(v: f64) {
+    if v != v { arena_str("NaN"); return }
+    var x = v
+    if x < 0.0 { arena_byte(45); x = 0.0 - x }
+    if x > 900000000000.0 { arena_str("inf"); return }
+    let scaled = (x * 1000000.0 + 0.5) as i64
+    let ip = scaled / 1000000
+    var fp = scaled % 1000000
+    arena_i64(ip)
+    if fp > 0 {
+        arena_byte(46)
+        var d: i64 = 100000
+        while fp > 0 && d > 0 {
+            let dig = fp / d
+            arena_byte(48 + dig)
+            fp = fp % d
+            d = d / 10
+        }
+    }
+}
 
 pub fn fmt_end() -> str {
     let start = mem.load(REG_FMT_MARK)
     let ln = mem.load(REG_STR_POS) - start
     str.from_parts(start, ln)
 }
+
+pub fn str_slice(s: str, lo: i64, hi: i64) -> str {
+    let n = str.len(s)
+    var a = lo; var b = hi
+    if a < 0 { a = 0 }
+    if b > n { b = n }
+    if b <= a { return "" }
+    str.from_parts(str.ptr(s) + a, b - a)
+}
+
+pub fn str_lower(s: str) -> str {
+    ensure_init()
+    let start = mem.load(REG_STR_POS)
+    let n = str.len(s)
+    var i: i64 = 0
+    while i < n {
+        let ch = str.byte_at(s, i)
+        if ch >= 65 && ch <= 90 { arena_byte(ch + 32) } else { arena_byte(ch) }
+        i += 1
+    }
+    str.from_parts(start, mem.load(REG_STR_POS) - start)
+}
+
+pub fn str_upper(s: str) -> str {
+    ensure_init()
+    let start = mem.load(REG_STR_POS)
+    let n = str.len(s)
+    var i: i64 = 0
+    while i < n {
+        let ch = str.byte_at(s, i)
+        if ch >= 97 && ch <= 122 { arena_byte(ch - 32) } else { arena_byte(ch) }
+        i += 1
+    }
+    str.from_parts(start, mem.load(REG_STR_POS) - start)
+}
+
+fn persist_str(s: str) -> i64 {
+    let ptr = str.ptr(s)
+    let n = str.len(s)
+    if n == 0 { return 0 }
+    // Keep static data strings as-is; copy transient arena/sync strings into persistent slab
+    if ptr >= 131072 && ptr < 524288 { return (ptr << 32) | (n & 4294967295) }
+    var dst = mem.load(REG_STRP_POS)
+    if dst + n + 4 > 4194300 { dst = BASE_STR_PERM }
+    var i: i64 = 0
+    while i < n {
+        mem.store8(dst + i, mem.load8(ptr + i))
+        i += 1
+    }
+    mem.store(REG_STRP_POS, dst + n + 1)
+    return (dst << 32) | (n & 4294967295)
+}
+
+pub fn arr_new(cap: i64) -> i64 {
+    ensure_init()
+    let id = mem.load(REG_ARR_CNT)
+    mem.store(REG_ARR_CNT, id + 1)
+    let base = mem.load(REG_ARR_POS)
+    let hdr = BASE_ARR_HDR + (id & 255) * 16
+    mem.store(hdr, base)
+    mem.store(hdr + 8, cap)
+    var i: i64 = 0
+    while i < cap { mem.store(base + i * 8, 0); i += 1 }
+    mem.store(REG_ARR_POS, base + cap * 8)
+    id
+}
+
+pub fn arr_get(h: i64, idx: i64) -> i64 {
+    let hdr = BASE_ARR_HDR + (h & 255) * 16
+    let cap = mem.load(hdr + 8)
+    if idx < 0 || idx >= cap { return 0 }
+    mem.load(mem.load(hdr) + idx * 8)
+}
+
+pub fn arr_set(h: i64, idx: i64, v: i64) {
+    let hdr = BASE_ARR_HDR + (h & 255) * 16
+    let cap = mem.load(hdr + 8)
+    if idx < 0 || idx >= cap { return }
+    mem.store(mem.load(hdr) + idx * 8, v)
+}
+
+pub fn sarr_new(cap: i64) -> i64 { arr_new(cap) }
+
+pub fn sarr_get(h: i64, idx: i64) -> str {
+    let packed = arr_get(h, idx)
+    str.from_parts((packed >> 32) & 4294967295, packed & 4294967295)
+}
+
+pub fn sarr_set(h: i64, idx: i64, s: str) {
+    arr_set(h, idx, persist_str(s))
+}
+
+pub fn now_unix() -> i64 {
+    ensure_init()
+    mem.load(REG_CLOCK_S)
+}
+
+pub fn random_u64() -> i64 {
+    ensure_init()
+    var x = mem.load(REG_RNG_ST)
+    if x == 0 { x = 0x243F6A8885A308D3 }
+    x = x ^ (x << 13)
+    x = x ^ ((x >> 7) & 0x01FFFFFFFFFFFFFF)
+    x = x ^ (x << 17)
+    mem.store(REG_RNG_ST, x)
+    x
+}
+
+pub fn open_url(url: str) -> i64 {
+    if str.len(url) == 0 { return 0 }
+    emit_u32(WOP_OPEN_URL); emit_str(url)
+    1
+}
+
+pub fn launch_app(target: str) -> i64 { open_url(target) }
+
+pub fn discover_apps(names_sarr: i64, targets_sarr: i64, max_n: i64) -> i64 {
+    if max_n < 8 { return 0 }
+    sarr_set(names_sarr, 0, "Ichor Language Portal"); sarr_set(targets_sarr, 0, "https://ichorlang.org")
+    sarr_set(names_sarr, 1, "Ichor NUI Studio"); sarr_set(targets_sarr, 1, "https://ichorlang.org/nui.html")
+    sarr_set(names_sarr, 2, "GitHub"); sarr_set(targets_sarr, 2, "https://github.com")
+    sarr_set(names_sarr, 3, "MDN Web Docs"); sarr_set(targets_sarr, 3, "https://developer.mozilla.org")
+    sarr_set(names_sarr, 4, "Visual Studio Code Web"); sarr_set(targets_sarr, 4, "https://vscode.dev")
+    sarr_set(names_sarr, 5, "Figma"); sarr_set(targets_sarr, 5, "https://www.figma.com")
+    sarr_set(names_sarr, 6, "Linear"); sarr_set(targets_sarr, 6, "https://linear.app")
+    sarr_set(names_sarr, 7, "Wikipedia"); sarr_set(targets_sarr, 7, "https://en.wikipedia.org")
+    8
+}
+
+pub fn host_info() -> str { "Web Wasm32 DOM | Sandbox: 4 MiB Linear Memory | 0% Electron" }
 
 pub fn str_concat(a: str, b: str) -> str {
     ensure_init()
@@ -358,7 +541,7 @@ pub fn str_state_new(init_val: str) -> i64 {
     ensure_init()
     let id = mem.load(REG_ST_S_CNT)
     mem.store(REG_ST_S_CNT, id + 1)
-    mem.store(BASE_ST_STR + (id & 1023) * 8, (str.ptr(init_val) << 32) | (str.len(init_val) & 4294967295))
+    mem.store(BASE_ST_STR + (id & 1023) * 8, persist_str(init_val))
     id
 }
 
@@ -370,7 +553,7 @@ pub fn str_state_get(slot: i64) -> str {
 
 pub fn str_state_set(slot: i64, val: str) {
     ensure_init()
-    mem.store(BASE_ST_STR + (slot & 1023) * 8, (str.ptr(val) << 32) | (str.len(val) & 4294967295))
+    mem.store(BASE_ST_STR + (slot & 1023) * 8, persist_str(val))
     let cnt = mem.load(REG_BIND_CNT)
     var i: i64 = 0
     while i < cnt {
@@ -557,7 +740,13 @@ pub fn set_enabled(wid: i64, en: i64) { emit_style(wid, SP_ENABLED, en, 0) }
 // ===========================================================================
 
 pub fn set_text(wid: i64, s: str) {
-    mem.store(wmeta(wid) + 32, (str.ptr(s) << 32) | (str.len(s) & 4294967295))
+    let m = wmeta(wid)
+    let k = mem.load(m)
+    if k == W_INPUT || k == W_PASSWORD || k == W_TEXTAREA {
+        mem.store(m + 32, persist_str(s))
+    } else {
+        mem.store(m + 32, (str.ptr(s) << 32) | (str.len(s) & 4294967295))
+    }
     emit_u32(WOP_SET_TEXT); emit_u32(wid); emit_str(s)
 }
 
@@ -622,7 +811,7 @@ pub fn open_file_dialog(win: i64, title: str) -> str { let _ = win; let _ = titl
 pub fn save_file_dialog(win: i64, title: str) -> str { let _ = win; let _ = title; "" }
 
 pub fn clipboard_set(text: str) {
-    mem.store(REG_CLIP_STR, (str.ptr(text) << 32) | (str.len(text) & 4294967295))
+    mem.store(REG_CLIP_STR, persist_str(text))
     emit_u32(WOP_CLIP_SET); emit_str(text)
 }
 
@@ -696,4 +885,13 @@ pub fn simulate_select(wid: i64, idx: i64) {
     let eid = mem.load(m + 40)
     let evk = if k == W_TABS { NUI_EV_TAB } else { NUI_EV_SELECT }
     dispatch(evk, eid, wid, idx)
+}
+
+pub fn focus(wid: i64) {
+    emit_u32(WOP_FOCUS); emit_u32(wid)
+}
+
+pub fn simulate_key(wid: i64, key_code: i64) {
+    let eid = mem.load(wmeta(wid) + 40)
+    dispatch(NUI_EV_KEY, eid, wid, key_code)
 }

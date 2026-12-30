@@ -1,0 +1,1011 @@
+// raycast/calc.ichor — 100% Pure-Ichor Smart Calculator, Unit/Base/Color/Timestamp Engine
+//
+// Compiles identically to macOS ARM64, Linux x64/ARM64, Windows x64, and Web Wasm32
+// (zero static mut, zero Vec/Bytes, zero JS/C/Rust helpers).
+
+use std.nui as ui
+
+pub const CALC_KIND_NONE: i64      = 0
+pub const CALC_KIND_MATH: i64      = 1
+pub const CALC_KIND_UNIT: i64      = 2
+pub const CALC_KIND_BASE: i64      = 3
+pub const CALC_KIND_COLOR: i64     = 4
+pub const CALC_KIND_TIMESTAMP: i64 = 5
+
+// Parser context indices inside ctx = ui.arr_new(16):
+//   0: cursor position
+//   1: error flag (0 = ok, 1 = err)
+//   2: op/func seen flag (0 = bare literal, 1 = has math operator/function/paren)
+//   3: base-eval parsed i64 value
+//   4: unit-eval valid flag
+//   5: color R, 6: color G, 7: color B
+pub fn new_ctx() -> i64 { ui.arr_new(16) }
+
+// ===========================================================================
+// Pure-Ichor f64 Transcendental Math (Identical on Native & Wasm32)
+// ===========================================================================
+
+fn c_pi() -> f64 { 3.14159265358979323846 }
+fn c_tau() -> f64 { 6.28318530717958647692 }
+fn c_e() -> f64 { 2.71828182845904523536 }
+fn c_ln2() -> f64 { 0.69314718055994530942 }
+fn c_ln10() -> f64 { 2.30258509299404568402 }
+
+pub fn r_round(x: f64) -> f64 {
+    if x >= 0.0 { return math.floor(x + 0.5) }
+    math.ceil(x - 0.5)
+}
+
+pub fn r_sin(x_in: f64) -> f64 {
+    let pi = c_pi()
+    let tau = c_tau()
+    let k = math.floor((x_in + pi) / tau)
+    var x = x_in - k * tau
+    if x > pi * 0.5 { x = pi - x }
+    else if x < 0.0 - pi * 0.5 { x = (0.0 - pi) - x }
+    let x2 = x * x
+    var term = x
+    var sum = x
+    var n: i64 = 1
+    while n <= 9 {
+        let d = ((2 * n) * (2 * n + 1)) as f64
+        term = (0.0 - term) * x2 / d
+        sum += term
+        n += 1
+    }
+    sum
+}
+
+pub fn r_cos(x_in: f64) -> f64 { r_sin(x_in + c_pi() * 0.5) }
+
+pub fn r_tan(x_in: f64) -> f64 {
+    let c = r_cos(x_in)
+    if math.abs(c) < 0.000000000001 { return 0.0 }
+    r_sin(x_in) / c
+}
+
+pub fn r_exp(x_in: f64) -> f64 {
+    if x_in > 700.0 { return 1000000000000.0 }
+    if x_in < -700.0 { return 0.0 }
+    let ln2 = c_ln2()
+    let kf = r_round(x_in / ln2)
+    let k = kf as i64
+    let r = x_in - kf * ln2
+    var term = 1.0
+    var sum = 1.0
+    var n: i64 = 1
+    while n <= 18 {
+        term = term * r / (n as f64)
+        sum += term
+        n += 1
+    }
+    var scale = 1.0
+    if k > 0 {
+        var i: i64 = 0
+        while i < k { scale = scale * 2.0; i += 1 }
+    } else if k < 0 {
+        var i: i64 = 0
+        let nk = 0 - k
+        while i < nk { scale = scale * 0.5; i += 1 }
+    }
+    sum * scale
+}
+
+pub fn r_ln(x_in: f64) -> f64 {
+    if x_in <= 0.0 { return 0.0 }
+    var m = x_in
+    var k: i64 = 0
+    while 1 == 1 {
+        if m <= 1.4142135623730951 { break }
+        m = m * 0.5; k += 1
+    }
+    while 1 == 1 {
+        if m >= 0.7071067811865475 { break }
+        m = m * 2.0; k -= 1
+    }
+    let y = (m - 1.0) / (m + 1.0)
+    let y2 = y * y
+    var yp = y
+    var sum = 0.0
+    var n: i64 = 1
+    while n <= 17 {
+        sum += yp / (n as f64)
+        yp = yp * y2
+        n += 2
+    }
+    2.0 * sum + (k as f64) * c_ln2()
+}
+
+pub fn r_log10(x_in: f64) -> f64 { r_ln(x_in) / c_ln10() }
+
+pub fn r_pow(base: f64, exp: f64) -> f64 {
+    if exp == 0.0 { return 1.0 }
+    let ei = r_round(exp) as i64
+    if math.abs(exp - (ei as f64)) < 0.000000001 && ei >= -64 && ei <= 64 {
+        var neg: i64 = 0
+        var n = ei
+        if n < 0 { neg = 1; n = 0 - n }
+        var acc = 1.0
+        var b = base
+        while n > 0 {
+            if (n & 1) == 1 { acc = acc * b }
+            b = b * b
+            n = n >> 1
+        }
+        if neg == 1 {
+            if acc == 0.0 { return 0.0 }
+            return 1.0 / acc
+        }
+        return acc
+    }
+    if base <= 0.0 { return 0.0 }
+    r_exp(exp * r_ln(base))
+}
+
+// ===========================================================================
+// Formatting Helpers (Zero Nested fmt_begin)
+// ===========================================================================
+
+fn is_space(ch: i64) -> i64 {
+    if ch == 32 || ch == 9 || ch == 10 || ch == 13 { return 1 }
+    0
+}
+
+fn is_digit(ch: i64) -> i64 {
+    if ch >= 48 && ch <= 57 { return 1 }
+    0
+}
+
+fn is_alpha(ch: i64) -> i64 {
+    if (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95 { return 1 }
+    0
+}
+
+fn hex_digit(ch: i64) -> i64 {
+    if ch >= 48 && ch <= 57 { return ch - 48 }
+    if ch >= 65 && ch <= 70 { return ch - 55 }
+    if ch >= 97 && ch <= 102 { return ch - 87 }
+    return -1
+}
+
+fn hex_char_upper(v: i64) -> i64 {
+    let d = v & 15
+    if d < 10 { return 48 + d }
+    55 + d
+}
+
+fn trim_str(s: str) -> str {
+    let n = str.len(s)
+    var lo: i64 = 0
+    while lo < n && is_space(str.byte_at(s, lo)) == 1 { lo += 1 }
+    var hi = n
+    while hi > lo && is_space(str.byte_at(s, hi - 1)) == 1 { hi -= 1 }
+    ui.str_slice(s, lo, hi)
+}
+
+pub fn fmt_num(v_in: f64) -> str {
+    var v = v_in
+    if math.abs(v) < 0.0000000001 { v = 0.0 }
+    ui.fmt_begin()
+    ui.fmt_f64(v)
+    ui.fmt_end()
+}
+
+pub fn fmt_hex_u64(v_in: i64) -> str {
+    var v = v_in
+    ui.fmt_begin()
+    if v < 0 { ui.fmt_byte(45); v = 0 - v }
+    ui.fmt_str("0x")
+    if v == 0 { ui.fmt_byte(48); return ui.fmt_end() }
+    var started: i64 = 0
+    var sh: i64 = 60
+    while sh >= 0 {
+        let d = (v >> sh) & 15
+        if d != 0 || started == 1 {
+            started = 1
+            ui.fmt_byte(hex_char_upper(d))
+        }
+        sh -= 4
+    }
+    ui.fmt_end()
+}
+
+pub fn fmt_bin_u64(v_in: i64) -> str {
+    var v = v_in
+    ui.fmt_begin()
+    if v < 0 { ui.fmt_byte(45); v = 0 - v }
+    ui.fmt_str("0b")
+    if v == 0 { ui.fmt_byte(48); return ui.fmt_end() }
+    var started: i64 = 0
+    var sh: i64 = 62
+    while sh >= 0 {
+        let b = (v >> sh) & 1
+        if b != 0 || started == 1 {
+            started = 1
+            ui.fmt_byte(48 + b)
+        }
+        sh -= 1
+    }
+    ui.fmt_end()
+}
+
+pub fn fmt_oct_u64(v_in: i64) -> str {
+    var v = v_in
+    ui.fmt_begin()
+    if v < 0 { ui.fmt_byte(45); v = 0 - v }
+    ui.fmt_str("0o")
+    if v == 0 { ui.fmt_byte(48); return ui.fmt_end() }
+    var started: i64 = 0
+    var sh: i64 = 60
+    while sh >= 0 {
+        let d = (v >> sh) & 7
+        if d != 0 || started == 1 {
+            started = 1
+            ui.fmt_byte(48 + d)
+        }
+        sh -= 3
+    }
+    ui.fmt_end()
+}
+
+fn fmt_2d(v: i64) {
+    let x = if v < 0 { 0 } else { v }
+    ui.fmt_byte(48 + ((x / 10) % 10))
+    ui.fmt_byte(48 + (x % 10))
+}
+
+fn fmt_4d(v: i64) {
+    let x = if v < 0 { 0 } else { v }
+    ui.fmt_byte(48 + ((x / 1000) % 10))
+    ui.fmt_byte(48 + ((x / 100) % 10))
+    ui.fmt_byte(48 + ((x / 10) % 10))
+    ui.fmt_byte(48 + (x % 10))
+}
+
+// Howard Hinnant's exact civil-from-days calendar decomposition
+fn epoch_to_ymd_hms(epoch_s: i64, out_ctx: i64) {
+    var days = epoch_s / 86400
+    var rem = epoch_s % 86400
+    if rem < 0 { rem += 86400; days -= 1 }
+    let hh = rem / 3600
+    let mm = (rem % 3600) / 60
+    let ss = rem % 60
+
+    let z = days + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    var y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = mp + (if mp < 10 { 3 } else { -9 })
+    if m <= 2 { y += 1 }
+    ui.arr_set(out_ctx, 8, y)
+    ui.arr_set(out_ctx, 9, m)
+    ui.arr_set(out_ctx, 10, d)
+    ui.arr_set(out_ctx, 11, hh)
+    ui.arr_set(out_ctx, 12, mm)
+    ui.arr_set(out_ctx, 13, ss)
+}
+
+pub fn days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y_in - 1 } else { y_in }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let mp = m + (if m > 2 { -3 } else { 9 })
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+pub fn fmt_utc_date(ctx: i64, epoch_s: i64) -> str {
+    epoch_to_ymd_hms(epoch_s, ctx)
+    ui.fmt_begin()
+    fmt_4d(ui.arr_get(ctx, 8)); ui.fmt_byte(45)
+    fmt_2d(ui.arr_get(ctx, 9)); ui.fmt_byte(45)
+    fmt_2d(ui.arr_get(ctx, 10))
+    ui.fmt_end()
+}
+
+pub fn fmt_utc_time(ctx: i64, epoch_s: i64) -> str {
+    epoch_to_ymd_hms(epoch_s, ctx)
+    ui.fmt_begin()
+    fmt_2d(ui.arr_get(ctx, 11)); ui.fmt_byte(58)
+    fmt_2d(ui.arr_get(ctx, 12)); ui.fmt_byte(58)
+    fmt_2d(ui.arr_get(ctx, 13)); ui.fmt_str(" UTC")
+    ui.fmt_end()
+}
+
+pub fn fmt_utc_iso(ctx: i64, epoch_s: i64) -> str {
+    epoch_to_ymd_hms(epoch_s, ctx)
+    ui.fmt_begin()
+    fmt_4d(ui.arr_get(ctx, 8)); ui.fmt_byte(45)
+    fmt_2d(ui.arr_get(ctx, 9)); ui.fmt_byte(45)
+    fmt_2d(ui.arr_get(ctx, 10)); ui.fmt_byte(32)
+    fmt_2d(ui.arr_get(ctx, 11)); ui.fmt_byte(58)
+    fmt_2d(ui.arr_get(ctx, 12)); ui.fmt_byte(58)
+    fmt_2d(ui.arr_get(ctx, 13)); ui.fmt_str(" UTC")
+    ui.fmt_end()
+}
+
+// ===========================================================================
+// 1. Hex Color Inspector (#RGB / #RRGGBB -> RGB, HSL, Luminance, Complement)
+// ===========================================================================
+
+fn parse_hex_color(ctx: i64, q_in: str) -> i64 {
+    let q = trim_str(q_in)
+    let n = str.len(q)
+    if n != 4 && n != 7 { return 0 }
+    if str.byte_at(q, 0) != 35 { return 0 }
+    var r: i64 = 0; var g: i64 = 0; var b: i64 = 0
+    if n == 4 {
+        let d0 = hex_digit(str.byte_at(q, 1))
+        let d1 = hex_digit(str.byte_at(q, 2))
+        let d2 = hex_digit(str.byte_at(q, 3))
+        if d0 < 0 || d1 < 0 || d2 < 0 { return 0 }
+        r = d0 * 17; g = d1 * 17; b = d2 * 17
+    } else {
+        let h0 = hex_digit(str.byte_at(q, 1)); let h1 = hex_digit(str.byte_at(q, 2))
+        let h2 = hex_digit(str.byte_at(q, 3)); let h3 = hex_digit(str.byte_at(q, 4))
+        let h4 = hex_digit(str.byte_at(q, 5)); let h5 = hex_digit(str.byte_at(q, 6))
+        if h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0 || h4 < 0 || h5 < 0 { return 0 }
+        r = h0 * 16 + h1; g = h2 * 16 + h3; b = h4 * 16 + h5
+    }
+    ui.arr_set(ctx, 5, r); ui.arr_set(ctx, 6, g); ui.arr_set(ctx, 7, b)
+    1
+}
+
+fn fmt_rgb_hex(r: i64, g: i64, b: i64) -> str {
+    ui.fmt_begin()
+    ui.fmt_byte(35)
+    ui.fmt_byte(hex_char_upper(r >> 4)); ui.fmt_byte(hex_char_upper(r))
+    ui.fmt_byte(hex_char_upper(g >> 4)); ui.fmt_byte(hex_char_upper(g))
+    ui.fmt_byte(hex_char_upper(b >> 4)); ui.fmt_byte(hex_char_upper(b))
+    ui.fmt_end()
+}
+
+fn color_hsl_vals(ctx: i64, r: i64, g: i64, b: i64) {
+    let rf = (r as f64) / 255.0
+    let gf = (g as f64) / 255.0
+    let bf = (b as f64) / 255.0
+    var mx = rf; if gf > mx { mx = gf }; if bf > mx { mx = bf }
+    var mn = rf; if gf < mn { mn = gf }; if bf < mn { mn = bf }
+    let l = (mx + mn) * 0.5
+    let d = mx - mn
+    var h = 0.0
+    var s = 0.0
+    if d > 0.00001 {
+        s = if l > 0.5 { d / (2.0 - mx - mn) } else { d / (mx + mn) }
+        if mx == rf {
+            h = (gf - bf) / d + (if gf < bf { 6.0 } else { 0.0 })
+        } else if mx == gf {
+            h = (bf - rf) / d + 2.0
+        } else {
+            h = (rf - gf) / d + 4.0
+        }
+        h = h * 60.0
+    }
+    ui.arr_set(ctx, 8, r_round(h) as i64)
+    ui.arr_set(ctx, 9, r_round(s * 100.0) as i64)
+    ui.arr_set(ctx, 10, r_round(l * 100.0) as i64)
+    let lum = r_round((0.299 * rf + 0.587 * gf + 0.114 * bf) * 100.0) as i64
+    ui.arr_set(ctx, 11, lum)
+}
+
+fn eval_color_value(ctx: i64) -> str {
+    let r = ui.arr_get(ctx, 5); let g = ui.arr_get(ctx, 6); let b = ui.arr_get(ctx, 7)
+    ui.fmt_begin()
+    ui.fmt_str("rgb("); ui.fmt_i64(r); ui.fmt_str(", "); ui.fmt_i64(g); ui.fmt_str(", "); ui.fmt_i64(b); ui.fmt_byte(41)
+    ui.fmt_end()
+}
+
+fn eval_color_detail(ctx: i64) -> str {
+    let r = ui.arr_get(ctx, 5); let g = ui.arr_get(ctx, 6); let b = ui.arr_get(ctx, 7)
+    let hex_s = fmt_rgb_hex(r, g, b)
+    let comp_s = fmt_rgb_hex(255 - r, 255 - g, 255 - b)
+    color_hsl_vals(ctx, r, g, b)
+    let hh = ui.arr_get(ctx, 8); let ss = ui.arr_get(ctx, 9); let ll = ui.arr_get(ctx, 10); let lum = ui.arr_get(ctx, 11)
+    let fg_hint = if lum > 55 { "#000000 (Dark text)" } else { "#FFFFFF (Light text)" }
+    ui.fmt_begin()
+    ui.fmt_str("Color Inspector\n")
+    ui.fmt_str("HEX:         "); ui.fmt_str(hex_s); ui.fmt_str("\n")
+    ui.fmt_str("RGB:         rgb("); ui.fmt_i64(r); ui.fmt_str(", "); ui.fmt_i64(g); ui.fmt_str(", "); ui.fmt_i64(b); ui.fmt_str(")\n")
+    ui.fmt_str("HSL:         hsl("); ui.fmt_i64(hh); ui.fmt_str("deg, "); ui.fmt_i64(ss); ui.fmt_str("%, "); ui.fmt_i64(ll); ui.fmt_str("%)\n")
+    ui.fmt_str("Luminance:   "); ui.fmt_i64(lum); ui.fmt_str("%\n")
+    ui.fmt_str("Best Text:   "); ui.fmt_str(fg_hint); ui.fmt_str("\n")
+    ui.fmt_str("Complement:  "); ui.fmt_str(comp_s)
+    ui.fmt_end()
+}
+
+// ===========================================================================
+// 2. Unix Timestamp <-> UTC ISO-8601 Date Converter
+// ===========================================================================
+
+fn all_digits(s: str) -> i64 {
+    let n = str.len(s)
+    if n == 0 { return 0 }
+    var i: i64 = 0
+    while i < n {
+        if is_digit(str.byte_at(s, i)) == 0 { return 0 }
+        i += 1
+    }
+    1
+}
+
+fn parse_dec_slice(s: str, lo: i64, hi: i64) -> i64 {
+    var acc: i64 = 0
+    var i = lo
+    while i < hi {
+        let ch = str.byte_at(s, i)
+        if is_digit(ch) == 0 { return -1 }
+        acc = acc * 10 + (ch - 48)
+        i += 1
+    }
+    acc
+}
+
+// Returns mode: 0 = not timestamp, 1 = keyword now/epoch, 2 = unix seconds/ms -> ISO, 3 = YYYY-MM-DD -> unix
+fn parse_timestamp(ctx: i64, q_in: str, now_s: i64) -> i64 {
+    let q = ui.str_lower(trim_str(q_in))
+    let n = str.len(q)
+    if ui.str_eq(q, "now") == 1 || ui.str_eq(q, "epoch") == 1 || ui.str_eq(q, "unix") == 1 || ui.str_eq(q, "timestamp") == 1 {
+        ui.arr_set(ctx, 3, now_s)
+        return 1
+    }
+    if (n == 9 || n == 10 || n == 13) && all_digits(q) == 1 {
+        var v = parse_dec_slice(q, 0, n)
+        if n == 13 { v = v / 1000 }
+        ui.arr_set(ctx, 3, v)
+        return 2
+    }
+    if (n == 10 || n == 19) && str.byte_at(q, 4) == 45 && str.byte_at(q, 7) == 45 {
+        let y = parse_dec_slice(q, 0, 4)
+        let m = parse_dec_slice(q, 5, 7)
+        let d = parse_dec_slice(q, 8, 10)
+        if y < 1970 || m < 1 || m > 12 || d < 1 || d > 31 { return 0 }
+        var hh: i64 = 0; var mm: i64 = 0; var ss: i64 = 0
+        if n == 19 {
+            let sep = str.byte_at(q, 10)
+            if (sep != 32 && sep != 116) || str.byte_at(q, 13) != 58 || str.byte_at(q, 16) != 58 { return 0 }
+            hh = parse_dec_slice(q, 11, 13)
+            mm = parse_dec_slice(q, 14, 16)
+            ss = parse_dec_slice(q, 17, 19)
+            if hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59 { return 0 }
+        }
+        let ts = days_from_civil(y, m, d) * 86400 + hh * 3600 + mm * 60 + ss
+        ui.arr_set(ctx, 3, ts)
+        return 3
+    }
+    0
+}
+
+fn eval_ts_value(ctx: i64, mode: i64) -> str {
+    let ts = ui.arr_get(ctx, 3)
+    if mode == 2 { return fmt_utc_iso(ctx, ts) }
+    ui.str_from_i64(ts)
+}
+
+fn eval_ts_detail(ctx: i64, now_s: i64) -> str {
+    let ts = ui.arr_get(ctx, 3)
+    let iso = fmt_utc_iso(ctx, ts)
+    let diff = ts - now_s
+    let adiff = if diff < 0 { 0 - diff } else { diff }
+    let days = adiff / 86400
+    ui.fmt_begin()
+    ui.fmt_str("Timestamp Converter\n")
+    ui.fmt_str("UTC ISO:     "); ui.fmt_str(iso); ui.fmt_str("\n")
+    ui.fmt_str("Unix (s):    "); ui.fmt_i64(ts); ui.fmt_str("\n")
+    ui.fmt_str("Unix (ms):   "); ui.fmt_i64(ts * 1000); ui.fmt_str("\n")
+    ui.fmt_str("Relative:    ")
+    if adiff < 60 { ui.fmt_str("just now") }
+    else {
+        if days > 0 { ui.fmt_i64(days); ui.fmt_str(" days ") }
+        else { ui.fmt_i64(adiff / 3600); ui.fmt_str(" hours ") }
+        ui.fmt_str(if diff < 0 { "ago" } else { "from now" })
+    }
+    ui.fmt_end()
+}
+
+// ===========================================================================
+// 3. Base Converter (0x.., 0b.., 0o.., or "<num> to hex|bin|oct|dec")
+// ===========================================================================
+
+fn parse_radix_int(s_in: str, ctx: i64) -> i64 {
+    let s = ui.str_lower(trim_str(s_in))
+    let n = str.len(s)
+    if n == 0 { return 0 }
+    var neg: i64 = 0
+    var i: i64 = 0
+    if str.byte_at(s, 0) == 45 { neg = 1; i = 1 }
+    if i >= n { return 0 }
+    var base: i64 = 10
+    if i + 2 <= n && str.byte_at(s, i) == 48 {
+        let p = str.byte_at(s, i + 1)
+        if p == 120 { base = 16; i += 2 }
+        else if p == 98 { base = 2; i += 2 }
+        else if p == 111 { base = 8; i += 2 }
+    }
+    if i >= n { return 0 }
+    var acc: i64 = 0
+    while i < n {
+        let ch = str.byte_at(s, i)
+        if ch == 95 { i += 1; continue }
+        let d = hex_digit(ch)
+        if d < 0 || d >= base { return 0 }
+        acc = acc * base + d
+        i += 1
+    }
+    if neg == 1 { acc = 0 - acc }
+    ui.arr_set(ctx, 3, acc)
+    base
+}
+
+fn find_kw_pos(s: str, kw: str) -> i64 {
+    let n = str.len(s)
+    let m = str.len(kw)
+    if m == 0 || m > n { return -1 }
+    var i: i64 = 0
+    while i <= n - m {
+        var ok: i64 = 1
+        var j: i64 = 0
+        while j < m {
+            if str.byte_at(s, i + j) != str.byte_at(kw, j) { ok = 0; break }
+            j += 1
+        }
+        if ok == 1 { return i }
+        i += 1
+    }
+    return -1
+}
+
+// Returns target base (10, 16, 2, 8) or 0 if not a base conversion
+fn parse_base_query(ctx: i64, q_in: str) -> i64 {
+    let q = ui.str_lower(trim_str(q_in))
+    let n = str.len(q)
+    if n < 3 { return 0 }
+    var sp = find_kw_pos(q, " to ")
+    if sp < 0 { sp = find_kw_pos(q, " in ") }
+    if sp > 0 {
+        let lhs = trim_str(ui.str_slice(q, 0, sp))
+        let rhs = trim_str(ui.str_slice(q, sp + 4, n))
+        var tgt: i64 = 0
+        if ui.str_eq(rhs, "hex") == 1 || ui.str_eq(rhs, "hexadecimal") == 1 { tgt = 16 }
+        else if ui.str_eq(rhs, "bin") == 1 || ui.str_eq(rhs, "binary") == 1 { tgt = 2 }
+        else if ui.str_eq(rhs, "oct") == 1 || ui.str_eq(rhs, "octal") == 1 { tgt = 8 }
+        else if ui.str_eq(rhs, "dec") == 1 || ui.str_eq(rhs, "decimal") == 1 { tgt = 10 }
+        if tgt != 0 && parse_radix_int(lhs, ctx) != 0 { return tgt }
+        return 0
+    }
+    let b = parse_radix_int(q, ctx)
+    if b == 16 || b == 2 || b == 8 { return 10 }
+    0
+}
+
+fn eval_base_value(ctx: i64, tgt: i64) -> str {
+    let v = ui.arr_get(ctx, 3)
+    if tgt == 16 { return fmt_hex_u64(v) }
+    if tgt == 2 { return fmt_bin_u64(v) }
+    if tgt == 8 { return fmt_oct_u64(v) }
+    ui.str_from_i64(v)
+}
+
+fn eval_base_detail(ctx: i64) -> str {
+    let v = ui.arr_get(ctx, 3)
+    let hx = fmt_hex_u64(v)
+    let bn = fmt_bin_u64(v)
+    let oc = fmt_oct_u64(v)
+    ui.fmt_begin()
+    ui.fmt_str("Base Converter\n")
+    ui.fmt_str("Decimal:     "); ui.fmt_i64(v); ui.fmt_str("\n")
+    ui.fmt_str("Hex:         "); ui.fmt_str(hx); ui.fmt_str("\n")
+    ui.fmt_str("Binary:      "); ui.fmt_str(bn); ui.fmt_str("\n")
+    ui.fmt_str("Octal:       "); ui.fmt_str(oc)
+    ui.fmt_end()
+}
+
+// ===========================================================================
+// 4. Unit Converter (Length, Mass, Temp, Digital Data, Time)
+// ===========================================================================
+
+fn unit_family(u: str) -> i64 {
+    // 1 = length, 2 = mass, 3 = temp, 4 = data, 5 = time
+    if ui.str_eq(u, "mm") == 1 || ui.str_eq(u, "cm") == 1 || ui.str_eq(u, "m") == 1 || ui.str_eq(u, "km") == 1 || ui.str_eq(u, "in") == 1 || ui.str_eq(u, "ft") == 1 || ui.str_eq(u, "yd") == 1 || ui.str_eq(u, "mi") == 1 { return 1 }
+    if ui.str_eq(u, "mg") == 1 || ui.str_eq(u, "g") == 1 || ui.str_eq(u, "kg") == 1 || ui.str_eq(u, "oz") == 1 || ui.str_eq(u, "lb") == 1 || ui.str_eq(u, "lbs") == 1 { return 2 }
+    if ui.str_eq(u, "c") == 1 || ui.str_eq(u, "f") == 1 || ui.str_eq(u, "k") == 1 || ui.str_eq(u, "celsius") == 1 || ui.str_eq(u, "fahrenheit") == 1 || ui.str_eq(u, "kelvin") == 1 { return 3 }
+    if ui.str_eq(u, "b") == 1 || ui.str_eq(u, "kb") == 1 || ui.str_eq(u, "mb") == 1 || ui.str_eq(u, "gb") == 1 || ui.str_eq(u, "tb") == 1 || ui.str_eq(u, "kib") == 1 || ui.str_eq(u, "mib") == 1 || ui.str_eq(u, "gib") == 1 { return 4 }
+    if ui.str_eq(u, "ms") == 1 || ui.str_eq(u, "s") == 1 || ui.str_eq(u, "sec") == 1 || ui.str_eq(u, "min") == 1 || ui.str_eq(u, "h") == 1 || ui.str_eq(u, "hr") == 1 || ui.str_eq(u, "d") == 1 || ui.str_eq(u, "day") == 1 || ui.str_eq(u, "wk") == 1 || ui.str_eq(u, "week") == 1 { return 5 }
+    0
+}
+
+fn unit_to_base(u: str, fam: i64) -> f64 {
+    if fam == 1 {
+        if ui.str_eq(u, "mm") == 1 { return 0.001 }
+        if ui.str_eq(u, "cm") == 1 { return 0.01 }
+        if ui.str_eq(u, "m") == 1 { return 1.0 }
+        if ui.str_eq(u, "km") == 1 { return 1000.0 }
+        if ui.str_eq(u, "in") == 1 { return 0.0254 }
+        if ui.str_eq(u, "ft") == 1 { return 0.3048 }
+        if ui.str_eq(u, "yd") == 1 { return 0.9144 }
+        return 1609.344
+    }
+    if fam == 2 {
+        if ui.str_eq(u, "mg") == 1 { return 0.001 }
+        if ui.str_eq(u, "g") == 1 { return 1.0 }
+        if ui.str_eq(u, "kg") == 1 { return 1000.0 }
+        if ui.str_eq(u, "oz") == 1 { return 28.349523125 }
+        return 453.59237
+    }
+    if fam == 4 {
+        if ui.str_eq(u, "b") == 1 { return 1.0 }
+        if ui.str_eq(u, "kb") == 1 { return 1000.0 }
+        if ui.str_eq(u, "mb") == 1 { return 1000000.0 }
+        if ui.str_eq(u, "gb") == 1 { return 1000000000.0 }
+        if ui.str_eq(u, "tb") == 1 { return 1000000000000.0 }
+        if ui.str_eq(u, "kib") == 1 { return 1024.0 }
+        if ui.str_eq(u, "mib") == 1 { return 1048576.0 }
+        return 1073741824.0
+    }
+    // fam == 5 (seconds)
+    if ui.str_eq(u, "ms") == 1 { return 0.001 }
+    if ui.str_eq(u, "s") == 1 || ui.str_eq(u, "sec") == 1 { return 1.0 }
+    if ui.str_eq(u, "min") == 1 { return 60.0 }
+    if ui.str_eq(u, "h") == 1 || ui.str_eq(u, "hr") == 1 { return 3600.0 }
+    if ui.str_eq(u, "d") == 1 || ui.str_eq(u, "day") == 1 { return 86400.0 }
+    604800.0
+}
+
+fn parse_simple_f64(s: str) -> f64 {
+    let n = str.len(s)
+    var i: i64 = 0
+    var neg: i64 = 0
+    if i < n && str.byte_at(s, i) == 45 { neg = 1; i += 1 }
+    var ip = 0.0
+    while i < n && is_digit(str.byte_at(s, i)) == 1 {
+        ip = ip * 10.0 + ((str.byte_at(s, i) - 48) as f64)
+        i += 1
+    }
+    if i < n && str.byte_at(s, i) == 46 {
+        i += 1
+        var scale = 0.1
+        while i < n && is_digit(str.byte_at(s, i)) == 1 {
+            ip += ((str.byte_at(s, i) - 48) as f64) * scale
+            scale = scale * 0.1
+            i += 1
+        }
+    }
+    if neg == 1 { return 0.0 - ip }
+    ip
+}
+
+fn convert_temp(val: f64, u1: str, u2: str) -> f64 {
+    var c = val
+    if ui.str_eq(u1, "f") == 1 || ui.str_eq(u1, "fahrenheit") == 1 { c = (val - 32.0) * 5.0 / 9.0 }
+    else if ui.str_eq(u1, "k") == 1 || ui.str_eq(u1, "kelvin") == 1 { c = val - 273.15 }
+    if ui.str_eq(u2, "f") == 1 || ui.str_eq(u2, "fahrenheit") == 1 { return c * 9.0 / 5.0 + 32.0 }
+    if ui.str_eq(u2, "k") == 1 || ui.str_eq(u2, "kelvin") == 1 { return c + 273.15 }
+    c
+}
+
+fn unit_display_sym(u: str) -> str {
+    if ui.str_eq(u, "c") == 1 || ui.str_eq(u, "celsius") == 1 { return "C" }
+    if ui.str_eq(u, "f") == 1 || ui.str_eq(u, "fahrenheit") == 1 { return "F" }
+    if ui.str_eq(u, "k") == 1 || ui.str_eq(u, "kelvin") == 1 { return "K" }
+    u
+}
+
+fn eval_units_str(q_in: str) -> str {
+    let q = ui.str_lower(trim_str(q_in))
+    let n = str.len(q)
+    var sp = find_kw_pos(q, " to ")
+    if sp < 0 { sp = find_kw_pos(q, " in ") }
+    if sp <= 0 { return "" }
+    let lhs = trim_str(ui.str_slice(q, 0, sp))
+    let u2 = trim_str(ui.str_slice(q, sp + 4, n))
+    let ln = str.len(lhs)
+    if ln == 0 || str.len(u2) == 0 { return "" }
+    var i: i64 = 0
+    if str.byte_at(lhs, i) == 45 { i += 1 }
+    let dstart = i
+    while i < ln && (is_digit(str.byte_at(lhs, i)) == 1 || str.byte_at(lhs, i) == 46) { i += 1 }
+    if i == dstart { return "" }
+    let num_s = ui.str_slice(lhs, 0, i)
+    let u1 = trim_str(ui.str_slice(lhs, i, ln))
+    let f1 = unit_family(u1)
+    let f2 = unit_family(u2)
+    if f1 == 0 || f1 != f2 { return "" }
+    let val = parse_simple_f64(num_s)
+    var res = 0.0
+    if f1 == 3 {
+        res = convert_temp(val, u1, u2)
+    } else {
+        res = val * unit_to_base(u1, f1) / unit_to_base(u2, f2)
+    }
+    let rnum = fmt_num(res)
+    let usym = unit_display_sym(u2)
+    ui.fmt_begin()
+    ui.fmt_str(rnum); ui.fmt_byte(32); ui.fmt_str(usym)
+    ui.fmt_end()
+}
+
+// ===========================================================================
+// 5. Full Recursive-Descent Math & Natural Percentage Evaluator
+// ===========================================================================
+
+fn skip_ws(ctx: i64, s: str) {
+    let n = str.len(s)
+    var p = ui.arr_get(ctx, 0)
+    while p < n && is_space(str.byte_at(s, p)) == 1 { p += 1 }
+    ui.arr_set(ctx, 0, p)
+}
+
+fn peek_ch(ctx: i64, s: str) -> i64 {
+    let p = ui.arr_get(ctx, 0)
+    if p >= str.len(s) { return 0 }
+    str.byte_at(s, p)
+}
+
+fn parse_primary(ctx: i64, s: str) -> f64 {
+    skip_ws(ctx, s)
+    let n = str.len(s)
+    var p = ui.arr_get(ctx, 0)
+    if p >= n { ui.arr_set(ctx, 1, 1); return 0.0 }
+    let ch = str.byte_at(s, p)
+
+    // Parenthesized expression
+    if ch == 40 {
+        ui.arr_set(ctx, 0, p + 1)
+        ui.arr_set(ctx, 2, 1)
+        let v = parse_expr(ctx, s)
+        skip_ws(ctx, s)
+        if peek_ch(ctx, s) != 41 { ui.arr_set(ctx, 1, 1); return 0.0 }
+        ui.arr_set(ctx, 0, ui.arr_get(ctx, 0) + 1)
+        return v
+    }
+
+    // Number literal
+    if is_digit(ch) == 1 || ch == 46 {
+        var val = 0.0
+        var any_d: i64 = 0
+        while p < n && is_digit(str.byte_at(s, p)) == 1 {
+            val = val * 10.0 + ((str.byte_at(s, p) - 48) as f64)
+            p += 1; any_d = 1
+        }
+        if p < n && str.byte_at(s, p) == 46 {
+            p += 1
+            var sc = 0.1
+            while p < n && is_digit(str.byte_at(s, p)) == 1 {
+                val += ((str.byte_at(s, p) - 48) as f64) * sc
+                sc = sc * 0.1; p += 1; any_d = 1
+            }
+        }
+        if any_d == 0 { ui.arr_set(ctx, 1, 1); return 0.0 }
+        ui.arr_set(ctx, 0, p)
+        return val
+    }
+
+    // Identifier: constant (pi, e, tau) or function (sqrt, abs, sin, cos, tan, ln, log, exp, floor, ceil, round)
+    if is_alpha(ch) == 1 {
+        let st = p
+        while p < n && (is_alpha(str.byte_at(s, p)) == 1 || is_digit(str.byte_at(s, p)) == 1) { p += 1 }
+        ui.arr_set(ctx, 0, p)
+        let ident = ui.str_lower(ui.str_slice(s, st, p))
+        skip_ws(ctx, s)
+        if peek_ch(ctx, s) == 40 {
+            ui.arr_set(ctx, 0, ui.arr_get(ctx, 0) + 1)
+            ui.arr_set(ctx, 2, 1)
+            let arg = parse_expr(ctx, s)
+            skip_ws(ctx, s)
+            if peek_ch(ctx, s) != 41 { ui.arr_set(ctx, 1, 1); return 0.0 }
+            ui.arr_set(ctx, 0, ui.arr_get(ctx, 0) + 1)
+            if ui.str_eq(ident, "sqrt") == 1 { if arg < 0.0 { ui.arr_set(ctx, 1, 1); return 0.0 }; return math.sqrt(arg) }
+            if ui.str_eq(ident, "abs") == 1 { return math.abs(arg) }
+            if ui.str_eq(ident, "floor") == 1 { return math.floor(arg) }
+            if ui.str_eq(ident, "ceil") == 1 { return math.ceil(arg) }
+            if ui.str_eq(ident, "round") == 1 { return r_round(arg) }
+            if ui.str_eq(ident, "sin") == 1 { return r_sin(arg) }
+            if ui.str_eq(ident, "cos") == 1 { return r_cos(arg) }
+            if ui.str_eq(ident, "tan") == 1 { return r_tan(arg) }
+            if ui.str_eq(ident, "exp") == 1 { return r_exp(arg) }
+            if ui.str_eq(ident, "ln") == 1 { if arg <= 0.0 { ui.arr_set(ctx, 1, 1); return 0.0 }; return r_ln(arg) }
+            if ui.str_eq(ident, "log") == 1 || ui.str_eq(ident, "log10") == 1 { if arg <= 0.0 { ui.arr_set(ctx, 1, 1); return 0.0 }; return r_log10(arg) }
+            ui.arr_set(ctx, 1, 1)
+            return 0.0
+        }
+        if ui.str_eq(ident, "pi") == 1 { return c_pi() }
+        if ui.str_eq(ident, "tau") == 1 { return c_tau() }
+        if ui.str_eq(ident, "e") == 1 { return c_e() }
+        ui.arr_set(ctx, 1, 1)
+        return 0.0
+    }
+
+    ui.arr_set(ctx, 1, 1)
+    0.0
+}
+
+fn parse_unary(ctx: i64, s: str) -> f64 {
+    skip_ws(ctx, s)
+    let ch = peek_ch(ctx, s)
+    if ch == 45 {
+        ui.arr_set(ctx, 0, ui.arr_get(ctx, 0) + 1)
+        ui.arr_set(ctx, 2, 1)
+        return 0.0 - parse_unary(ctx, s)
+    }
+    if ch == 43 {
+        ui.arr_set(ctx, 0, ui.arr_get(ctx, 0) + 1)
+        return parse_unary(ctx, s)
+    }
+    parse_primary(ctx, s)
+}
+
+fn parse_pow(ctx: i64, s: str) -> f64 {
+    let base = parse_unary(ctx, s)
+    skip_ws(ctx, s)
+    if peek_ch(ctx, s) == 94 {
+        ui.arr_set(ctx, 0, ui.arr_get(ctx, 0) + 1)
+        ui.arr_set(ctx, 2, 1)
+        let exp = parse_pow(ctx, s)
+        return r_pow(base, exp)
+    }
+    base
+}
+
+fn parse_term(ctx: i64, s: str) -> f64 {
+    var v = parse_pow(ctx, s)
+    while ui.arr_get(ctx, 1) == 0 {
+        skip_ws(ctx, s)
+        let ch = peek_ch(ctx, s)
+        if ch == 42 {
+            ui.arr_set(ctx, 0, ui.arr_get(ctx, 0) + 1)
+            ui.arr_set(ctx, 2, 1)
+            v = v * parse_pow(ctx, s)
+        } else if ch == 47 {
+            ui.arr_set(ctx, 0, ui.arr_get(ctx, 0) + 1)
+            ui.arr_set(ctx, 2, 1)
+            let rhs = parse_pow(ctx, s)
+            if math.abs(rhs) < 0.000000000001 { ui.arr_set(ctx, 1, 1); return 0.0 }
+            v = v / rhs
+        } else if ch == 37 {
+            // Distinguish binary modulo ("100 % 7") from trailing percentage ("150 + 15%")
+            var np = ui.arr_get(ctx, 0) + 1
+            let sn = str.len(s)
+            while np < sn && is_space(str.byte_at(s, np)) == 1 { np += 1 }
+            let nch = if np < sn { str.byte_at(s, np) } else { 0 }
+            if nch == 0 || nch == 41 || nch == 43 || nch == 45 || nch == 42 || nch == 47 {
+                break
+            }
+            ui.arr_set(ctx, 0, ui.arr_get(ctx, 0) + 1)
+            ui.arr_set(ctx, 2, 1)
+            let rhs = parse_pow(ctx, s)
+            if math.abs(rhs) < 0.000000000001 { ui.arr_set(ctx, 1, 1); return 0.0 }
+            v = v - math.floor(v / rhs) * rhs
+        } else {
+            break
+        }
+    }
+    v
+}
+
+fn parse_expr(ctx: i64, s: str) -> f64 {
+    var v = parse_term(ctx, s)
+    while ui.arr_get(ctx, 1) == 0 {
+        skip_ws(ctx, s)
+        let ch = peek_ch(ctx, s)
+        if ch == 43 || ch == 45 {
+            ui.arr_set(ctx, 0, ui.arr_get(ctx, 0) + 1)
+            ui.arr_set(ctx, 2, 1)
+            let rhs = parse_term(ctx, s)
+            skip_ws(ctx, s)
+            // Support Raycast-style "150 + 15%" / "200 - 25%"
+            if peek_ch(ctx, s) == 37 {
+                ui.arr_set(ctx, 0, ui.arr_get(ctx, 0) + 1)
+                let delta = v * (rhs / 100.0)
+                if ch == 43 { v += delta } else { v -= delta }
+            } else {
+                if ch == 43 { v += rhs } else { v -= rhs }
+            }
+        } else {
+            break
+        }
+    }
+    v
+}
+
+fn eval_math_str(ctx: i64, q_in: str) -> str {
+    let q = trim_str(q_in)
+    let n = str.len(q)
+    if n < 2 { return "" }
+
+    // Natural Raycast percentage: "20% of 450"
+    let ql = ui.str_lower(q)
+    let pct_of = find_kw_pos(ql, "% of ")
+    if pct_of > 0 {
+        let p_s = trim_str(ui.str_slice(q, 0, pct_of))
+        let base_s = trim_str(ui.str_slice(q, pct_of + 5, n))
+        ui.arr_set(ctx, 0, 0); ui.arr_set(ctx, 1, 0); ui.arr_set(ctx, 2, 1)
+        let pv = parse_expr(ctx, p_s)
+        skip_ws(ctx, p_s)
+        if ui.arr_get(ctx, 1) == 0 && ui.arr_get(ctx, 0) == str.len(p_s) {
+            ui.arr_set(ctx, 0, 0); ui.arr_set(ctx, 1, 0); ui.arr_set(ctx, 2, 1)
+            let bv = parse_expr(ctx, base_s)
+            skip_ws(ctx, base_s)
+            if ui.arr_get(ctx, 1) == 0 && ui.arr_get(ctx, 0) == str.len(base_s) {
+                return fmt_num(bv * (pv / 100.0))
+            }
+        }
+    }
+
+    ui.arr_set(ctx, 0, 0)
+    ui.arr_set(ctx, 1, 0)
+    ui.arr_set(ctx, 2, 0)
+    let res = parse_expr(ctx, q)
+    skip_ws(ctx, q)
+    if ui.arr_get(ctx, 1) != 0 || ui.arr_get(ctx, 0) != n { return "" }
+    if ui.arr_get(ctx, 2) == 0 { return "" }
+    fmt_num(res)
+}
+
+// ===========================================================================
+// Unified Smart Query Router
+// ===========================================================================
+
+pub fn eval_kind(ctx: i64, q: str, now_s: i64) -> i64 {
+    if str.len(trim_str(q)) == 0 { return CALC_KIND_NONE }
+    if parse_hex_color(ctx, q) == 1 { return CALC_KIND_COLOR }
+    if parse_timestamp(ctx, q, now_s) != 0 { return CALC_KIND_TIMESTAMP }
+    if parse_base_query(ctx, q) != 0 { return CALC_KIND_BASE }
+    if str.len(eval_units_str(q)) > 0 { return CALC_KIND_UNIT }
+    if str.len(eval_math_str(ctx, q)) > 0 { return CALC_KIND_MATH }
+    CALC_KIND_NONE
+}
+
+pub fn eval_value(ctx: i64, q: str, now_s: i64) -> str {
+    if parse_hex_color(ctx, q) == 1 { return eval_color_value(ctx) }
+    let tm = parse_timestamp(ctx, q, now_s)
+    if tm != 0 { return eval_ts_value(ctx, tm) }
+    let tb = parse_base_query(ctx, q)
+    if tb != 0 { return eval_base_value(ctx, tb) }
+    let ur = eval_units_str(q)
+    if str.len(ur) > 0 { return ur }
+    eval_math_str(ctx, q)
+}
+
+pub fn eval_title(ctx: i64, q: str, now_s: i64) -> str {
+    let k = eval_kind(ctx, q, now_s)
+    if k == CALC_KIND_NONE { return "" }
+    let val = eval_value(ctx, q, now_s)
+    let tag = if k == CALC_KIND_MATH { "[Calc] " }
+        else if k == CALC_KIND_UNIT { "[Unit] " }
+        else if k == CALC_KIND_BASE { "[Base] " }
+        else if k == CALC_KIND_COLOR { "[Color] " }
+        else { "[Time] " }
+    let qt = trim_str(q)
+    ui.fmt_begin()
+    ui.fmt_str(tag); ui.fmt_str(qt); ui.fmt_str("  =  "); ui.fmt_str(val)
+    ui.fmt_end()
+}
+
+pub fn eval_detail(ctx: i64, q: str, now_s: i64) -> str {
+    if parse_hex_color(ctx, q) == 1 { return eval_color_detail(ctx) }
+    if parse_timestamp(ctx, q, now_s) != 0 { return eval_ts_detail(ctx, now_s) }
+    if parse_base_query(ctx, q) != 0 { return eval_base_detail(ctx) }
+    let ur = eval_units_str(q)
+    if str.len(ur) > 0 {
+        let qt = trim_str(q)
+        ui.fmt_begin()
+        ui.fmt_str("Unit Converter\nInput:   "); ui.fmt_str(qt)
+        ui.fmt_str("\nResult:  "); ui.fmt_str(ur)
+        ui.fmt_str("\n\nPress Enter or Copy to place result on OS clipboard.")
+        return ui.fmt_end()
+    }
+    let mr = eval_math_str(ctx, q)
+    if str.len(mr) > 0 {
+        let qt = trim_str(q)
+        ui.fmt_begin()
+        ui.fmt_str("Smart Calculator\nExpression: "); ui.fmt_str(qt)
+        ui.fmt_str("\nResult:     "); ui.fmt_str(mr)
+        ui.fmt_str("\n\nSupports +, -, *, /, %, ^, (), %, sqrt, sin, cos, tan, ln, log, exp, pi, e.")
+        return ui.fmt_end()
+    }
+    ""
+}

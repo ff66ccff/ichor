@@ -22,6 +22,13 @@ pub const NUI_EV_MENU: i64   = 6
 pub const NUI_EV_TIMER: i64  = 7
 pub const NUI_EV_RESIZE: i64 = 8
 pub const NUI_EV_CLOSE: i64  = 9
+pub const NUI_EV_KEY: i64    = 10
+
+pub const NUI_KEY_UP: i64    = 1
+pub const NUI_KEY_DOWN: i64  = 2
+pub const NUI_KEY_ENTER: i64 = 3
+pub const NUI_KEY_ESC: i64   = 4
+pub const NUI_KEY_CMD_K: i64 = 5
 
 // Alignment & Theme & Platform Constants
 pub const NUI_ALIGN_STRETCH: i64   = 0
@@ -55,8 +62,15 @@ static mut g_bind_is_str: Vec = 0
 static mut g_bind_pref: StrVec = 0
 static mut g_bind_suff: StrVec = 0
 
-// Portable formatter buffer
+// Portable formatter buffer & portable i64/str table arrays (identical on Native & Wasm32)
 static mut g_fmt_sb: StringBuilder = 0
+static mut g_arr_off: Vec = 0
+static mut g_arr_cap: Vec = 0
+static mut g_arr_pool: Vec = 0
+static mut g_sarr_off: Vec = 0
+static mut g_sarr_cap: Vec = 0
+static mut g_sarr_pool: StrVec = 0
+static mut g_rng_st: i64 = 0
 
 fn nui_target_os() -> i64 with sys.Ffi { __raw.target_os() }
 
@@ -80,6 +94,13 @@ fn ensure_runtime() {
     g_bind_pref = StrVec.with_capacity(64)
     g_bind_suff = StrVec.with_capacity(64)
     g_fmt_sb = StringBuilder.with_capacity(256)
+    g_arr_off = Vec.with_capacity(32)
+    g_arr_cap = Vec.with_capacity(32)
+    g_arr_pool = Vec.with_capacity(4096)
+    g_sarr_off = Vec.with_capacity(32)
+    g_sarr_cap = Vec.with_capacity(32)
+    g_sarr_pool = StrVec.with_capacity(4096)
+    g_rng_st = os.epoch_ms() ^ 0x9E3779B97F4A7C15
 
     let os_id = nui_target_os()
     if os_id == 1 {
@@ -125,14 +146,315 @@ pub fn str_len(s: str) -> i64 { str.len(s) }
 pub fn str_concat(a: str, b: str) -> str { str.concat(a, b) }
 pub fn str_from_i64(v: i64) -> str { str.from_i64(v) }
 pub fn str_to_i64(s: str) -> i64 { str.to_i64(s) }
+pub fn str_slice(s: str, lo: i64, hi: i64) -> str {
+    let n = str.len(s)
+    var a = lo; var b = hi
+    if a < 0 { a = 0 }
+    if b > n { b = n }
+    if b <= a { return "" }
+    str.slice(s, a, b)
+}
+
+pub fn str_lower(s: str) -> str {
+    let n = str.len(s)
+    var sb = StringBuilder.with_capacity(n + 4)
+    var i: i64 = 0
+    while i < n {
+        let ch = str.byte_at(s, i)
+        if ch >= 65 && ch <= 90 { sb.push_byte(ch + 32) } else { sb.push_byte(ch) }
+        i += 1
+    }
+    sb.finish()
+}
+
+pub fn str_upper(s: str) -> str {
+    let n = str.len(s)
+    var sb = StringBuilder.with_capacity(n + 4)
+    var i: i64 = 0
+    while i < n {
+        let ch = str.byte_at(s, i)
+        if ch >= 97 && ch <= 122 { sb.push_byte(ch - 32) } else { sb.push_byte(ch) }
+        i += 1
+    }
+    sb.finish()
+}
 
 pub fn fmt_begin() {
     ensure_runtime()
     g_fmt_sb.clear()
 }
 pub fn fmt_str(s: str) { g_fmt_sb.push_str(s) }
+pub fn fmt_byte(ch: i64) { g_fmt_sb.push_byte(ch) }
 pub fn fmt_i64(v: i64) { g_fmt_sb.push_i64(v) }
+pub fn fmt_f64(v: f64) {
+    if v != v { g_fmt_sb.push_str("NaN"); return }
+    var x = v
+    if x < 0.0 { g_fmt_sb.push_byte(45); x = 0.0 - x }
+    if x > 900000000000.0 { g_fmt_sb.push_str("inf"); return }
+    let scaled = (x * 1000000.0 + 0.5) as i64
+    let ip = scaled / 1000000
+    var fp = scaled % 1000000
+    g_fmt_sb.push_i64(ip)
+    if fp > 0 {
+        g_fmt_sb.push_byte(46)
+        var d: i64 = 100000
+        while fp > 0 && d > 0 {
+            let dig = fp / d
+            g_fmt_sb.push_byte(48 + dig)
+            fp = fp % d
+            d = d / 10
+        }
+    }
+}
 pub fn fmt_end() -> str { g_fmt_sb.finish() }
+
+// Portable Dynamic i64 & str Table Arrays (identical API on Native & Wasm32!)
+pub fn arr_new(cap: i64) -> i64 {
+    ensure_runtime()
+    let id = g_arr_off.len()
+    let off = g_arr_pool.len()
+    g_arr_off.push(off)
+    g_arr_cap.push(cap)
+    var i: i64 = 0
+    while i < cap { g_arr_pool.push(0); i += 1 }
+    id
+}
+
+pub fn arr_get(h: i64, idx: i64) -> i64 {
+    if h < 0 || h >= g_arr_off.len() { return 0 }
+    if idx < 0 || idx >= g_arr_cap[h] { return 0 }
+    g_arr_pool[g_arr_off[h] + idx]
+}
+
+pub fn arr_set(h: i64, idx: i64, v: i64) {
+    if h < 0 || h >= g_arr_off.len() { return }
+    if idx < 0 || idx >= g_arr_cap[h] { return }
+    g_arr_pool[g_arr_off[h] + idx] = v
+}
+
+pub fn sarr_new(cap: i64) -> i64 {
+    ensure_runtime()
+    let id = g_sarr_off.len()
+    let off = g_sarr_pool.len()
+    g_sarr_off.push(off)
+    g_sarr_cap.push(cap)
+    var i: i64 = 0
+    while i < cap { g_sarr_pool.push(""); i += 1 }
+    id
+}
+
+pub fn sarr_get(h: i64, idx: i64) -> str {
+    if h < 0 || h >= g_sarr_off.len() { return "" }
+    if idx < 0 || idx >= g_sarr_cap[h] { return "" }
+    g_sarr_pool.get(g_sarr_off[h] + idx)
+}
+
+pub fn sarr_set(h: i64, idx: i64, s: str) {
+    if h < 0 || h >= g_sarr_off.len() { return }
+    if idx < 0 || idx >= g_sarr_cap[h] { return }
+    g_sarr_pool.set(g_sarr_off[h] + idx, s)
+}
+
+// Portable OS Clock, CSPRNG, URL/App Launching & Real OS App Discovery
+pub fn now_unix() -> i64 {
+    let ms = os.epoch_ms()
+    if ms > 0 { return ms / 1000 }
+    1767139200
+}
+
+pub fn random_u64() -> i64 {
+    ensure_runtime()
+    let rb = crypto.random_bytes(8)
+    if rb.len() == 8 {
+        var v: i64 = 0
+        var i: i64 = 0
+        while i < 8 { v = v | ((rb[i] & 255) << (i * 8)); i += 1 }
+        return v
+    }
+    var x = g_rng_st
+    x = x ^ (x << 13)
+    x = x ^ ((x >> 7) & 0x01FFFFFFFFFFFFFF)
+    x = x ^ (x << 17)
+    g_rng_st = x
+    x
+}
+
+fn is_headless_env() -> i64 {
+    if str.eq(os.getenv("ICHOR_NUI_HEADLESS"), "1") == 1 { return 1 }
+    0
+}
+
+fn shell_safe_quote(s: str) -> str {
+    var sb = StringBuilder.with_capacity(str.len(s) + 8)
+    sb.push_byte(39)
+    var i: i64 = 0
+    while i < str.len(s) {
+        let ch = str.byte_at(s, i)
+        if ch == 39 { sb.push_str("'\\''") } else { sb.push_byte(ch) }
+        i += 1
+    }
+    sb.push_byte(39)
+    sb.finish()
+}
+
+pub fn open_url(url: str) -> i64 {
+    if str.len(url) == 0 { return 0 }
+    if is_headless_env() == 1 { return 1 }
+    let os_id = nui_target_os()
+    if os_id == 1 {
+        let _ = sys.exec(str.concat("open ", str.concat(shell_safe_quote(url), " >/dev/null 2>&1 &")))
+        return 1
+    }
+    if os_id == 2 {
+        let _ = sys.exec(str.concat("xdg-open ", str.concat(shell_safe_quote(url), " >/dev/null 2>&1 &")))
+        return 1
+    }
+    if os_id == 3 {
+        let _ = sys.exec(str.concat("cmd /c start \"\" \"", str.concat(url, "\"")))
+        return 1
+    }
+    0
+}
+
+pub fn launch_app(target: str) -> i64 {
+    if str.len(target) == 0 { return 0 }
+    if is_headless_env() == 1 { return 1 }
+    let os_id = nui_target_os()
+    if os_id == 1 {
+        let _ = sys.exec(str.concat("open -a ", str.concat(shell_safe_quote(target), " >/dev/null 2>&1 &")))
+        return 1
+    }
+    if os_id == 2 {
+        let _ = sys.exec(str.concat("nohup ", str.concat(target, " >/dev/null 2>&1 &")))
+        return 1
+    }
+    if os_id == 3 {
+        let _ = sys.exec(str.concat("cmd /c start \"\" ", target))
+        return 1
+    }
+    0
+}
+
+fn parse_desktop_field(txt: str, key: str) -> str {
+    let n = str.len(txt)
+    let kn = str.len(key)
+    var i: i64 = 0
+    while i < n {
+        var line_end = i
+        while line_end < n && str.byte_at(txt, line_end) != 10 { line_end += 1 }
+        if line_end - i > kn {
+            var ok: i64 = 1
+            var j: i64 = 0
+            while j < kn {
+                if str.byte_at(txt, i + j) != str.byte_at(key, j) { ok = 0; break }
+                j += 1
+            }
+            if ok == 1 {
+                var val_end = line_end
+                if val_end > i + kn && str.byte_at(txt, val_end - 1) == 13 { val_end -= 1 }
+                return str.slice(txt, i + kn, val_end)
+            }
+        }
+        i = line_end + 1
+    }
+    ""
+}
+
+fn strip_exec_placeholders(cmd: str) -> str {
+    var sb = StringBuilder.with_capacity(str.len(cmd) + 4)
+    var i: i64 = 0
+    let n = str.len(cmd)
+    while i < n {
+        let ch = str.byte_at(cmd, i)
+        if ch == 37 && i + 1 < n { i += 2; continue } // skip %u %f %U %F
+        sb.push_byte(ch)
+        i += 1
+    }
+    sb.finish()
+}
+
+fn scan_macos_app_dir(dir: str, names_sarr: i64, targets_sarr: i64, cur: i64, max_n: i64) -> i64 {
+    var cnt = cur
+    let entries = os.listdir(dir)
+    var i: i64 = 0
+    while i < entries.len() && cnt < max_n {
+        let nm = entries.get(i)
+        let ln = str.len(nm)
+        if ln > 4 && str.eq(str.slice(nm, ln - 4, ln), ".app") == 1 {
+            let clean = str.slice(nm, 0, ln - 4)
+            sarr_set(names_sarr, cnt, clean)
+            sarr_set(targets_sarr, cnt, str.concat(dir, str.concat("/", nm)))
+            cnt += 1
+        }
+        i += 1
+    }
+    cnt
+}
+
+pub fn discover_apps(names_sarr: i64, targets_sarr: i64, max_n: i64) -> i64 {
+    ensure_runtime()
+    let os_id = nui_target_os()
+    var cnt: i64 = 0
+    if os_id == 1 {
+        cnt = scan_macos_app_dir("/Applications", names_sarr, targets_sarr, cnt, max_n)
+        cnt = scan_macos_app_dir("/System/Applications", names_sarr, targets_sarr, cnt, max_n)
+        cnt = scan_macos_app_dir("/System/Applications/Utilities", names_sarr, targets_sarr, cnt, max_n)
+        return cnt
+    }
+    if os_id == 2 {
+        let entries = os.listdir("/usr/share/applications")
+        var i: i64 = 0
+        while i < entries.len() && cnt < max_n {
+            let f = entries.get(i)
+            let fl = str.len(f)
+            if fl > 8 && str.eq(str.slice(f, fl - 8, fl), ".desktop") == 1 {
+                let txt = fs.read_text(str.concat("/usr/share/applications/", f))
+                let nm = parse_desktop_field(txt, "Name=")
+                let ex = strip_exec_placeholders(parse_desktop_field(txt, "Exec="))
+                if str.len(nm) > 0 && str.len(ex) > 0 {
+                    sarr_set(names_sarr, cnt, nm)
+                    sarr_set(targets_sarr, cnt, ex)
+                    cnt += 1
+                }
+            }
+            i += 1
+        }
+        if cnt == 0 && max_n >= 4 {
+            sarr_set(names_sarr, 0, "Terminal"); sarr_set(targets_sarr, 0, "x-terminal-emulator")
+            sarr_set(names_sarr, 1, "Files"); sarr_set(targets_sarr, 1, "xdg-open .")
+            sarr_set(names_sarr, 2, "Web Browser"); sarr_set(targets_sarr, 2, "xdg-open https://ichorlang.org")
+            sarr_set(names_sarr, 3, "Text Editor"); sarr_set(targets_sarr, 3, "gedit")
+            cnt = 4
+        }
+        return cnt
+    }
+    if os_id == 3 && max_n >= 8 {
+        sarr_set(names_sarr, 0, "Windows Terminal"); sarr_set(targets_sarr, 0, "wt.exe")
+        sarr_set(names_sarr, 1, "PowerShell"); sarr_set(targets_sarr, 1, "powershell.exe")
+        sarr_set(names_sarr, 2, "Notepad"); sarr_set(targets_sarr, 2, "notepad.exe")
+        sarr_set(names_sarr, 3, "File Explorer"); sarr_set(targets_sarr, 3, "explorer.exe")
+        sarr_set(names_sarr, 4, "Calculator"); sarr_set(targets_sarr, 4, "calc.exe")
+        sarr_set(names_sarr, 5, "Task Manager"); sarr_set(targets_sarr, 5, "taskmgr.exe")
+        sarr_set(names_sarr, 6, "Windows Settings"); sarr_set(targets_sarr, 6, "ms-settings:")
+        sarr_set(names_sarr, 7, "Paint"); sarr_set(targets_sarr, 7, "mspaint.exe")
+        return 8
+    }
+    cnt
+}
+
+pub fn host_info() -> str {
+    let h = os.hostname()
+    let cwd = os.getcwd()
+    var sb = StringBuilder.with_capacity(256)
+    sb.push_str(platform_name())
+    sb.push_str(" | Host: ")
+    sb.push_str(if str.len(h) > 0 { h } else { "localhost" })
+    sb.push_str(" | PID: ")
+    sb.push_i64(os.getpid())
+    sb.push_str(" | CWD: ")
+    sb.push_str(cwd)
+    sb.finish()
+}
 
 // ===========================================================================
 // Reactive State Store (100% Portable Native + Wasm32!)
@@ -739,4 +1061,23 @@ pub fn simulate_select(wid: i64, idx: i64) {
     if os_id == 1 { mac.simulate_select(wid, idx) }
     else if os_id == 2 { lin.simulate_select(wid, idx) }
     else if os_id == 3 { win32.simulate_select(wid, idx) }
+}
+
+pub fn focus(wid: i64) {
+    if g_backend_ok == 0 { return }
+    let os_id = nui_target_os()
+    if os_id == 1 { mac.focus(wid) }
+    else if os_id == 2 { lin.focus(wid) }
+    else if os_id == 3 { win32.focus(wid) }
+}
+
+pub fn simulate_key(wid: i64, key_code: i64) {
+    if g_backend_ok == 0 {
+        nui_dispatch(wid, NUI_EV_KEY, L.get_ev_id(wid), key_code)
+        return
+    }
+    let os_id = nui_target_os()
+    if os_id == 1 { mac.simulate_key(wid, key_code) }
+    else if os_id == 2 { lin.simulate_key(wid, key_code) }
+    else if os_id == 3 { win32.simulate_key(wid, key_code) }
 }

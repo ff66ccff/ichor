@@ -4,6 +4,24 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.11.0] - 2026-12-31
+
+### Summary — Ichor Raycast: 100% Pure-Ichor Cross-Platform Full-Featured Raycast App on `std.nui` (macOS AppKit, Linux GTK3, Windows Win32 & Web Wasm32)
+
+Built a complete cross-platform Raycast launcher & developer productivity application in **100% pure `.ichor` (0% Electron, 0% Chromium, 0% Node.js, 0% C/ObjC/JS source files, zero compiler or bootstrap changes)** where a single codebase compiles unchanged to all 5 targets (`macos-arm64`, `linux-x64`, `linux-arm64`, `windows-x64`, and `wasm32`, live at [ichorlang.org/raycast.html](https://ichorlang.org/raycast.html)):
+
+- **`std.nui` Framework Upgrades ([`std/nui.ichor`](std/nui.ichor), [`std/nui.wasm32.ichor`](std/nui.wasm32.ichor), [`ui/backend_macos.ichor`](ui/backend_macos.ichor), [`ui/backend_linux.ichor`](ui/backend_linux.ichor), [`ui/backend_windows.ichor`](ui/backend_windows.ichor), [`ui/web_pack.ichor`](ui/web_pack.ichor))**:
+  - Cross-platform keyboard event interception (`NUI_EV_KEY` for `↑` / `↓` / `Esc` / `⌘K` / `Ctrl+K` + `NUI_EV_SUBMIT` for `↵`) across macOS AppKit (`control:textView:doCommandBySelector:`), Linux GTK3 (`key-press-event`), Windows Win32 (`WM_KEYDOWN`), and Web Wasm32 (`keydown`), plus programmatic `ui.focus(wid)` and `ui.simulate_key(wid, key_code)`.
+  - Portable zero-GC data primitives identical on Native & Wasm32 (`ui.arr_*`, `ui.sarr_*`, `ui.str_slice`/`lower`/`upper`, `ui.fmt_byte`/`f64`, `ui.now_unix`, `ui.random_u64`, `ui.open_url`, `ui.launch_app`, `ui.discover_apps`, `ui.host_info`), with Wasm32 linear memory expanded to 4 MiB (64 pages) and persistent string slab protection for `str_state_*`, `sarr_*`, `clipboard_set`, and editable inputs.
+- **Full-Featured Raycast Application ([`raycast/calc.ichor`](raycast/calc.ichor), [`raycast/tools.ichor`](raycast/tools.ichor), [`raycast/app.ichor`](raycast/app.ichor), [`raycast/main.ichor`](raycast/main.ichor), [`docs/RAYCAST.md`](docs/RAYCAST.md))**:
+  - **Root Spotlight Command Palette**: Live fuzzy ranking (`tools.fuzzy_score`), keyboard navigation (`↑↓↵Esc⌘K`), category filters, split preview & action panel, native OS menu bar, Dark/Light theme toggle, and real OS app discovery (`122` `.app` bundles indexed on macOS, `207` `.desktop` files on Linux, Windows system apps, Web apps on Wasm32).
+  - **Inline Smart Calculator & Converters (`raycast/calc.ichor`)**: Recursive-descent arithmetic + pure-Ichor transcendentals (`sqrt`/`abs`/`sin`/`cos`/`tan`/`ln`/`log`/`exp`/`floor`/`ceil`/`round`/`pi`/`tau`/`e`), Raycast percentages (`20% of 450`, `150 + 15%`), 5-family Unit Converter, Base Converter (`hex`/`bin`/`oct`/`dec`), Hex Color Inspector (RGB/HSL/luminance/contrast/complement), and Howard Hinnant Unix Timestamp ↔ UTC ISO-8601 Date Converter.
+  - **Clipboard History, Dynamic Snippets, 11 Developer Tools, Quicklinks, Focus Pomodoro Timer & Floating Notes**: Full clipboard history with pinning & 1s native watcher; dynamic snippet placeholders (`{date}`, `{time}`, `{datetime}`, `{unix}`, `{uuid}`, `{clipboard}`, `{platform}`); RFC 4122 UUID v4, cryptographic Password Generator, FIPS 180-4 SHA-256 (verified on NIST empty/`"abc"`/2-block vectors), IEEE CRC-32 (`0xcbf43926`), 64-bit FNV-1a, RFC 4648 Base64, RFC 3986 URL codec, JSON pretty/minify/validator, 6-format Case Converter, `{query}` Quicklinks, live `ui.set_timer` Pomodoro countdown, and Floating Notes with live word/line/char stats.
+- **Multi-Platform Verification & Measured Footprint ([`tests/raycast_test.ichor`](tests/raycast_test.ichor), [`tests/wasm_verify.ichor`](tests/wasm_verify.ichor), [`tests/run_all.ichor`](tests/run_all.ichor))**:
+  - Standalone sizes: **`258.6 KiB`** (`macos-arm64`, ad-hoc signed Mach-O, `65.4 ms` build, `40.4 MiB` peak footprint on real non-headless AppKit), **`233.9 KiB`** (`linux-x64`, `63.1 ms` build, `27.7 MiB` RSS under real `xvfb-run` GTK3), **`257.9 KiB`** (`linux-arm64`), **`214.5 KiB`** (`windows-x64` PE32+ `.exe`, verified non-headless & headless on Windows 11 Win32), **`62.7 KiB`** (`wasm32` `.wasm`, `15.6 ms` build, verified in Pure-Ichor Wasm32 VM `checksum=94821`, Node V8 `94821`, and Real Chromium Playwright 11/11 interactive flows with 0 errors).
+
+---
+
 ## [0.10.2] - 2026-12-31
 
 ### Summary — MIR Optimizer CFG Soundness Fix (GitHub Issue #10): Preheader Generation for Direct LICM + External-Jump / Fallthrough Guards in Loop Inversion & Field Promotion

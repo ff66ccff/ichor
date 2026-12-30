@@ -17,6 +17,12 @@ const WIN_EV_MENU: i64   = 6
 const WIN_EV_TIMER: i64  = 7
 const WIN_EV_RESIZE: i64 = 8
 const WIN_EV_CLOSE: i64  = 9
+const WIN_EV_KEY: i64    = 10
+
+const WIN_KEY_UP: i64    = 1
+const WIN_KEY_DOWN: i64  = 2
+const WIN_KEY_ENTER: i64 = 3
+const WIN_KEY_ESC: i64   = 4
 
 // Win32 window styles & messages
 const WS_OVERLAPPEDWINDOW: i64 = 0x00CF0000
@@ -96,6 +102,7 @@ static mut g_peek_msg: i64 = 0
 static mut g_trans_msg: i64 = 0
 static mut g_disp_msg: i64 = 0
 static mut g_enable_win: i64 = 0
+static mut g_set_focus: i64 = 0
 static mut g_create_menu: i64 = 0
 static mut g_create_popup: i64 = 0
 static mut g_append_menu: i64 = 0
@@ -423,6 +430,7 @@ pub fn init(cb: fn(i64, i64, i64, i64)) -> i64 with sys.Ffi, fs.Read {
     g_trans_msg = wproc(h_u32, "TranslateMessage")
     g_disp_msg = wproc(h_u32, "DispatchMessageW")
     g_enable_win = wproc(h_u32, "EnableWindow")
+    g_set_focus = wproc(h_u32, "SetFocus")
     g_create_menu = wproc(h_u32, "CreateMenu")
     g_create_popup = wproc(h_u32, "CreatePopupMenu")
     g_append_menu = wproc(h_u32, "AppendMenuW")
@@ -930,7 +938,22 @@ fn pump_messages() with sys.Ffi {
     __raw.free(msg)
 }
 
-pub fn run(win: i64) -> i64 with sys.Ffi {
+fn win_show_hwnd(hwnd: i64) with sys.Ffi {
+    let _ = __raw.call_c2_i64(g_show_win, hwnd, 5)
+    let _ = __raw.call_c1_i64(g_update_win, hwnd)
+}
+
+fn win_msg_alloc() -> i64 with sys.Ffi { __raw.ptr_to_i64(__raw.alloc(48)) }
+fn win_msg_free(mp: i64) with sys.Ffi { __raw.free(__raw.i64_to_ptr(mp)) }
+fn win_msg_get(mp: i64) -> i64 with sys.Ffi { __raw.call_c4_i64(g_get_msg, mp, 0, 0, 0) }
+fn win_msg_u32(mp: i64, off: i64) -> i64 with sys.Ffi { __raw.load32(__raw.i64_to_ptr(mp), off) & 0xFFFFFFFF }
+fn win_msg_u64(mp: i64, off: i64) -> i64 with sys.Ffi { __raw.load64(__raw.i64_to_ptr(mp), off) }
+fn win_msg_dispatch(mp: i64) with sys.Ffi {
+    let _ = __raw.call_c1_i64(g_trans_msg, mp)
+    let _ = __raw.call_c1_i64(g_disp_msg, mp)
+}
+
+pub fn run(win: i64) -> i64 {
     if g_win_ready == 0 { return 0 }
     apply_layout(win)
     if g_headless == 1 {
@@ -938,16 +961,34 @@ pub fn run(win: i64) -> i64 with sys.Ffi {
         return 0
     }
     let hwnd = L.get_native_h(win)
-    if hwnd != 0 {
-        let _ = __raw.call_c2_i64(g_show_win, hwnd, 5)
-        let _ = __raw.call_c1_i64(g_update_win, hwnd)
+    if hwnd != 0 { win_show_hwnd(hwnd) }
+    let mp = win_msg_alloc()
+    while win_msg_get(mp) > 0 {
+        let mcode = win_msg_u32(mp, 8)
+        var handled: i64 = 0
+        if mcode == 0x0100 { // WM_KEYDOWN
+            let mhwnd = win_msg_u64(mp, 0)
+            let vk = win_msg_u64(mp, 16) & 0xFFFF
+            let mwid = L.find_by_native_h(mhwnd)
+            if L.valid(mwid) == 1 && (L.kind(mwid) == WK_INPUT || L.kind(mwid) == WK_PASSWORD) {
+                if vk == 0x0D {
+                    emit_event(mwid, WIN_EV_SUBMIT, L.get_ev_id(mwid), 0)
+                    handled = 1
+                } else {
+                    var kc: i64 = 0
+                    if vk == 0x26 { kc = WIN_KEY_UP }
+                    else if vk == 0x28 { kc = WIN_KEY_DOWN }
+                    else if vk == 0x1B { kc = WIN_KEY_ESC }
+                    if kc != 0 {
+                        emit_event(mwid, WIN_EV_KEY, L.get_ev_id(mwid), kc)
+                        handled = 1
+                    }
+                }
+            }
+        }
+        if handled == 0 { win_msg_dispatch(mp) }
     }
-    let msg = __raw.alloc(48)
-    while __raw.call_c4_i64(g_get_msg, __raw.ptr_to_i64(msg), 0, 0, 0) > 0 {
-        let _ = __raw.call_c1_i64(g_trans_msg, __raw.ptr_to_i64(msg))
-        let _ = __raw.call_c1_i64(g_disp_msg, __raw.ptr_to_i64(msg))
-    }
-    __raw.free(msg)
+    win_msg_free(mp)
     0
 }
 
@@ -1010,4 +1051,18 @@ pub fn simulate_select(wid: i64, idx: i64) with sys.Ffi {
         __raw.free(nm)
     }
     pump_messages()
+}
+
+pub fn focus(wid: i64) with sys.Ffi {
+    if g_win_ready == 0 || g_set_focus == 0 { return }
+    let h = L.get_native_h(wid)
+    if h != 0 { let _ = __raw.call_c1_i64(g_set_focus, h) }
+}
+
+pub fn simulate_key(wid: i64, key_code: i64) {
+    if g_win_ready == 0 { return }
+    if L.valid(wid) == 1 {
+        emit_event(wid, WIN_EV_KEY, L.get_ev_id(wid), key_code)
+        pump_messages()
+    }
 }
