@@ -211,22 +211,25 @@ fn push_kspec(sb: StringBuilder, k1: i64, k2: i64) {
 }
 
 fn push_mod_key(sb: StringBuilder, mod_bits: i64, ch: i64) {
+    if mod_bits == 0 {
+        if ch == 127 { sb.push_byte(8); return }
+        sb.push_byte(ch); return
+    }
     if mod_bits == 4 { // Pure Ctrl
         if ch >= 97 && ch <= 122 { sb.push_byte(ch - 96); return }
         if ch >= 65 && ch <= 90 { sb.push_byte(ch - 64); return }
-        if ch == 91 { sb.push_byte(27); return }  // <C-[> = ESC
+        if ch == 91 || ch == 27 { sb.push_byte(27); return }  // <C-[> / <C-Esc> = ESC
         if ch == 92 { sb.push_byte(28); return }  // <C-\>
         if ch == 93 { sb.push_byte(29); return }  // <C-]>
         if ch == 94 || ch == 54 { sb.push_byte(30); return } // <C-^>
         if ch == 95 || ch == 47 { sb.push_byte(31); return } // <C-_>
         if ch == 64 || ch == 32 { sb.push_byte(0); return }  // <C-@>/<C-Space>
     }
-    if mod_bits == 2 { // Pure Shift on ASCII letter
+    if mod_bits == 2 { // Pure Shift
         if ch >= 97 && ch <= 122 { sb.push_byte(ch - 32); return }
+        if ch == 9 { push_kspec(sb, 107, 66); return } // <S-Tab>
     }
-    if mod_bits != 0 {
-        push_kspec(sb, KS_MOD, mod_bits)
-    }
+    push_kspec(sb, KS_MOD, mod_bits)
     sb.push_byte(ch)
 }
 
@@ -424,13 +427,36 @@ pub fn decode_term_input(raw: Bytes) -> str {
                     else if fin == 72 { push_kspec(sb, 107, 104) } // Home
                     else if fin == 70 { push_kspec(sb, 64, 55) }   // End
                     else if fin == 90 { push_kspec(sb, 107, 66) }  // S-Tab
-                    else if fin == 126 { // ~ sequences: 1~=Home, 2~=Ins, 3~=Del, 4~=End, 5~=PgUp, 6~=PgDn, 200~=paste
+                    else if fin == 126 { // ~ sequences: 1~=Home, 2~=Ins, 3~=Del, 4~=End, 5~=PgUp, 6~=PgDn, 27;mod;cp~=modifyOtherKeys, 200~=paste
                         var pnum: i64 = 0
                         var k = i + 2
                         while k < j && raw[k] >= 48 && raw[k] <= 57 {
                             pnum = pnum * 10 + (raw[k] - 48); k += 1
                         }
-                        if pnum == 1 || pnum == 7 { push_kspec(sb, 107, 104) }
+                        if pnum == 27 && k < j && raw[k] == 59 {
+                            // xterm modifyOtherKeys: ESC [ 27 ; mod ; cp ~
+                            k += 1
+                            var mod_v: i64 = 0
+                            while k < j && raw[k] >= 48 && raw[k] <= 57 {
+                                mod_v = mod_v * 10 + (raw[k] - 48); k += 1
+                            }
+                            if k < j && raw[k] == 59 {
+                                k += 1
+                                var cp: i64 = 0
+                                while k < j && raw[k] >= 48 && raw[k] <= 57 {
+                                    cp = cp * 10 + (raw[k] - 48); k += 1
+                                }
+                                var mb: i64 = 0
+                                let mm = if mod_v > 0 { mod_v - 1 } else { 0 }
+                                if (mm & 1) != 0 { mb = mb | 2 }
+                                if (mm & 4) != 0 { mb = mb | 4 }
+                                if (mm & 2) != 0 { mb = mb | 8 }
+                                if (mm & 8) != 0 { mb = mb | 16 }
+                                if cp < 128 { push_mod_key(sb, mb, cp) }
+                                else { push_utf8(sb, cp) }
+                            }
+                        }
+                        else if pnum == 1 || pnum == 7 { push_kspec(sb, 107, 104) }
                         else if pnum == 2 { push_kspec(sb, 107, 73) }
                         else if pnum == 3 { push_kspec(sb, 107, 68) }
                         else if pnum == 4 || pnum == 8 { push_kspec(sb, 64, 55) }
@@ -444,27 +470,40 @@ pub fn decode_term_input(raw: Bytes) -> str {
                         else if pnum == 21 { push_kspec(sb, 107, 59) }
                         else if pnum == 23 { push_kspec(sb, 70, 49) }
                         else if pnum == 24 { push_kspec(sb, 70, 50) }
-                    } else if fin == 117 { // Kitty CSI-u: ESC [ code ; mod u
+                    } else if fin == 117 { // Kitty CSI-u: ESC [ cp[:shifted[:base]] [; mod[:ev]] [; text] u
                         var cp: i64 = 0
                         var mod_v: i64 = 1
+                        var ev_type: i64 = 1
                         var k = i + 2
                         while k < j && raw[k] >= 48 && raw[k] <= 57 {
                             cp = cp * 10 + (raw[k] - 48); k += 1
                         }
+                        // Skip optional :shifted / :base sub-parameters on field 1
+                        while k < j && raw[k] != 59 { k += 1 }
                         if k < j && raw[k] == 59 {
                             mod_v = 0; k += 1
                             while k < j && raw[k] >= 48 && raw[k] <= 57 {
                                 mod_v = mod_v * 10 + (raw[k] - 48); k += 1
                             }
+                            // Optional :event_type (1=press, 2=repeat, 3=release)
+                            if k < j && raw[k] == 58 {
+                                ev_type = 0; k += 1
+                                while k < j && raw[k] >= 48 && raw[k] <= 57 {
+                                    ev_type = ev_type * 10 + (raw[k] - 48); k += 1
+                                }
+                            }
                         }
-                        var mb: i64 = 0
-                        let mm = if mod_v > 0 { mod_v - 1 } else { 0 }
-                        if (mm & 1) != 0 { mb = mb | 2 }
-                        if (mm & 4) != 0 { mb = mb | 4 }
-                        if (mm & 2) != 0 { mb = mb | 8 }
-                        if (mm & 8) != 0 { mb = mb | 16 }
-                        if mb != 0 && cp < 128 { push_mod_key(sb, mb, cp) }
-                        else { push_utf8(sb, cp) }
+                        // Ignore key-release events (:3) and bare Kitty modifier keys (57441..57454)
+                        if ev_type != 3 && !(cp >= 57441 && cp <= 57454) {
+                            var mb: i64 = 0
+                            let mm = if mod_v > 0 { mod_v - 1 } else { 0 }
+                            if (mm & 1) != 0 { mb = mb | 2 }
+                            if (mm & 4) != 0 { mb = mb | 4 }
+                            if (mm & 2) != 0 { mb = mb | 8 }
+                            if (mm & 8) != 0 { mb = mb | 16 }
+                            if cp < 128 { push_mod_key(sb, mb, cp) }
+                            else { push_utf8(sb, cp) }
+                        }
                     }
                     i = j + 1
                     continue
@@ -482,12 +521,6 @@ pub fn decode_term_input(raw: Bytes) -> str {
                 else if b2 == 82 { push_kspec(sb, 107, 51) } // F3
                 else if b2 == 83 { push_kspec(sb, 107, 52) } // F4
                 i += 3
-                continue
-            } else if n == 2 && i == 0 && b1 >= 32 && b1 < 127 && b1 != 58 {
-                // Standalone 2-byte terminal Alt+key chord (not embedded in fast <Esc>:wq burst)
-                push_kspec(sb, KS_MOD, 8)
-                sb.push_byte(b1)
-                i += 2
                 continue
             }
             sb.push_byte(27)

@@ -370,6 +370,19 @@ pub fn run_lua_named(code: str, src_name: str, args_vid: i64) -> i64 {
     r
 }
 
+pub fn refresh_statuslines() {
+    let w = ST.cur_win()
+    let fmt = V.as_str(ST.get_option_val("statusline", 2, w))
+    if str.starts_with(fmt, "%!") == 1 {
+        let expr = str.slice(fmt, 2, str.len(fmt))
+        LUA.clear_err()
+        let r = VS.eval_expr(expr, host_cb())
+        if LUA.has_err() == 1 { LUA.clear_err(); ST.set_eval_stl(""); return }
+        if V.kind(r) == VK_STR { ST.set_eval_stl(V.raw_str(r)); return }
+    }
+    ST.set_eval_stl("")
+}
+
 // ===========================================================================
 // 2. Native Host Builtin Dispatcher (called from Lua VM for fid >= 1000)
 // ===========================================================================
@@ -1297,25 +1310,37 @@ vim.version = setmetatable({
   ge = function(a, b) return cmp_ver(a, b) >= 0 end,
 }, { __call = function() return { major = 0, minor = 13, patch = 0 } end })
 
--- vim.iter (Lazy Iterator Chain)
+-- vim.iter (Lazy Iterator Chain — supports both list 1-arg and map 2-arg (k, v)!)
 function vim.iter(src)
   local items = {}
+  local is_map = false
   if type(src) == 'table' then
     if vim.islist(src) then for i = 1, #src do items[i] = src[i] end
-    else for k, v in pairs(src) do table.insert(items, {k, v}) end end
+    else is_map = true; for k, v in pairs(src) do table.insert(items, {k, v}) end end
   end
-  local it = { _items = items, _i = 0 }
+  local it = { _items = items, _i = 0, _is_map = is_map }
   function it:filter(fn)
-    local out = {}; for _, v in ipairs(self._items) do if fn(v) then table.insert(out, v) end end
+    local out = {}
+    for _, v in ipairs(self._items) do
+      local ok
+      if self._is_map then ok = fn(v[1], v[2]) else ok = fn(v) end
+      if ok then table.insert(out, v) end
+    end
     self._items = out; return self
   end
   function it:map(fn)
-    local out = {}; for _, v in ipairs(self._items) do local mv = fn(v); if mv ~= nil then table.insert(out, mv) end end
+    local out = {}
+    for _, v in ipairs(self._items) do
+      local mv
+      if self._is_map then mv = fn(v[1], v[2]) else mv = fn(v) end
+      if mv ~= nil then table.insert(out, mv) end
+    end
+    self._is_map = false
     self._items = out; return self
   end
   function it:enumerate()
     local out = {}; for idx, v in ipairs(self._items) do out[idx] = {idx, v} end
-    self._items = out; return self
+    self._is_map = true; self._items = out; return self
   end
   function it:take(n) self._items = vim.list_slice(self._items, 1, n); return self end
   function it:skip(n) self._items = vim.list_slice(self._items, n + 1, #self._items); return self end
@@ -1330,21 +1355,64 @@ function vim.iter(src)
       if type(v) == 'table' and vim.islist(v) then for _, x in ipairs(v) do table.insert(out, x) end
       else table.insert(out, v) end
     end
-    self._items = out; return self
+    self._is_map = false; self._items = out; return self
   end
-  function it:totable() return vim.deepcopy(self._items) end
-  function it:fold(init, fn) local acc = init; for _, v in ipairs(self._items) do acc = fn(acc, v) end; return acc end
-  function it:each(fn) for _, v in ipairs(self._items) do fn(v) end end
-  function it:any(fn) for _, v in ipairs(self._items) do if fn(v) then return true end end; return false end
-  function it:all(fn) for _, v in ipairs(self._items) do if not fn(v) then return false end end; return true end
+  function it:totable()
+    if self._is_map then
+      local m = {}
+      for _, v in ipairs(self._items) do m[v[1]] = v[2] end
+      return m
+    end
+    return vim.deepcopy(self._items)
+  end
+  function it:fold(init, fn)
+    local acc = init
+    for _, v in ipairs(self._items) do
+      if self._is_map then acc = fn(acc, v[1], v[2]) else acc = fn(acc, v) end
+    end
+    return acc
+  end
+  function it:each(fn)
+    for _, v in ipairs(self._items) do
+      if self._is_map then fn(v[1], v[2]) else fn(v) end
+    end
+  end
+  function it:any(fn)
+    for _, v in ipairs(self._items) do
+      local hit
+      if self._is_map then hit = fn(v[1], v[2]) else hit = fn(v) end
+      if hit then return true end
+    end
+    return false
+  end
+  function it:all(fn)
+    for _, v in ipairs(self._items) do
+      local hit
+      if self._is_map then hit = fn(v[1], v[2]) else hit = fn(v) end
+      if not hit then return false end
+    end
+    return true
+  end
   function it:find(fn)
     for _, v in ipairs(self._items) do
-      if (type(fn) == 'function' and fn(v)) or v == fn then return v end
+      if type(fn) == 'function' then
+        local hit
+        if self._is_map then hit = fn(v[1], v[2]) else hit = fn(v) end
+        if hit then
+          if self._is_map then return v[1], v[2] end
+          return v
+        end
+      elseif v == fn then return v end
     end
     return nil
   end
   function it:join(sep) return table.concat(self._items, sep or '') end
-  function it:next() self._i = self._i + 1; return self._items[self._i] end
+  function it:next()
+    self._i = self._i + 1
+    local v = self._items[self._i]
+    if v and self._is_map then return v[1], v[2] end
+    return v
+  end
   return it
 end
 function vim.ringbuf(sz)
@@ -1450,6 +1518,7 @@ end
 -- vim.diagnostic (Complete Neovim v0.13.0 Diagnostic Subsystem!)
 vim.diagnostic = {
   severity = { ERROR = 1, WARN = 2, INFO = 3, HINT = 4, E = 1, W = 2, I = 3, N = 4 },
+  handlers = {},
   _store = {}, _cfg = { underline = true, signs = true, virtual_text = false, virtual_lines = false },
   _enabled = true
 }
@@ -1695,7 +1764,6 @@ vim.loader = {
   _profile = function() end,
   find = function(modname, opts)
     opts = opts or {}
-    local rel = tostring(modname):gsub('%.', '/')
     local patterns = opts.patterns or { '.lua', '/init.lua' }
     local dirs = {}
     if type(opts.paths) == 'table' then
@@ -1706,6 +1774,36 @@ vim.loader = {
     end
     local out = {}
     local want_all = opts.all == true
+    if modname == '*' then
+      local seen = {}
+      for _, dir in ipairs(dirs) do
+        local luadir = dir .. '/lua'
+        local h = vim.uv.fs_scandir(luadir)
+        while h do
+          local nm, ty = vim.uv.fs_scandir_next(h)
+          if not nm then break end
+          if (ty == 'file' or ty == 'link') and nm:sub(-4) == '.lua' then
+            local mn = nm:sub(1, -5)
+            if not seen[mn] then
+              seen[mn] = true
+              local cand = luadir .. '/' .. nm
+              table.insert(out, { modpath = cand, modname = mn, stat = vim.uv.fs_stat(cand) })
+              if not want_all then return out end
+            end
+          elseif ty == 'directory' or ty == 'link' then
+            local initp = luadir .. '/' .. nm .. '/init.lua'
+            local st = vim.uv.fs_stat(initp)
+            if st and not seen[nm] then
+              seen[nm] = true
+              table.insert(out, { modpath = initp, modname = nm, stat = st })
+              if not want_all then return out end
+            end
+          end
+        end
+      end
+      return out
+    end
+    local rel = tostring(modname):gsub('%.', '/')
     for _, dir in ipairs(dirs) do
       for _, pat in ipairs(patterns) do
         local cand = dir .. '/lua/' .. rel .. pat
@@ -1972,11 +2070,12 @@ uv.fs_symlink = function(target, path, flags, cb)
   if cb then cb(ok and nil or 'EIO', ok) end
   return ok
 end
-uv.os_environ = function() return B.uv_environ() end
-uv.available_parallelism = function() return 8 end
-uv.get_process_title = function() return 'ivim' end
-uv.set_process_title = function() end
-uv.update_time = function() end
+uv.fs_chmod = function(path, mode, cb)
+  local r = vim.system({'chmod', string.format('%o', tonumber(mode) or 493), path}):wait()
+  local ok = (r.code == 0)
+  if cb then cb(ok and nil or 'EIO', ok) end
+  return ok
+end
 local function make_uv_handle()
   local h = { _closed = false, _active = false }
   function h:is_closing() return self._closed end
@@ -1987,6 +2086,29 @@ local function make_uv_handle()
   function h:ref() end
   return h
 end
+uv.constants = {
+  SIGTERM = 15, SIGINT = 2, SIGKILL = 9, SIGHUP = 1, SIGQUIT = 3, SIGPIPE = 13,
+  O_RDONLY = 0, O_WRONLY = 1, O_RDWR = 2, O_CREAT = 64, O_EXCL = 128, O_TRUNC = 512, O_APPEND = 1024,
+}
+uv.new_fs_event = function()
+  local h = make_uv_handle()
+  function h:start(path, flags, cb) self._active = true; return 0 end
+  return h
+end
+uv.new_fs_poll = function()
+  local h = make_uv_handle()
+  function h:start(path, interval, cb) self._active = true; return 0 end
+  return h
+end
+uv.fs_event_start = function(h, path, flags, cb) if h and h.start then return h:start(path, flags, cb) end; return 0 end
+uv.fs_event_stop = function(h) if h and h.stop then return h:stop() end; return 0 end
+uv.fs_poll_start = function(h, path, interval, cb) if h and h.start then return h:start(path, interval, cb) end; return 0 end
+uv.fs_poll_stop = function(h) if h and h.stop then return h:stop() end; return 0 end
+uv.os_environ = function() return B.uv_environ() end
+uv.available_parallelism = function() return 8 end
+uv.get_process_title = function() return 'ivim' end
+uv.set_process_title = function() end
+uv.update_time = function() end
 uv.new_timer = function()
   local h = make_uv_handle()
   function h:start(timeout, rep, cb)
@@ -1997,6 +2119,18 @@ uv.new_timer = function()
   function h:again() return 0 end
   return h
 end
+uv.timer_start = function(h, timeout, rep, cb) if h and h.start then return h:start(timeout, rep, cb) end; return 0 end
+uv.timer_stop = function(h) if h and h.stop then return h:stop() end; return 0 end
+uv.timer_again = function(h) if h and h.again then return h:again() end; return 0 end
+uv.close = function(h, cb) if h and h.close then h:close(cb) elseif cb then cb() end end
+uv.is_closing = function(h) return h and h.is_closing and h:is_closing() or false end
+uv.is_active = function(h) return h and h.is_active and h:is_active() or false end
+uv.write = function(h, d, cb) if h and h.write then return h:write(d, cb) elseif cb then cb() end; return 0 end
+uv.read_start = function(h, cb) if h and h.read_start then return h:read_start(cb) end; return 0 end
+uv.read_stop = function(h) if h and h.read_stop then return h:read_stop() end; return 0 end
+uv.shutdown = function(h, cb) if h and h.shutdown then return h:shutdown(cb) elseif cb then cb() end; return 0 end
+uv.kill = function(pid, sig) return 0 end
+uv.process_kill = function(h, sig) if h and h.kill then return h:kill(sig) end; return 0 end
 uv.new_check = function()
   local h = make_uv_handle()
   function h:start(cb)
@@ -2018,10 +2152,11 @@ uv.new_pipe = function(ipc)
   function h:read_start(cb)
     self._cb = cb
     if self._data and cb then cb(nil, self._data); cb(nil, nil); self._data = nil end
+    return 0
   end
-  function h:read_stop() self._cb = nil end
-  function h:write(d, cb) if cb then cb() end end
-  function h:shutdown(cb) if cb then cb() end end
+  function h:read_stop() self._cb = nil; return 0 end
+  function h:write(d, cb) if cb then cb() end; return 0 end
+  function h:shutdown(cb) if cb then cb() end; return 0 end
   return h
 end
 uv.spawn = function(cmd, opts, on_exit)
@@ -2112,6 +2247,55 @@ package.loaded['vim.treesitter.query'] = vim.treesitter.query
 package.loaded['vim.treesitter.language'] = vim.treesitter.language
 package.loaded['vim.treesitter.highlighter'] = vim.treesitter.highlighter
 package.loaded['vim.shared'] = vim
+
+-- Pure-Lua vim.lpeg combinator layer (for telescope-file-browser & LSP glob patterns)
+local lpeg_mt
+local function mk_pat(fn) return setmetatable({ _m = fn }, lpeg_mt) end
+lpeg_mt = {
+  __add = function(a, b) return mk_pat(function(s, i) return a._m(s, i) or b._m(s, i) end) end,
+  __mul = function(a, b) return mk_pat(function(s, i) local j = a._m(s, i); return j and b._m(s, j) or nil end) end,
+  __sub = function(a, b) return mk_pat(function(s, i) if b._m(s, i) then return nil end; return a._m(s, i) end) end,
+  __unm = function(a) return mk_pat(function(s, i) return a._m(s, i) and nil or i end) end,
+  __pow = function(a, n) return mk_pat(function(s, i)
+    local cur = i
+    if n >= 0 then
+      for _ = 1, n do cur = a._m(s, cur); if not cur then return nil end end
+      while true do local nx = a._m(s, cur); if not nx or nx == cur then break end; cur = nx end
+      return cur
+    else
+      for _ = 1, -n do local nx = a._m(s, cur); if not nx or nx == cur then break end; cur = nx end
+      return cur
+    end
+  end) end,
+  __div = function(a, f) return mk_pat(function(s, i) return a._m(s, i) end) end,
+  __mod = function(a, f) return mk_pat(function(s, i) return a._m(s, i) end) end,
+}
+vim.lpeg = {
+  P = function(x)
+    if type(x) == 'table' and x._m then return x end
+    if type(x) == 'string' then return mk_pat(function(s, i) return s:sub(i, i + #x - 1) == x and (i + #x) or nil end) end
+    if type(x) == 'number' then return mk_pat(function(s, i) return (i + x - 1 <= #s) and (i + x) or nil end) end
+    return mk_pat(function(s, i) return i end)
+  end,
+  S = function(set) return mk_pat(function(s, i) local c = s:sub(i, i); return (#c == 1 and set:find(c, 1, true)) and (i + 1) or nil end) end,
+  R = function(rng) return mk_pat(function(s, i) local c = s:sub(i, i); return (#c == 1 and c >= rng:sub(1,1) and c <= rng:sub(2,2)) and (i + 1) or nil end) end,
+  V = function(name) return mk_pat(function(s, i) return i end) end,
+  B = function(p) return mk_pat(function(s, i) return i end) end,
+  C = function(p) return vim.lpeg.P(p) end,
+  Cc = function(...) return mk_pat(function(s, i) return i end) end,
+  Ct = function(p) return vim.lpeg.P(p) end,
+  Cf = function(p, f) return vim.lpeg.P(p) end,
+  Cs = function(p) return vim.lpeg.P(p) end,
+  Cg = function(p, name) return vim.lpeg.P(p) end,
+  Cb = function(name) return mk_pat(function(s, i) return i end) end,
+  Cp = function() return mk_pat(function(s, i) return i end) end,
+  Cmt = function(p, f) return vim.lpeg.P(p) end,
+  match = function(p, s, init) local pat = vim.lpeg.P(p); return pat._m(tostring(s), init or 1) end,
+  type = function(v) return (type(v) == 'table' and v._m) and 'pattern' or nil end,
+  locale = function(t) t = t or {}; t.alnum = vim.lpeg.P(1); t.alpha = vim.lpeg.P(1); t.digit = vim.lpeg.R('09'); t.space = vim.lpeg.S(' \t\n\r'); return t end,
+}
+package.loaded['vim.lpeg'] = vim.lpeg
+package.loaded['lpeg'] = vim.lpeg
 "
     let _ = LUA.run_code(code, V.mk_list(), host_cb())
 }

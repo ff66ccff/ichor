@@ -52,6 +52,28 @@ pub fn grid_cursor_col() -> i64 { g_cursor_col }
 
 fn esc_str() -> str { U.utf8_encode(27) }
 
+fn single_line_msg(s: str) -> str {
+    let n = str.len(s)
+    let lim = if n > 512 { 512 } else { n }
+    var out = ""
+    var i: i64 = 0
+    var prev_sp: i64 = 1
+    while i < lim {
+        let b = str.byte_at(s, i)
+        if b == 10 || b == 13 || b == 9 {
+            if prev_sp == 0 {
+                out = str.concat(out, " ")
+                prev_sp = 1
+            }
+        } else {
+            out = str.concat(out, str.slice(s, i, i + 1))
+            prev_sp = if b == 32 { 1 } else { 0 }
+        }
+        i += 1
+    }
+    out
+}
+
 fn ensure_grid(rows: i64, cols: i64) {
     let r = if rows < 3 { 3 } else { rows }
     let c = if cols < 10 { 10 } else { cols }
@@ -569,9 +591,16 @@ fn render_window(w: i64, is_cur: i64, is_float: i64) {
                 let sbg = if h_tmp[1] >= 0 { h_tmp[1] } else { 0x2c2e33 }
                 let sat = h_tmp[2]
                 fill_rect(sl_row, tx, 1, tw, " ", sfg, sbg, sat)
+                let eval_s = if is_cur == 1 { ST.eval_stl() } else { "" }
                 var sl_fmt = V.as_str(ST.get_option_val("statusline", 2, w))
-                let sl_txt = AC.eval_statusline_width(sl_fmt, w, tw)
-                let _ = put_text(sl_row, tx, tw, sl_txt, sfg, sbg, sat)
+                if str.len(eval_s) > 0 {
+                    render_rich_statusline(sl_row, tx, tw, eval_s, ns, sfg, sbg, sat)
+                } else if str.contains(sl_fmt, "%#") == 1 && str.contains(sl_fmt, "StatusLineRemote") == 0 {
+                    render_rich_statusline(sl_row, tx, tw, sl_fmt, ns, sfg, sbg, sat)
+                } else {
+                    let sl_txt = AC.eval_statusline_width(sl_fmt, w, tw)
+                    let _ = put_text(sl_row, tx, tw, sl_txt, sfg, sbg, sat)
+                }
             }
         }
         // Vertical WinSeparator on right edge if not touching screen edge
@@ -584,6 +613,100 @@ fn render_window(w: i64, is_cur: i64, is_float: i64) {
                 ry += 1
             }
         }
+    }
+}
+
+fn measure_rich_stl_width(s: str, from_i: i64, to_i: i64) -> i64 {
+    var w: i64 = 0
+    var i = from_i
+    while i < to_i {
+        let c = str.byte_at(s, i)
+        if c == 37 && i + 1 < to_i {
+            let nx = str.byte_at(s, i + 1)
+            if nx == 35 { // %#Group#
+                var j = i + 2
+                while j < to_i && str.byte_at(s, j) != 35 { j += 1 }
+                i = if j < to_i { j + 1 } else { to_i }
+                continue
+            }
+            if nx == 37 { w += 1; i += 2; continue }
+            if nx == 42 || nx == 60 || nx == 61 || nx == 40 || nx == 41 { i += 2; continue }
+            if nx == 45 || (nx >= 48 && nx <= 57) {
+                var j = i + 1
+                while j < to_i && (str.byte_at(s, j) == 45 || (str.byte_at(s, j) >= 48 && str.byte_at(s, j) <= 57) || str.byte_at(s, j) == 46) { j += 1 }
+                i = if j < to_i { j + 1 } else { to_i }
+                continue
+            }
+            i += 2; continue
+        }
+        let sl = U.utf8_seq_len(c)
+        let cp = U.utf8_decode_at(s, i)
+        let cw = U.cp_width(cp)
+        w += if cw <= 0 { 1 } else { cw }
+        i += if i + sl <= to_i { sl } else { 1 }
+    }
+    w
+}
+
+fn render_rich_statusline(row: i64, x0: i64, tw: i64, raw: str, ns: i64, def_fg: i64, def_bg: i64, def_at: i64) {
+    let n = str.len(raw)
+    // Find %= split point if present
+    var split_i: i64 = -1
+    var k: i64 = 0
+    while k + 1 < n {
+        if str.byte_at(raw, k) == 37 && str.byte_at(raw, k + 1) == 61 { split_i = k; break }
+        k += 1
+    }
+    var h_tmp = Vec.with_capacity(3); h_tmp.push(0); h_tmp.push(0); h_tmp.push(0)
+    var cur_fg = def_fg; var cur_bg = def_bg; var cur_at = def_at
+    var x: i64 = 0
+    var i: i64 = 0
+    while i < n && x < tw {
+        let c = str.byte_at(raw, i)
+        if c == 37 && i + 1 < n {
+            let nx = str.byte_at(raw, i + 1)
+            if nx == 35 { // %#Group#
+                var j = i + 2
+                while j < n && str.byte_at(raw, j) != 35 { j += 1 }
+                let gnm = str.slice(raw, i + 2, j)
+                if str.len(gnm) == 0 {
+                    cur_fg = def_fg; cur_bg = def_bg; cur_at = def_at
+                } else {
+                    hl_resolve(ns, gnm, h_tmp)
+                    cur_fg = if h_tmp[0] >= 0 { h_tmp[0] } else { def_fg }
+                    cur_bg = if h_tmp[1] >= 0 { h_tmp[1] } else { def_bg }
+                    cur_at = h_tmp[2]
+                }
+                i = if j < n { j + 1 } else { n }
+                continue
+            }
+            if nx == 42 { cur_fg = def_fg; cur_bg = def_bg; cur_at = def_at; i += 2; continue } // %*
+            if nx == 61 { // %= right align
+                let rw = measure_rich_stl_width(raw, i + 2, n)
+                let target_x = tw - rw
+                if target_x > x { x = target_x }
+                i += 2; continue
+            }
+            if nx == 37 { put_cell(row, x0 + x, "%", cur_fg, cur_bg, cur_at); x += 1; i += 2; continue }
+            if nx == 60 || nx == 40 || nx == 41 { i += 2; continue }
+            if nx == 45 || (nx >= 48 && nx <= 57) {
+                var j = i + 1
+                while j < n && (str.byte_at(raw, j) == 45 || (str.byte_at(raw, j) >= 48 && str.byte_at(raw, j) <= 57) || str.byte_at(raw, j) == 46) { j += 1 }
+                i = if j < n { j + 1 } else { n }
+                continue
+            }
+            i += 2; continue
+        }
+        let sl = U.utf8_seq_len(c)
+        let ei = if i + sl <= n { i + sl } else { n }
+        let cp = U.utf8_decode_at(raw, i)
+        let cw0 = U.cp_width(cp)
+        let cw = if cw0 <= 0 { 1 } else { cw0 }
+        if x + cw > tw { break }
+        put_cell(row, x0 + x, str.slice(raw, i, ei), cur_fg, cur_bg, cur_at)
+        if cw == 2 && x + 1 < tw { put_cell(row, x0 + x + 1, "", cur_fg, cur_bg, cur_at) }
+        x += cw
+        i = ei
     }
 }
 
@@ -693,9 +816,9 @@ pub fn compose_screen() {
     } else if str.len(ST.last_err()) > 0 {
         hl_resolve(0, "ErrorMsg", h_tmp)
         let efg = if h_tmp[0] >= 0 { h_tmp[0] } else { 0xffc0b9 }
-        let _ = put_text(cmd_row, 0, g_cols, ST.last_err(), efg, d_bg, ATTR_BOLD)
+        let _ = put_text(cmd_row, 0, g_cols, single_line_msg(ST.last_err()), efg, d_bg, ATTR_BOLD)
     } else if str.len(ST.status_msg()) > 0 {
-        let _ = put_text(cmd_row, 0, g_cols, ST.status_msg(), d_fg, d_bg, 0)
+        let _ = put_text(cmd_row, 0, g_cols, single_line_msg(ST.status_msg()), d_fg, d_bg, 0)
     } else if V.as_bool_i64(ST.get_option_val("showmode", 0, 0)) == 1 {
         var mtxt = ""
         if str.eq(mode, "i") == 1 { mtxt = "-- INSERT --" }

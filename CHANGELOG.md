@@ -4,6 +4,38 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.5.3] - 2026-12-31
+
+### Summary — `ivim`: Ghostty/Kitty/xterm `Ctrl+[` Terminal Protocol Fixes & Full Real-World Lua Config Runtime (`onedark`, `lualine`, `dashboard-nvim`, `avante.nvim`)
+
+- **Modern Terminal `Ctrl+[` / `<Esc>` Decoding ([`ivim/utf8.ichor`](ivim/utf8.ichor), [`ivim/normal.ichor`](ivim/normal.ichor))**:
+  - Added full **xterm `modifyOtherKeys`** decoding (`ESC [ 27 ; <mod> ; <cp> ~`, e.g. `ESC[27;5;91~` → `<Esc>`).
+  - Upgraded **Kitty CSI-u** decoding (`ESC [ <cp>[:<shifted>[:<base>]] ; <mod>[:<event>] u`) to skip sub-parameters, normalize `Ctrl+[` (`91;5`) and `Ctrl+Esc` (`27;5`) to `<Esc>`, ignore key-release events (`:3`), and drop bare Kitty modifier presses (`57441..57454`).
+  - Removed harmful 2-byte `ESC + key` hijacking so fast `<Esc>j` / `<C-[>k` sequences immediately leave Insert mode and execute the motion.
+  - Fixed `feed_keys` to consume full 4-byte `KS_MOD` tokens (`[K_SPECIAL, 0xfc, mod_bits, ch]`) and prevented Insert mode from ever inserting raw `K_SPECIAL` bytes.
+- **Real-World Neovim Lua Config Compatibility ([`ivim/engine.ichor`](ivim/engine.ichor), [`ivim/api_core.ichor`](ivim/api_core.ichor), [`ivim/vimscript.ichor`](ivim/vimscript.ichor), [`ivim/ui.ichor`](ivim/ui.ichor), [`ivim/state.ichor`](ivim/state.ichor), [`ivim/main.ichor`](ivim/main.ichor))**:
+  - **`vim.loader.find("*", opts)`**: Wildcard module discovery under `<dir>/lua/` so `lazy.nvim`'s `Loader.get_main()` resolves plugin entry modules (`avante.nvim`, `flash.nvim`, `edgy.nvim`, `neogit`, `tailwind-tools.nvim`, `render-markdown.nvim`, `nvim-various-textobjs`).
+  - **`vim.iter(dict)` 2-arg `(k, v)` map iteration**: Fixed map dispatch and falsy-return fallthrough so `avante.nvim` initializes cleanly.
+  - **Colorscheme & Theme Runtime**: Added `vim.fn.readdir()`, `vim.fn.hlID()`/`synIDtrans()`/`synIDattr()`, `nvim_get_hl_by_name(name, rgb)` (`foreground`/`background`/`special` for `rgb=true`, `{}` for `rgb=false`), and real `:colorscheme <name>` (`ColorSchemePre` → source `colors/<name>.{lua,vim}` → `g:colors_name` → `ColorScheme`) — unlocking base46 `onedark` (`#1e222a` / `#abb2bf`) TrueColor rendering.
+  - **Statusline, Dashboard & Plugin Runtime**: Added rich `%#HlGroup#` / `%!...` / `%=` TrueColor statusline rendering (`lualine.nvim` Nerd-Font powerline), `vim.fn.argc()`/`argv()` (`dashboard-nvim` auto-launch on empty startup), `vim.diagnostic.handlers`, pure-Lua `vim.lpeg` combinator layer (`telescope-file-browser.nvim`), libuv `uv.constants` (`SIGTERM`, etc.) + `uv.new_fs_event`/`new_fs_poll`/`fs_chmod`/`timer_start`/`write`/`read_start`/`shutdown` (`lualine.nvim`, `supermaven-nvim`), and single-line bottom-row message sanitization (no `^J` artifacts).
+- **Verification**:
+  - **7-layer `ivim/test_suite.ichor`** (expanded Layer 1 `Ctrl+[` + Layer 7 real-config runtime assertions) verified on both **macOS ARM64** and **Linux x86-64**.
+  - **7/7 `Ctrl+[` terminal protocols** verified end-to-end in real PTY (`0x1b`, `ESC[91;5u`, `ESC[91:123;5:1u` + `:3` release, `ESC[27;5;91~`, `ESC[27;5u`, bare Ctrl + CSI-u, fast `<Esc>j`).
+  - **61/61 differential parity** (`diff_oracle.py` 35/35 + `diff_deep.py` 26/26) against official upstream Neovim v0.13.0.
+  - **Real user `~/.config/nvim/init.lua` (104 plugins)** verified in real 120×36 PTY: `onedark` TrueColor background (`#1e222a`), `lualine.nvim` powerline statusline, `dashboard-nvim` startup screen, `avante.nvim`, `supermaven-nvim`, `nvim-scrollbar`, and `telescope-file-browser.nvim` all load cleanly (honest boundary: `smart-open.nvim` / `sqlite.lua` remains unsupported as it binds external C function pointers in `libsqlite3.dylib`).
+
+### Verified Cross-Platform `ivim` Release Binaries (`v0.5.3`)
+
+Cross-arch bit-identical reproducibility verified between **macOS ARM64** cross-compile and **Linux x86-64** native build (`e23650f05ba5b61ce5b7c91f467114f345a6b3ef0a09951942028fa12494b9de`):
+
+```text
+ecd3a62b8265bc7a0701bcee284074b5aa4cae7972d9f28a077cffcc14ca8ee8  ivim-0.5.3-darwin-arm64 (1,306,167 B)
+e23650f05ba5b61ce5b7c91f467114f345a6b3ef0a09951942028fa12494b9de  ivim-0.5.3-linux-x64    (1,643,160 B)
+9197d2216531be30327ad2ef5965eb9d1a17e0127a5e4d4c084c35fd38f5d4a0  ivim-0.5.3-linux-arm64  (1,315,480 B)
+```
+
+---
+
 ## [0.5.2] - 2026-12-31
 
 ### Summary — Runtime-Probed Hardware ARMv8.2 Crypto SHA-256 on Linux ARM64 + Native `ubuntu-24.04-arm` CI
