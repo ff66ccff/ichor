@@ -4,6 +4,17 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.4.1] - 2026-12-30
+
+### Interactive TUI & Real-World Neovim Compatibility Fixes
+
+- **Statusline Rendering (`nvim/api_core.ichor`, `nvim/ui.ichor`)**: Fixed Neovim v0.13.0 default statusline evaluation (no longer prints raw `StatusLineRemote# @`) and added full `%=` right-aligned width padding (`<filename> [+] [RO]   ...   [ft]  <row>,<col>   <Top|Bot|All|NN%>`).
+- **Dynamic `runtimepath` & `require()` (`nvim/options.ichor`, `nvim/state.ichor`, `nvim/lua_vm.ichor`, `nvim/engine.ichor`)**: Removed hardcoded temp path from default `runtimepath`, populated dynamic `stdpath("config")` + `stdpath("data")/site`, added `runtimepath` `<dir>/lua/<mod>.lua` & `init.lua` search to `require()`, added `io.close`/`io.flush`, `package.loaders`/`package.searchers`, `vim.F` (`pack_len`/`unpack_len`/`if_nil`/`nil_wrap`/`npcall`), `vim.loader`, and `vim.fn.globpath()`.
+- **Full Semver `vim.fn.has("nvim-X.Y.Z")`** (`nvim/api_core.ichor`): Parses arbitrary 2/3-segment `nvim-*` and `patch-*` feature checks (e.g. `has("nvim-0.8.0") == 1`, `has("nvim-0.14.0") == 0`).
+- **Everyday Ex Commands & CLI (`nvim/vimscript.ichor`, `nvim/main.ichor`)**: Added `:vsp`/`:vspl`/`:spl`, `:nohl`, `:wincmd` (`h/j/k/l/v/s/c/q/o/w/W/p/=`), `:reg`/`:registers`, `:marks`, scrollable `:help` and `:checkhealth` buffers, silent `&t_*` legacy option compat, `-l -` (Lua script from stdin), and interactive SGR mouse click/wheel support.
+
+---
+
 ## [0.4.0] - 2026-12-30
 
 ### Summary — 100% Pure-Ichor Neovim v0.13.0 (`nvim/`) & POSIX OS Runtime (`std/os.ichor`)

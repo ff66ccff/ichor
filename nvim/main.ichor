@@ -77,11 +77,16 @@ fn read_all_stdin() -> str {
 }
 
 fn run_lua_script_file(path: str, script_args: StrVec) -> i64 {
-    if pos.stat_kind(path) != 1 {
-        eprintln(str.concat("E5113: Error while calling lua chunk: cannot open ", str.concat(path, ": No such file or directory")))
-        return 1
+    var src = ""
+    if str.eq(path, "-") == 1 {
+        src = read_all_stdin()
+    } else {
+        if pos.stat_kind(path) != 1 {
+            eprintln(str.concat("E5113: Error while calling lua chunk: cannot open ", str.concat(path, ": No such file or directory")))
+            return 1
+        }
+        src = fs.read_text(path)
     }
-    let src = fs.read_text(path)
     // Populate global Lua `arg` table (arg[0] = script, arg[1..n] = params, arg[-1] = argv[0])
     let arg_tbl = V.mk_table()
     V.tbl_set_i(arg_tbl, -1, V.mk_str(sys.arg(0)))
@@ -136,6 +141,63 @@ fn run_remote_client(server: str, mode: str, arg_s: str, files: StrVec) -> i64 {
     let _ = pos.close_fd(fd)
     if errs.len() > 0 { eprintln(errs.get(0)); return 1 }
     0
+}
+
+// Handle SGR extended mouse events (ESC[<btn;col;rowM) in interactive TUI
+fn dispatch_sgr_mouse(raw: Bytes) {
+    let n = raw.len()
+    var i: i64 = 0
+    while i + 6 < n {
+        if raw[i] == 27 && raw[i + 1] == 91 && raw[i + 2] == 60 {
+            var j = i + 3
+            var btn: i64 = 0; var mx: i64 = 0; var my: i64 = 0
+            while j < n && raw[j] >= 48 && raw[j] <= 57 { btn = btn * 10 + (raw[j] - 48); j += 1 }
+            if j < n && raw[j] == 59 { j += 1 }
+            while j < n && raw[j] >= 48 && raw[j] <= 57 { mx = mx * 10 + (raw[j] - 48); j += 1 }
+            if j < n && raw[j] == 59 { j += 1 }
+            while j < n && raw[j] >= 48 && raw[j] <= 57 { my = my * 10 + (raw[j] - 48); j += 1 }
+            if j < n && raw[j] == 77 { // 'M' press / wheel
+                let w = ST.cur_win()
+                let b = ST.win_get_buf(w)
+                if btn == 64 { // wheel up
+                    let nt = ST.win_get_top(w) - 3
+                    ST.win_set_top(w, if nt < 1 { 1 } else { nt })
+                    let nr = ST.win_get_crow(w) - 3
+                    let _ = ST.win_set_cursor(w, if nr < 1 { 1 } else { nr }, ST.win_get_ccol(w))
+                    UI.mark_dirty()
+                } else if btn == 65 { // wheel down
+                    let lc = ST.buf_line_count(b)
+                    let nt = ST.win_get_top(w) + 3
+                    ST.win_set_top(w, if nt > lc { lc } else { nt })
+                    let nr = ST.win_get_crow(w) + 3
+                    let _ = ST.win_set_cursor(w, if nr > lc { lc } else { nr }, ST.win_get_ccol(w))
+                    UI.mark_dirty()
+                } else if btn == 0 { // left click: focus window & move cursor
+                    let sy = my - 1; let sx = mx - 1
+                    var wi: i64 = 0
+                    while wi < ST.win_count_slots() {
+                        let wh = 1000 + wi
+                        if ST.win_is_valid(wh) == 1 && ST.win_get_tab(wh) == ST.cur_tab() {
+                            let wx = ST.win_get_x(wh); let wy = ST.win_get_y(wh)
+                            let ww = ST.win_get_w(wh); let whh = ST.win_get_h(wh)
+                            if sx >= wx && sx < wx + ww && sy >= wy && sy < wy + whh {
+                                let _ = ST.set_cur_win(wh)
+                                let target_r = ST.win_get_top(wh) + (sy - wy)
+                                let target_c = sx - wx
+                                let _ = ST.win_set_cursor(wh, target_r, if target_c < 0 { 0 } else { target_c })
+                                UI.mark_dirty()
+                                break
+                            }
+                        }
+                        wi += 1
+                    }
+                }
+            }
+            i = j + 1
+            continue
+        }
+        i += 1
+    }
 }
 
 pub fn main() -> i64 {
@@ -384,6 +446,7 @@ pub fn main() -> i64 {
                 if stdin_rdy == 1 {
                     let raw = pos.read_fd(0, 4096)
                     if raw.len() <= 0 { break }
+                    dispatch_sgr_mouse(raw)
                     let keys = U.decode_term_input(raw)
                     if str.len(keys) > 0 {
                         ST.clear_err()
