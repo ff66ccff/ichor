@@ -20,6 +20,7 @@ const RT_STR_MAGIC: i64  = 5279144835859788882
 static mut g_rt_argc: i64 = 0
 static mut g_rt_argv: Ptr = 0
 static mut g_rt_argv_strs: Ptr = 0
+static mut g_rt_thp_state: i64 = 0
 
 // ===========================================================================
 // 1. Traps, Assertions, IO & Process / FS Runtime
@@ -27,7 +28,9 @@ static mut g_rt_argv_strs: Ptr = 0
 fn rt_str_alloc(len: i64, extra_pad: i64) -> Ptr {
     var ln = len
     if ln < 0 { ln = 0 }
-    let raw = __raw.alloc(16 + ln + extra_pad)
+    let total = 16 + ln + extra_pad
+    let raw = __raw.alloc(total)
+    ichor_linux_thp_hint(raw, total)
     __raw.store64(raw, 0, RT_STR_MAGIC)
     __raw.store64(raw, 8, ln)
     __raw.add(raw, 16)
@@ -196,11 +199,36 @@ fn ichor_fs_read_bytes(path: Ptr) -> Ptr {
 // ===========================================================================
 // 2. Vec[i64] & Bytes (Zero-GC 24-Byte Owned Headers)
 // ===========================================================================
+fn ichor_linux_thp_hint(ptr: Ptr, nbytes: i64) {
+    if ichor_host_os() != 2 { return }
+    if nbytes < 2097152 || __raw.is_null(ptr) == 1 { return }
+    if g_rt_thp_state == 0 {
+        let ev = __libc.getenv("ICHOR_NO_THP")
+        if __raw.is_null(ev) == 0 && __raw.load8(ev, 0) == 49 {
+            g_rt_thp_state = -1
+        } else {
+            g_rt_thp_state = 1
+        }
+    }
+    if g_rt_thp_state < 0 { return }
+    // Hint 2 MiB-aligned interior strictly within [ptr, ptr + nbytes) with MADV_HUGEPAGE (14).
+    // 2 MiB alignment satisfies 4 KiB, 16 KiB, and 64 KiB Linux page sizes; no-op when THP is disabled.
+    let addr = __raw.ptr_to_i64(ptr)
+    let a_start = (addr + 2097151) & (0 - 2097152)
+    let a_end = (addr + nbytes) & (0 - 2097152)
+    if a_end > a_start {
+        let _ = __libc.madvise(__raw.i64_to_ptr(a_start), a_end - a_start, 14)
+    }
+}
+
 fn ichor_vec_new(cap: i64) -> Ptr {
     var c = cap
     if c < 8 { c = 8 }
+    let nbytes = c * 8
     let v = __raw.alloc(24)
-    __raw.store_hdr_ptr(v, 0, __raw.alloc(c * 8))
+    let data = __raw.alloc(nbytes)
+    ichor_linux_thp_hint(data, nbytes)
+    __raw.store_hdr_ptr(v, 0, data)
     __raw.store_hdr64(v, 8, 0)
     __raw.store_hdr64(v, 16, c)
     v
@@ -209,7 +237,9 @@ fn ichor_vec_new(cap: i64) -> Ptr {
 fn ichor_vec_grow(v: Ptr) {
     let old_cap = __raw.load_hdr64(v, 16)
     let ncap = if old_cap < 8 { 8 } else { old_cap * 2 }
-    let nd = __raw.realloc(__raw.load_hdr_ptr(v, 0), ncap * 8)
+    let nbytes = ncap * 8
+    let nd = __raw.realloc(__raw.load_hdr_ptr(v, 0), nbytes)
+    ichor_linux_thp_hint(nd, nbytes)
     __raw.store_hdr_ptr(v, 0, nd)
     __raw.store_hdr64(v, 16, ncap)
 }
@@ -246,7 +276,9 @@ fn ichor_bytes_new(cap: i64) -> Ptr {
     var c = cap
     if c < 16 { c = 16 }
     let b = __raw.alloc(24)
-    __raw.store_hdr_ptr(b, 0, __raw.alloc(c))
+    let data = __raw.alloc(c)
+    ichor_linux_thp_hint(data, c)
+    __raw.store_hdr_ptr(b, 0, data)
     __raw.store_hdr64(b, 8, 0)
     __raw.store_hdr64(b, 16, c)
     b
@@ -257,7 +289,9 @@ fn ichor_bytes_zeroed(n: i64) -> Ptr {
     if sz < 0 { sz = 0 }
     let alloc_sz = if sz > 0 { sz } else { 1 }
     let b = __raw.alloc(24)
-    __raw.store_hdr_ptr(b, 0, __raw.calloc(alloc_sz, 1))
+    let data = __raw.calloc(alloc_sz, 1)
+    ichor_linux_thp_hint(data, alloc_sz)
+    __raw.store_hdr_ptr(b, 0, data)
     __raw.store_hdr64(b, 8, sz)
     __raw.store_hdr64(b, 16, alloc_sz)
     b
@@ -268,7 +302,9 @@ fn ichor_bytes_push(b: Ptr, val: i64) {
     let cap = __raw.load_hdr64(b, 16)
     if ln == cap {
         let ncap = if cap < 16 { 16 } else { cap * 2 }
-        __raw.store_hdr_ptr(b, 0, __raw.realloc(__raw.load_hdr_ptr(b, 0), ncap))
+        let nd = __raw.realloc(__raw.load_hdr_ptr(b, 0), ncap)
+        ichor_linux_thp_hint(nd, ncap)
+        __raw.store_hdr_ptr(b, 0, nd)
         __raw.store_hdr64(b, 16, ncap)
     }
     __raw.store_elem8(__raw.load_hdr_ptr(b, 0), ln, val)
@@ -572,6 +608,7 @@ fn ichor_sb_new(cap: i64) -> Ptr {
     if c < 64 { c = 64 }
     let sb = __raw.alloc(24)
     let d = __raw.alloc(c)
+    ichor_linux_thp_hint(d, c)
     __raw.store8(d, 0, 0)
     __raw.store_ptr(sb, 0, d)
     __raw.store64(sb, 8, 0)
@@ -586,7 +623,9 @@ fn rt_sb_reserve(sb: Ptr, extra: i64) {
     if need > cap {
         var ncap = cap * 2
         while ncap < need { ncap *= 2 }
-        __raw.store_ptr(sb, 0, __raw.realloc(__raw.load_ptr(sb, 0), ncap))
+        let nd = __raw.realloc(__raw.load_ptr(sb, 0), ncap)
+        ichor_linux_thp_hint(nd, ncap)
+        __raw.store_ptr(sb, 0, nd)
         __raw.store64(sb, 16, ncap)
     }
 }
@@ -806,6 +845,7 @@ fn rt_map_alloc_tables(m: Ptr, req_cap: i64) {
     let entries_off = (cap + 127) & (-128)
     let total = entries_off + cap * 16
     let raw = __raw.alloc(total)
+    ichor_linux_thp_hint(raw, total)
     __raw.memset(raw, RT_CTRL_EMPTY, cap)
     let init_gl = (cap * 7) / 8
     __raw.store_hdr_ptr(m, 0, raw)
@@ -1901,6 +1941,7 @@ fn ichor_base64_encode_bytes(b: Ptr) -> Ptr {
     let len = __raw.load64(b, 8)
     let out_cap = ((len + 2) / 3) * 4 + 1
     let raw = __raw.alloc(16 + out_cap)
+    ichor_linux_thp_hint(raw, 16 + out_cap)
     let dst = __raw.add(raw, 16)
     let lut = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
     var i: i64 = 0
