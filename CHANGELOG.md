@@ -4,6 +4,43 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.9.0] - 2026-12-31
+
+### Summary — `ivim`: Complete P1 + P2 + P3 Roadmap (Streaming `vim.system`/`uv.tcp`/`uv.fs_event`, Register Bytecode Lua VM `4.6×` Speedup, ShaDa / Persistent `undofile` / OS Clipboard / `:mksession` / `:checktime`)
+
+Completed the entire remaining P1 + P2 + P3 roadmap in **100% pure `.ichor` (0% C, 0% Go, 0% Rust, 0% Python, 0% Lua)** with zero compiler or bootstrap changes:
+
+- **P1 — True Non-Blocking Streaming I/O, TCP Sockets & File Watchers ([`ivim/engine.ichor`](ivim/engine.ichor))**:
+  - Replaced blocking `vim.system` with true non-blocking streaming pipes over `vim.uv.spawn` (live `opts.stdout`/`opts.stderr` chunk delivery before process exit, `opts.stdin`/`obj:write()`/`obj:kill()`/`obj:wait()`/`opts.timeout`/`opts.text`, and `opts.env`/`opts.clear_env` via `/usr/bin/env`).
+  - Added full non-blocking `uv.new_tcp()` (`bind` with immediate ephemeral port binding + `getsockname()`, `listen`, `accept`, `connect`, `read_start`/`read_stop`, `write`, `shutdown`, `close`, `getpeername`, `nodelay`, `keepalive`), `uv.getaddrinfo`, and `vim.lsp.rpc.connect(host, port)` over `std.net` (`HB_TCP_*` polling in the event loop).
+  - Upgraded `uv.new_fs_event()` and `uv.new_fs_poll()` to real portable stat/mtime/size/directory-diff watchers delivering all created, modified, and deleted entries per tick on both macOS APFS and Linux.
+- **P2 — High-Speed Lua VM Acceleration: 59-Bit Inline Tagged Integers + Register Bytecode VM ([`ivim/val.ichor`](ivim/val.ichor), [`ivim/lua_vm.ichor`](ivim/lua_vm.ichor))**:
+  - Added 59-bit zero-allocation positive inline tagged integers (`INT_TAG = 1 << 60`, `INT_BIAS = 1 << 58`, inline range `[-2^58, 2^58 - 1]`, automatic heap fallback for out-of-range 64-bit integers) and O(1) sequential `tbl_seq_update` fast path.
+  - Built a complete 64-bit packed ABC/AsBx **Register-Based Lua 5.1/LuaJIT Bytecode Compiler & VM** (45 opcodes, flat `g_bc_regs` stack with O(1) `g_bc_sp`, coroutine-safe frame reclamation, static local slot allocation, two-pass capture analysis boxing only captured locals with fresh per-iteration `for`/`for-in` boxes, arbitrary-depth upvalues, inline integer arithmetic/comparison/`BC_FORLOOP` fast paths, zero-alloc direct bytecode-to-bytecode `bc_exec_direct`, and automatic AST fallback for `goto`/`::label::` or `>=220` live registers).
+  - **Quantified Paired Before (`ivim 0.8.2`) → After (`ivim 0.9.0`) Benchmarks** (macOS ARM64 `hq`, 3-run median, identical checksums `s=59999700003 tsum=225015000 csum=450015000 f22=17711`; repro: `ivim --clean --headless -c 'luafile bench.lua' -c 'qa!'` running 200k integer loop + 30k table populate/read + 30k closure + `fib(22)`):
+    - Pure-Lua `arith` loop: **`51.71 ms` → `7.08 ms` (`7.30×` faster, `-86.3%`)**
+    - Pure-Lua `tbl` array populate + sum: **`11.02 ms` → `7.15 ms` (`1.54×` faster, `-35.1%`)**
+    - Pure-Lua `closure_fib`: **`31.79 ms` → `6.02 ms` (`5.28×` faster, `-81.1%`)**
+    - Pure-Lua **Total**: **`93.62 ms` → `20.31 ms` (`4.61×` faster, `-78.3%`)**
+    - **Tradeoff / Boundary**: One-shot cold `--headless -c qa!` over a full 150-file `~/.config/nvim` (`lazy.nvim` + plugins) adds ~`25 ms` eager bytecode compile overhead (`392.3 ms` → `417.0 ms` paired median) when exiting immediately before running hot callbacks; chunks using `goto`/`::label::` or `>=220` live registers transparently fall back to the existing AST evaluator (`bc_compile_chunk` returns `-1`).
+- **P3 — Full Persistence & OS Integration ([`ivim/state.ichor`](ivim/state.ichor), [`ivim/vimscript.ichor`](ivim/vimscript.ichor), [`ivim/options.ichor`](ivim/options.ichor), [`ivim/api_core.ichor`](ivim/api_core.ichor), [`ivim/engine.ichor`](ivim/engine.ichor), [`ivim/main.ichor`](ivim/main.ichor))**:
+  - **Persistent ShaDa (`:wshada[!] [file]`, `:rshada[!] [file]`, `-i <file>`, `v:oldfiles`)**: MessagePack-backed persistence for command/search/expr/input histories, registers (`"`, `-`, `0`–`9`, `a`–`z`), uppercase global marks (`A`–`Z` with file tracking), jump list, `v:oldfiles`, and uppercase `g:` globals; auto-loads on interactive startup and auto-saves on exit (disabled under `--clean` or `-i NONE`).
+  - **Persistent `undofile` (`:wundo[!] <file>`, `:rundo <file>`, `vim.fn.undofile()`)**: Neovim-faithful percent-encoded `undodir` (`~/.local/state/ivim/undo//`), full branching undo-tree serialization with FNV-1a content-hash guard against stale files, automatic save on `:w` and automatic restore on `:e` when `undofile` is enabled, plus Neovim-faithful global default propagation for `vim.o.<local_opt>`.
+  - **Real OS System Clipboard (`+`/`*` + `clipboard=unnamedplus`/`unnamed` + `vim.ui.clipboard.osc52`)**: Native `pbcopy`/`pbpaste` (macOS), `wl-copy`/`wl-paste` (Wayland), `xclip`/`xsel` (X11), `IVIM_CLIPBOARD_{COPY,PASTE}` override hooks, and `require('vim.ui.clipboard.osc52')`.
+  - **`:mksession[!] [file]` & `:checktime [buf]`**: Full 2-pass 2D `row`/`col`/`leaf` split-tree + multi-tabpage + cursor + window-size session script generator (`:tabnext <N>` also upgraded), and `:checktime` external disk-change detection (`mtime`/size/content hash) with clean-buffer auto-reload and `FileChangedShellPost`.
+- **Verification ([`ivim/test_suite.ichor`](ivim/test_suite.ichor))**:
+  - Added Layers 10, 11, and 12 covering P1, P2, and P3 end-to-end — **12/12 conformance layers passing natively on both macOS ARM64 (`hq`) and Linux x86-64 (`xiaomi-gpu` WSL2)**, plus verified cross-process `-i` ShaDa, native macOS `pbcopy`/`pbpaste`, real `~/.config/nvim` interactive PTY (Hero GIF loop, Telescope `<Space><Space>`, `nvim-tree`, `avante.nvim`, `render-markdown.nvim`, zero errors), and bit-identical cross-arch binaries under `PATH=/nonexistent`.
+
+### Verified Cross-Arch Bit-Identical `ivim v0.9.0` Binaries
+
+```text
+3b56a6b4832ba73517bf644bcc721ba75c61dbf73f8cc8a5a5f0ede23a4c25c5  ivim-0.9.0-darwin-arm64  (1,537,047 B)
+eec09c9b1be92f934b6a808f4bbcc6fa1ad12ca0f3dcdc8027a40b32f57f24b5  ivim-0.9.0-linux-x64     (1,542,848 B)
+dc4f6a949cc61bda8d5b8e3776f4a92490f8a01c366f78472f2a58c1fca745b4  ivim-0.9.0-linux-arm64   (1,579,704 B)
+```
+
+---
+
 ## [0.8.2] - 2026-12-31
 
 ### Summary — `ivim`: Complete P0 Visual Parity (`undercurl` + TrueColor `sp` + `strikethrough`, Per-Window `winbar`, `conceal` / `conceal_lines` & Tree-sitter `#set! conceal`)

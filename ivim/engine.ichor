@@ -5,6 +5,7 @@
 //   - Installs the complete `vim.*` Neovim v0.13.0 standard library into `_G.vim`
 
 use std.os as pos
+use std.net as net
 use ivim.val as V
 use ivim.utf8 as U
 use ivim.mpack as MP
@@ -133,6 +134,13 @@ const HB_PIPE_CLOSE: i64    = 1108
 const HB_PROC_KILL: i64     = 1109
 const HB_DOAUTOCMD: i64     = 1110
 const HB_LSP_STOP: i64      = 1111
+const HB_TCP_LISTEN: i64    = 1112
+const HB_TCP_ACCEPT: i64    = 1113
+const HB_TCP_CONNECT: i64   = 1114
+const HB_TCP_WATCH: i64     = 1115
+const HB_TCP_WRITE: i64     = 1116
+const HB_TCP_CLOSE: i64     = 1117
+const HB_TCP_LOCALPORT: i64 = 1118
 
 static mut g_eng_init: i64 = 0
 static mut g_eng_t0_ms: i64 = 0
@@ -147,6 +155,9 @@ static mut g_sp_out_cb: Vec[i64] = 0
 static mut g_sp_err_cb: Vec[i64] = 0
 static mut g_sp_exit_cb: Vec[i64] = 0
 static mut g_sp_alive: Vec[i64] = 0
+static mut g_tcp_fd: Vec[i64] = 0
+static mut g_tcp_kind: Vec[i64] = 0  // 0=idle/closed, 1=listening, 2=reading
+static mut g_tcp_cb: Vec[i64] = 0
 static mut g_lsp_cid: Vec[i64] = 0
 static mut g_lsp_pid: Vec[i64] = 0
 static mut g_lsp_in_fd: Vec[i64] = 0
@@ -531,6 +542,50 @@ pub fn poll_timers_and_procs() -> i64 {
         }
         li += 1
     }
+    // Poll all active non-blocking uv.tcp sockets (listeners & stream readers!)
+    var tcpi: i64 = 0
+    while tcpi < g_tcp_fd.len() {
+        let tk = g_tcp_kind[tcpi]
+        let tfd = g_tcp_fd[tcpi]
+        if tk == 1 && tfd >= 0 {
+            if pos.poll_fd(tfd, 0) > 0 {
+                let lcb = g_tcp_cb[tcpi]
+                if V.kind(lcb) == VK_FUNC {
+                    let ca = V.mk_list(); V.tbl_set_i(ca, 1, VID_NIL); V.tbl_set_argn(ca, 1)
+                    LUA.clear_err(); let _ = LUA.call_val(lcb, ca, host_cb()); if LUA.has_err() == 1 { LUA.clear_err() }
+                }
+                work += 1
+            }
+        } else if tk == 2 && tfd >= 0 {
+            if pos.poll_fd(tfd, 0) > 0 {
+                var rc_t: i64 = 0
+                while rc_t < 16 && g_tcp_kind[tcpi] == 2 && g_tcp_fd[tcpi] == tfd {
+                    let d = pos.read_fd(tfd, 65536)
+                    if d.len() > 0 {
+                        let rcb = g_tcp_cb[tcpi]
+                        if V.kind(rcb) == VK_FUNC {
+                            let ca = V.mk_list(); V.tbl_set_i(ca, 1, VID_NIL); V.tbl_set_i(ca, 2, V.mk_str(d.to_str())); V.tbl_set_argn(ca, 2)
+                            LUA.clear_err(); let _ = LUA.call_val(rcb, ca, host_cb()); if LUA.has_err() == 1 { LUA.clear_err() }
+                        }
+                        work += 1
+                        rc_t += 1
+                    } else if pos.last_read_rc() == 0 {
+                        g_tcp_kind[tcpi] = 0
+                        let rcb = g_tcp_cb[tcpi]
+                        if V.kind(rcb) == VK_FUNC {
+                            let ca = V.mk_list(); V.tbl_set_i(ca, 1, VID_NIL); V.tbl_set_i(ca, 2, VID_NIL); V.tbl_set_argn(ca, 2)
+                            LUA.clear_err(); let _ = LUA.call_val(rcb, ca, host_cb()); if LUA.has_err() == 1 { LUA.clear_err() }
+                        }
+                        work += 1
+                        break
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+        tcpi += 1
+    }
     work
 }
 
@@ -762,14 +817,14 @@ pub fn exec_ex_script(script: str) -> i64 {
 pub fn run_lua(code: str, args_vid: i64) -> i64 {
     init()
     let r = LUA.run_code(code, args_vid, host_cb())
-    flush_scheduled()
+    if LUA.has_err() == 0 { flush_scheduled() }
     r
 }
 
 pub fn run_lua_named(code: str, src_name: str, args_vid: i64) -> i64 {
     init()
     let r = LUA.run_code_named(code, src_name, args_vid, host_cb())
-    flush_scheduled()
+    if LUA.has_err() == 0 { flush_scheduled() }
     r
 }
 
@@ -1656,6 +1711,61 @@ pub fn host_dispatch(fid: i64, args: i64) -> i64 {
         }
         return VID_FALSE
     }
+    if fid == HB_TCP_LISTEN {
+        let fd = net.listen(V.as_str(a1), V.as_int(a2))
+        if fd >= 0 { let _ = pos.set_nonblock(fd, 1) }
+        return V.mk_int(fd)
+    }
+    if fid == HB_TCP_LOCALPORT {
+        let fd = V.as_int(a1)
+        if fd < 0 { return V.mk_int(0) }
+        return V.mk_int(net.local_port(fd))
+    }
+    if fid == HB_TCP_ACCEPT {
+        let lfd = V.as_int(a1)
+        if lfd < 0 { return V.mk_int(-1) }
+        let cfd = net.accept(lfd)
+        if cfd >= 0 { let _ = pos.set_nonblock(cfd, 1) }
+        return V.mk_int(cfd)
+    }
+    if fid == HB_TCP_CONNECT {
+        let fd = net.connect(V.as_str(a1), V.as_int(a2))
+        if fd >= 0 { let _ = pos.set_nonblock(fd, 1) }
+        return V.mk_int(fd)
+    }
+    if fid == HB_TCP_WATCH {
+        let fd = V.as_int(a1)
+        let kind = V.as_int(a2)
+        let cb = a3
+        var i: i64 = 0
+        while i < g_tcp_fd.len() {
+            if g_tcp_fd[i] == fd {
+                g_tcp_kind[i] = kind
+                g_tcp_cb[i] = cb
+                return V.mk_int(0)
+            }
+            i += 1
+        }
+        if kind != 0 && fd >= 0 {
+            g_tcp_fd.push(fd); g_tcp_kind.push(kind); g_tcp_cb.push(cb)
+        }
+        return V.mk_int(0)
+    }
+    if fid == HB_TCP_WRITE {
+        let fd = V.as_int(a1)
+        if fd < 0 { return V.mk_int(-1) }
+        return V.mk_int(net.send_str(fd, V.as_str(a2)))
+    }
+    if fid == HB_TCP_CLOSE {
+        let fd = V.as_int(a1)
+        var i: i64 = 0
+        while i < g_tcp_fd.len() {
+            if g_tcp_fd[i] == fd { g_tcp_fd[i] = -1; g_tcp_kind[i] = 0; g_tcp_cb[i] = VID_NIL }
+            i += 1
+        }
+        if fd >= 0 { let _ = net.close(fd) }
+        return V.mk_int(0)
+    }
     if fid == HB_UV_ENVIRON {
         let d = V.mk_empty_dict()
         let keys = "HOME,USER,PATH,SHELL,TERM,LANG,TMPDIR,XDG_CONFIG_HOME,XDG_DATA_HOME,XDG_STATE_HOME,XDG_CACHE_HOME,NVIM,NVIM_APPNAME"
@@ -1708,6 +1818,9 @@ pub fn init() {
     g_tm_alive = Vec.with_capacity(32)
     g_sp_pid = Vec.with_capacity(16)
     g_sp_out_fd = Vec.with_capacity(16)
+    g_tcp_fd = Vec.with_capacity(16)
+    g_tcp_kind = Vec.with_capacity(16)
+    g_tcp_cb = Vec.with_capacity(16)
     g_sp_err_fd = Vec.with_capacity(16)
     g_sp_out_cb = Vec.with_capacity(16)
     g_sp_err_cb = Vec.with_capacity(16)
@@ -1769,6 +1882,13 @@ pub fn init() {
     V.tbl_set_s(br, "pipe_write", V.mk_func(HB_PIPE_WRITE, "pipe_write"))
     V.tbl_set_s(br, "pipe_close", V.mk_func(HB_PIPE_CLOSE, "pipe_close"))
     V.tbl_set_s(br, "proc_kill", V.mk_func(HB_PROC_KILL, "proc_kill"))
+    V.tbl_set_s(br, "tcp_listen", V.mk_func(HB_TCP_LISTEN, "tcp_listen"))
+    V.tbl_set_s(br, "tcp_accept", V.mk_func(HB_TCP_ACCEPT, "tcp_accept"))
+    V.tbl_set_s(br, "tcp_connect", V.mk_func(HB_TCP_CONNECT, "tcp_connect"))
+    V.tbl_set_s(br, "tcp_watch", V.mk_func(HB_TCP_WATCH, "tcp_watch"))
+    V.tbl_set_s(br, "tcp_write", V.mk_func(HB_TCP_WRITE, "tcp_write"))
+    V.tbl_set_s(br, "tcp_close", V.mk_func(HB_TCP_CLOSE, "tcp_close"))
+    V.tbl_set_s(br, "tcp_localport", V.mk_func(HB_TCP_LOCALPORT, "tcp_localport"))
     V.tbl_set_s(br, "ffi_cdef", V.mk_func(HB_FFI_CDEF, "ffi.cdef"))
     V.tbl_set_s(br, "ffi_new", V.mk_func(HB_FFI_NEW, "ffi.new"))
     V.tbl_set_s(br, "ffi_typeof", V.mk_func(HB_FFI_TYPEOF, "ffi.typeof"))
@@ -2487,28 +2607,137 @@ function vim.fs.root(src, markers)
 end
 function vim.fs.rm(p) return vim.fn.delete(p, 'rf') end
 
--- vim.system (async on_exit via vim.schedule so coroutine wrappers like gitsigns.async never resume synchronously!)
+-- True Non-Blocking Streaming vim.system (real OS child process + live chunk streaming + stdin write + timeout + kill!)
+local function sig_to_num(sig)
+  if type(sig) == 'number' then return sig end
+  local s = tostring(sig or 'sigterm'):lower():gsub('^sig', '')
+  local map = { term = 15, kill = 9, int = 2, hup = 1, quit = 3, pipe = 13, usr1 = 10, usr2 = 12 }
+  return map[s] or 15
+end
 function vim.system(cmd, opts, on_exit)
+  if type(opts) == 'function' then on_exit = opts; opts = {} end
   opts = opts or {}
-  local res = B.system(cmd, opts, nil)
-  if type(opts.stdout) == 'function' then
-    local ocb = opts.stdout
-    vim.schedule(function()
-      if res.stdout and #res.stdout > 0 then ocb(nil, res.stdout) end
-      ocb(nil, nil)
-    end)
+  local raw_argv = type(cmd) == 'table' and cmd or { tostring(cmd) }
+  local exe = tostring(raw_argv[1] or '')
+  local args = {}
+  for i = 2, #raw_argv do args[#args + 1] = tostring(raw_argv[i]) end
+  if type(opts.env) == 'table' or opts.clear_env == true then
+    local env_args = {}
+    if opts.clear_env == true then env_args[#env_args + 1] = '-i' end
+    if type(opts.env) == 'table' then
+      for k, v in pairs(opts.env) do
+        env_args[#env_args + 1] = tostring(k) .. '=' .. tostring(v)
+      end
+    end
+    env_args[#env_args + 1] = exe
+    for i = 1, #args do env_args[#env_args + 1] = args[i] end
+    exe = '/usr/bin/env'
+    args = env_args
   end
-  if type(opts.stderr) == 'function' then
-    local ecb = opts.stderr
-    vim.schedule(function()
-      if res.stderr and #res.stderr > 0 then ecb(nil, res.stderr) end
-      ecb(nil, nil)
-    end)
+
+  local want_in = (opts.stdin ~= nil and opts.stdin ~= false)
+  local in_p = want_in and vim.uv.new_pipe(false) or nil
+  local out_p = (opts.stdout ~= false) and vim.uv.new_pipe(false) or nil
+  local err_p = (opts.stderr ~= false) and vim.uv.new_pipe(false) or nil
+  local out_chunks = (type(opts.stdout) ~= 'function' and opts.stdout ~= false) and {} or nil
+  local err_chunks = (type(opts.stderr) ~= 'function' and opts.stderr ~= false) and {} or nil
+  local done = false
+  local result = nil
+  local tmr = nil
+  local killed_sig = 0
+  local obj = { pid = 0 }
+
+  local function finish_proc(code, sig)
+    if done then return end
+    done = true
+    if tmr then tmr:stop(); tmr:close(); tmr = nil end
+    if in_p then in_p:close(); in_p = nil end
+    local out_s = out_chunks and table.concat(out_chunks) or nil
+    local err_s = err_chunks and table.concat(err_chunks) or nil
+    if opts.text == true then
+      local cr = string.char(13); local lf = string.char(10)
+      if out_s then out_s = out_s:gsub(cr .. lf, lf) end
+      if err_s then err_s = err_s:gsub(cr .. lf, lf) end
+    end
+    result = { code = code or 0, signal = (killed_sig ~= 0 and killed_sig) or sig or 0, stdout = out_s, stderr = err_s }
+    if type(on_exit) == 'function' then
+      vim.schedule(function() on_exit(result) end)
+    end
   end
-  if type(on_exit) == 'function' then
-    vim.schedule(function() on_exit(res) end)
+
+  local proc, pid = vim.uv.spawn(exe, {
+    args = args,
+    cwd = opts.cwd or '',
+    stdio = { in_p, out_p, err_p },
+  }, function(code, sig)
+    finish_proc(code, sig)
+  end)
+
+  if not proc or not pid or pid <= 0 then
+    finish_proc(127, 0)
+  else
+    obj.pid = pid
+    if out_p then
+      out_p:read_start(function(e, d)
+        if type(opts.stdout) == 'function' then
+          opts.stdout(e, d)
+        elseif d and out_chunks then
+          out_chunks[#out_chunks + 1] = d
+        end
+      end)
+    end
+    if err_p then
+      err_p:read_start(function(e, d)
+        if type(opts.stderr) == 'function' then
+          opts.stderr(e, d)
+        elseif d and err_chunks then
+          err_chunks[#err_chunks + 1] = d
+        end
+      end)
+    end
+    if in_p and opts.stdin ~= true then
+      if type(opts.stdin) == 'table' then
+        in_p:write(table.concat(opts.stdin, string.char(10)) .. string.char(10))
+      else
+        in_p:write(tostring(opts.stdin))
+      end
+      in_p:close(); in_p = nil
+    end
+    if type(opts.timeout) == 'number' and opts.timeout > 0 then
+      tmr = vim.uv.new_timer()
+      tmr:start(opts.timeout, 0, function()
+        if not done then
+          killed_sig = 15
+          if proc then proc:kill(15) end
+          finish_proc(124, 15)
+        end
+      end)
+    end
   end
-  return { wait = function() return res end, kill = function() end, pid = 0 }
+
+  function obj:write(data)
+    if not in_p then return end
+    if data == nil then in_p:close(); in_p = nil; return end
+    if type(data) == 'table' then in_p:write(table.concat(data, string.char(10)))
+    else in_p:write(tostring(data)) end
+  end
+  function obj:kill(sig)
+    local sn = sig_to_num(sig)
+    killed_sig = sn
+    if proc and not done then proc:kill(sn) end
+  end
+  function obj:is_closing() return done end
+  function obj:wait(timeout)
+    if not done then
+      local ok = vim.wait(timeout or 600000, function() return done end, 2)
+      if not ok and not done then
+        self:kill(15)
+        finish_proc(124, 15)
+      end
+    end
+    return result or { code = 0, signal = 0, stdout = '', stderr = '' }
+  end
+  return obj
 end
 
 -- vim.diagnostic (Complete Neovim v0.13.0 Diagnostic Subsystem!)
@@ -2698,7 +2927,68 @@ vim.lsp = {
   completion = { enable = function() end },
   handlers = {},
   util = {},
-  rpc = {},
+  rpc = {
+    connect = function(host, port)
+      return function(dispatchers)
+        local sock = vim.uv.new_tcp()
+        local buf = ''
+        local closed = false
+        local next_id = 1
+        local pending = {}
+        local function send_payload(obj)
+          if closed then return false end
+          local body = vim.json.encode(obj)
+          local hdr = 'Content-Length: ' .. tostring(#body) .. string.char(13) .. string.char(10) .. string.char(13) .. string.char(10)
+          sock:write(hdr .. body)
+          return true
+        end
+        sock:connect(host or '127.0.0.1', tonumber(port) or 0, function(err)
+          if err then closed = true; return end
+          sock:read_start(function(rerr, chunk)
+            if rerr or not chunk then
+              closed = true
+              if dispatchers and dispatchers.on_exit then dispatchers.on_exit(0, 0) end
+              return
+            end
+            buf = buf .. chunk
+            local sep_pat = string.char(13) .. string.char(10) .. string.char(13) .. string.char(10)
+            while true do
+              local s1, s2 = buf:find(sep_pat, 1, true)
+              if not s1 then break end
+              local cl = tonumber(buf:sub(1, s1 - 1):match('[Cc]ontent%-[Ll]ength:%s*(%d+)')) or 0
+              if #buf < s2 + cl then break end
+              local body = buf:sub(s2 + 1, s2 + cl)
+              buf = buf:sub(s2 + cl + 1)
+              local ok, msg = pcall(vim.json.decode, body)
+              if ok and type(msg) == 'table' then
+                if msg.id ~= nil and not msg.method then
+                  local cb = pending[msg.id]; pending[msg.id] = nil
+                  if cb then cb(msg.error, msg.result) end
+                elseif msg.method and msg.id ~= nil and dispatchers and dispatchers.server_request then
+                  local res, serr = dispatchers.server_request(msg.method, msg.params)
+                  send_payload({ jsonrpc = '2.0', id = msg.id, result = res, error = serr })
+                elseif msg.method and dispatchers and dispatchers.notification then
+                  dispatchers.notification(msg.method, msg.params)
+                end
+              end
+            end
+          end)
+        end)
+        return {
+          request = function(method, params, cb)
+            local id = next_id; next_id = next_id + 1
+            if cb then pending[id] = cb end
+            return send_payload({ jsonrpc = '2.0', id = id, method = method, params = params or vim.empty_dict() }), id
+          end,
+          notify = function(method, params)
+            return send_payload({ jsonrpc = '2.0', method = method, params = params or vim.empty_dict() })
+          end,
+          is_closing = function() return closed end,
+          terminate = function() closed = true; sock:close() end,
+        }
+      end
+    end,
+  },
   codelens = { refresh = function() end, run = function() end, get = function() return {} end },
   inlay_hint = { _enabled = {}, _ns = nil },
   log = { get_filename = function() return '/tmp/ivim-lsp.log' end, set_level = function() end, levels = { TRACE = 0, DEBUG = 1, INFO = 2, WARN = 3, ERROR = 4, OFF = 5 } },
@@ -3251,7 +3541,7 @@ function vim.lsp.start(cfg, opts)
 
   local init_params = {
     processId = vim.fn.getpid(),
-    clientInfo = { name = 'ivim', version = '0.8.2' },
+    clientInfo = { name = 'ivim', version = '0.9.0' },
     rootPath = root_dir,
     rootUri = (root_dir and root_dir ~= '') and vim.uri_from_fname(root_dir) or vim.NIL,
     workspaceFolders = wfolders,
@@ -3874,7 +4164,29 @@ vim.highlight = vim.hl
 vim.ui = {
   select = function(items, opts, on_choice) if on_choice then on_choice(items[1], 1) end end,
   input = function(opts, on_confirm) if on_confirm then on_confirm(opts and opts.default or '') end end,
-  open = function(path) return vim.system({'open', path}) end
+  open = function(path) return vim.system({'open', path}) end,
+  clipboard = {
+    osc52 = {
+      copy = function(reg)
+        local target = (reg == '*') and 'p' or 'c'
+        return function(lines, regtype)
+          local txt = type(lines) == 'table' and table.concat(lines, '\n') or tostring(lines or '')
+          local b64 = vim.base64.encode(txt)
+          local seq = string.char(27) .. ']52;' .. target .. ';' .. b64 .. string.char(7)
+          vim.ui.clipboard.osc52._last_seq = seq
+          if vim.api and vim.api.nvim_ui_send then pcall(vim.api.nvim_ui_send, seq) end
+          return seq
+        end
+      end,
+      paste = function(reg)
+        return function()
+          local txt = vim.fn.getreg(reg or '+')
+          local lines = vim.split(txt or '', '\n', { plain = true })
+          return lines, vim.fn.getregtype(reg or '+')
+        end
+      end,
+    },
+  },
 }
 vim.pack = {
   _specs = {},
@@ -4285,14 +4597,115 @@ uv.constants = {
   SIGTERM = 15, SIGINT = 2, SIGKILL = 9, SIGHUP = 1, SIGQUIT = 3, SIGPIPE = 13,
   O_RDONLY = 0, O_WRONLY = 1, O_RDWR = 2, O_CREAT = 64, O_EXCL = 128, O_TRUNC = 512, O_APPEND = 1024,
 }
+-- Real portable uv.fs_event & uv.fs_poll watchers (dir/file stat + mtime/size/entry diffing on timer!)
+local function fs_snap(path)
+  local st = uv.fs_stat(path)
+  if not st then return nil end
+  local snap = { mtime = (st.mtime and st.mtime.sec or 0), size = st.size or 0, kind = st.type or '', entries = nil }
+  if st.type == 'directory' then
+    local ents = uv.fs_scandir_list(path) or {}
+    local map = {}
+    for _, e in ipairs(ents) do
+      local nm = e[1]
+      local est = uv.fs_stat(path .. '/' .. nm)
+      map[nm] = est and ((est.mtime and est.mtime.sec or 0) * 1000000000 + (est.size or 0)) or 0
+    end
+    snap.entries = map
+  end
+  return snap
+end
 uv.new_fs_event = function()
   local h = make_uv_handle()
-  function h:start(path, flags, cb) self._active = true; return 0 end
+  h._tid = -1
+  function h:start(path, flags, cb)
+    if type(flags) == 'function' then cb = flags; flags = {} end
+    if self._tid >= 0 then B.timer_stop(self._tid); self._tid = -1 end
+    self._active = true
+    self._path = path
+    local prev = fs_snap(path)
+    if type(cb) == 'function' then
+      self._tid = B.timer_start(60, 60, function()
+        if self._closed or not self._active then return end
+        local cur = fs_snap(path)
+        if not prev and cur then
+          prev = cur
+          cb(nil, vim.fs.basename(path), { rename = true })
+          return
+        elseif prev and not cur then
+          prev = nil
+          cb(nil, vim.fs.basename(path), { rename = true })
+          return
+        elseif not prev or not cur then
+          return
+        end
+        if prev.entries and cur.entries then
+          local old_e = prev.entries
+          prev = cur
+          for nm, sig in pairs(cur.entries) do
+            if not self._closed and self._active then
+              if old_e[nm] == nil then
+                cb(nil, nm, { rename = true })
+              elseif old_e[nm] ~= sig then
+                cb(nil, nm, { change = true })
+              end
+            end
+          end
+          for nm, _ in pairs(old_e) do
+            if not self._closed and self._active and cur.entries[nm] == nil then
+              cb(nil, nm, { rename = true })
+            end
+          end
+        elseif cur.mtime ~= prev.mtime or cur.size ~= prev.size then
+          prev = cur
+          cb(nil, vim.fs.basename(path), { change = true })
+        end
+      end)
+    end
+    return 0
+  end
+  function h:stop()
+    self._active = false
+    if self._tid >= 0 then B.timer_stop(self._tid); self._tid = -1 end
+    return 0
+  end
+  function h:close(cb)
+    self:stop(); self._closed = true; if cb then cb() end
+  end
+  function h:getpath() return self._path end
   return h
 end
 uv.new_fs_poll = function()
   local h = make_uv_handle()
-  function h:start(path, interval, cb) self._active = true; return 0 end
+  h._tid = -1
+  function h:start(path, interval, cb)
+    if self._tid >= 0 then B.timer_stop(self._tid); self._tid = -1 end
+    self._active = true
+    local iv = math.max(20, tonumber(interval) or 200)
+    local prev = uv.fs_stat(path)
+    if type(cb) == 'function' then
+      self._tid = B.timer_start(iv, iv, function()
+        if self._closed or not self._active then return end
+        local cur = uv.fs_stat(path)
+        local pm = prev and prev.mtime and prev.mtime.sec or -1
+        local cm = cur and cur.mtime and cur.mtime.sec or -1
+        local ps = prev and prev.size or -1
+        local cs = cur and cur.size or -1
+        if cm ~= pm or cs ~= ps then
+          local old = prev; prev = cur
+          cb(nil, old or {}, cur or {})
+        end
+      end)
+    end
+    return 0
+  end
+  function h:stop()
+    self._active = false
+    if self._tid >= 0 then B.timer_stop(self._tid); self._tid = -1 end
+    return 0
+  end
+  function h:close(cb)
+    self:stop(); self._closed = true; if cb then cb() end
+  end
   return h
 end
 uv.fs_event_start = function(h, path, flags, cb) if h and h.start then return h:start(path, flags, cb) end; return 0 end
@@ -4381,7 +4794,121 @@ uv.fs_statfs = function(path, cb)
   if cb then cb(nil, st) end
   return st
 end
-uv.listen = function(h, backlog, cb) return 0 end
+uv.new_tcp = function(flags)
+  local h = make_uv_handle()
+  h._fd = -1
+  h._host = '127.0.0.1'
+  h._port = 0
+  h._peer_host = ''
+  h._peer_port = 0
+  function h:bind(host, port, opts)
+    self._host = tostring(host or '127.0.0.1')
+    self._port = tonumber(port) or 0
+    if self._fd >= 0 then B.tcp_close(self._fd); self._fd = -1 end
+    local fd = B.tcp_listen(self._host, self._port)
+    if not fd or fd < 0 then return nil, 'EADDRINUSE' end
+    self._fd = fd
+    self._port = B.tcp_localport(fd)
+    return 0
+  end
+  function h:listen(backlog, cb)
+    if self._fd < 0 then
+      local fd = B.tcp_listen(self._host, self._port)
+      if not fd or fd < 0 then return nil, 'EADDRINUSE' end
+      self._fd = fd
+      self._port = B.tcp_localport(fd)
+    end
+    self._active = true
+    B.tcp_watch(self._fd, 1, function(err)
+      if not self._closed and type(cb) == 'function' then cb(err) end
+    end)
+    return 0
+  end
+  function h:accept(client)
+    if self._fd < 0 then return nil, 'EBADF' end
+    local cfd = B.tcp_accept(self._fd)
+    if not cfd or cfd < 0 then return nil, 'EAGAIN' end
+    if type(client) == 'table' then
+      client._fd = cfd
+      client._active = true
+      client._peer_host = self._host
+      client._peer_port = self._port
+    end
+    return true
+  end
+  function h:connect(host, port, cb)
+    local hh = tostring(host or '127.0.0.1')
+    local pp = tonumber(port) or 0
+    local fd = B.tcp_connect(hh, pp)
+    if not fd or fd < 0 then
+      if type(cb) == 'function' then vim.schedule(function() cb('ECONNREFUSED') end) end
+      return nil, 'ECONNREFUSED'
+    end
+    self._fd = fd
+    self._peer_host = hh
+    self._peer_port = pp
+    self._port = B.tcp_localport(fd)
+    self._active = true
+    if type(cb) == 'function' then vim.schedule(function() cb(nil) end) end
+    return 0
+  end
+  function h:read_start(cb)
+    if self._fd < 0 then return nil, 'EBADF' end
+    self._active = true
+    B.tcp_watch(self._fd, 2, function(err, data)
+      if not self._closed and type(cb) == 'function' then cb(err, data) end
+    end)
+    return 0
+  end
+  function h:read_stop()
+    if self._fd >= 0 then B.tcp_watch(self._fd, 0, nil) end
+    return 0
+  end
+  function h:write(d, cb)
+    if self._fd < 0 then
+      if type(cb) == 'function' then cb('EBADF') end
+      return nil, 'EBADF'
+    end
+    local s = type(d) == 'table' and table.concat(d) or tostring(d or '')
+    local nw = B.tcp_write(self._fd, s)
+    if type(cb) == 'function' then cb(nw and nw >= 0 and nil or 'EPIPE') end
+    return 0
+  end
+  function h:shutdown(cb)
+    if self._fd >= 0 then B.tcp_close(self._fd); self._fd = -1 end
+    self._active = false
+    if type(cb) == 'function' then cb(nil) end
+    return 0
+  end
+  function h:close(cb)
+    if self._fd >= 0 then B.tcp_close(self._fd); self._fd = -1 end
+    self._closed = true; self._active = false
+    if type(cb) == 'function' then cb() end
+  end
+  function h:getsockname()
+    local p = (self._fd >= 0) and B.tcp_localport(self._fd) or self._port
+    return { ip = self._host, port = p, family = 'inet' }
+  end
+  function h:getpeername()
+    return { ip = self._peer_host, port = self._peer_port, family = 'inet' }
+  end
+  function h:nodelay(en) return 0 end
+  function h:keepalive(en, delay) return 0 end
+  return h
+end
+uv.tcp_bind = function(h, host, port, opts) return h and h:bind(host, port, opts) or nil end
+uv.tcp_connect = function(h, host, port, cb) return h and h:connect(host, port, cb) or nil end
+uv.tcp_getsockname = function(h) return h and h:getsockname() or nil end
+uv.tcp_getpeername = function(h) return h and h:getpeername() or nil end
+uv.accept = function(s, c) return s and s:accept(c) or nil end
+uv.listen = function(h, backlog, cb) return h and h:listen(backlog, cb) or 0 end
+uv.getaddrinfo = function(host, service, hints, cb)
+  if type(hints) == 'function' then cb = hints; hints = nil end
+  local ip = (host == 'localhost' or host == '127.0.0.1' or not host) and '127.0.0.1' or tostring(host)
+  local res = { { addr = ip, family = 'inet', socktype = 'stream', protocol = 'tcp', port = tonumber(service) or 0 } }
+  if type(cb) == 'function' then vim.schedule(function() cb(nil, res) end) end
+  return res
+end
 uv.write2 = function(h, d, send_h, cb) if cb then cb() end; return 0 end
 uv.new_check = function()
   local h = make_uv_handle()
@@ -4883,6 +5410,7 @@ package.loaded['vim.diagnostic'] = vim.diagnostic
 package.loaded['vim.health'] = vim.health
 package.loaded['vim.snippet'] = vim.snippet
 package.loaded['vim.ui'] = vim.ui
+package.loaded['vim.ui.clipboard.osc52'] = vim.ui.clipboard.osc52
 package.loaded['vim.loader'] = vim.loader
 package.loaded['vim.filetype'] = vim.filetype
 package.loaded['vim.lsp'] = vim.lsp

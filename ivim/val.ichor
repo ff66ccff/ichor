@@ -23,11 +23,12 @@ pub const EXT_TABPAGE: i64 = 2
 
 const HBUCKETS: i64 = 262144
 const HMASK: i64    = 262143
-const SMALL_INT_MIN: i64 = -16
-const SMALL_INT_MAX: i64 = 4096
+pub const INT_TAG: i64        = 1152921504606846976 // 1 << 60 (positive tagged inline 59-bit signed int!)
+pub const INT_BIAS: i64       = 288230376151711744  // 1 << 58
+const INT_MIN_INLINE: i64     = -288230376151711744
+const INT_MAX_INLINE: i64     = 288230376151711743
 
 static mut g_val_init: i64 = 0
-static mut g_small_int_base: i64 = 0
 static mut g_vk: Vec[i64] = 0
 static mut g_vi: Vec[i64] = 0
 static mut g_vf: Vec[f64] = 0
@@ -107,15 +108,15 @@ pub fn init() {
     let _ = raw_alloc(VK_INT, 0, 0.0, "")
     let _ = raw_alloc(VK_INT, 1, 0.0, "")
     let _ = raw_alloc(VK_STR, 0, 0.0, "")
-
-    // Pre-allocate cached small integers [-16..4096] for zero-alloc mk_int
-    g_small_int_base = g_vk.len()
-    var si: i64 = SMALL_INT_MIN
-    while si <= SMALL_INT_MAX {
-        let _ = raw_alloc(VK_INT, si, si as f64, "")
-        si += 1
-    }
 }
+
+fn int_val(vid: i64) -> i64 {
+    if vid >= INT_TAG { return (vid - INT_TAG) - INT_BIAS }
+    g_vi[vid]
+}
+
+pub fn is_inline_int(vid: i64) -> i64 { if vid >= INT_TAG { 1 } else { 0 } }
+pub fn untag_int(vid: i64) -> i64 { (vid - INT_TAG) - INT_BIAS }
 
 fn raw_alloc(k: i64, iv: i64, fv: f64, sv: str) -> i64 {
     let id = g_vk.len()
@@ -131,10 +132,8 @@ pub fn mk_vim_nil() -> i64 { VID_VIM_NIL }
 pub fn mk_bool(b: i64) -> i64 { if b != 0 { VID_TRUE } else { VID_FALSE } }
 
 pub fn mk_int(n: i64) -> i64 {
-    if n == 0 { return VID_ZERO }
-    if n == 1 { return VID_ONE }
-    if n >= SMALL_INT_MIN && n <= SMALL_INT_MAX {
-        return g_small_int_base + (n - SMALL_INT_MIN)
+    if n >= INT_MIN_INLINE && n <= INT_MAX_INLINE {
+        return INT_TAG + (n + INT_BIAS)
     }
     raw_alloc(VK_INT, n, n as f64, "")
 }
@@ -188,11 +187,13 @@ pub fn mk_empty_dict() -> i64 { mk_table_kind(2) }
 
 // Accessors
 pub fn kind(vid: i64) -> i64 {
+    if vid >= INT_TAG { return VK_INT }
     if vid < 0 || vid >= g_vk.len() { return VK_NIL }
     g_vk[vid]
 }
 
 pub fn as_bool_i64(vid: i64) -> i64 {
+    if vid >= INT_TAG { return if (vid - INT_TAG) != INT_BIAS { 1 } else { 0 } }
     let k = kind(vid)
     if k == VK_BOOL || k == VK_INT { return if g_vi[vid] != 0 { 1 } else { 0 } }
     if k == VK_NIL || k == VK_VIM_NIL { return 0 }
@@ -200,6 +201,8 @@ pub fn as_bool_i64(vid: i64) -> i64 {
 }
 
 pub fn is_truthy_lua(vid: i64) -> i64 {
+    if vid >= INT_TAG { return 1 }
+    if vid == VID_NIL || vid == VID_FALSE { return 0 }
     let k = kind(vid)
     if k == VK_NIL { return 0 }
     if k == VK_BOOL && g_vi[vid] == 0 { return 0 }
@@ -207,6 +210,7 @@ pub fn is_truthy_lua(vid: i64) -> i64 {
 }
 
 pub fn is_truthy_vim(vid: i64) -> i64 {
+    if vid >= INT_TAG { return if (vid - INT_TAG) != INT_BIAS { 1 } else { 0 } }
     let k = kind(vid)
     if k == VK_NIL || k == VK_VIM_NIL { return 0 }
     if k == VK_BOOL { return g_vi[vid] }
@@ -217,6 +221,7 @@ pub fn is_truthy_vim(vid: i64) -> i64 {
 }
 
 pub fn as_int(vid: i64) -> i64 {
+    if vid >= INT_TAG { return (vid - INT_TAG) - INT_BIAS }
     let k = kind(vid)
     if k == VK_INT || k == VK_BOOL { return g_vi[vid] }
     if k == VK_FLOAT { return g_vf[vid] as i64 }
@@ -226,6 +231,7 @@ pub fn as_int(vid: i64) -> i64 {
 }
 
 pub fn as_float(vid: i64) -> f64 {
+    if vid >= INT_TAG { return ((vid - INT_TAG) - INT_BIAS) as f64 }
     let k = kind(vid)
     if k == VK_FLOAT { return g_vf[vid] }
     if k == VK_INT || k == VK_BOOL { return g_vi[vid] as f64 }
@@ -234,6 +240,7 @@ pub fn as_float(vid: i64) -> f64 {
 }
 
 pub fn as_str(vid: i64) -> str {
+    if vid >= INT_TAG { return str.from_i64((vid - INT_TAG) - INT_BIAS) }
     let k = kind(vid)
     if k == VK_STR { return g_vs.get(vid) }
     if k == VK_INT { return str.from_i64(g_vi[vid]) }
@@ -345,6 +352,7 @@ fn hash_str_key(tid: i64, s: str) -> i64 {
 }
 
 fn key_hash(tid: i64, kvid: i64) -> i64 {
+    if kvid >= INT_TAG { return hash_int_key(tid, (kvid - INT_TAG) - INT_BIAS) }
     let k = kind(kvid)
     var kh: i64 = k * 31
     if k == VK_INT {
@@ -365,14 +373,15 @@ fn key_hash(tid: i64, kvid: i64) -> i64 {
 
 pub fn key_eq(a: i64, b: i64) -> i64 {
     if a == b { return 1 }
+    if a >= INT_TAG && b >= INT_TAG { return 0 }
     let ka = kind(a)
     let kb = kind(b)
-    if ka == VK_INT && kb == VK_INT { return if g_vi[a] == g_vi[b] { 1 } else { 0 } }
-    if ka == VK_INT && kb == VK_EXT { return if g_vi[a] == ext_handle(b) { 1 } else { 0 } }
-    if ka == VK_EXT && kb == VK_INT { return if ext_handle(a) == g_vi[b] { 1 } else { 0 } }
+    if ka == VK_INT && kb == VK_INT { return if int_val(a) == int_val(b) { 1 } else { 0 } }
+    if ka == VK_INT && kb == VK_EXT { return if int_val(a) == ext_handle(b) { 1 } else { 0 } }
+    if ka == VK_EXT && kb == VK_INT { return if ext_handle(a) == int_val(b) { 1 } else { 0 } }
     if ka == VK_EXT && kb == VK_EXT { return if ext_handle(a) == ext_handle(b) { 1 } else { 0 } }
-    if ka == VK_FLOAT && kb == VK_INT { return if g_vf[a] == (g_vi[b] as f64) { 1 } else { 0 } }
-    if ka == VK_INT && kb == VK_FLOAT { return if (g_vi[a] as f64) == g_vf[b] { 1 } else { 0 } }
+    if ka == VK_FLOAT && kb == VK_INT { return if g_vf[a] == (int_val(b) as f64) { 1 } else { 0 } }
+    if ka == VK_INT && kb == VK_FLOAT { return if (int_val(a) as f64) == g_vf[b] { 1 } else { 0 } }
     if ka == VK_FLOAT && kb == VK_EXT { return if g_vf[a] == (ext_handle(b) as f64) { 1 } else { 0 } }
     if ka == VK_EXT && kb == VK_FLOAT { return if (ext_handle(a) as f64) == g_vf[b] { 1 } else { 0 } }
     if ka == VK_FLOAT && kb == VK_FLOAT { return if g_vf[a] == g_vf[b] { 1 } else { 0 } }
@@ -460,6 +469,7 @@ fn tbl_seq_update(vid: i64, tid: i64, idx: i64, is_nil: i64) {
         if idx <= cur { g_tbl_seq[tid] = idx - 1 }
     } else {
         if idx == cur + 1 {
+            if g_tbl_cnt[tid] == idx { g_tbl_seq[tid] = idx; return }
             var ns = idx
             while kind(tbl_get_i(vid, ns + 1)) != VK_NIL { ns += 1 }
             g_tbl_seq[tid] = ns
@@ -472,7 +482,7 @@ pub fn tbl_rawset(vid: i64, kvid: i64, vvid: i64) {
     if tid < 0 || kind(kvid) == VK_NIL { return }
     let ck = canonical_key(kvid)
     let is_int_k = if kind(ck) == VK_INT { 1 } else { 0 }
-    let int_k = if is_int_k == 1 { g_vi[ck] } else { 0 }
+    let int_k = if is_int_k == 1 { int_val(ck) } else { 0 }
     let is_v_nil = if kind(vvid) == VK_NIL { 1 } else { 0 }
     let b = key_hash(tid, ck)
     var e = g_hhead[b]
@@ -525,7 +535,7 @@ pub fn tbl_get_s(vid: i64, key: str) -> i64 {
     while e >= 0 {
         if g_ent_tid[e] == tid && g_ent_dead[e] == 0 {
             let ek = g_ent_k[e]
-            if g_vk[ek] == VK_STR && str.eq(g_vs.get(ek), key) == 1 {
+            if ek < INT_TAG && g_vk[ek] == VK_STR && str.eq(g_vs.get(ek), key) == 1 {
                 return g_ent_v[e]
             }
         }
@@ -543,7 +553,7 @@ pub fn tbl_set_s(vid: i64, key: str, vvid: i64) {
     while e >= 0 {
         if g_ent_tid[e] == tid {
             let ek = g_ent_k[e]
-            if g_vk[ek] == VK_STR && str.eq(g_vs.get(ek), key) == 1 {
+            if ek < INT_TAG && g_vk[ek] == VK_STR && str.eq(g_vs.get(ek), key) == 1 {
                 if is_v_nil == 1 {
                     if g_ent_dead[e] == 0 {
                         g_ent_dead[e] = 1
@@ -589,14 +599,18 @@ pub fn tbl_has_s(vid: i64, key: str) -> i64 {
 pub fn tbl_get_i(vid: i64, idx: i64) -> i64 {
     let tid = tbl_id(vid)
     if tid < 0 { return VID_NIL }
+    let ik_tag = mk_int(idx)
     let b = hash_int_key(tid, idx)
     var e = g_hhead[b]
     while e >= 0 {
         if g_ent_tid[e] == tid && g_ent_dead[e] == 0 {
             let ek = g_ent_k[e]
-            let ekk = g_vk[ek]
-            if (ekk == VK_INT && g_vi[ek] == idx) || (ekk == VK_EXT && ext_handle(ek) == idx) {
-                return g_ent_v[e]
+            if ek == ik_tag { return g_ent_v[e] }
+            if ek < INT_TAG {
+                let ekk = g_vk[ek]
+                if (ekk == VK_INT && g_vi[ek] == idx) || (ekk == VK_EXT && ext_handle(ek) == idx) {
+                    return g_ent_v[e]
+                }
             }
         }
         e = g_ent_hnext[e]
@@ -607,13 +621,14 @@ pub fn tbl_get_i(vid: i64, idx: i64) -> i64 {
 pub fn tbl_set_i(vid: i64, idx: i64, vvid: i64) {
     let tid = tbl_id(vid)
     if tid < 0 { return }
+    let ik_tag = mk_int(idx)
     let is_v_nil = if kind(vvid) == VK_NIL { 1 } else { 0 }
     let b = hash_int_key(tid, idx)
     var e = g_hhead[b]
     while e >= 0 {
         if g_ent_tid[e] == tid {
             let ek = g_ent_k[e]
-            if g_vk[ek] == VK_INT && g_vi[ek] == idx {
+            if ek == ik_tag || (ek < INT_TAG && g_vk[ek] == VK_INT && g_vi[ek] == idx) {
                 if is_v_nil == 1 {
                     if g_ent_dead[e] == 0 {
                         g_ent_dead[e] = 1
@@ -759,7 +774,7 @@ pub fn tbl_is_list(vid: i64) -> i64 {
         if g_ent_dead[e] == 0 {
             let k = g_ent_k[e]
             if kind(k) != VK_INT { return 0 }
-            let iv = g_vi[k]
+            let iv = int_val(k)
             if iv < 1 { return 0 }
             if iv > max_i { max_i = iv }
         }
@@ -847,7 +862,7 @@ fn inspect_rec(vid: i64, depth: i64) -> str {
     if k == VK_NIL { return "nil" }
     if k == VK_VIM_NIL { return "vim.NIL" }
     if k == VK_BOOL { return if g_vi[vid] != 0 { "true" } else { "false" } }
-    if k == VK_INT { return str.from_i64(g_vi[vid]) }
+    if k == VK_INT { return str.from_i64(int_val(vid)) }
     if k == VK_FLOAT { return pos.str_from_f64(g_vf[vid]) }
     if k == VK_STR { return escape_quoted_str(g_vs.get(vid)) }
     if k == VK_BLOB { return escape_quoted_str(blob_bytes(vid).to_str()) }
@@ -900,7 +915,7 @@ fn json_enc_rec(vid: i64, sb: StringBuilder, depth: i64) {
     let k = kind(vid)
     if k == VK_NIL || k == VK_VIM_NIL { sb.push_str("null"); return }
     if k == VK_BOOL { sb.push_str(if g_vi[vid] != 0 { "true" } else { "false" }); return }
-    if k == VK_INT { sb.push_i64(g_vi[vid]); return }
+    if k == VK_INT { sb.push_i64(int_val(vid)); return }
     if k == VK_FLOAT { sb.push_str(pos.str_from_f64(g_vf[vid])); return }
     if k == VK_STR { sb.push_str(escape_quoted_str(g_vs.get(vid))); return }
     if k == VK_BLOB { sb.push_str(escape_quoted_str(blob_bytes(vid).to_str())); return }

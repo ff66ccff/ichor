@@ -16,6 +16,7 @@ use ivim.utf8 as U
 use ivim.regex as RX
 use ivim.options as OPT
 use ivim.native_dl as NDL
+use ivim.mpack as MP
 
 // Native POSIX PTY bridge via Ichor declarative extern "C" (zero variadic calls -> ARM64 & x86-64 ABI safe)
 extern "C" {
@@ -131,6 +132,9 @@ static mut g_buf_undo_cur: Vec[i64] = 0 // current undo node id (-1 = root)
 static mut g_buf_undo_last: Vec[i64] = 0
 static mut g_buf_undo_seq: Vec[i64] = 0
 static mut g_buf_save_seq: Vec[i64] = 0
+static mut g_buf_mtime: Vec[i64] = 0
+static mut g_buf_fsize: Vec[i64] = 0
+static mut g_buf_fhash: Vec[i64] = 0
 
 // Branching Undo Node Pool
 static mut g_un_buf: Vec[i64] = 0
@@ -212,11 +216,13 @@ static mut g_alt_buf: i64 = 0
 // Registers (indexed by ASCII code 0..127)
 static mut g_reg_text: StrVec = 0
 static mut g_reg_type: Vec[i64] = 0 // 0='v' charwise, 1='V' linewise, 2=blockwise
+static mut g_clipboard_suppress: i64 = 0
 
 // Global Marks ('A'..'Z', '0'..'9', etc.)
 static mut g_gmark_buf: Vec[i64] = 0
 static mut g_gmark_row: Vec[i64] = 0
 static mut g_gmark_col: Vec[i64] = 0
+static mut g_gmark_file: StrVec = 0
 
 // Jump list
 static mut g_jmp_buf: Vec[i64] = 0
@@ -409,6 +415,7 @@ pub fn init() {
     V.tbl_set_s(g_vars_v, "relnum", V.mk_int(0))
     V.tbl_set_s(g_vars_v, "virtnum", V.mk_int(0))
     V.tbl_set_s(g_vars_v, "char", V.mk_str(""))
+    V.tbl_set_s(g_vars_v, "oldfiles", V.mk_list())
 
     g_buf_valid = Vec.with_capacity(32)
     g_buf_loaded = Vec.with_capacity(32)
@@ -426,6 +433,9 @@ pub fn init() {
     g_buf_undo_last = Vec.with_capacity(32)
     g_buf_undo_seq = Vec.with_capacity(32)
     g_buf_save_seq = Vec.with_capacity(32)
+    g_buf_mtime = Vec.with_capacity(32)
+    g_buf_fsize = Vec.with_capacity(32)
+    g_buf_fhash = Vec.with_capacity(32)
 
     g_un_buf = Vec.with_capacity(256)
     g_un_parent = Vec.with_capacity(256)
@@ -498,10 +508,11 @@ pub fn init() {
     g_gmark_buf = Vec.with_capacity(128)
     g_gmark_row = Vec.with_capacity(128)
     g_gmark_col = Vec.with_capacity(128)
+    g_gmark_file = StrVec.with_capacity(128)
     var i: i64 = 0
     while i < 128 {
         g_reg_text.push(""); g_reg_type.push(0)
-        g_gmark_buf.push(0); g_gmark_row.push(0); g_gmark_col.push(0)
+        g_gmark_buf.push(0); g_gmark_row.push(0); g_gmark_col.push(0); g_gmark_file.push("")
         i += 1
     }
 
@@ -1037,6 +1048,9 @@ pub fn buf_create(listed: i64, scratch: i64) -> i64 {
     g_buf_undo_last.push(-1)
     g_buf_undo_seq.push(0)
     g_buf_save_seq.push(0)
+    g_buf_mtime.push(0)
+    g_buf_fsize.push(0)
+    g_buf_fhash.push(0)
     handle
 }
 
@@ -1569,8 +1583,15 @@ pub fn buf_load_file(b_raw: i64, path: str) -> i64 {
     g_buf_mod[bi] = 0
     g_buf_tick[bi] = g_buf_tick[bi] + 1
     g_buf_save_seq[bi] = g_buf_undo_seq[bi]
+    g_buf_mtime[bi] = pos.stat_mtime(full)
+    g_buf_fsize[bi] = pos.stat_size(full)
+    g_buf_fhash[bi] = buf_content_hash(b)
     V.tbl_set_s(g_buf_opts[bi], "modified", V.mk_bool(0))
     V.tbl_set_s(g_buf_opts[bi], "fileencoding", V.mk_str("utf-8"))
+    record_oldfile(full)
+    if V.as_int(get_option_val("undofile", 1, b)) == 1 {
+        let _ = buf_read_undo(b, "")
+    }
     set_status_msg(str.concat("\"", str.concat(path, str.concat("\" ", str.concat(str.from_i64(g_buf_lcnt[bi]), str.concat("L, ", str.concat(str.from_i64(n), "B")))))))
     1
 }
@@ -1602,7 +1623,14 @@ pub fn buf_write_file(b_raw: i64, path_in: str) -> i64 {
     if str.len(g_buf_name.get(bi)) == 0 { buf_set_name(b, full) }
     g_buf_mod[bi] = 0
     g_buf_save_seq[bi] = g_buf_undo_seq[bi]
+    g_buf_mtime[bi] = pos.stat_mtime(full)
+    g_buf_fsize[bi] = pos.stat_size(full)
+    g_buf_fhash[bi] = buf_content_hash(b)
     V.tbl_set_s(g_buf_opts[bi], "modified", V.mk_bool(0))
+    record_oldfile(full)
+    if V.as_int(get_option_val("undofile", 1, b)) == 1 {
+        let _ = buf_write_undo(b, "")
+    }
     set_status_msg(str.concat("\"", str.concat(p, str.concat("\" ", str.concat(str.from_i64(n), str.concat("L, ", str.concat(str.from_i64(str.len(text)), "B written")))))))
     1
 }
@@ -3077,11 +3105,13 @@ pub fn set_option_val(name: str, val_vid: i64, scope_kind: i64, handle: i64, op:
             if str.eq(full, "modified") == 1 { g_buf_mod[b - 1] = V.as_bool_i64(nv) }
             if str.eq(full, "buflisted") == 1 { g_buf_listed[b - 1] = V.as_bool_i64(nv) }
         }
-        if OPT.opt_global_local(full) == 1 && scope_kind < 0 { OPT.set_global(full, nv) }
+        if scope_kind < 0 && str.eq(full, "modified") == 0 && str.eq(full, "buflisted") == 0 && str.eq(full, "buftype") == 0 && str.eq(full, "filetype") == 0 {
+            OPT.set_global(full, nv)
+        }
     } else if sc == 2 {
         let w = resolve_win(handle)
         if win_is_valid(w) == 1 { V.tbl_set_s(g_win_opts[w - 1000], full, nv) }
-        if OPT.opt_global_local(full) == 1 && scope_kind < 0 { OPT.set_global(full, nv) }
+        if scope_kind < 0 { OPT.set_global(full, nv) }
         if str.eq(full, "winbar") == 1 { term_sync_all_sizes() }
     } else if sc == 3 {
         let t = resolve_tab(handle)
@@ -3103,6 +3133,110 @@ fn reg_slot(nm: str) -> i64 {
     34
 }
 
+fn cb_has_token(tok: str) -> i64 {
+    let cb = V.as_str(get_option_val("clipboard", 0, 0))
+    let n = str.len(cb)
+    var st: i64 = 0
+    var i: i64 = 0
+    while i <= n {
+        if i == n || str.byte_at(cb, i) == 44 {
+            if str.eq(str.slice(cb, st, i), tok) == 1 { return 1 }
+            st = i + 1
+        }
+        i += 1
+    }
+    0
+}
+
+fn find_exec_in_paths(p1: str, p2: str, p3: str) -> str {
+    if str.len(p1) > 0 && pos.stat_kind(p1) == 1 { return p1 }
+    if str.len(p2) > 0 && pos.stat_kind(p2) == 1 { return p2 }
+    if str.len(p3) > 0 && pos.stat_kind(p3) == 1 { return p3 }
+    ""
+}
+
+fn os_clipboard_copy(sel: i64, text: str) -> i64 {
+    if g_clipboard_suppress == 1 { return 0 }
+    if pos.has_env("IVIM_CLIPBOARD_COPY") == 1 {
+        let ov = pos.getenv("IVIM_CLIPBOARD_COPY")
+        if str.len(ov) > 0 {
+            let cap = pos.exec_capture(ov, text)
+            return if str.to_i64(cap.get(0)) == 0 { 1 } else { 0 }
+        }
+    }
+    if pos.stat_kind("/usr/bin/pbcopy") == 1 {
+        let cap = pos.exec_capture("/usr/bin/pbcopy", text)
+        return if str.to_i64(cap.get(0)) == 0 { 1 } else { 0 }
+    }
+    if pos.has_env("WAYLAND_DISPLAY") == 1 && str.len(pos.getenv("WAYLAND_DISPLAY")) > 0 {
+        let wlc = find_exec_in_paths("/usr/bin/wl-copy", "/usr/local/bin/wl-copy", "/bin/wl-copy")
+        if str.len(wlc) > 0 {
+            let cmd = if sel == 42 { str.concat(wlc, " -p") } else { wlc }
+            let cap = pos.exec_capture(cmd, text)
+            return if str.to_i64(cap.get(0)) == 0 { 1 } else { 0 }
+        }
+    }
+    if pos.has_env("DISPLAY") == 1 && str.len(pos.getenv("DISPLAY")) > 0 {
+        let xc = find_exec_in_paths("/usr/bin/xclip", "/usr/local/bin/xclip", "/bin/xclip")
+        if str.len(xc) > 0 {
+            let cmd = if sel == 42 { str.concat(xc, " -in -selection primary") } else { str.concat(xc, " -in -selection clipboard") }
+            let cap = pos.exec_capture(cmd, text)
+            return if str.to_i64(cap.get(0)) == 0 { 1 } else { 0 }
+        }
+        let xs = find_exec_in_paths("/usr/bin/xsel", "/usr/local/bin/xsel", "/bin/xsel")
+        if str.len(xs) > 0 {
+            let cmd = if sel == 42 { str.concat(xs, " --primary --input") } else { str.concat(xs, " --clipboard --input") }
+            let cap = pos.exec_capture(cmd, text)
+            return if str.to_i64(cap.get(0)) == 0 { 1 } else { 0 }
+        }
+    }
+    0
+}
+
+fn os_clipboard_paste(sel: i64, out_ok: Vec[i64]) -> str {
+    out_ok.clear(); out_ok.push(0)
+    if g_clipboard_suppress == 1 { return "" }
+    if pos.has_env("IVIM_CLIPBOARD_PASTE") == 1 {
+        let ov = pos.getenv("IVIM_CLIPBOARD_PASTE")
+        if str.len(ov) > 0 {
+            let cap = pos.exec_capture(ov, "")
+            if str.to_i64(cap.get(0)) == 0 { out_ok[0] = 1; return cap.get(1) }
+            return ""
+        }
+    }
+    if pos.stat_kind("/usr/bin/pbpaste") == 1 {
+        let cap = pos.exec_capture("/usr/bin/pbpaste", "")
+        if str.to_i64(cap.get(0)) == 0 { out_ok[0] = 1; return cap.get(1) }
+        return ""
+    }
+    if pos.has_env("WAYLAND_DISPLAY") == 1 && str.len(pos.getenv("WAYLAND_DISPLAY")) > 0 {
+        let wlp = find_exec_in_paths("/usr/bin/wl-paste", "/usr/local/bin/wl-paste", "/bin/wl-paste")
+        if str.len(wlp) > 0 {
+            let cmd = if sel == 42 { str.concat(wlp, " -n -p") } else { str.concat(wlp, " -n") }
+            let cap = pos.exec_capture(cmd, "")
+            if str.to_i64(cap.get(0)) == 0 { out_ok[0] = 1; return cap.get(1) }
+            return ""
+        }
+    }
+    if pos.has_env("DISPLAY") == 1 && str.len(pos.getenv("DISPLAY")) > 0 {
+        let xc = find_exec_in_paths("/usr/bin/xclip", "/usr/local/bin/xclip", "/bin/xclip")
+        if str.len(xc) > 0 {
+            let cmd = if sel == 42 { str.concat(xc, " -out -selection primary") } else { str.concat(xc, " -out -selection clipboard") }
+            let cap = pos.exec_capture(cmd, "")
+            if str.to_i64(cap.get(0)) == 0 { out_ok[0] = 1; return cap.get(1) }
+            return ""
+        }
+        let xs = find_exec_in_paths("/usr/bin/xsel", "/usr/local/bin/xsel", "/bin/xsel")
+        if str.len(xs) > 0 {
+            let cmd = if sel == 42 { str.concat(xs, " --primary --output") } else { str.concat(xs, " --clipboard --output") }
+            let cap = pos.exec_capture(cmd, "")
+            if str.to_i64(cap.get(0)) == 0 { out_ok[0] = 1; return cap.get(1) }
+            return ""
+        }
+    }
+    ""
+}
+
 pub fn reg_set(nm: str, text: str, rtype: i64) {
     let is_append = if str.len(nm) > 0 && str.byte_at(nm, 0) >= 65 && str.byte_at(nm, 0) <= 90 { 1 } else { 0 }
     let sl = reg_slot(nm)
@@ -3114,9 +3248,24 @@ pub fn reg_set(nm: str, text: str, rtype: i64) {
     if is_append == 1 { final_text = str.concat(g_reg_text.get(sl), final_text) }
     g_reg_text.set(sl, final_text)
     g_reg_type[sl] = rtype
+    if sl == 43 || sl == 42 {
+        let _ = os_clipboard_copy(sl, final_text)
+    }
     if sl != 34 && sl != 47 && sl != 58 && sl != 46 && sl != 37 && sl != 35 {
         g_reg_text.set(34, final_text)
         g_reg_type[34] = rtype
+    }
+    if sl == 34 || (sl != 47 && sl != 58 && sl != 46 && sl != 37 && sl != 35 && sl != 43 && sl != 42) {
+        if cb_has_token("unnamedplus") == 1 {
+            g_reg_text.set(43, final_text)
+            g_reg_type[43] = rtype
+            let _ = os_clipboard_copy(43, final_text)
+        }
+        if cb_has_token("unnamed") == 1 {
+            g_reg_text.set(42, final_text)
+            g_reg_type[42] = rtype
+            let _ = os_clipboard_copy(42, final_text)
+        }
     }
 }
 
@@ -3152,6 +3301,26 @@ pub fn reg_get_text(nm: str) -> str {
     if sl == 35 { return if g_alt_buf > 0 { buf_get_name(g_alt_buf) } else { "" } }
     if sl == 58 { return hist_get(":", -1) }
     if sl == 47 { return g_last_search }
+    if sl == 43 || sl == 42 {
+        var okv = Vec.with_capacity(1)
+        let txt = os_clipboard_paste(sl, okv)
+        if okv.len() > 0 && okv[0] == 1 {
+            g_reg_text.set(sl, txt)
+            return txt
+        }
+        return g_reg_text.get(sl)
+    }
+    if sl == 34 {
+        if cb_has_token("unnamedplus") == 1 {
+            var okv = Vec.with_capacity(1)
+            let txt = os_clipboard_paste(43, okv)
+            if okv.len() > 0 && okv[0] == 1 { return txt }
+        } else if cb_has_token("unnamed") == 1 {
+            var okv = Vec.with_capacity(1)
+            let txt = os_clipboard_paste(42, okv)
+            if okv.len() > 0 && okv[0] == 1 { return txt }
+        }
+    }
     g_reg_text.get(sl)
 }
 
@@ -3165,6 +3334,7 @@ pub fn buf_set_mark(b_raw: i64, name: str, row: i64, col: i64) -> i64 {
     let b = resolve_buf(b_raw)
     if c >= 65 && c <= 90 {
         g_gmark_buf[c] = b; g_gmark_row[c] = row; g_gmark_col[c] = col
+        g_gmark_file.set(c, buf_get_name(b))
         return 1
     }
     if buf_is_valid(b) == 0 { return 0 }
@@ -3197,7 +3367,7 @@ pub fn buf_del_mark(b_raw: i64, name: str) -> i64 {
     if str.len(name) == 0 { return 0 }
     let c = str.byte_at(name, 0)
     if c >= 65 && c <= 90 {
-        g_gmark_buf[c] = 0; g_gmark_row[c] = 0; g_gmark_col[c] = 0
+        g_gmark_buf[c] = 0; g_gmark_row[c] = 0; g_gmark_col[c] = 0; g_gmark_file.set(c, "")
         return 1
     }
     let b = resolve_buf(b_raw)
@@ -3210,11 +3380,12 @@ pub fn global_get_mark(name: str) -> i64 {
     let out = V.mk_list()
     if str.len(name) > 0 {
         let c = str.byte_at(name, 0)
-        if c >= 65 && c <= 90 && g_gmark_buf[c] > 0 {
+        if c >= 65 && c <= 90 && (g_gmark_buf[c] > 0 || str.len(g_gmark_file.get(c)) > 0) {
+            let fnm = if g_gmark_buf[c] > 0 && str.len(buf_get_name(g_gmark_buf[c])) > 0 { buf_get_name(g_gmark_buf[c]) } else { g_gmark_file.get(c) }
             V.tbl_set_i(out, 1, V.mk_int(g_gmark_row[c]))
             V.tbl_set_i(out, 2, V.mk_int(g_gmark_col[c]))
             V.tbl_set_i(out, 3, V.mk_int(g_gmark_buf[c]))
-            V.tbl_set_i(out, 4, V.mk_str(buf_get_name(g_gmark_buf[c])))
+            V.tbl_set_i(out, 4, V.mk_str(fnm))
             return out
         }
     }
@@ -5025,4 +5196,641 @@ pub fn term_cleanup_all() {
         }
         i += 1
     }
+}
+
+// ===========================================================================
+// P3: Persistence & OS Integration (shada, undofile, :mksession, :checktime)
+// ===========================================================================
+fn mkdir_p(dir: str) {
+    let n = str.len(dir)
+    if n == 0 || pos.stat_kind(dir) == 2 { return }
+    var i: i64 = 1
+    while i <= n {
+        if i == n || str.byte_at(dir, i) == 47 {
+            let sub = str.slice(dir, 0, i)
+            if str.len(sub) > 0 && pos.stat_kind(sub) == 0 {
+                let _ = pos.mkdir(sub, 493)
+            }
+        }
+        i += 1
+    }
+}
+
+fn path_parent_dir(p: str) -> str {
+    var i = str.len(p) - 1
+    while i > 0 {
+        if str.byte_at(p, i) == 47 { return str.slice(p, 0, i) }
+        i -= 1
+    }
+    ""
+}
+
+fn path_base_name(p: str) -> str {
+    var i = str.len(p) - 1
+    while i >= 0 {
+        if str.byte_at(p, i) == 47 { return str.slice(p, i + 1, str.len(p)) }
+        i -= 1
+    }
+    p
+}
+
+pub fn record_oldfile(full_path: str) {
+    if str.len(full_path) == 0 { return }
+    let oldv = V.tbl_get_s(g_vars_v, "oldfiles")
+    if V.kind(oldv) != VK_TABLE { return }
+    let nl = V.mk_list()
+    V.tbl_set_i(nl, 1, V.mk_str(full_path))
+    var oi: i64 = 2
+    let n = V.tbl_len(oldv)
+    var i: i64 = 1
+    while i <= n && oi <= 100 {
+        let s = V.as_str(V.tbl_get_i(oldv, i))
+        if str.len(s) > 0 && str.eq(s, full_path) == 0 {
+            V.tbl_set_i(nl, oi, V.mk_str(s))
+            oi += 1
+        }
+        i += 1
+    }
+    V.tbl_set_s(g_vars_v, "oldfiles", nl)
+}
+
+// --- Persistent ShaDa (:wshada / :rshada / -i) ---
+pub fn shada_resolve_path(path_in: str) -> str {
+    if str.len(path_in) > 0 {
+        if str.eq(path_in, "NONE") == 1 { return "" }
+        return OPT.expand_env_tilde(path_in)
+    }
+    let sdf = V.as_str(get_option_val("shadafile", 0, 0))
+    if str.eq(sdf, "NONE") == 1 { return "" }
+    if str.len(sdf) > 0 { return OPT.expand_env_tilde(sdf) }
+    str.concat(stdpath("state"), "/shada/ivim.shada")
+}
+
+fn hist_vec_to_vid(hv: StrVec, limit: i64) -> i64 {
+    let lv = V.mk_list()
+    let n = hv.len()
+    let start = if n > limit { n - limit } else { 0 }
+    var oi: i64 = 1
+    var i = start
+    while i < n {
+        V.tbl_set_i(lv, oi, V.mk_str(hv.get(i)))
+        oi += 1; i += 1
+    }
+    lv
+}
+
+fn hist_vec_contains(hv: StrVec, item: str) -> i64 {
+    var i: i64 = 0
+    while i < hv.len() {
+        if str.eq(hv.get(i), item) == 1 { return 1 }
+        i += 1
+    }
+    0
+}
+
+fn hist_vid_merge(hv: StrVec, lv: i64, replace: i64) {
+    if V.kind(lv) != VK_TABLE { return }
+    if replace == 1 { hv.clear() }
+    let n = V.tbl_len(lv)
+    var i: i64 = 1
+    while i <= n {
+        let s = V.as_str(V.tbl_get_i(lv, i))
+        if str.len(s) > 0 && hist_vec_contains(hv, s) == 0 {
+            hv.push(s)
+        }
+        i += 1
+    }
+}
+
+pub fn shada_write(path_in: str, force: i64) -> i64 {
+    let p = shada_resolve_path(path_in)
+    if str.len(p) == 0 { return 0 }
+    let pdir = path_parent_dir(p)
+    if str.len(pdir) > 0 { mkdir_p(pdir) }
+
+    let doc = V.mk_empty_dict()
+    V.tbl_set_s(doc, "magic", V.mk_str("ivim_shada_v1"))
+    V.tbl_set_s(doc, "cmd_hist", hist_vec_to_vid(g_hist_cmd, 100))
+    V.tbl_set_s(doc, "search_hist", hist_vec_to_vid(g_hist_search, 100))
+    V.tbl_set_s(doc, "expr_hist", hist_vec_to_vid(g_hist_expr, 50))
+    V.tbl_set_s(doc, "input_hist", hist_vec_to_vid(g_hist_input, 50))
+    V.tbl_set_s(doc, "last_search", V.mk_str(g_last_search))
+    V.tbl_set_s(doc, "last_search_dir", V.mk_int(g_last_search_dir))
+
+    // Registers: ", -, 0..9, a..z
+    let regs = V.mk_empty_dict()
+    var rslots = Vec.with_capacity(40)
+    rslots.push(34); rslots.push(45)
+    var c: i64 = 48
+    while c <= 57 { rslots.push(c); c += 1 }
+    c = 97
+    while c <= 122 { rslots.push(c); c += 1 }
+    var ri: i64 = 0
+    while ri < rslots.len() {
+        let sl = rslots[ri]
+        let txt = g_reg_text.get(sl)
+        if str.len(txt) > 0 {
+            let rd = V.mk_empty_dict()
+            V.tbl_set_s(rd, "t", V.mk_str(txt))
+            V.tbl_set_s(rd, "k", V.mk_int(g_reg_type[sl]))
+            V.tbl_set_s(regs, U.utf8_encode(sl), rd)
+        }
+        ri += 1
+    }
+    V.tbl_set_s(doc, "regs", regs)
+
+    // Uppercase global marks A..Z
+    let gms = V.mk_empty_dict()
+    c = 65
+    while c <= 90 {
+        let fnm = if g_gmark_buf[c] > 0 && str.len(buf_get_name(g_gmark_buf[c])) > 0 { buf_get_name(g_gmark_buf[c]) } else { g_gmark_file.get(c) }
+        if g_gmark_row[c] > 0 && str.len(fnm) > 0 {
+            let md = V.mk_empty_dict()
+            V.tbl_set_s(md, "f", V.mk_str(fnm))
+            V.tbl_set_s(md, "r", V.mk_int(g_gmark_row[c]))
+            V.tbl_set_s(md, "c", V.mk_int(g_gmark_col[c]))
+            V.tbl_set_s(gms, U.utf8_encode(c), md)
+        }
+        c += 1
+    }
+    V.tbl_set_s(doc, "gmarks", gms)
+
+    // Jump list (up to 50)
+    let jmps = V.mk_list()
+    let jn = g_jmp_buf.len()
+    let jst = if jn > 50 { jn - 50 } else { 0 }
+    var ji = jst
+    var joi: i64 = 1
+    while ji < jn {
+        let fnm = buf_get_name(g_jmp_buf[ji])
+        if str.len(fnm) > 0 {
+            let jd = V.mk_empty_dict()
+            V.tbl_set_s(jd, "f", V.mk_str(fnm))
+            V.tbl_set_s(jd, "r", V.mk_int(g_jmp_row[ji]))
+            V.tbl_set_s(jd, "c", V.mk_int(g_jmp_col[ji]))
+            V.tbl_set_i(jmps, joi, jd)
+            joi += 1
+        }
+        ji += 1
+    }
+    V.tbl_set_s(doc, "jumps", jmps)
+
+    // v:oldfiles
+    let oldv = V.tbl_get_s(g_vars_v, "oldfiles")
+    if V.kind(oldv) == VK_TABLE { V.tbl_set_s(doc, "oldfiles", oldv) }
+
+    // Uppercase global variables (Neovim '!' shada flag)
+    let gvs = V.mk_empty_dict()
+    var e = V.tbl_first_ent(g_vars_g)
+    while e >= 0 {
+        let kv = V.ent_key(e)
+        let vv = V.ent_val(e)
+        if V.kind(kv) == VK_STR {
+            let kn = V.raw_str(kv)
+            let vk = V.kind(vv)
+            if str.len(kn) > 0 && str.byte_at(kn, 0) >= 65 && str.byte_at(kn, 0) <= 90 &&
+               (vk == VK_INT || vk == VK_FLOAT || vk == VK_STR || vk == VK_BOOL) {
+                V.tbl_set_s(gvs, kn, vv)
+            }
+        }
+        e = V.tbl_next_ent(e)
+    }
+    V.tbl_set_s(doc, "gvars", gvs)
+
+    let encoded = MP.encode(doc)
+    fs.write_bytes(p, encoded)
+}
+
+pub fn shada_read(path_in: str, force: i64) -> i64 {
+    let p = shada_resolve_path(path_in)
+    if str.len(p) == 0 || pos.stat_kind(p) != 1 { return 0 }
+    let raw = fs.read_bytes(p)
+    if raw.len() == 0 { return 0 }
+    let doc = MP.decode(raw)
+    if V.kind(doc) != VK_TABLE { return 0 }
+    if str.eq(V.as_str(V.tbl_get_s(doc, "magic")), "ivim_shada_v1") == 0 { return 0 }
+
+    hist_vid_merge(g_hist_cmd, V.tbl_get_s(doc, "cmd_hist"), force)
+    hist_vid_merge(g_hist_search, V.tbl_get_s(doc, "search_hist"), force)
+    hist_vid_merge(g_hist_expr, V.tbl_get_s(doc, "expr_hist"), force)
+    hist_vid_merge(g_hist_input, V.tbl_get_s(doc, "input_hist"), force)
+    let ls = V.as_str(V.tbl_get_s(doc, "last_search"))
+    if str.len(ls) > 0 && (force == 1 || str.len(g_last_search) == 0) {
+        g_last_search = ls
+        let ld = V.as_int(V.tbl_get_s(doc, "last_search_dir"))
+        g_last_search_dir = if ld == -1 { -1 } else { 1 }
+    }
+
+    // Restore registers without clobbering OS clipboard
+    let regs = V.tbl_get_s(doc, "regs")
+    if V.kind(regs) == VK_TABLE {
+        g_clipboard_suppress = 1
+        var e = V.tbl_first_ent(regs)
+        while e >= 0 {
+            let kn = V.as_str(V.ent_key(e))
+            let rd = V.ent_val(e)
+            if str.len(kn) > 0 && V.kind(rd) == VK_TABLE {
+                let sl = reg_slot(kn)
+                if force == 1 || str.len(g_reg_text.get(sl)) == 0 {
+                    g_reg_text.set(sl, V.as_str(V.tbl_get_s(rd, "t")))
+                    g_reg_type[sl] = V.as_int(V.tbl_get_s(rd, "k"))
+                }
+            }
+            e = V.tbl_next_ent(e)
+        }
+        g_clipboard_suppress = 0
+    }
+
+    // Restore uppercase global marks A..Z
+    let gms = V.tbl_get_s(doc, "gmarks")
+    if V.kind(gms) == VK_TABLE {
+        var e = V.tbl_first_ent(gms)
+        while e >= 0 {
+            let kn = V.as_str(V.ent_key(e))
+            let md = V.ent_val(e)
+            if str.len(kn) > 0 && V.kind(md) == VK_TABLE {
+                let c = str.byte_at(kn, 0)
+                if c >= 65 && c <= 90 && (force == 1 || g_gmark_row[c] == 0) {
+                    let fnm = V.as_str(V.tbl_get_s(md, "f"))
+                    let fb = buf_find_by_name(fnm)
+                    g_gmark_buf[c] = if fb > 0 { fb } else { 0 }
+                    g_gmark_file.set(c, fnm)
+                    g_gmark_row[c] = V.as_int(V.tbl_get_s(md, "r"))
+                    g_gmark_col[c] = V.as_int(V.tbl_get_s(md, "c"))
+                }
+            }
+            e = V.tbl_next_ent(e)
+        }
+    }
+
+    // Restore v:oldfiles
+    let ofs = V.tbl_get_s(doc, "oldfiles")
+    if V.kind(ofs) == VK_TABLE {
+        let on = V.tbl_len(ofs)
+        if force == 1 { V.tbl_set_s(g_vars_v, "oldfiles", V.mk_list()) }
+        var oi = on
+        while oi >= 1 {
+            record_oldfile(V.as_str(V.tbl_get_i(ofs, oi)))
+            oi -= 1
+        }
+    }
+
+    // Restore uppercase g: vars
+    let gvs = V.tbl_get_s(doc, "gvars")
+    if V.kind(gvs) == VK_TABLE {
+        var e = V.tbl_first_ent(gvs)
+        while e >= 0 {
+            let kn = V.as_str(V.ent_key(e))
+            let vv = V.ent_val(e)
+            if str.len(kn) > 0 && (force == 1 || V.tbl_has_s(g_vars_g, kn) == 0) {
+                V.tbl_set_s(g_vars_g, kn, vv)
+            }
+            e = V.tbl_next_ent(e)
+        }
+    }
+    1
+}
+
+// --- Persistent Undofile (:wundo / :rundo / vim.fn.undofile / auto on :w & :e) ---
+pub fn undofile_path_for(fname_in: str) -> str {
+    let fname = if str.len(fname_in) > 0 { fname_in } else { buf_get_name(cur_buf()) }
+    if str.len(fname) == 0 { return "" }
+    let full = if str.byte_at(fname, 0) != 47 { str.concat(g_cur_cwd, str.concat("/", fname)) } else { fname }
+    let udir_opt = V.as_str(get_option_val("undodir", 0, 0))
+    // Use first comma-separated entry in &undodir
+    var end_i = str.len(udir_opt)
+    var k: i64 = 0
+    while k < end_i {
+        if str.byte_at(udir_opt, k) == 44 { end_i = k; break }
+        k += 1
+    }
+    var dir = OPT.expand_env_tilde(str.slice(udir_opt, 0, end_i))
+    if str.len(dir) == 0 { dir = str.concat(stdpath("state"), "/undo//") }
+    if str.eq(dir, ".") == 1 {
+        let pd = path_parent_dir(full)
+        let bn = path_base_name(full)
+        return str.concat(pd, str.concat("/.", str.concat(bn, ".un~")))
+    }
+    let dl = str.len(dir)
+    if dl >= 2 && str.byte_at(dir, dl - 1) == 47 && str.byte_at(dir, dl - 2) == 47 {
+        let base_dir = str.slice(dir, 0, dl - 2)
+        var sb = StringBuilder.with_capacity(str.len(full) + 16)
+        var i: i64 = 0
+        while i < str.len(full) {
+            let b = str.byte_at(full, i)
+            if b == 47 { sb.push_byte(37) }
+            else if b == 37 { sb.push_byte(37); sb.push_byte(37) }
+            else { sb.push_byte(b) }
+            i += 1
+        }
+        return str.concat(base_dir, str.concat("/", sb.finish()))
+    }
+    if dl >= 1 && str.byte_at(dir, dl - 1) == 47 {
+        return str.concat(dir, path_base_name(full))
+    }
+    str.concat(dir, str.concat("/", path_base_name(full)))
+}
+
+pub fn buf_content_hash(b_raw: i64) -> i64 {
+    let b = resolve_buf(b_raw)
+    if buf_is_valid(b) == 0 { return 0 }
+    let bi = b - 1
+    let n = g_buf_lcnt[bi]
+    var h: i64 = 1469598103934665603
+    var i: i64 = 0
+    while i < n {
+        let ln = buf_get_line(b, i)
+        var j: i64 = 0
+        while j < str.len(ln) {
+            h = (h ^ str.byte_at(ln, j)) * 1099511628211
+            j += 1
+        }
+        h = (h ^ 10) * 1099511628211
+        i += 1
+    }
+    h
+}
+
+pub fn buf_write_undo(b_raw: i64, path_in: str) -> i64 {
+    let b = resolve_buf(b_raw)
+    if buf_is_valid(b) == 0 { return 0 }
+    let bi = b - 1
+    let p = if str.len(path_in) > 0 { OPT.expand_env_tilde(path_in) } else { undofile_path_for(g_buf_name.get(bi)) }
+    if str.len(p) == 0 { return 0 }
+    let pdir = path_parent_dir(p)
+    if str.len(pdir) > 0 { mkdir_p(pdir) }
+
+    // Collect pool indices belonging to buffer b -> compact 0..k-1
+    var ids = Vec.with_capacity(32)
+    var i: i64 = 0
+    while i < g_un_buf.len() {
+        if g_un_buf[i] == b { ids.push(i) }
+        i += 1
+    }
+    let nodes = V.mk_list()
+    var local_cur: i64 = -1
+    var local_last: i64 = -1
+    var li: i64 = 0
+    while li < ids.len() {
+        let gid = ids[li]
+        if gid == g_buf_undo_cur[bi] { local_cur = li }
+        if gid == g_buf_undo_last[bi] { local_last = li }
+        // Remap parent and alt_next to compact indices
+        var lpar: i64 = -1
+        var lalt: i64 = -1
+        let gp = g_un_parent[gid]
+        let ga = g_un_alt_next[gid]
+        var k: i64 = 0
+        while k < ids.len() {
+            if ids[k] == gp { lpar = k }
+            if ids[k] == ga { lalt = k }
+            k += 1
+        }
+        let nd = V.mk_empty_dict()
+        V.tbl_set_s(nd, "p", V.mk_int(lpar))
+        V.tbl_set_s(nd, "a", V.mk_int(lalt))
+        V.tbl_set_s(nd, "q", V.mk_int(g_un_seq[gid]))
+        V.tbl_set_s(nd, "t", V.mk_int(g_un_time[gid]))
+        V.tbl_set_s(nd, "s", V.mk_int(g_un_start[gid]))
+        V.tbl_set_s(nd, "o", g_un_old[gid])
+        V.tbl_set_s(nd, "n", g_un_new[gid])
+        V.tbl_set_s(nd, "r", V.mk_int(g_un_row[gid]))
+        V.tbl_set_s(nd, "c", V.mk_int(g_un_col[gid]))
+        V.tbl_set_s(nd, "g", V.mk_int(g_un_group[gid]))
+        V.tbl_set_i(nodes, li + 1, nd)
+        li += 1
+    }
+    let doc = V.mk_empty_dict()
+    V.tbl_set_s(doc, "magic", V.mk_str("ivim_undo_v1"))
+    V.tbl_set_s(doc, "hash", V.mk_int(buf_content_hash(b)))
+    V.tbl_set_s(doc, "cur", V.mk_int(local_cur))
+    V.tbl_set_s(doc, "last", V.mk_int(local_last))
+    V.tbl_set_s(doc, "seq", V.mk_int(g_buf_undo_seq[bi]))
+    V.tbl_set_s(doc, "save_seq", V.mk_int(g_buf_save_seq[bi]))
+    V.tbl_set_s(doc, "nodes", nodes)
+    fs.write_bytes(p, MP.encode(doc))
+}
+
+pub fn buf_read_undo(b_raw: i64, path_in: str) -> i64 {
+    let b = resolve_buf(b_raw)
+    if buf_is_valid(b) == 0 { return 0 }
+    let bi = b - 1
+    let p = if str.len(path_in) > 0 { OPT.expand_env_tilde(path_in) } else { undofile_path_for(g_buf_name.get(bi)) }
+    if str.len(p) == 0 || pos.stat_kind(p) != 1 { return 0 }
+    let raw = fs.read_bytes(p)
+    if raw.len() == 0 { return 0 }
+    let doc = MP.decode(raw)
+    if V.kind(doc) != VK_TABLE { return 0 }
+    if str.eq(V.as_str(V.tbl_get_s(doc, "magic")), "ivim_undo_v1") == 0 { return 0 }
+    let saved_hash = V.as_int(V.tbl_get_s(doc, "hash"))
+    if saved_hash != buf_content_hash(b) {
+        if str.len(path_in) > 0 { set_err("E822: File contents changed, cannot apply undo file") }
+        return 0
+    }
+    let nodes = V.tbl_get_s(doc, "nodes")
+    if V.kind(nodes) != VK_TABLE { return 0 }
+    let nn = V.tbl_len(nodes)
+    // Detach any old undo nodes for this buffer
+    var di: i64 = 0
+    while di < g_un_buf.len() {
+        if g_un_buf[di] == b { g_un_buf[di] = -1 }
+        di += 1
+    }
+    let base = g_un_buf.len()
+    var max_grp = g_undo_group_id
+    var i: i64 = 1
+    while i <= nn {
+        let nd = V.tbl_get_i(nodes, i)
+        let lpar = V.as_int(V.tbl_get_s(nd, "p"))
+        let lalt = V.as_int(V.tbl_get_s(nd, "a"))
+        let grp = V.as_int(V.tbl_get_s(nd, "g"))
+        if grp > max_grp { max_grp = grp }
+        g_un_buf.push(b)
+        g_un_parent.push(if lpar >= 0 && lpar < nn { base + lpar } else { -1 })
+        g_un_alt_next.push(if lalt >= 0 && lalt < nn { base + lalt } else { -1 })
+        g_un_seq.push(V.as_int(V.tbl_get_s(nd, "q")))
+        g_un_time.push(V.as_int(V.tbl_get_s(nd, "t")))
+        g_un_start.push(V.as_int(V.tbl_get_s(nd, "s")))
+        let ov = V.tbl_get_s(nd, "o")
+        let nv = V.tbl_get_s(nd, "n")
+        g_un_old.push(if V.kind(ov) == VK_TABLE { ov } else { V.mk_list() })
+        g_un_new.push(if V.kind(nv) == VK_TABLE { nv } else { V.mk_list() })
+        g_un_row.push(V.as_int(V.tbl_get_s(nd, "r")))
+        g_un_col.push(V.as_int(V.tbl_get_s(nd, "c")))
+        g_un_group.push(grp)
+        i += 1
+    }
+    g_undo_group_id = max_grp + 1
+    let lcur = V.as_int(V.tbl_get_s(doc, "cur"))
+    let llast = V.as_int(V.tbl_get_s(doc, "last"))
+    g_buf_undo_cur[bi] = if lcur >= 0 && lcur < nn { base + lcur } else { -1 }
+    g_buf_undo_last[bi] = if llast >= 0 && llast < nn { base + llast } else { -1 }
+    g_buf_undo_seq[bi] = V.as_int(V.tbl_get_s(doc, "seq"))
+    g_buf_save_seq[bi] = V.as_int(V.tbl_get_s(doc, "save_seq"))
+    1
+}
+
+// --- :mksession[!] [file] (Full 2D row/col/leaf Layout + Multi-Tab + Cursor + Size Restore) ---
+fn mksess_split_skeleton(nid: i64, base_wnr: i64, sb: StringBuilder) -> i64 {
+    if nid < 0 { return 0 }
+    let k = g_lt_kind[nid]
+    if k == LT_LEAF { return 1 }
+    var chs = Vec.with_capacity(8)
+    var c = g_lt_first[nid]
+    while c >= 0 { chs.push(c); c = g_lt_next[c] }
+    let nc = chs.len()
+    if nc == 0 { return 0 }
+    if nc == 1 { return mksess_split_skeleton(chs[0], base_wnr, sb) }
+    sb.push_str(str.concat(str.from_i64(base_wnr), "wincmd w\n"))
+    let split_cmd = if k == LT_ROW { "belowright vsplit\n" } else { "belowright split\n" }
+    var si: i64 = 1
+    while si < nc {
+        sb.push_str(split_cmd)
+        si += 1
+    }
+    var cur_wnr = base_wnr
+    var ci: i64 = 0
+    while ci < nc {
+        cur_wnr += mksess_split_skeleton(chs[ci], cur_wnr, sb)
+        ci += 1
+    }
+    cur_wnr - base_wnr
+}
+
+pub fn mksession_build_script() -> str {
+    var sb = StringBuilder.with_capacity(1024)
+    sb.push_str("\" ivim session script\n")
+    sb.push_str("silent! tabonly\n")
+    sb.push_str("silent! only\n")
+    if str.len(g_cur_cwd) > 0 {
+        sb.push_str("cd "); sb.push_str(g_cur_cwd); sb.push_byte(10)
+    }
+    var tab_nr: i64 = 0
+    var active_tab_nr: i64 = 1
+    var ti: i64 = 1
+    while ti <= g_tab_valid.len() {
+        if g_tab_valid[ti - 1] == 1 {
+            tab_nr += 1
+            if ti == g_cur_tab { active_tab_nr = tab_nr }
+            if tab_nr > 1 { sb.push_str("tabnew\n") }
+            let root = g_tab_root[ti - 1]
+            let _ = mksess_split_skeleton(root, 1, sb)
+            var ord = Vec.with_capacity(16)
+            tab_win_order(ti, ord)
+            var active_wnr: i64 = 1
+            var wi: i64 = 0
+            while wi < ord.len() {
+                let w = ord[wi]
+                if w == g_tab_curwin[ti - 1] { active_wnr = wi + 1 }
+                sb.push_str(str.concat(str.from_i64(wi + 1), "wincmd w\n"))
+                let b = win_get_buf(w)
+                let fnm = buf_get_name(b)
+                if str.len(fnm) > 0 {
+                    sb.push_str("edit "); sb.push_str(fnm); sb.push_byte(10)
+                } else {
+                    sb.push_str("enew\n")
+                }
+                let r = win_get_crow(w)
+                let col1 = win_get_ccol(w) + 1
+                sb.push_str(str.concat("call cursor(", str.concat(str.from_i64(r), str.concat(", ", str.concat(str.from_i64(col1), ")\n")))))
+                if V.as_int(get_option_val("winfixwidth", 2, w)) == 1 { sb.push_str("setlocal winfixwidth\n") }
+                if V.as_int(get_option_val("winfixheight", 2, w)) == 1 { sb.push_str("setlocal winfixheight\n") }
+                wi += 1
+            }
+            // Apply saved window sizes in a second pass after all splits exist
+            wi = 0
+            while wi < ord.len() {
+                let w = ord[wi]
+                sb.push_str(str.concat(str.from_i64(wi + 1), "wincmd w\n"))
+                sb.push_str(str.concat("vertical resize ", str.concat(str.from_i64(win_get_w(w)), "\n")))
+                sb.push_str(str.concat("resize ", str.concat(str.from_i64(win_get_h(w)), "\n")))
+                wi += 1
+            }
+            sb.push_str(str.concat(str.from_i64(active_wnr), "wincmd w\n"))
+        }
+        ti += 1
+    }
+    sb.push_str(str.concat("tabnext ", str.concat(str.from_i64(active_tab_nr), "\n")))
+    sb.finish()
+}
+
+pub fn mksession_write(path_in: str, bang: i64) -> i64 {
+    let p = if str.len(path_in) > 0 { OPT.expand_env_tilde(path_in) } else { "Session.vim" }
+    if bang == 0 && pos.stat_kind(p) == 1 {
+        set_err(str.concat("E189: \"", str.concat(p, "\" exists (add ! to override)")))
+        return 0
+    }
+    let pdir = path_parent_dir(p)
+    if str.len(pdir) > 0 { mkdir_p(pdir) }
+    let script = mksession_build_script()
+    let ok = fs.write_text(p, script)
+    if ok == 1 {
+        V.tbl_set_s(g_vars_g, "this_session", V.mk_str(p))
+    }
+    ok
+}
+
+// --- :checktime [buf] (Detect External File Changes & Reload Clean Buffers) ---
+fn file_content_hash(path: str) -> i64 {
+    let content = fs.read_text(path)
+    let n = str.len(content)
+    var h: i64 = 1469598103934665603
+    var st: i64 = 0
+    var i: i64 = 0
+    var lines: i64 = 0
+    while i < n {
+        if str.byte_at(content, i) == 10 {
+            var e = i
+            if e > st && str.byte_at(content, e - 1) == 13 { e -= 1 }
+            var j = st
+            while j < e { h = (h ^ str.byte_at(content, j)) * 1099511628211; j += 1 }
+            h = (h ^ 10) * 1099511628211
+            lines += 1
+            st = i + 1
+        }
+        i += 1
+    }
+    if st < n || lines == 0 {
+        var j = st
+        while j < n { h = (h ^ str.byte_at(content, j)) * 1099511628211; j += 1 }
+        h = (h ^ 10) * 1099511628211
+    }
+    h
+}
+
+pub fn buf_checktime(b_target: i64) -> i64 {
+    var reloaded: i64 = 0
+    var bi: i64 = 0
+    while bi < g_buf_valid.len() {
+        let b = bi + 1
+        if g_buf_valid[bi] == 1 && g_buf_loaded[bi] == 1 && (b_target <= 0 || b_target == b) {
+            let fnm = g_buf_name.get(bi)
+            if str.len(fnm) > 0 && pos.stat_kind(fnm) == 1 {
+                let dmt = pos.stat_mtime(fnm)
+                let dsz = pos.stat_size(fnm)
+                var changed: i64 = 0
+                if dmt != g_buf_mtime[bi] || dsz != g_buf_fsize[bi] { changed = 1 }
+                else if file_content_hash(fnm) != g_buf_fhash[bi] { changed = 1 }
+                if changed == 1 {
+                    if g_buf_mod[bi] == 0 {
+                        let _ = buf_load_file(b, fnm)
+                        // Clamp any windows showing this buffer
+                        var wi: i64 = 0
+                        while wi < g_win_valid.len() {
+                            if g_win_valid[wi] == 1 && g_win_buf[wi] == b {
+                                let mr = g_buf_lcnt[bi]
+                                if g_win_crow[wi] > mr { g_win_crow[wi] = mr }
+                            }
+                            wi += 1
+                        }
+                        reloaded += 1
+                    } else {
+                        emit_msg(str.concat("W11: Warning: File \"", str.concat(fnm, "\" has changed since editing started")), 1)
+                    }
+                }
+            }
+        }
+        bi += 1
+    }
+    reloaded
 }

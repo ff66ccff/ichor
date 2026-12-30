@@ -889,6 +889,345 @@ pub fn main() -> i64 {
     assert str.eq(UI.grid_cell_ch(2, 13), "e") == 1 // 'end' shifted left by 1!
 
     println("PASS Layer 9 (P0 UI: undercurl/sp/strikethrough SGR, per-window winbar, conceal/conceal_lines/inline virt_text)")
+
+    // =========================================================================
+    // LAYER 10: P1 — True Streaming vim.system, uv.tcp + LSP RPC, uv.fs_event/fs_poll
+    // =========================================================================
+    let er10 = ENG.run_lua("
+      -- 10a. True non-blocking streaming vim.system (live stdout chunks before exit)
+      local chunks = {}
+      local done = nil
+      local obj = vim.system({ 'sh', '-c', 'printf \"c1\\n\"; sleep 0.04; printf \"c2\\n\"; sleep 0.04; printf \"c3\\n\"' }, {
+        stdout = function(err, data)
+          if data then table.insert(chunks, data) end
+        end
+      }, function(res) done = res end)
+      local r1 = obj:wait(4000)
+      assert(r1 and r1.code == 0, 'stream exit code')
+      assert(done and done.code == 0, 'on_exit fired')
+      assert(#chunks >= 2, 'expected >=2 live streaming chunks, got ' .. #chunks)
+      assert(table.concat(chunks, '') == 'c1\\nc2\\nc3\\n', 'stream concat mismatch')
+
+      -- 10b. vim.system with stdin pipe + custom env + text mode
+      local o2 = vim.system({ 'sh', '-c', 'read line; printf \"%s:%s\" \"$line\" \"$IVIM_P1_ENV\"' }, {
+        stdin = true,
+        env = { IVIM_P1_ENV = 'env42' },
+        text = true,
+      })
+      o2:write('hello_in\\n')
+      o2:write(nil)
+      local r2 = o2:wait(3000)
+      assert(r2.code == 0 and r2.stdout == 'hello_in:env42', 'stdin+env failed: ' .. tostring(r2.stdout))
+
+      -- 10c. Non-blocking uv.tcp loopback server + client echo + vim.lsp.rpc.connect
+      local uv = vim.uv
+      local srv = uv.new_tcp()
+      assert(srv:bind('127.0.0.1', 0) == 0, 'tcp bind')
+      local port = srv:getsockname().port
+      assert(port and port > 0, 'tcp ephemeral port')
+      local got_echo = ''
+      srv:listen(16, function(err)
+        assert(not err)
+        local peer = uv.new_tcp()
+        srv:accept(peer)
+        peer:read_start(function(rerr, data)
+          if data then peer:write('ECHO:' .. data) else peer:close() end
+        end)
+      end)
+      local cli = uv.new_tcp()
+      cli:connect('127.0.0.1', port, function(cerr)
+        assert(not cerr, 'tcp connect err')
+        cli:read_start(function(rerr, data)
+          if data then got_echo = got_echo .. data end
+        end)
+        cli:write('PING_P1\\n')
+      end)
+      vim.wait(2000, function() return got_echo == 'ECHO:PING_P1\\n' end, 15)
+      cli:close()
+      -- Also verify vim.lsp.rpc.connect connects to the TCP listener
+      local rpc_fn = vim.lsp.rpc.connect('127.0.0.1', port)
+      local rpc_cli = rpc_fn({ on_error = function() end, on_exit = function() end })
+      assert(type(rpc_cli) == 'table' and type(rpc_cli.request) == 'function' and type(rpc_cli.notify) == 'function', 'lsp rpc connect')
+      rpc_cli.terminate()
+      srv:close()
+      assert(got_echo == 'ECHO:PING_P1\\n', 'tcp echo mismatch: ' .. tostring(got_echo))
+
+      -- 10d. Portable uv.fs_event directory watcher + uv.fs_poll file watcher
+      local d = '/tmp/ivim_test_p1_watch_' .. tostring(uv.os_getpid())
+      vim.fn.mkdir(d, 'p')
+      local fpath = d .. '/watched.txt'
+      local f0 = io.open(fpath, 'w'); f0:write('v1'); f0:close()
+      local seen_ev = nil
+      local fse = uv.new_fs_event()
+      fse:start(d, {}, function(err, fname, ev)
+        if fname == 'created.txt' then seen_ev = fname .. ':' .. (ev.rename and 'rename' or 'change') end
+      end)
+      local poll_fired = false
+      local fsp = uv.new_fs_poll()
+      fsp:start(fpath, 50, function(err, prev, curr)
+        if curr and prev and curr.size ~= prev.size then poll_fired = true end
+      end)
+      vim.defer_fn(function()
+        local f1 = io.open(d .. '/created.txt', 'w'); f1:write('hi'); f1:close()
+        local f2 = io.open(fpath, 'w'); f2:write('v2_longer_content'); f2:close()
+      end, 60)
+      vim.wait(2000, function() return seen_ev ~= nil and poll_fired end, 25)
+      fse:stop(); fse:close()
+      fsp:stop(); fsp:close()
+      vim.fn.delete(d, 'rf')
+      assert(seen_ev == 'created.txt:rename', 'fs_event failed: ' .. tostring(seen_ev))
+      assert(poll_fired == true, 'fs_poll failed')
+      return 1
+    ", 0)
+    if LUA.has_err() == 1 { eprintln(str.concat("ERR10: ", LUA.err_str())) }
+    assert LUA.has_err() == 0 && V.as_int(er10) == 1
+    println("PASS Layer 10 (P1: streaming vim.system + stdin/env, uv.tcp + vim.lsp.rpc.connect, uv.fs_event + uv.fs_poll)")
+
+    // =========================================================================
+    // LAYER 11: P2 — 59-bit Tagged Inline Ints & Register Bytecode VM Edge Cases
+    // =========================================================================
+    let er11 = ENG.run_lua("
+      -- 11a. Inline tagged ints & large 62-bit fallback promotion
+      local big = 1125899906842624 -- 2^50 (inline!)
+      assert(big + 7 == 1125899906842631 and (-big) == -1125899906842624)
+      local huge = 2305843009213693952 -- 2^61 (heap-boxed fallback!)
+      assert(huge + 1 == 2305843009213693953 and huge > big)
+      assert((-7) % 3 == 2 and (17 % 5) == 2)
+
+      -- 11b. 3-level nested closures + per-iteration fresh loop upvalue boxes
+      local function make_chain(seed)
+        local x = seed
+        return function(step)
+          local y = step
+          return function(k)
+            x = x + y * k
+            return x
+          end
+        end
+      end
+      local f1 = make_chain(10)(3)
+      assert(f1(2) == 16 and f1(5) == 31)
+
+      local fns = {}
+      for i = 1, 5 do
+        fns[i] = function() return i * 10 end
+      end
+      assert(fns[1]() == 10 and fns[3]() == 30 and fns[5]() == 50)
+
+      local gfns = {}
+      for k, v in ipairs({ 'a', 'b', 'c' }) do
+        gfns[k] = function() return k .. ':' .. v end
+      end
+      assert(gfns[1]() == '1:a' and gfns[2]() == '2:b' and gfns[3]() == '3:c')
+
+      -- 11c. Multi-ret, open varargs, open tables, open call args, method calls
+      local function ret3(a) return a, a + 1, a + 2 end
+      local function pass_va(tag, ...) return tag, ... end
+      local m1, m2, m3 = ret3(5)
+      assert(m1 == 5 and m2 == 6 and m3 == 7)
+      local t_open = { 100, ret3(1) }
+      assert(#t_open == 4 and t_open[1] == 100 and t_open[2] == 1 and t_open[4] == 3)
+      local p1, p2, p3, p4 = pass_va('T', ret3(9))
+      assert(p1 == 'T' and p2 == 9 and p3 == 10 and p4 == 11)
+      local obj = { base = 40 }
+      function obj:add(x, y) return self.base + x + y end
+      assert(obj:add(2, 3) == 45)
+
+      -- 11d. Self-clobber protection on and/or & table literals
+      local sc = 77
+      sc = false or sc
+      assert(sc == 77)
+      sc = true and (sc + 3)
+      assert(sc == 80)
+      sc = { v = sc }
+      assert(sc.v == 80)
+
+      -- 11e. repeat..until local scope + nested break + pcall + coroutine + goto fallback
+      local rsum = 0
+      local ri = 0
+      repeat
+        ri = ri + 1
+        local doubled = ri * 2
+        rsum = rsum + doubled
+      until doubled >= 10
+      assert(rsum == 30)
+
+      local bcnt = 0
+      for i = 1, 10 do
+        for j = 1, 10 do
+          bcnt = bcnt + 1
+          if j == 3 then break end
+        end
+        if i == 2 then break end
+      end
+      assert(bcnt == 6)
+
+      local ok_e, msg_e = pcall(function() error('bc_boom') end)
+      assert(not ok_e and tostring(msg_e):find('bc_boom', 1, true) ~= nil)
+
+      local co = coroutine.create(function(start)
+        local acc = start
+        for i = 1, 3 do
+          acc = acc + coroutine.yield(acc)
+        end
+        return acc
+      end)
+      local ok1, y1 = coroutine.resume(co, 5)
+      local ok2, y2 = coroutine.resume(co, 10)
+      local ok3, y3 = coroutine.resume(co, 20)
+      local ok4, y4 = coroutine.resume(co, 100)
+      assert(ok1 and y1 == 5 and ok2 and y2 == 15 and ok3 and y3 == 35 and ok4 and y4 == 135)
+
+      -- goto AST fallback still executes identically!
+      local gfn = loadstring('local s = 0; local i = 0; ::top:: i = i + 1; s = s + i; if i < 4 then goto top end; return s')
+      assert(gfn() == 10)
+      return 1
+    ", 0)
+    if LUA.has_err() == 1 { eprintln(str.concat("ERR11: ", LUA.err_str())) }
+    assert LUA.has_err() == 0 && V.as_int(er11) == 1
+    println("PASS Layer 11 (P2: 59-bit inline tagged ints + Register Bytecode VM, 3-level closures, open multi-ret, coroutines, goto fallback)")
+
+    // =========================================================================
+    // LAYER 12: P3 — ShaDa, Persistent Undofile, System Clipboard + OSC 52, :mksession, :checktime
+    // =========================================================================
+    let er12 = ENG.run_lua("
+      local uv = vim.uv
+      local tmpd = '/tmp/ivim_test_p3_' .. tostring(uv.os_getpid())
+      vim.fn.mkdir(tmpd, 'p')
+
+      -- 12a. Persistent ShaDa (:wshada! / :rshada!)
+      local shada_f = tmpd .. '/test.shada'
+      local mark_f = tmpd .. '/mark_target.txt'
+      local mf = io.open(mark_f, 'w'); mf:write('m1\\nm2\\nm3\\n'); mf:close()
+      vim.cmd('edit ' .. mark_f)
+      vim.api.nvim_buf_set_mark(0, 'M', 2, 1, {})
+      vim.fn.setreg('a', 'shada_reg_payload', 'v')
+      vim.fn.histadd(':', 'echo shada_cmd_90')
+      vim.fn.histadd('/', 'shada_search_90')
+      vim.g.SHADA_PERSIST_90 = 'hello_shada_90'
+      vim.cmd('wshada! ' .. shada_f)
+      -- Wipe in-memory state, then reload from shada file!
+      vim.fn.setreg('a', 'cleared')
+      vim.g.SHADA_PERSIST_90 = 'cleared'
+      vim.api.nvim_del_mark('M')
+      vim.cmd('rshada! ' .. shada_f)
+      assert(vim.fn.getreg('a') == 'shada_reg_payload', 'shada reg restore')
+      assert(vim.g.SHADA_PERSIST_90 == 'hello_shada_90', 'shada g:VAR restore')
+      local gm = vim.api.nvim_get_mark('M', {})
+      assert(gm[1] == 2 and gm[2] == 1 and gm[4] == mark_f, 'shada global mark restore')
+      assert(vim.fn.histget(':', -1) == 'echo shada_cmd_90', 'shada cmd hist')
+      assert(vim.fn.histget('/', -1) == 'shada_search_90', 'shada search hist')
+      local found_old = false
+      for _, of in ipairs(vim.v.oldfiles) do
+        if of == mark_f then found_old = true end
+      end
+      assert(found_old, 'v:oldfiles restore')
+
+      -- 12b. Persistent undofile (auto :w/:e + vim.fn.undofile + :wundo/:rundo + hash guard)
+      local udir = tmpd .. '/undo//'
+      vim.o.undodir = udir
+      local uf_src = tmpd .. '/undo_doc.txt'
+      local ufh = io.open(uf_src, 'w'); ufh:write('orig_line\\n'); ufh:close()
+      local ufp = vim.fn.undofile(uf_src)
+      assert(ufp:find('undo_doc.txt', 1, true) ~= nil and ufp:find('%', 1, true) ~= nil, 'undofile() path: ' .. tostring(ufp))
+      vim.o.undofile = true
+      vim.cmd('edit ' .. uf_src)
+      local u_old_b = vim.api.nvim_get_current_buf()
+      vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'edited_v1' })
+      vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'edited_v2' })
+      vim.cmd('write')
+      assert(uv.fs_stat(ufp) ~= nil, 'auto undofile written on :w')
+      -- Destroy original buffer completely, then reopen from disk -> must auto-load undofile!
+      vim.cmd('bdelete! ' .. tostring(u_old_b))
+      vim.cmd('edit ' .. uf_src)
+      assert(vim.api.nvim_get_current_buf() ~= u_old_b, 'fresh buffer expected')
+      assert(vim.api.nvim_buf_get_lines(0, 0, -1, false)[1] == 'edited_v2')
+      vim.cmd('undo')
+      assert(vim.api.nvim_buf_get_lines(0, 0, -1, false)[1] == 'edited_v1', 'undofile auto-load undo #1')
+      vim.cmd('undo')
+      assert(vim.api.nvim_buf_get_lines(0, 0, -1, false)[1] == 'orig_line', 'undofile auto-load undo #2')
+      -- Explicit :wundo! and :rundo
+      local exp_u = tmpd .. '/explicit.un'
+      vim.cmd('redo')
+      vim.cmd('wundo! ' .. exp_u)
+      assert(uv.fs_stat(exp_u) ~= nil, ':wundo! file created')
+      vim.o.undofile = false
+      local u_b2 = vim.api.nvim_get_current_buf()
+      vim.cmd('bdelete! ' .. tostring(u_b2))
+      vim.cmd('edit ' .. uf_src)
+      vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'edited_v1' })
+      vim.cmd('rundo ' .. exp_u)
+      vim.cmd('undo')
+      assert(vim.api.nvim_buf_get_lines(0, 0, -1, false)[1] == 'orig_line', ':rundo restore')
+
+      -- 12c. System Clipboard (+/* + unnamedplus + vim.ui.clipboard.osc52)
+      local clip_f = tmpd .. '/clip.txt'
+      vim.env.IVIM_CLIPBOARD_COPY = 'cat > ' .. clip_f
+      vim.env.IVIM_CLIPBOARD_PASTE = 'cat ' .. clip_f
+      vim.fn.setreg('+', 'os_clip_hello')
+      local cf = io.open(clip_f, 'r'); local ctxt = cf:read('*a'); cf:close()
+      assert(ctxt == 'os_clip_hello', 'clipboard + copy failed: ' .. tostring(ctxt))
+      local cf2 = io.open(clip_f, 'w'); cf2:write('external_os_paste'); cf2:close()
+      assert(vim.fn.getreg('+') == 'external_os_paste', 'clipboard + paste failed')
+      vim.o.clipboard = 'unnamedplus'
+      vim.fn.setreg('\"', 'synced_unnamedplus')
+      local cf3 = io.open(clip_f, 'r'); local ctxt3 = cf3:read('*a'); cf3:close()
+      assert(ctxt3 == 'synced_unnamedplus', 'unnamedplus sync failed')
+      vim.o.clipboard = ''
+      vim.env.IVIM_CLIPBOARD_COPY = ''
+      vim.env.IVIM_CLIPBOARD_PASTE = ''
+      local osc = require('vim.ui.clipboard.osc52')
+      local osc_seq = osc.copy('+')({ 'hello_osc52' })
+      assert(osc_seq == string.char(27) .. ']52;c;' .. vim.base64.encode('hello_osc52') .. string.char(7), 'osc52 seq mismatch')
+
+      -- 12d. :mksession! + :source (2 tabs + nested 2D row/col layout + cursor positions)
+      local fa = tmpd .. '/sess_a.txt'
+      local fb = tmpd .. '/sess_b.txt'
+      local fc = tmpd .. '/sess_c.txt'
+      local fd = tmpd .. '/sess_d.txt'
+      local function wf(p, s) local f = io.open(p, 'w'); f:write(s); f:close() end
+      wf(fa, 'a1\\na2_cursor\\na3\\n'); wf(fb, 'b1\\n'); wf(fc, 'c1\\n'); wf(fd, 'd1\\n')
+      vim.cmd('silent! tabonly | silent! only')
+      vim.cmd('edit ' .. fa)
+      vim.api.nvim_win_set_cursor(0, { 2, 3 })
+      vim.cmd('belowright vsplit ' .. fb)
+      vim.cmd('belowright split ' .. fc)
+      vim.cmd('1wincmd w')
+      vim.cmd('tabnew ' .. fd)
+      vim.cmd('tabnext 1')
+      local sess_f = tmpd .. '/Session.vim'
+      vim.cmd('mksession! ' .. sess_f)
+      -- Destroy everything, then restore from Session.vim!
+      vim.cmd('silent! tabonly | silent! only | enew')
+      assert(vim.fn.tabpagenr('$') == 1 and #vim.api.nvim_tabpage_list_wins(0) == 1)
+      vim.cmd('source ' .. sess_f)
+      assert(vim.fn.tabpagenr('$') == 2, 'mksession tab count')
+      assert(vim.fn.tabpagenr() == 1, 'mksession active tab')
+      local lay = vim.fn.winlayout()
+      assert(lay[1] == 'row' and lay[2][1][1] == 'leaf' and lay[2][2][1] == 'col', 'mksession 2D row/col tree')
+      assert(#vim.api.nvim_tabpage_list_wins(0) == 3, 'mksession tab1 win count')
+      local cur_pos = vim.api.nvim_win_get_cursor(0)
+      assert(vim.api.nvim_buf_get_name(0) == fa and cur_pos[1] == 2 and cur_pos[2] == 3, 'mksession file+cursor')
+
+      -- 12e. :checktime external file modification detection & reload
+      local ct_f = tmpd .. '/checktime.txt'
+      wf(ct_f, 'before_disk\\n')
+      vim.cmd('silent! tabonly | silent! only | edit ' .. ct_f)
+      assert(vim.api.nvim_buf_get_lines(0, 0, -1, false)[1] == 'before_disk')
+      local ct_ev = false
+      vim.api.nvim_create_autocmd('FileChangedShellPost', { callback = function() ct_ev = true end })
+      wf(ct_f, 'after_disk_1\\nafter_disk_2\\n')
+      vim.cmd('checktime')
+      local ct_ls = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+      assert(ct_ev == true, 'FileChangedShellPost fired')
+      assert(#ct_ls == 2 and ct_ls[1] == 'after_disk_1' and ct_ls[2] == 'after_disk_2', ':checktime reload')
+
+      vim.fn.delete(tmpd, 'rf')
+      return 1
+    ", 0)
+    if LUA.has_err() == 1 { eprintln(str.concat("ERR12: ", LUA.err_str())) }
+    assert LUA.has_err() == 0 && V.as_int(er12) == 1
+    println("PASS Layer 12 (P3: ShaDa :wshada/:rshada, persistent undofile + :wundo/:rundo, OS clipboard + OSC 52, :mksession 2D restore, :checktime)")
     println("ALL IVIM (NEOVIM v0.13.0 + LUAJIT/FFI) PURE-ICHOR CONFORMANCE LAYERS PASSED")
     0
 }
