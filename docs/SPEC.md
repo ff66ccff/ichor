@@ -1,4 +1,4 @@
-# Ichor Language Specification (v0.5.0 — 0% LLVM, 0% MSVC, 100% Pure-Ichor Self-Hosted)
+# Ichor Language Specification (v0.6.0 — 0% LLVM, 0% MSVC, 100% Pure-Ichor Self-Hosted)
 
 **Every single feature documented below is implemented, self-hosted (`Stage-1 == Stage-2` native executables on macOS ARM64, Linux x86-64/ARM64, and Windows 11 x86-64), and machine-verified in [`compiler/ichorc.ichor`](../compiler/ichorc.ichor), [`runtime/runtime.ichor`](../runtime/runtime.ichor), [`tests/run_all.ichor`](../tests/run_all.ichor), [`tests/soundness_audit.ichor`](../tests/soundness_audit.ichor) (35/35), [`tests/compiler_fuzz.ichor`](../tests/compiler_fuzz.ichor), [`tests/diff_fuzz.ichor`](../tests/diff_fuzz.ichor), [`tests/verifier_fuzz.ichor`](../tests/verifier_fuzz.ichor), [`tests/stdlib_tls_core_test.ichor`](../tests/stdlib_tls_core_test.ichor), [`tests/thread_sync_test.ichor`](../tests/thread_sync_test.ichor), [`tests/ffi_extern_test.ichor`](../tests/ffi_extern_test.ichor), [`tests/tooling_lsp_fmt_trace_test.ichor`](../tests/tooling_lsp_fmt_trace_test.ichor), [`tests/windows_native_test.ichor`](../tests/windows_native_test.ichor), and [`tests/live_db_ci_test.ichor`](../tests/live_db_ci_test.ichor). Zero unimplemented claims, zero LLVM/Clang/MSVC, zero foreign code files in the repository.**
 
@@ -49,14 +49,14 @@
   - **`std.redis`**: 100% pure-Ichor Redis / Valkey RESP2 & RESP3 client (`RedisClient`, `RedisVal`, `AUTH`, `PING`, `SET`/`SET EX`/`GET`, `INCR`/`INCRBY`, `DEL`, `HSET`/`HGET`, `LPUSH`/`RPUSH`/`LRANGE`, `SADD`/`SMEMBERS`, `exec`, `with net.Connect`).
 - **Networking, HTTP, UI & OS (`std.net`, `std.http`, `std.ui`, `std.str`, `std.fs`, `std.sys`, `std.time`)**: POSIX TCP client & server (`net.tcp_connect/listen/accept/local_port/send/send_str/recv/recv_exact/close`), HTTP/1.1 client & server (`http.get/post/request/read_request/write_response`, `Transfer-Encoding: chunked`), declarative Wasm32 binary DOM UI (`std/ui.ichor`), `str.*`, `fs.*`, `sys.{argc, arg, exec, exec_timed, fork, wait_pid, exit_now, sleep_ms}`, `time.now_ns()`.
 
-## 4. Honest Current Scope & Non-Goals (v0.5.0)
+## 4. Honest Current Scope & Non-Goals (v0.6.0)
 
-To be completely transparent about what v0.5.0 does **not** yet include:
+To be completely transparent about what v0.6.0 does **not** yet include:
 - Native OS threads + hardware atomics + `Mutex`/`RwLock`/`CondVar`/`Channel` are implemented (`with sys.Thread`), while `async`/`await` coroutines and a package manager/registry are not yet built.
 - Memory safety uses escape-aware lexical RAII + `take` move tracking rather than a full Rust-style lifetime/alias or `Send`/`Sync` borrow checker; escaping heap strings (`str.concat`) and escaping cyclic graphs are not ref-counted or GC'd.
 - Zero-DWARF source-mapped stack traces work natively on macOS, Linux, and Windows, while full DWARF/PDB debugger stepping line tables are not yet emitted.
 - Supported targets are `macos-arm64`, `linux-x64`, `linux-arm64`, `windows-x64` (PE32+ `.exe`), and `wasm32`.
-- Hardware ARMv8.2 Crypto SHA-256 (`SHA256H`/`SHA256H2`/`SHA256SU0`/`SHA256SU1`) is enabled on **both `macos-arm64` and `linux-arm64`** (Linux ARM64 probes `getauxval(AT_HWCAP) & HWCAP_SHA2` at runtime with automatic scalar fallback on ARMv8.0 CPUs; `ICHOR_NO_HW_SHA2=1` forces scalar fallback); x86-64 uses portable scalar SHA-256.
+- Hardware crypto & SIMD acceleration (`ARMv8.2 SHA2` + `NEON` on macOS/Linux ARM64 via `getauxval(AT_HWCAP)`; `SHA-NI` + `AVX2` + `SSE4.2` on x86-64 via cached `CPUID`/`XGETBV`) automatically falls back to portable scalar code on older CPUs with zero `SIGILL` (`ICHOR_NO_HW_SHA2=1` forces scalar SHA-256 on any arch; `ICHOR_NO_THP=1` disables Linux `MADV_HUGEPAGE`).
 
 ## 5. Self-Hosted CLI Commands
 

@@ -25,9 +25,9 @@
 
 Ichor compiles directly to native **macOS ARM64 (Mach-O with embedded SHA-256 ad-hoc code signature)**, **Linux x86-64 / ARM64 (ELF64)**, **Windows x86-64 (PE32+ `.exe`)**, and **WebAssembly (`wasm32`)** without LLVM, Clang, GCC, MSVC, MinGW, or system linkers (`PATH=/nonexistent` works end-to-end).
 
-- **Self-hosted & pure `.ichor`**: Compiler, SSA MIR inliner/optimizer, ARM64/x86-64/ARMv8-SHA2 encoders, Mach-O/ELF64/PE32+ linkers, Wasm32 emitter, built-in LSP 3.17 server (`ichor lsp`), formatter (`ichor fmt`), zero-DWARF stack traces, runtime, standard library, and test suites are written entirely in `.ichor` (no `.c`, `.go`, `.rs`, `.py`, `.sh`, or `.js` files in the repository).
-- **Compile-time verification**: A $2n \times 2n$ Antoine Miné Integer Octagon abstract interpreter checks `requires`/`ensures` contracts, elides proven bounds and divide-by-zero checks, and enforces transitive `with` capabilities (`pure`, `fs.Read`, `fs.Write`, `net.Connect`, `sys.Exec`, `sys.Thread`, `sys.Ffi`).
-- **Batteries-included standard library**: Ships pure-Ichor TLS 1.3 (`std/tls.ichor`), HTTPS/HTTP/1.1 (redirects + gzip), SQLite3, PostgreSQL v3 (`SCRAM-SHA-256` + TLS), MySQL v10 (`caching_sha2_password` + TLS), Redis RESP2/3 (+ TLS), native OS threads + HW atomics (`std/thread.ichor`, `std/sync.ichor`), declarative `extern` FFI, RFC 3986 URLs, LZ77+Huffman Deflate/Zlib/Gzip, ReDoS-proof Thompson NFA regex, JSON (RFC 8259), and hardware crypto (20.5× ARM64 SHA-256).
+- **Self-hosted & pure `.ichor`**: Compiler, SSA MIR inliner/optimizer & dual-ISA AVX2/NEON auto-vectorizer, ARM64/x86-64/SHA-NI/ARMv8-SHA2 encoders, Mach-O/8.4 KiB ELF64/PE32+ linkers, Wasm32 emitter, built-in LSP 3.17 server (`ichor lsp`), formatter (`ichor fmt`), zero-DWARF stack traces, runtime, standard library, and test suites are written entirely in `.ichor` (no `.c`, `.go`, `.rs`, `.py`, `.sh`, or `.js` files in the repository).
+- **Compile-time verification**: A $2n \times 2n$ Antoine Miné Integer Octagon abstract interpreter checks `requires`/`ensures` contracts, elides proven bounds and divide-by-zero checks (including pure-scalar call preservation and `j = i + 1` relational bounds), and enforces transitive `with` capabilities (`pure`, `fs.Read`, `fs.Write`, `net.Connect`, `sys.Exec`, `sys.Thread`, `sys.Ffi`).
+- **Batteries-included standard library**: Ships pure-Ichor TLS 1.3 (`std/tls.ichor`), HTTPS/HTTP/1.1 (redirects + gzip), SQLite3, PostgreSQL v3 (`SCRAM-SHA-256` + TLS), MySQL v10 (`caching_sha2_password` + TLS), Redis RESP2/3 (+ TLS), native OS threads + HW atomics (`std/thread.ichor`, `std/sync.ichor`), declarative `extern` FFI, RFC 3986 URLs, LZ77+Huffman Deflate/Zlib/Gzip, ReDoS-proof Thompson NFA regex, 64B SIMD RFC 8259 JSON, leaf SwissTable/4-ary Floyd Heap/IPS4o sort, and dual-ISA HW crypto (ARMv8.2 SHA2 + x86-64 SHA-NI + 4-way CRC-32C + AVX2/NEON Base64).
 
 ## Quick Start
 
@@ -121,21 +121,21 @@ See [`docs/IVIM.md`](docs/IVIM.md) for architecture, differential parity details
   <sub><a href="https://ichorlang.org"><strong>ichorlang.org — Rendered Directly by <code>std/ui.ichor</code> in WebAssembly</strong></a> · <a href="https://ichorlang.org/ichor_promo.mp4">Direct 4K MP4</a></sub>
 </p>
 
-## Verification & Reproducible Builds (`v0.5.2`)
+## Verification & Reproducible Builds (`v0.6.0`)
 
 Every commit runs on `ubuntu-latest`, `ubuntu-24.04-arm`, `macos-latest`, and `windows-latest` with zero Clang, LLVM, or MSVC installed:
 
 - **35/35 Soundness & Fuzzing Suite** ([`tests/soundness_audit.ichor`](tests/soundness_audit.ichor)): Anti-cheat mutation tests, strict parser/type/move/capability checks, Wasm32 `f64`/cast VM execution & validation, **211** crash-fuzz cases ([`tests/compiler_fuzz.ichor`](tests/compiler_fuzz.ichor)), **256** differential codegen kernels ([`tests/diff_fuzz.ichor`](tests/diff_fuzz.ichor)), **machine-checkable randomized verifier soundness oracle** ([`tests/verifier_fuzz.ichor`](tests/verifier_fuzz.ichor): 46 crafted exploits + 256 random programs, `0` unsound accepts), live DB/HTTP/HTTPS TLS 1.3 suites, 8-thread HW atomics/Mutex/RwLock/Channel stress tests, declarative `extern` FFI + capability rejection, `ichor lsp`/`fmt`/`test` + source-mapped `panic()` stack traces, HW+scalar SHA-256 parity (`ICHOR_NO_HW_SHA2=1`), and zero-MSVC Windows PE32+ verification.
 - **`ivim` (Neovim v0.13.0 + LuaJIT/FFI) & POSIX OS Suite** ([`ivim/test_suite.ichor`](ivim/test_suite.ichor), [`tests/os_runtime_test.ichor`](tests/os_runtime_test.ichor)): 7-layer pure-Ichor CI suite + **62/62 differential oracle parity** against official upstream `NVIM v0.13.0` (379/379 options, 169 APIs, 69/69 UI events, LuaJIT FFI parity, 3-direction live Msgpack-RPC cross-interop, interactive PTY TUI, and live upstream **`lazy.nvim`** verification).
-- **18/18 Bit-Exact Benchmarks & Measured ABBA Optimizations**: Adds MIR inlining, loop-invariant `f64` hoisting, per-slot call-crossing register promotion, signed pow2 division strength reduction, and ARMv8.2 Crypto HW SHA-256 on **both macOS ARM64 and Linux ARM64** (Linux ARM64 probes `getauxval(AT_HWCAP) & HWCAP_SHA2` at runtime with automatic scalar fallback; full ABBA tables & honest tradeoffs in [`CHANGELOG.md`](CHANGELOG.md) and [`docs/VS_GRACE.md`](docs/VS_GRACE.md)).
-- **4-Platform Cross-Arch Bit-Identical Seeds**: All four `v0.5.2` compiler binaries match bit-for-bit across native macOS ARM64, Linux x86-64, Linux ARM64 (`ubuntu-24.04-arm`), and Windows 11 self-hosting:
+- **18/18 Bit-Exact Benchmarks & Dual-ISA Zero-LLVM Performance (`v0.6.0`)**: Minimal Linux x86-64 ELF64 shrunk **`263,512 B → 8,448 B` (31.2× smaller, `1.0 MiB` RSS, `libc.so.6` only)**. Adds general dual-ISA bit-exact AVX2/NEON auto-vectorization, runtime-probed x86-64 SHA-NI / AVX2 / SSE4.2 + ARMv8.2 Crypto SHA-256 / NEON SIMD, 4-way CRC-32C + GF(2) combine, zero-call leaf SwissTable & 4-ary Floyd Heap, Warren magic div/mod, diamond if-conversion, and guarded loop-inversion LICM. Paired 5-round ABBA vs `Grace v0.3.8`: **`0.94×` Stdlib & `0.96×` Codegen geomean on macOS ARM64** (sweeping **6/6 cold builds** + `1.75×` faster self-host), and **`1.13×` Codegen / `1.30×` Stdlib** on Linux x86-64 (down from `3.73×` / `5.18×` in `v0.5.0`; `mandelbrot` `42.69× → 0.90×`, `spectral_norm` `7.99× → 0.59×`, `sha256` `25.66× → 1.01×`). Full Before → After tables & honest tradeoffs in [`CHANGELOG.md`](CHANGELOG.md) and [`docs/VS_GRACE.md`](docs/VS_GRACE.md).
+- **4-Platform Cross-Arch Bit-Identical Seeds**: All four `v0.6.0` compiler binaries match bit-for-bit across native macOS ARM64, Linux x86-64, Linux ARM64 (`ubuntu-24.04-arm`), and native Windows 11 self-hosting:
 
-| Target | Binary Size | Bootstrap Seed | Verified `v0.5.2` SHA-256 |
+| Target | Binary Size | Bootstrap Seed | Verified `v0.6.0` SHA-256 |
 |---|---:|---|---|
-| **`macos-arm64`** | 1,223,561 B | [`bootstrap/ichor_stage0.macos-arm64.gz`](bootstrap/ichor_stage0.macos-arm64.gz) | `acfc6ff2d38c0f7f74c7e9056ae013bf9478375b1421d3541b898ec932a930f0` |
-| **`linux-x64`** | 1,707,936 B | [`bootstrap/ichor_stage0.linux-x64.gz`](bootstrap/ichor_stage0.linux-x64.gz) | `c094073abe38b9e3cabcca65b1300cf92ebb1400a53750921e4b2d2013ef6ca1` |
-| **`linux-arm64`** | 1,249,184 B | [`bootstrap/ichor_stage0.linux-arm64.gz`](bootstrap/ichor_stage0.linux-arm64.gz) | `24daeae75b71ef7d45a7fdf0007ba6564b82aad29df3b2d5efe32d462a27e761` |
-| **`windows-x64`** | 1,611,264 B | [`bootstrap/ichor_stage0.windows-x64.gz`](bootstrap/ichor_stage0.windows-x64.gz) | `bab8e47800631095cc94924d9e9fd00c7ef6bdb5692fbe33259b76783a5660d2` |
+| **`macos-arm64`** | 1,255,497 B | [`bootstrap/ichor_stage0.macos-arm64.gz`](bootstrap/ichor_stage0.macos-arm64.gz) | `208249e0a04432b2562a489ba45a138b7d31c06b85090e02aa1f47f98b89f481` |
+| **`linux-x64`** | 1,637,344 B | [`bootstrap/ichor_stage0.linux-x64.gz`](bootstrap/ichor_stage0.linux-x64.gz) | `9d5ad8b9282f284d7903360bd553a0a843ed1d98126db5195c04bf47b7db8137` |
+| **`linux-arm64`** | 1,248,224 B | [`bootstrap/ichor_stage0.linux-arm64.gz`](bootstrap/ichor_stage0.linux-arm64.gz) | `1b80b3472dfd41f56c68f5cc4b44ac5c6571f87cce077365a1806ad0f25ecc27` |
+| **`windows-x64`** | 1,697,280 B | [`bootstrap/ichor_stage0.windows-x64.gz`](bootstrap/ichor_stage0.windows-x64.gz) | `8e6a37e3eedc319ddac094dd8e2d7c2c452ad9f4d3e6fea4ee8a3ff10dd2a7e0` |
 
 ## Current Scope & Limitations
 
@@ -143,7 +143,7 @@ Every commit runs on `ubuntu-latest`, `ubuntu-24.04-arm`, `macos-latest`, and `w
 - Lexical escape-aware RAII + `take` move checking rather than a full Rust lifetime borrow checker (and no static `Send`/`Sync` race-freedom proof yet).
 - Zero-DWARF source-mapped stack traces (`fn (file:line)`) work natively on macOS, Linux, and Windows, while full DWARF/PDB debugger stepping (`lldb`/`gdb`/`windbg` line tables) is not yet emitted.
 - Wasm32 target supports `i64`/`f64`/`str`/structs/linear memory (not `Vec`/`Bytes`/closures/`match`, which are rejected at compile time).
-- Hardware ARMv8.2 Crypto SHA-256 is enabled on **both `macos-arm64` and `linux-arm64`** (Linux ARM64 probes `getauxval(AT_HWCAP) & HWCAP_SHA2` at runtime for zero-`SIGILL` fallback on ARMv8.0 CPUs; set `ICHOR_NO_HW_SHA2=1` to force scalar fallback). x86-64 uses portable scalar SHA-256. On Linux hosts with THP `madvise`, `>= 2 MiB` heap buffers hint `MADV_HUGEPAGE` (set `ICHOR_NO_THP=1` to opt out).
+- Hardware crypto & SIMD acceleration (`ARMv8.2 SHA2` + `NEON` on `macos-arm64`/`linux-arm64` via `getauxval(AT_HWCAP)`; `SHA-NI` + `AVX2` + `SSE4.2` on `linux-x64`/`windows-x64` via cached `CPUID`/`XGETBV`) automatically falls back to portable scalar implementations on older CPUs with zero `SIGILL` (set `ICHOR_NO_HW_SHA2=1` to force scalar SHA-256 on any arch). On Linux hosts with THP `madvise`, `>= 2 MiB` heap buffers hint `MADV_HUGEPAGE` (set `ICHOR_NO_THP=1` to opt out).
 
 ## License
 
