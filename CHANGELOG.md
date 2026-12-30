@@ -4,6 +4,36 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.8.2] - 2026-12-31
+
+### Summary — `ivim`: Complete P0 Visual Parity (`undercurl` + TrueColor `sp` + `strikethrough`, Per-Window `winbar`, `conceal` / `conceal_lines` & Tree-sitter `#set! conceal`)
+
+Completed all remaining P0 visual compositor features — still **100% pure `.ichor` (0% C, 0% Go, 0% Rust, 0% Python, 0% Lua)** with zero compiler or bootstrap edits:
+
+- **`undercurl`, Extended Underlines, `strikethrough` & TrueColor `sp` ([`ivim/ui.ichor`](ivim/ui.ichor), [`ivim/state.ichor`](ivim/state.ichor), [`ivim/vimscript.ichor`](ivim/vimscript.ichor))**:
+  - Extended the double-buffered grid with per-cell TrueColor special underline color (`g_cur_sp`/`g_prv_sp`) and full attribute bits (`ATTR_UNDERCURL`, `ATTR_UNDERDOUBLE`, `ATTR_UNDERDOTTED`, `ATTR_UNDERDASHED`, `ATTR_STRIKETHROUGH`).
+  - Emits standard terminal SGR sequences (`;4:3` undercurl, `;4:2` underdouble, `;4:4` underdotted, `;4:5` underdashed, `;9` strikethrough, `;58:2::R:G:B` TrueColor underline color) across inline extmarks, `virt_text`, `virt_lines`, statuslines, and winbars.
+  - Added Neovim default highlight groups (`WinBar`, `WinBarNC`, `Conceal`, `Bold`, `Italic`, `Underlined`, `Strikethrough`, `DiagnosticUnderlineError/Warn/Info/Hint/Ok`, `SpellBad/Cap/Rare/Local`) and upgraded `:hi` (`guisp`, `undercurl`, `underdouble`, `underdotted`, `underdashed`, `strikethrough`, `reverse`, `nocombine`).
+- **Per-Window `winbar` & Dynamic Expression Evaluation ([`ivim/state.ichor`](ivim/state.ichor), [`ivim/engine.ichor`](ivim/engine.ichor), [`ivim/api_core.ichor`](ivim/api_core.ichor), [`ivim/ui.ichor`](ivim/ui.ichor))**:
+  - Implemented global + window-local `winbar` (`wbr`) rendered on each window's top row with `WinBar` / `WinBarNC` (`winhighlight`-aware), exact Neovim geometry (`nvim_win_get_height` includes winbar, `getwininfo().winbar == 1` and `getwininfo().height == wh - 1`, `scrolloff`/terminal PTY rows/`relative="cursor"` float offsets automatically exclude the winbar row).
+  - Added dynamic `%!`, `%{expr}`, and `%{%expr%}` statusline/winbar/tabline expression evaluation (plus `nvim_eval_statusline(..., { winid, use_winbar, maxwidth })`), `%f`/`%t`/`%m`/`%l`/`%c` expansion while preserving `%#Group#` / `%=`, and clean stripping of `%@func@` / `%<n>@func@` / `%X` / `%T` click markers (`lspsaga.nvim`, `lualine`, `dropbar`, `barbecue`).
+- **`conceal`, `conceal_lines`, Inline `virt_text` & Tree-sitter `#set! conceal` ([`ivim/ui.ichor`](ivim/ui.ichor), [`ivim/engine.ichor`](ivim/engine.ichor))**:
+  - Implemented `conceallevel` (`0`/`1`/`2`/`3`), `concealcursor` (`n`/`v`/`i`/`c` cursor-line anti-conceal), extmark `conceal = ""` / `conceal = "X"` with `Conceal` / `hl_group` fallback and accurate cursor-column tracking, Neovim 0.11+ `conceal_lines` whole-line hiding, true in-place `virt_text_pos = "inline"` + `"right_align"`, and Tree-sitter `#set! conceal` / `#offset!` / `@markup.strikethrough` propagation (`render-markdown.nvim` renders headings, checkboxes, code blocks, hidden `**`/`~~`/`` ` `` delimiters, and strikethrough seamlessly).
+- **Scoped Variable API Parity (`nvim-scrollbar` fix) ([`ivim/api_core.ichor`](ivim/api_core.ichor), [`ivim/engine.ichor`](ivim/engine.ichor))**:
+  - Aligned `nvim_{buf,win,tabpage,}_get_var` with Neovim's `Key not found:` error semantics (with quiet `pcall`-safe error clearing in `HB_API_CALL` and `pcall`-wrapped `vim.g`/`vim.b`/`vim.w`), eliminating errors in `nvim-scrollbar` on `DiagnosticChanged` and keeping startup/message bars spotless.
+- **Verification ([`ivim/test_suite.ichor`](ivim/test_suite.ichor))**:
+  - Added Layer 9 conformance suite asserting `undercurl`/`sp`/`strikethrough` SGR bytes, per-window `winbar` layout & dynamic `%{...}`/`%@...@` rendering, `conceallevel` 1–3 + `concealcursor` + `conceal_lines` + inline `virt_text` — **9/9 layers passing natively on both macOS ARM64 (`hq`) and Linux x86-64 (`xiaomi-gpu` WSL2)** with bit-identical cross-arch binaries under `PATH=/nonexistent`.
+
+### Verified Cross-Arch Bit-Identical `ivim v0.8.2` Binaries
+
+```text
+c0c56c3e9a16ef329823e0aa843539c4608b49edd6ba50084c364ead81d0117d  ivim-0.8.2-darwin-arm64  (1,421,447 B)
+fdbec89ec52dc49a46abe00adaa93fa829e33b04693872e630a6561e73795bc5  ivim-0.8.2-linux-x64     (1,423,616 B)
+72e61c3cb69825faeac39bec8e0c155d914c349c530e039b95af181956bdade0  ivim-0.8.2-linux-arm64   (1,448,184 B)
+```
+
+---
+
 ## [0.8.1] - 2026-12-31
 
 ### Summary — `ivim`: True Neovim-Faithful 2D Split Container Tree (`row`/`col`/`leaf`), `laststatus=3` Global Statusline, Box-Drawing Junctions & Full `avante.nvim` / `nvim-tree` Layout Parity

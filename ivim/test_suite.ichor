@@ -780,6 +780,115 @@ pub fn main() -> i64 {
     // Clean back to single window
     let _ = ENG.run_lua("vim.cmd('only!')", 0)
     println("PASS Layer 8 (2D Split Tree: row/col/leaf, winlayout, win_splitmove, winfixwidth, <C-w>h/j/k/l/H/J/K/L/=, laststatus=3 & Box Junctions)")
+
+    // -----------------------------------------------------------------------
+    // Layer 9: P0 Visual Parity — undercurl/sp/strikethrough SGR, Per-Window
+    //          winbar (%! / %{...} / %@...@ / WinBar / getwininfo().winbar),
+    //          conceal (cole 0..3 / concealcursor / conceal_lines / inline vt)
+    // -----------------------------------------------------------------------
+    let er9 = ENG.run_lua("
+      -- 1. Highlights: undercurl/underdouble/underdotted/underdashed/strikethrough + TrueColor sp
+      vim.api.nvim_set_hl(0, 'IvimTestCurl', { fg = '#ffffff', sp = '#ff3366', undercurl = true, strikethrough = true })
+      local h1 = vim.api.nvim_get_hl(0, { name = 'IvimTestCurl', link = false })
+      assert(h1.undercurl == true and h1.strikethrough == true and h1.sp == 0xff3366, 'hl_undercurl_sp')
+      vim.cmd('hi IvimTestHi guisp=#00ccff gui=underdotted,strikethrough')
+      local h2 = vim.api.nvim_get_hl(0, { name = 'IvimTestHi', link = false })
+      assert(h2.underdotted == true and h2.strikethrough == true and h2.sp == 0x00ccff, 'hi_cmd_guisp')
+      local h_de = vim.api.nvim_get_hl(0, { name = 'DiagnosticUnderlineError', link = false })
+      assert(h_de.undercurl == true and type(h_de.sp) == 'number', 'diag_ul_default')
+
+      -- 2. nvim_buf_get_var error semantics + pcall safety (critical for nvim-scrollbar)
+      local ok_gv = pcall(vim.api.nvim_buf_get_var, 0, 'nonexistent_ivim_var_xyz')
+      assert(ok_gv == false and vim.b.nonexistent_ivim_var_xyz == nil, 'buf_var_err_pcall')
+
+      -- 3. Per-window winbar geometry + dynamic %{...} / %{%...%} + %@click@ stripping
+      vim.o.lines = 24
+      vim.o.columns = 80
+      vim.o.laststatus = 3
+      vim.o.showtabline = 0
+      vim.api.nvim_set_option_value('cmdheight', 1, { tab = 0 })
+      local b = vim.api.nvim_create_buf(false, true)
+      vim.api.nvim_buf_set_lines(b, 0, -1, false, {
+        'line0_cursor_anti_conceal **raw**',
+        'A **bold** and X_HIDE_X end',
+        'HIDDEN_LINE_CONCEAL_LINES',
+        'after_hidden_line',
+      })
+      local w = vim.api.nvim_get_current_win()
+      vim.api.nvim_win_set_buf(w, b)
+      vim.wo[w].number = false
+      vim.wo[w].relativenumber = false
+      vim.wo[w].signcolumn = 'no'
+      vim.wo[w].winbar = '%#Title#%@v:lua.noop@WB_OK%X %{2+3}%=R'
+      local wi = vim.fn.getwininfo(w)[1]
+      assert(wi.winbar == 1 and wi.height == 21 and vim.api.nvim_win_get_height(w) == 22, 'winbar_geom')
+      local ev_wb = vim.api.nvim_eval_statusline('%{2+3} %@v:lua.f@LBL%X', { winid = w, use_winbar = true })
+      assert(ev_wb.str == '5 LBL' and ev_wb.width == 5, 'eval_stl_expr_click')
+
+      -- 4. Conceal extmarks: conceal='' (hide), conceal='*' (1-char replace), conceal_lines, undercurl span, inline virt_text
+      local ns = vim.api.nvim_create_namespace('ivim_p0_ui_test')
+      vim.wo[w].conceallevel = 2
+      vim.wo[w].concealcursor = ''
+      vim.api.nvim_win_set_cursor(w, { 1, 0 })
+      -- Row 0 (cursor line): concealed delimiters should anti-conceal (stay visible!)
+      vim.api.nvim_buf_set_extmark(b, ns, 0, 26, { end_col = 28, conceal = '' })
+      -- Row 1: hide '**' (cols 2..4 & 8..10), replace 'X_HIDE_X' (cols 15..23) with '*', undercurl 'bold' (cols 4..8), inline '!' at col 0
+      vim.api.nvim_buf_set_extmark(b, ns, 1, 0, { virt_text = { { '!', 'Title' } }, virt_text_pos = 'inline' })
+      vim.api.nvim_buf_set_extmark(b, ns, 1, 2, { end_col = 4, conceal = '' })
+      vim.api.nvim_buf_set_extmark(b, ns, 1, 4, { end_col = 8, hl_group = 'IvimTestCurl' })
+      vim.api.nvim_buf_set_extmark(b, ns, 1, 8, { end_col = 10, conceal = '' })
+      vim.api.nvim_buf_set_extmark(b, ns, 1, 15, { end_col = 23, conceal = '*' })
+      -- Row 2: hide entire line via conceal_lines
+      vim.api.nvim_buf_set_extmark(b, ns, 2, 0, { conceal_lines = '' })
+      return 1
+    ", 0)
+    if LUA.has_err() == 1 { eprintln(str.concat("L9 ERR: ", LUA.err_str())) }
+    assert LUA.has_err() == 0 && V.as_int(er9) == 1
+
+    // Evaluate dynamic winbar + compose screen and assert exact rendered cells, attributes, sp, and SGR!
+    ENG.refresh_statuslines()
+    UI.compose_screen()
+
+    // Row 0 = winbar ('WB_OK 5' on left, 'R' right-aligned at col 79)
+    assert str.eq(UI.grid_cell_ch(0, 0), "W") == 1
+    assert str.eq(UI.grid_cell_ch(0, 4), "K") == 1
+    assert str.eq(UI.grid_cell_ch(0, 6), "5") == 1
+    assert str.eq(UI.grid_cell_ch(0, 79), "R") == 1
+    // Row 1 = buffer line 0 (cursor line anti-conceals: '**raw**' stays visible at col 26!)
+    assert str.eq(UI.grid_cell_ch(1, 26), "*") == 1
+    assert str.eq(UI.grid_cell_ch(1, 28), "r") == 1
+    // Row 2 = buffer line 1 ('!A bold and * end' with inline '!' at col 0, '**' hidden, 'X_HIDE_X'->'*', 'bold' undercurl+strike+sp!)
+    assert str.eq(UI.grid_cell_ch(2, 0), "!") == 1
+    assert str.eq(UI.grid_cell_ch(2, 1), "A") == 1
+    assert str.eq(UI.grid_cell_ch(2, 3), "b") == 1
+    assert (UI.grid_cell_at(2, 3) & 16) != 0       // ATTR_UNDERCURL
+    assert (UI.grid_cell_at(2, 3) & 256) != 0      // ATTR_STRIKETHROUGH
+    assert UI.grid_cell_sp(2, 3) == 0xff3366       // TrueColor sp
+    assert str.eq(UI.grid_cell_ch(2, 12), "*") == 1
+    assert str.eq(UI.grid_cell_ch(2, 14), "e") == 1
+    // Row 3 = buffer line 3 ('after_hidden_line' shifted up because line 2 was hidden by conceal_lines!)
+    assert str.eq(UI.grid_cell_ch(3, 0), "a") == 1
+    assert str.eq(UI.grid_cell_ch(3, 5), "_") == 1
+    // Verify exact TrueColor SGR output for undercurl (4:3) + strikethrough (9) + sp (58:2::255:51:102)
+    let sgr_test = UI.format_sgr(0xffffff, 0x14161b, 16 | 256, 0xff3366)
+    assert str.contains(sgr_test, ";4:3") == 1
+    assert str.contains(sgr_test, ";9") == 1
+    assert str.contains(sgr_test, ";58:2::255:51:102") == 1
+
+    // Also verify concealcursor='n' conceals the cursor line AND cole=3 hides replacement char!
+    let er9b = ENG.run_lua("
+      local w = vim.api.nvim_get_current_win()
+      vim.wo[w].concealcursor = 'n'
+      vim.wo[w].conceallevel = 3
+      return 1
+    ", 0)
+    assert LUA.has_err() == 0 && V.as_int(er9b) == 1
+    UI.compose_screen()
+    assert str.eq(UI.grid_cell_ch(1, 26), "r") == 1 // '**' concealed on cursor line when cocu='n'!
+    assert str.eq(UI.grid_cell_ch(2, 12), " ") == 1 // '*' hidden completely when cole=3!
+    assert str.eq(UI.grid_cell_ch(2, 13), "e") == 1 // 'end' shifted left by 1!
+
+    println("PASS Layer 9 (P0 UI: undercurl/sp/strikethrough SGR, per-window winbar, conceal/conceal_lines/inline virt_text)")
     println("ALL IVIM (NEOVIM v0.13.0 + LUAJIT/FFI) PURE-ICHOR CONFORMANCE LAYERS PASSED")
     0
 }

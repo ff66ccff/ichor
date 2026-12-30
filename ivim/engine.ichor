@@ -565,6 +565,24 @@ pub fn rpc_dispatch(method: str, args: i64, chan_id: i64) -> i64 {
         AC.set_api_err("Channel is not trusted")
         return VID_NIL
     }
+    if str.eq(method, "nvim_eval_statusline") == 1 {
+        let a1 = V.tbl_get_i(args, 1)
+        let a2 = V.tbl_get_i(args, 2)
+        let o = if V.kind(a2) == VK_TABLE { a2 } else { V.mk_empty_dict() }
+        let w = if V.tbl_has_s(o, "winid") == 1 { ST.resolve_win(V.as_int(V.tbl_get_s(o, "winid"))) } else { ST.cur_win() }
+        let maxw = if V.tbl_has_s(o, "maxwidth") == 1 { V.as_int(V.tbl_get_s(o, "maxwidth")) } else { 0 }
+        let old_sw = V.tbl_get_s(ST.vars_g(), "statusline_winid")
+        V.tbl_set_s(ST.vars_g(), "statusline_winid", V.mk_int(w))
+        V.tbl_set_s(ST.vars_g(), "actual_curwin", V.mk_int(ST.cur_win()))
+        let expanded = expand_stl_exprs(V.as_str(a1))
+        V.tbl_set_s(ST.vars_g(), "statusline_winid", old_sw)
+        var s = AC.eval_statusline_width(expanded, w, maxw)
+        if maxw > 0 && U.strwidth(s) > maxw { s = str.slice(s, 0, maxw) }
+        let res = V.mk_empty_dict()
+        V.tbl_set_s(res, "str", V.mk_str(s))
+        V.tbl_set_s(res, "width", V.mk_int(U.strwidth(s)))
+        return res
+    }
     var out = Vec.with_capacity(1); out.push(VID_NIL)
     if AC.dispatch_core_api(method, args, chan_id, out) == 1 {
         if str.eq(method, "nvim_ui_attach") == 1 {
@@ -755,21 +773,77 @@ pub fn run_lua_named(code: str, src_name: str, args_vid: i64) -> i64 {
     r
 }
 
+fn escape_stl_pct(s: str) -> str {
+    var sb = StringBuilder.with_capacity(str.len(s) + 8)
+    var i: i64 = 0
+    while i < str.len(s) {
+        let ch = str.byte_at(s, i)
+        if ch == 37 { sb.push_str("%%") } else { sb.push_byte(ch) }
+        i += 1
+    }
+    sb.finish()
+}
+
+fn expand_stl_exprs(raw_fmt: str) -> str {
+    if str.len(raw_fmt) == 0 { return "" }
+    if str.starts_with(raw_fmt, "%!") == 1 {
+        let expr = str.slice(raw_fmt, 2, str.len(raw_fmt))
+        LUA.clear_err()
+        let r = VS.eval_expr(expr, host_cb())
+        if LUA.has_err() == 1 { LUA.clear_err(); return "" }
+        return if V.kind(r) == VK_STR { V.raw_str(r) } else { V.as_str(r) }
+    }
+    if str.contains(raw_fmt, "%{") == 0 { return raw_fmt }
+    let n = str.len(raw_fmt)
+    var sb = StringBuilder.with_capacity(n + 32)
+    var i: i64 = 0
+    while i < n {
+        if str.byte_at(raw_fmt, i) == 37 && i + 1 < n && str.byte_at(raw_fmt, i + 1) == 123 {
+            let is_reval = if i + 2 < n && str.byte_at(raw_fmt, i + 2) == 37 { 1 } else { 0 }
+            var j = i + 2 + is_reval
+            let expr_s = j
+            var expr_e = n
+            if is_reval == 1 {
+                while j + 1 < n {
+                    if str.byte_at(raw_fmt, j) == 37 && str.byte_at(raw_fmt, j + 1) == 125 { expr_e = j; j += 2; break }
+                    j += 1
+                }
+            } else {
+                var depth: i64 = 1
+                while j < n && depth > 0 {
+                    let b = str.byte_at(raw_fmt, j)
+                    if b == 123 { depth += 1 }
+                    else if b == 125 { depth -= 1; if depth == 0 { expr_e = j; j += 1; break } }
+                    j += 1
+                }
+            }
+            let expr = str.slice(raw_fmt, expr_s, expr_e)
+            LUA.clear_err()
+            let r = VS.eval_expr(expr, host_cb())
+            if LUA.has_err() == 1 { LUA.clear_err() }
+            else {
+                let rs = if V.kind(r) == VK_STR { V.raw_str(r) } else if V.kind(r) != VK_NIL { V.as_str(r) } else { "" }
+                if is_reval == 1 { sb.push_str(rs) } else { sb.push_str(escape_stl_pct(rs)) }
+            }
+            i = j
+            continue
+        }
+        sb.push_byte(str.byte_at(raw_fmt, i))
+        i += 1
+    }
+    sb.finish()
+}
+
 pub fn refresh_statuslines() {
     let w = ST.cur_win()
-    // Neovim sets g:statusline_winid & g:actual_curwin before evaluating %! statusline (required by lualine!)
+    // Neovim sets g:statusline_winid & g:actual_curwin before evaluating %! / %{...} (required by lualine & winbar!)
     V.tbl_set_s(ST.vars_g(), "statusline_winid", V.mk_int(w))
     V.tbl_set_s(ST.vars_g(), "actual_curwin", V.mk_int(w))
     let ls = V.as_int(ST.get_option_val("laststatus", 0, 0))
     if ls > 0 {
         let fmt = V.as_str(ST.get_option_val("statusline", 2, w))
-        if str.starts_with(fmt, "%!") == 1 {
-            let expr = str.slice(fmt, 2, str.len(fmt))
-            LUA.clear_err()
-            let r = VS.eval_expr(expr, host_cb())
-            if LUA.has_err() == 1 { LUA.clear_err(); ST.set_eval_stl("") }
-            else if V.kind(r) == VK_STR { ST.set_eval_stl(V.raw_str(r)) }
-            else { ST.set_eval_stl("") }
+        if str.starts_with(fmt, "%!") == 1 || str.contains(fmt, "%{") == 1 {
+            ST.set_eval_stl(expand_stl_exprs(fmt))
         } else {
             ST.set_eval_stl("")
         }
@@ -778,16 +852,31 @@ pub fn refresh_statuslines() {
     }
     let stbl = V.as_int(ST.get_option_val("showtabline", 0, 0))
     let tfmt = V.as_str(ST.get_option_val("tabline", 0, 0))
-    if stbl > 0 && str.starts_with(tfmt, "%!") == 1 {
-        let texpr = str.slice(tfmt, 2, str.len(tfmt))
-        LUA.clear_err()
-        let tr = VS.eval_expr(texpr, host_cb())
-        if LUA.has_err() == 1 { LUA.clear_err(); ST.set_eval_tabline("") }
-        else if V.kind(tr) == VK_STR { ST.set_eval_tabline(V.raw_str(tr)) }
-        else { ST.set_eval_tabline("") }
+    if stbl > 0 && (str.starts_with(tfmt, "%!") == 1 || str.contains(tfmt, "%{") == 1) {
+        ST.set_eval_tabline(expand_stl_exprs(tfmt))
     } else {
         ST.set_eval_tabline("")
     }
+    // Evaluate per-window winbar (%! / %{...} / %{%...%}) for every visible window on current tab
+    var ord = Vec.with_capacity(16)
+    ST.tab_win_order(ST.cur_tab(), ord)
+    var oi: i64 = 0
+    while oi < ord.len() {
+        let wh = ord[oi]
+        if ST.win_is_valid(wh) == 1 && ST.win_has_winbar(wh) == 1 {
+            let wfmt = ST.win_get_winbar_fmt(wh)
+            if str.starts_with(wfmt, "%!") == 1 || str.contains(wfmt, "%{") == 1 {
+                V.tbl_set_s(ST.vars_g(), "statusline_winid", V.mk_int(wh))
+                ST.win_set_eval_wb(wh, expand_stl_exprs(wfmt))
+            } else {
+                ST.win_set_eval_wb(wh, "")
+            }
+        } else if ST.win_is_valid(wh) == 1 {
+            ST.win_set_eval_wb(wh, "")
+        }
+        oi += 1
+    }
+    V.tbl_set_s(ST.vars_g(), "statusline_winid", V.mk_int(w))
 }
 
 // ===========================================================================
@@ -801,7 +890,12 @@ pub fn host_dispatch(fid: i64, args: i64) -> i64 {
     if fid == HB_API_CALL {
         let name = V.as_str(a1)
         let r = rpc_dispatch(name, a2, 0)
-        if str.len(AC.api_err()) > 0 { LUA.raise_err(AC.api_err()); return VID_NIL }
+        if str.len(AC.api_err()) > 0 {
+            let err_s = AC.api_err()
+            AC.clear_api_err()
+            LUA.raise_err(err_s)
+            return VID_NIL
+        }
         // Keep multiple return values for nvim_buf_call / nvim_win_call (v0.13.0!)
         if !(str.eq(name, "nvim_buf_call") == 1 || str.eq(name, "nvim_win_call") == 1) {
             LUA.set_mret1(r)
@@ -1824,7 +1918,7 @@ vim.t = setmetatable({}, {
   __call = function(_, s) return vim.keycode(s) end
 })
 vim.g = setmetatable({}, {
-  __index = function(_, k) return vim.api.nvim_get_var(k) end,
+  __index = function(_, k) local ok, v = pcall(vim.api.nvim_get_var, k); return ok and v or nil end,
   __newindex = function(_, k, v)
     if v == nil then vim.api.nvim_del_var(k) else vim.api.nvim_set_var(k, v) end
   end
@@ -1833,25 +1927,33 @@ vim.b = setmetatable({}, {
   __index = function(_, k)
     if type(k) == 'number' then
       return setmetatable({}, {
-        __index = function(_, bk) return vim.api.nvim_buf_get_var(k, bk) end,
-        __newindex = function(_, bk, v) vim.api.nvim_buf_set_var(k, bk, v) end
+        __index = function(_, bk) local ok, v = pcall(vim.api.nvim_buf_get_var, k, bk); return ok and v or nil end,
+        __newindex = function(_, bk, v)
+          if v == nil then vim.api.nvim_buf_del_var(k, bk) else vim.api.nvim_buf_set_var(k, bk, v) end
+        end
       })
     end
-    return vim.api.nvim_buf_get_var(0, k)
+    local ok, v = pcall(vim.api.nvim_buf_get_var, 0, k); return ok and v or nil
   end,
-  __newindex = function(_, k, v) vim.api.nvim_buf_set_var(0, k, v) end
+  __newindex = function(_, k, v)
+    if v == nil then vim.api.nvim_buf_del_var(0, k) else vim.api.nvim_buf_set_var(0, k, v) end
+  end
 })
 vim.w = setmetatable({}, {
   __index = function(_, k)
     if type(k) == 'number' then
       return setmetatable({}, {
-        __index = function(_, wk) return vim.api.nvim_win_get_var(k, wk) end,
-        __newindex = function(_, wk, v) vim.api.nvim_win_set_var(k, wk, v) end
+        __index = function(_, wk) local ok, v = pcall(vim.api.nvim_win_get_var, k, wk); return ok and v or nil end,
+        __newindex = function(_, wk, v)
+          if v == nil then vim.api.nvim_win_del_var(k, wk) else vim.api.nvim_win_set_var(k, wk, v) end
+        end
       })
     end
-    return vim.api.nvim_win_get_var(0, k)
+    local ok, v = pcall(vim.api.nvim_win_get_var, 0, k); return ok and v or nil
   end,
-  __newindex = function(_, k, v) vim.api.nvim_win_set_var(0, k, v) end
+  __newindex = function(_, k, v)
+    if v == nil then vim.api.nvim_win_del_var(0, k) else vim.api.nvim_win_set_var(0, k, v) end
+  end
 })
 vim.v = setmetatable({}, {
   __index = function(_, k) return vim.api.nvim_get_vvar(k) end,
@@ -3149,7 +3251,7 @@ function vim.lsp.start(cfg, opts)
 
   local init_params = {
     processId = vim.fn.getpid(),
-    clientInfo = { name = 'ivim', version = '0.8.1' },
+    clientInfo = { name = 'ivim', version = '0.8.2' },
     rootPath = root_dir,
     rootUri = (root_dir and root_dir ~= '') and vim.uri_from_fname(root_dir) or vim.NIL,
     workspaceFolders = wfolders,
@@ -4688,6 +4790,7 @@ local function ts_ensure_hl_links()
     ['@punctuation.bracket'] = 'Delimiter', ['@punctuation.special'] = 'Special',
     ['@tag'] = 'Tag', ['@tag.attribute'] = 'Identifier', ['@markup.heading'] = 'Title',
     ['@markup.strong'] = 'Bold', ['@markup.italic'] = 'Italic', ['@markup.raw'] = 'String',
+    ['@markup.strikethrough'] = 'Strikethrough',
     ['@markup.link'] = 'Underlined', ['@markup.list'] = 'Special',
   }
   for cap, grp in pairs(links) do
@@ -4711,22 +4814,35 @@ local function ts_apply_highlights(bufnr, tree_parser)
     if not root or not root._nid then return end
     for cid, node, meta in q:iter_captures(root, bufnr, 0, max_rows) do
       local cname = q.captures[cid]
-      if cname and cname:sub(1, 1) ~= '_' and cname ~= 'spell' and cname ~= 'nospell' and cname ~= 'conceal' then
+      local c_meta = meta and meta[cid]
+      local cval = (type(c_meta) == 'table' and c_meta.conceal) or (meta and meta.conceal)
+      if cname and cname:sub(1, 1) ~= '_' and cname ~= 'spell' and cname ~= 'nospell' then
         local sr, sc, er, ec = node:range()
+        if type(c_meta) == 'table' and c_meta.range then
+          sr, sc, er, ec = c_meta.range[1], c_meta.range[2], c_meta.range[3], c_meta.range[4]
+        end
         if sr < max_rows then
-          local hlg = '@' .. cname .. '.' .. lt:lang()
-          local hchk = vim.api.nvim_get_hl(0, { name = hlg })
-          if not hchk or next(hchk) == nil then hlg = '@' .. cname end
-          hchk = vim.api.nvim_get_hl(0, { name = hlg })
-          if (not hchk or next(hchk) == nil) and cname:find('%.') then
-            hlg = '@' .. cname:match('^([^%.]+)')
-          end
-          pcall(vim.api.nvim_buf_set_extmark, bufnr, ts_hl_ns, sr, sc, {
+          local em_opts = {
             end_row = math.min(er, line_cnt - 1),
             end_col = ec,
-            hl_group = hlg,
-            priority = (meta and meta.priority) or 100,
-          })
+            priority = (type(c_meta) == 'table' and c_meta.priority) or (meta and meta.priority) or 100,
+          }
+          if cname ~= 'conceal' then
+            local hlg = '@' .. cname .. '.' .. lt:lang()
+            local hchk = vim.api.nvim_get_hl(0, { name = hlg })
+            if not hchk or next(hchk) == nil then hlg = '@' .. cname end
+            hchk = vim.api.nvim_get_hl(0, { name = hlg })
+            if (not hchk or next(hchk) == nil) and cname:find('%.') then
+              hlg = '@' .. cname:match('^([^%.]+)')
+            end
+            em_opts.hl_group = hlg
+          else
+            em_opts.hl_group = 'Conceal'
+          end
+          if cval ~= nil or cname == 'conceal' then
+            em_opts.conceal = type(cval) == 'string' and cval or ''
+          end
+          pcall(vim.api.nvim_buf_set_extmark, bufnr, ts_hl_ns, sr, sc, em_opts)
         end
       end
     end
