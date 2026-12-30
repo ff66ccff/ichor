@@ -4,6 +4,30 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.3.2] - 2026-12-30
+
+### Summary — Wasm32 `f64`/Cast Support & Validation Hardening, Linux `MADV_HUGEPAGE` THP, and README Cleanup (Fixes #3, #1, #4)
+
+- **Wasm32 `f64`, Casts & Strict Validation ([Fixes #3](https://github.com/yetone/ichor/issues/3))**:
+  - Added full Wasm32 `f64` (`0x7C`) support in [`compiler/ichorc.ichor`](compiler/ichorc.ichor): `NK_FLOAT` (`f64.const`), `NK_CAST` (`as f64`, `as i64`, `as i32`, `as u8`, `as bool`), `f64` params/returns/locals/consts/arithmetic/comparisons/compound assignments/struct fields (`f64.load`/`f64.store`), and native `math.sqrt`/`abs`/`floor`/`ceil`.
+  - Replaced flat Wasm32 local tables with lexically scoped typed locals (`g_wasm_loc_types`, `g_wasm_node_vt`, `g_wasm_bind_lidx`), fixed `&&`/`||` to true short-circuiting `if (result i64)` with boolean normalization, emitted `unreachable` for `assert` and returning `if` branches, and rejected all unsupported Wasm32 constructs (`static mut`, `match`, `Vec`/container types, closures, indirect calls, void bindings/returns, missing returns, stray `break`/`continue`, duplicate definitions) at compile time so `--target wasm32` never silently emits an invalid `.wasm` module.
+  - Added `f64` opcode execution & stack-balance checking to [`tests/wasm_verify.ichor`](tests/wasm_verify.ichor) and expanded Audit 19 in [`tests/soundness_audit.ichor`](tests/soundness_audit.ichor) (verified in both pure-Ichor Wasm32 VM and V8 `WebAssembly.validate`).
+- **Linux `MADV_HUGEPAGE` for Large Buffers ([Fixes #1](https://github.com/yetone/ichor/issues/1))**:
+  - Added `__libc.madvise` and `__libc.getenv` intrinsics and `ichor_linux_thp_hint()` in [`runtime/runtime.ichor`](runtime/runtime.ichor) to hint the 2 MiB-aligned interior of `>= 2 MiB` Linux allocations (`Bytes`, `Vec`, `str`, `StringBuilder`, `Map`, Base64 encode) with `MADV_HUGEPAGE` (`14`). Constant-folded out on macOS (`target_os != 2`), with an instant `ICHOR_NO_THP=1` runtime opt-out for memory-fragmented `defrag=madvise` hosts.
+  - 5-round ABBA measured on Linux x86-64 (`xiaomi-gpu` WSL2, 4 KiB pages, `THP=[madvise]`): `crc32c` `74.9 → 39.7 ms` (**1.89×**, faults `24,499 → 991`), `base64` `278.5 → 199.2 ms` (**1.40×**, `27,394 → 1,843`), `sum_proved` `699.0 → 576.2 ms` (**1.21×**, `195,397 → 1,217`), `mapint` `506.8 → 424.7 ms` (**1.19×**, `4,829 → 740`), `sieve_50m` `332.6 → 292.4 ms` (**1.14×**, `12,292 → 1,049`), `sort` `73.3 → 68.3 ms` (**1.07×**), `sha256` `1174.6 → 1106.7 ms` (**1.06×**). *Negative boundary*: cold first allocation on fragmented `defrag=madvise` hosts may hit synchronous direct compaction stalls; disable via `ICHOR_NO_THP=1`.
+- **Clean, Scannable README ([Fixes #4](https://github.com/yetone/ichor/issues/4))**: Restructured [`README.md`](README.md) with a clear overview, Quick Start, runnable language snippet, concise stdlib/verification tables, and links to deep benchmarks & specs in [`docs/`](docs/).
+
+### Verified Cross-Arch Bit-Identical SHA-256 Checksums (`v0.3.2`)
+
+```text
+67e700a60a1b9c2702d991f65905abbb8f9b729f4c58d7bdbe613bd246a9ab34  ichor-0.3.2-darwin-arm64 (925,513 B)
+4b2b3383ea6b0cc2b09a6293860ea7a4a965f2a7a3be8861a8ae959118125baa  ichor-0.3.2-linux-x64    (1,314,104 B)
+0f2ea320ce3b75413fc78618d6945c627f915928195b59bdbfaae071b7c23ceb  ichor-0.3.2-linux-arm64  (920,888 B)
+aa6adf622004e7ea7b18168a43ea2a9f6fa47121acd87fd85052ce0f742938af  ichor-browser-0.3.2-darwin-arm64 (793,431 B)
+```
+
+---
+
 ## [0.3.1] - 2026-12-30
 
 ### Summary — Sound Octagon Abstract Interpreter & Machine-Checkable Verifier Soundness Oracle (Fixes #5, 31/31 Audit)
