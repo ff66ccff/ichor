@@ -15,6 +15,7 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 - **Fixed: `set_window_height` on Windows** laid the window out taller than its client area when the size did not change, because the menu bar was not taken off.
 - **Fixed: the footer button kept the width of the previous page's label** after opening or leaving a page.
 - **Verification**: every widget's position, visibility, selection, scroll offset and focus compared between old and new over a scripted tour of all IchorCast pages on macOS and Windows. New assertions in `tests/nui_test.ichor` and `tests/raycast_test.ichor` fail if an event takes more than one pass.
+- **CI runs the UI suite on real GTK3 controls** (Xvfb, Linux x64 and arm64). Without a display it had been passing in layout-only mode; [`tests/nui_backend_up.ichor`](tests/nui_backend_up.ichor) now fails the job if GTK did not start.
 
 ---
 
