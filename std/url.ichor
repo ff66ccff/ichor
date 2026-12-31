@@ -188,19 +188,25 @@ pub fn parse(raw_in: str) -> Url {
     parse_url(raw_in, 0)
 }
 
-fn parse_url(raw_in: str, resolving: i64) -> Url {
-    var s = trim_ws(raw_in)
+// Return the colon after a valid scheme, or -1 for a relative reference.
+fn scheme_end(s: str) -> i64 {
     let n = str.len(s)
-    var colon: i64 = -1
     var i: i64 = 0
     while i < n {
         let c = str.byte_at(s, i)
-        if c == 58 { colon = i; break }
+        if c == 58 && i > 0 { return i }
         let ok = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) ||
         (i > 0 && ((c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46))
         if ok == 0 { break }
         i += 1
     }
+    return -1
+}
+
+fn parse_url(raw_in: str, resolving: i64) -> Url {
+    var s = trim_ws(raw_in)
+    let n = str.len(s)
+    let colon = scheme_end(s)
     var scheme = "https"
     var rest_start: i64 = 0
     if colon > 0 {
@@ -222,7 +228,7 @@ fn parse_url(raw_in: str, resolving: i64) -> Url {
     var auth = str.slice(before_frag, auth_start, path_pos)
     let an = str.len(auth)
     var at_pos: i64 = -1
-    i = 0
+    var i: i64 = 0
     while i < an {
         if str.byte_at(auth, i) == 64 { at_pos = i }
         i += 1
@@ -361,12 +367,23 @@ fn file_slashes(s: str) -> str {
     sb.finish()
 }
 
+fn is_file_or_network_scheme(scheme: str) -> i64 {
+    default_port(scheme) != 0 || str.eq(scheme, "file") == 1 || str.eq(scheme, "ftp") == 1
+}
+
+fn has_opaque_path(s: str) -> i64 {
+    let colon = scheme_end(s)
+    if colon < 0 { return 0 }
+    if colon + 1 < str.len(s) && str.byte_at(s, colon + 1) == 47 { return 0 }
+    is_file_or_network_scheme(lower_ascii(str.slice(s, 0, colon))) == 0
+}
+
 // A single slash in app:/path introduces a hierarchical path without an
 // authority. Keep the existing handling of file and network schemes.
 fn path_without_authority(s: str, scheme: str) -> i64 {
     let start = str.len(scheme) + 1
     if start >= str.len(s) || str.byte_at(s, start) != 47 || starts_authority(s, start) == 1 { return 0 }
-    default_port(scheme) == 0 && str.eq(scheme, "file") == 0 && str.eq(scheme, "ftp") == 0
+    is_file_or_network_scheme(scheme) == 0
 }
 
 fn join_resolved_path(prefix: str, path: str, suffix: str, no_authority: i64) -> str {
@@ -384,33 +401,34 @@ pub fn resolve(base_str: str, rel_in: str) -> str {
         if end_pos == str.len(base_str) { return base_str }
         return str.slice(base_str, 0, end_pos)
     }
-    var i: i64 = 0
-    while i < rn {
-        let c = str.byte_at(rel, i)
-        if c == 58 && i > 0 {
-            let scheme = lower_ascii(str.slice(rel, 0, i))
-            let is_file = str.eq(scheme, "file")
-            if is_file { rel = file_slashes(rel) }
-            if starts_authority(rel, i + 1) == 1 {
-                return normalize_authority_path(rel, i + 3, is_file)
-            }
-            if is_file && i + 1 < rn && (str.byte_at(rel, i + 1) == 47 || starts_drive(rel, i + 1) == 1) {
-                // Give file:/path and file:C:/path the same treatment as file:///path and file://C:/path.
-                let prefix = str.concat(str.slice(rel, 0, i + 1), "//")
-                let absolute = str.concat(prefix, str.slice(rel, i + 1, rn))
-                return normalize_authority_path(absolute, str.len(prefix), 1)
-            }
-            if path_without_authority(rel, scheme) == 1 {
-                let end_pos = path_end(rel, i + 1)
-                let path = normalize_path(str.slice(rel, i + 1, end_pos))
-                return join_resolved_path(str.slice(rel, 0, i + 1), path, str.slice(rel, end_pos, rn), 1)
-            }
-            return rel
+    if str.byte_at(rel, 0) == 35 {
+        // An opaque path can contain colons, mixed case and literal dot segments.
+        // Replace only its fragment before the authority parser sees the payload.
+        let base = trim_ws(base_str)
+        if has_opaque_path(base) {
+            return str.concat(str.slice(base, 0, fragment_start(base, 0)), rel)
         }
-        let ok = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) ||
-        (i > 0 && ((c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46))
-        if ok == 0 { break }
-        i += 1
+    }
+    let colon = scheme_end(rel)
+    if colon > 0 {
+        let scheme = lower_ascii(str.slice(rel, 0, colon))
+        let is_file = str.eq(scheme, "file")
+        if is_file { rel = file_slashes(rel) }
+        if starts_authority(rel, colon + 1) == 1 {
+            return normalize_authority_path(rel, colon + 3, is_file)
+        }
+        if is_file && colon + 1 < rn && (str.byte_at(rel, colon + 1) == 47 || starts_drive(rel, colon + 1) == 1) {
+            // Give file:/path and file:C:/path the same treatment as file:///path and file://C:/path.
+            let prefix = str.concat(str.slice(rel, 0, colon + 1), "//")
+            let absolute = str.concat(prefix, str.slice(rel, colon + 1, rn))
+            return normalize_authority_path(absolute, str.len(prefix), 1)
+        }
+        if path_without_authority(rel, scheme) == 1 {
+            let end_pos = path_end(rel, colon + 1)
+            let path = normalize_path(str.slice(rel, colon + 1, end_pos))
+            return join_resolved_path(str.slice(rel, 0, colon + 1), path, str.slice(rel, end_pos, rn), 1)
+        }
+        return rel
     }
     var b = parse_url(base_str, 1)
     let is_file = str.eq(b.scheme, "file")
@@ -461,7 +479,7 @@ pub fn resolve(base_str: str, rel_in: str) -> str {
     } else {
         var last_sl: i64 = -1
         let bpn = str.len(bp)
-        i = 0
+        var i: i64 = 0
         while i < bpn {
             if str.byte_at(bp, i) == 47 { last_sl = i }
             i += 1
