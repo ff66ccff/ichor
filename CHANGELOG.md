@@ -4,6 +4,42 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.23.0] - 2027-01-01
+
+### Summary — `std.nui` & **IchorCast** P0+P1 Performance Overhaul: **59.3× Faster Search (`1,365.8 ms → 23.0 ms`), 35.7× Lower Active Memory (`974.9 MiB → 27.3 MiB`), 29.3× Lower Active CPU (`100.4% → 3.43%`), Zero ObjC Leaks & Pixel-Exact Parity**
+
+Eliminated all macOS AppKit quadratic list rebuilds, Objective-C FFI reference leaks, and per-keystroke AppKit/CoreText/LaunchServices churn across [`ui/layout.ichor`](ui/layout.ichor), [`std/nui.ichor`](std/nui.ichor), [`std/nui.wasm32.ichor`](std/nui.wasm32.ichor), [`ui/backend_macos.ichor`](ui/backend_macos.ichor), [`ui/backend_linux.ichor`](ui/backend_linux.ichor), [`ui/backend_windows.ichor`](ui/backend_windows.ichor), and [`raycast/app.ichor`](raycast/app.ichor):
+
+- **P0 — Single Batched List/Grid Commit + `O(1)` Layout Item Indexing ([`ui/layout.ichor`](ui/layout.ichor), [`std/nui.ichor`](std/nui.ichor), [`ui/backend_linux.ichor`](ui/backend_linux.ichor), [`raycast/app.ichor`](raycast/app.ichor))**:
+  - Replaced `O(N)` linear scans in `find_item_slot`, `add_rich_item`, `item_count`, and `clear_items` with per-widget `O(1)` contiguous-range + linked-chain + cursor indexing.
+  - Added a dedicated dirty-items batch queue (`L.request_items_sync` / `L.flush_items`) integrated with `ui.begin_update()` / `ui.end_update()` so populating `N` list or grid rows invokes native view sync **once** instead of `O(N²)` times (e.g., `67` search rows no longer rebuild `2,278` rows; `108` GTK3 emoji cells no longer rebuild `5,886` widgets), without adding any extra layout passes.
+- **P0 — Balanced Objective-C FFI Ownership (`0` Leaks) ([`ui/backend_macos.ichor`](ui/backend_macos.ichor))**:
+  - Balanced creator `+1` ownership via `add_subview_owned` / `release_obj` across all transient `NSView` / `NSTextField` / `NSButton` / `NSImageView` / `NSMenuItem` / `NSAlert` allocations, cleaned prior `CALayer` confetti bursts, and paired permanent cached `CGColorRef` handles with `CFRetain`.
+  - Verified with macOS `/usr/bin/heap`: across 5 full search/clear rounds, live `NSTextField` instances dropped from **`52,822`** (leaking to `1.1 GiB` in `v0.20.0`) to a flat **`80 → 85`** pooled count.
+- **P1 — True Viewport Virtualization, In-Place Row Pool Recycling & Resource Caches ([`ui/backend_macos.ichor`](ui/backend_macos.ichor))**:
+  - Implemented `NSViewBoundsDidChangeNotification` viewport virtualization (`vis_y ± 120 px` overscan) with in-place reusable HUD row (`g_hr_*`) and section header (`g_hs_*`) pools wrapped in `CATransaction` (`disableActions = 1`), creating zero new AppKit views on search keystrokes and skipping unchanged rows during scroll.
+  - Cached hot Objective-C classes/selectors, `NSFont`, `NSColor`/`CGColor`, `NSWorkspace.iconForFile:` app icons (`StrMap`), styled SF Symbols (`StrMap`), and exact `sizeToFit` measured text widths (`StrMap` via a single reusable hidden `NSTextField`).
+- **Measured Before → After on Apple M4 Pro (macOS 26.2, 60 Hz, identical ScreenCaptureKit / `vmmap` / `ps` / `/usr/bin/heap` harness vs Official Raycast `v2.18.0.0`)**:
+  - **Single-key `s` search latency (median, 5 trials)**: `1,365.77 ms` → **`23.04 ms`** (**59.3× faster**; **2.0× faster** than Raycast `45.82 ms`), with `[None, None, None, None, None]` **0-pixel RGB difference** vs `v0.20.0`.
+  - **Backspace clear latency (median)**: `280.82 ms` → **`25.49 ms`** (**11.0× faster**; **1.5× faster** than Raycast `39.37 ms`).
+  - **Idle / Active physical memory (`vmmap` footprint)**: `80.5 / 974.9 MiB` → **`23.8 / 27.3 MiB`** (**35.7× lower active**, **7.8×–9.4× lower** than Raycast `222.8 / 214.1 MiB`).
+  - **Idle / Active RSS**: `154.1 / 1,050.6 MiB` → **`94.7 / 104.2 MiB`** (**6.2×–6.6× lower** than Raycast `627.4 / 648.8 MiB`).
+  - **Idle / Active CPU (`ps` 7s × 0.5s)**: `0.00% / 100.39%` (peak `105.18%`) → **`0.00% / 3.43%` (peak `4.06%`)** (**29.3× lower active**; **2.0× lower mean / 4.3× lower peak** than Raycast `6.69% / 17.33%`).
+  - **Idle / Active GPU-mapped memory (`IOSurface + IOAccelerator + CoreAnimation + Metal/AGX`)**: `1.39 / 4.59 MiB` resident (`1.45 / 6.39 MiB` virtual) → **`0.88 / 0.89 MiB` resident (`0.94 / 1.38 MiB` virtual)** (**2.2× lower resident / 20×–27× lower virtual** than Raycast `1.94 MiB` / `25.81–27.21 MiB`).
+- **Verification**: Added batched-compaction & virtualized-scroll regression checks in [`tests/nui_test.ichor`](tests/nui_test.ichor) and [`tests/raycast_test.ichor`](tests/raycast_test.ichor). Verified across macOS ARM64 (`mica` real AppKit + headless + SQLite WAL double-run + `codesign -v`), Windows 11 x64 (`xiaomi-gpu` real Win32 + headless + cross-host bit-identical SHA-256), Web Wasm32 (`Node 94821` + Chromium Playwright live FX `0` errors), and GitHub Actions CI (`ubuntu-latest`/`ubuntu-24.04-arm` real GTK3 Xvfb, `macos-latest`, `windows-native-zero-msvc`).
+
+### Verified Cross-Host Bit-Identical `IchorCast v0.23.0` Binaries
+
+```text
+3350dd5f38c8ebfdde695ccca87a2ed9a27a498f2ebd11fd395e232676ca828e  ichorcast-0.23.0-darwin-arm64      (1,007,991 B)
+64ce1f9be85a0bc9fd56a15b1f910c15e2ac8747b2c911563133f23863516816  ichorcast-0.23.0-linux-x64         (1,036,296 B)
+a33b0d3ec7310eee02b1974410c293ce479be24dff9c69c55ac59791082943f5  ichorcast-0.23.0-linux-arm64       (1,052,656 B)
+ca3dd65c77b10ca44441f32b6821ce1f691983e22d336b9e271abe4c4237d372  ichorcast-0.23.0-windows-x64.exe   (1,221,632 B)
+427b28aaf06052a154e2c08f666098cdae4e1e3f2bdbf1c3fbc7ec77938c0534  ichorcast.wasm                     (160,571 B)
+```
+
+---
+
 ## [0.22.0] - 2027-01-01
 
 ### Summary — `ivim`: Neovim v0.13.0 Parity Milestone (**195 / 492 Specs 100% PASS**, `+39` Net New Passing Specs, `0` Regressions)
