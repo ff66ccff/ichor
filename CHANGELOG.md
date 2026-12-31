@@ -4,6 +4,29 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.17.0] - 2026-12-31
+
+### Summary — **IchorCast** Rebrand & Studio Visual Overhaul: Native `CAGradientLayer` Satin Squircles, Apple SF Symbols, Pure-DOM Vector Icons, Carbon Obsidian & Architectural Alabaster Glass
+
+Rebranded the pure-Ichor cross-platform native launcher to **IchorCast** (`ichorcast`) and overhauled its entire visual design language, iconography, color palette, and layout alignment across macOS AppKit, Linux GTK3, Windows 11 Win32, and WebAssembly (Native Browser DOM):
+
+- **Zero Emojis in UI Chrome — Native `CAGradientLayer` Satin Squircles, Apple SF Symbols & Pure-DOM Vector Icons ([`ui/backend_macos.ichor`](ui/backend_macos.ichor), [`ui/web_pack.ichor`](ui/web_pack.ichor), [`ui/backend_linux.ichor`](ui/backend_linux.ichor), [`ui/backend_windows.ichor`](ui/backend_windows.ichor), [`raycast/app.ichor`](raycast/app.ichor), [`raycast/plugins.ichor`](raycast/plugins.ichor))**:
+  - Replaced every emoji in commands, Store extensions, header/footer chrome, clipboard types, and the `⌘K` Action Panel with semantic `@<icon>` tokens (emojis remain strictly inside the 8-column Emoji & Symbols Picker grid itself).
+  - macOS AppKit renders **50+ bold filled Retina Apple SF Symbols** (`NSImage imageWithSystemSymbolName:accessibilityDescription:` + `NSImageSymbolConfiguration`) in pure crisp `#FFFFFF` inside real CoreAnimation **`CAGradientLayer` vertical satin squircles (`22×22`, `6px` radius, `0.5px` white specular rim)**, plus **clean monochrome symbols with zero boxes** inside the floating `⌘K` Action Panel.
+  - Web Wasm32 renders **50+ optically balanced filled & stroke vector SVGs** built purely via `document.createElementNS` (zero `innerHTML`, zero external icon fonts or CDNs) inside matching multi-stop vertical satin gradient squircles with a custom 3D stacked-prism `@brand` emblem matching macOS `square.stack.3d.up.fill`.
+- **Apple × Linear Disciplined 6-Tone Palette, Carbon Obsidian & Architectural Alabaster Glass**:
+  - Unified the entire launcher around a calm, high-craft 6-tone satin palette (Iris-Indigo `#5E6AD2` primary brand accent, Sapphire `#3B82F6`, Anodized Graphite `#464B58`, Warm Amber `#D9822B`, Emerald Teal `#1D9A7C`, Muted Rose `#D94E5C`) on Carbon Obsidian dark glass (`#111216` body + `#0B0C10` anchored footer) and Architectural Alabaster light glass (`#F9FAFD` body + `#EFF2F8` footer + soft iris-slate selection pills).
+  - Replaced jarring macOS Aqua blue `NSBezelStyleRounded` buttons and red error-style hero borders with custom **satin Iris-Indigo primary buttons**, frosted glass secondary buttons, silver-glass Hero Calculator cards, `NSScrollerStyleOverlay` scrollbars on macOS, completely borderless transparent search inputs (`WK_INPUT`), and clean `z-index` stage layering on Web.
+- **Precision Layout, Alignment & Typography**:
+  - Enforced exact vertical centering (`NUI_ALIGN_CENTER`) across the `54px` Header, `40px` Footer, Detail Headers, Toolbars, Form Buttons, and mathematically dead-centered `WK_BADGE` / keycap / brand pills.
+  - Upgraded to a balanced `38% / 62%` Split Detail view with crisp `1px` vertical divider, proportional sans-serif detail typography for Store/AI/Notes/Focus (monospace for Code/Clipboard/Output), flush hairline-bordered metadata footer strips, compact `308×282` `⌘K` popover, monospace command alias pill chips (`cb`, `em`, `wm`, `ai`, `cal`, `fs`, `st`, `sn`), and a redesigned `94px` 2-column Hero Calculator Card with `1px` vertical center divider, circular Iris arrow pill (`→`), and tightly centered live color swatch circles.
+- **Full `IchorCast` Rebrand & Storage Paths ([`std/nui.ichor`](std/nui.ichor), [`std/nui.wasm32.ichor`](std/nui.wasm32.ichor), [`.github/workflows/pages.yml`](.github/workflows/pages.yml))**:
+  - Updated window title, menu bar, status tray, Store, Preferences, SQLite WAL storage (`~/.ichorcast/ichorcast.db`, env `ICHORCAST_DB` with `ICHOR_RAYCAST_DB` fallback), plugin dirs (`~/.ichorcast/{scripts,extensions}`), Web `localStorage` (`ichorcast:*`), GitHub Pages (`https://ichorlang.org/ichorcast.html`, keeping `raycast.html` as a live alias), and release artifacts (`ichorcast-0.17.0-*`).
+- **4-Platform Verification & Bit-Identical Release Binaries**:
+  - Verified macOS ARM64 AppKit (`889 KiB` Mach-O adhoc signed — bit-identical SHA-256 `eee48bdf...` across native macOS ARM64 & Linux x86-64 cross-compile + native visual audit + SQLite WAL double-run), Linux x86-64 GTK3 (`xiaomi-gpu` WSL2, `911 KiB` ELF64 + `xvfb-run` + SQLite WAL double-run), Linux ARM64 (`902 KiB` ELF64), Windows 11 x86-64 Win32 (`xiaomi-gpu` `win-run`, `1,066 KiB` PE32+ non-headless & headless + KV double-run), and Web Wasm32 (`142 KiB` `.wasm`, Node `94821` + Chromium Playwright `0` errors + updated 1280×800 operational demos).
+
+---
+
 ## [0.16.0] - 2026-12-31
 
 ### Summary — `ivim`: Live TUI UX & Performance Breakthrough (`37×–56×` Lower Idle CPU, `5.5×` Faster Scroll Latency, Telescope Prompt Float Z-Order, Hero GIF `bufhidden='wipe'` Cleanup, `nvim-colorizer.lua` FFI & Neovim Upstream Test Parity Waves 1–54)
