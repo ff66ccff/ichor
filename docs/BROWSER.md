@@ -4,7 +4,7 @@ To prove Ichor's systems-programming completeness beyond compiler benchmarks, `b
 
 ---
 
-## 1. Architecture (23 Pure-Ichor Modules, Bare Sockets to Pixels)
+## 1. Architecture (27 Pure-Ichor Modules, Bare Sockets to Pixels & Audio/Video)
 
 | Module | Layer | Capabilities |
 |---|---|---|
@@ -17,8 +17,10 @@ To prove Ichor's systems-programming completeness beyond compiler benchmarks, `b
 | [`browser/entities.ichor`](../browser/entities.ichor) | WHATWG Entities | All **2,231 official WHATWG HTML5 named character references** (including all 93 dual-codepoint entities) with O(1) `StrMap` lookup |
 | [`browser/html.ichor`](../browser/html.ichor) & [`browser/html_tree.ichor`](../browser/html_tree.ichor) | WHATWG HTML5 §13.2.5 & §13.2.6 | Complete code-point WHATWG HTML5 tokenizer (all 6 initial states, `lastStartTag`, script-escaped/double-escaped, Windows-1252 C1, unpaired surrogates, `U+0000`) + full Tree Construction engine (all insertion modes, Active Formatting Elements + Noah's Ark + Adoption Agency Algorithm, Foster Parenting, SVG/MathML foreign content & camelCase tag/attr adjustments, `<template>` content, WHATWG 2024 customizable `<select>` & `<selectedcontent>`, `#document-fragment`) |
 | [`browser/css.ichor`](../browser/css.ichor) | CSS3/4 Cascade | Bucketed selector index, Selectors Level 4 (`:first-child`, `:last-child`, `:only-child`, `:only-of-type`, `:nth-child`, `:not`, `:is`, `:where`, `*\|` namespaces, `[attr~=val]`, CSS escapes), `::before`/`::after` pseudo-elements, CSS2.1 error recovery, two-pass `font-size`/`em`/`%` cascade, physical units (`mm`/`cm`/`in`/`pc`/`ex`), 1..4-value `border-style`/shorthands, logical properties (`margin-block*`, `inline-size`, etc.), full Flexbox & Grid shorthands, specificity, `!important`, `var()`, `@media`, `calc()`, `light-dark()` |
-| [`browser/font.ichor`](../browser/font.ichor) | Typography | Pure-Ichor TrueType (`.ttf`/`.ttc`) SFNT parser, 4× supersampled anti-aliased quadratic Bezier glyph rasterizer & glyph cache across Latin Sans, Serif, Monospace, and CJK (`STHeiti`/`Arial Unicode`) |
-| [`browser/image.ichor`](../browser/image.ichor) | Image Codecs | Pure-Ichor PNG decoder/encoder (incl. full 7-pass **Adam7 progressive interlacing** & RGB/Grayscale `tRNS` transparency keys), BMP, and hardened GIF89a LZW decoder |
+| [`browser/font.ichor`](../browser/font.ichor) | Typography & CJK | Pure-Ichor TrueType (`.ttf`/`.ttc`) & **OpenType `CFF `** (CID-keyed Type 2 CharStrings cubic Beziers for macOS `Hiragino Sans GB.ttc` & Linux `NotoSansCJK-Regular.ttc`), **WOFF 1.0 (`wOFF`)**, `@font-face` (`data:`/`file://`/HTTP), cross-platform font paths, multi-font symbol fallback (`FONT_SYM`), true 12° italic shear, and vertical `writing-mode: vertical-rl`/`vertical-lr` glyph rendering |
+| [`browser/image.ichor`](../browser/image.ichor) | Image & Vector Codecs | Pure-Ichor PNG (incl. 7-pass Adam7 & `tRNS`), BMP, GIF89a LZW, **ITU-T T.81 JPEG (Baseline `SOF0` & Progressive `SOF2`)**, **WebP (VP8 Lossy + RFC 9649 VP8L Lossless + `VP8X`/`ALPH`/`ANIM`)**, and **standalone & inline `<svg>`** (`<rect>`, `<circle>`, `<ellipse>`, `<path>`, `<polygon>`, `<g>`, fill + stroke) |
+| [`browser/vp8.ichor`](../browser/vp8.ichor) & [`browser/h264.ichor`](../browser/h264.ichor) | Video Codecs | Pure-Ichor **RFC 6386 VP8** keyframe decoder (Boolean arithmetic coder, segmentation, 16×16/4×4/UV intra prediction, WHT + 4×4 IDCT, BT.601 YUV420→RGBA) and **ITU-T H.264/AVC Baseline I-slice** decoder (`avcC`/RBSP, Exp-Golomb SPS/PPS/Slice, full CAVLC, Intra 4×4/16×16/Chroma 8×8, WHT + 4×4 IDCT) |
+| [`browser/media.ichor`](../browser/media.ichor) & [`browser/web_media.ichor`](../browser/web_media.ichor) | Audio/Video Demux, WebVTT & Web Audio | Pure-Ichor **RIFF/WAV** (8/16/24/32-bit + IEEE f32/f64), **RFC 9639 FLAC** lossless, **ISO 11172-3 MP3** (Layer III + IMDCT + 32-band polyphase synthesis), **Ogg** (`OggS`), **WebM/Matroska** (EBML), **ISOBMFF/MP4** (`moov`/`stbl`/`avcC`/`mp4a`), WHATWG `canPlayType`, **W3C WebVTT** parser (`VTTCue`/`VTTRegion`), **W3C Web Audio API** DSP graph (`OfflineAudioContext`, `OscillatorNode`, `GainNode`, `AudioBufferSourceNode`, RBJ `BiquadFilterNode`, `DelayNode`, `StereoPannerNode`, `AnalyserNode` radix-2 FFT, `decodeAudioData`), `<video>`/`<audio>`/`<track>` controls + click-to-play GUI audio |
 | [`browser/paint.ichor`](../browser/paint.ichor) | 2D Compositor | Software RGBA compositor with SDF anti-aliased rounded rectangles, CSS2.1 mitered trapezoid/triangle borders, `background-attachment: fixed` & tiling/positioning, `overflow: hidden` clip propagation, CSS2.1 Appendix E paint layers, linear/radial gradients, box shadows, bilinear image blitting, and visual diversity audit |
 | [`browser/layout.ichor`](../browser/layout.ichor) | Layout Engine | BFC + full CSS2.1 margin collapse (positive+negative, empty self-collapsing, parent-child top collapse) + BFC-scoped Float Shelf Packing & `clear`, `position: fixed`/absolute containing blocks, `::before`/`::after` boxes, `<object>` replaced image + inline fallback, root canvas background propagation, `min-height > max-height` precedence, IFC with UTF-8/CJK line wrapping & baseline struts, Flexbox Level 1 (`order`, `row-reverse`, `wrap-reverse`, `margin: auto`, `align-content`, column grow/shrink, `min/max-width`, gap), unified 2D occupancy-matrix CSS Grid Level 1 (`minmax`, multi-track `repeat`, `grid-auto-flow: row/column/dense`, negative lines, alignment), CSS Tables (`display: table` anonymous row/cells, `colspan`), `z-index`, hit-testing, and CSSOM View |
 | [`browser/ieee754.ichor`](../browser/ieee754.ichor) | Bit-Exact IEEE-754 | Pure-Ichor bit-exact `f64`/`f32` `to_bits`/`from_bits`, ties-to-even `demote`/`nearest`/`trunc`/`floor`/`ceil`, `i64_to_f32/f64` with zero double-rounding, O(1) `udiv64`/`urem64`, `clz64`/`ctz64`/`popcnt64` |
@@ -87,6 +89,38 @@ Honest remaining gaps in `test262`: cross-realm `$262.createRealm()`, ES module 
 | **W3C Acid1 (`800×800`) vs Real Headless Google Chrome** | ~65% visual overlap | **`97.25% exact pixel-for-pixel` · `97.68% close (<=24)` · `98.88% similarity` · `MAE 2.87/255`** | Unlocked by two-pass `font-size`/`em` cascade, BFC-scoped Float Shelf Packing, `<html>→<body>` canvas background propagation, `min-height > max-height` & compact radio/checkbox |
 | **Headless Google Chrome Differential Rendering** | — | **`example.com`: `94.59%` exact (`98.09%` sim, MAE 4.87)** · **`ichorlang.org` (live Wasm32): `88.53%` sim** · **`httpbin.org/html`: `83.37%` sim** | — |
 | **Offline Standards Suite (`ichor-browser test-standards`)** | 12 / 12 (`100%`) | **`12 / 12 (100%)`** | CI-enforced on Ubuntu & macOS |
+
+### 2.4 Official Chrome / Chromium WPT Media, WebVTT, Web Audio & CJK Typography Suites (`v0.8.3` → `v0.8.4`)
+
+Executed **blind across ALL 1,353 unmodified upstream files** in 6 official Chromium `external/wpt` directories via `ichor-browser run-wpt-chrome` (ES2025 `js_vm.ichor` + Pure-Ichor DOM/CSSOM/Media/WebVTT/WebAudio host, gated by mandatory pass+fail canary assertions, **0 / 1,353 crashes**):
+
+| Official Chrome/WPT Suite (Full Unmodified Directory) | `v0.8.3` Files (Before) | `v0.8.4` Files (After) | `v0.8.3` Subtests | `v0.8.4` Subtests (After) |
+|---|---:|---:|---:|---:|
+| **`html/semantics/embedded-content/media-elements`** (322 files) | 51 / 322 (`15.8%`) | **`128 / 322 (39.7%)`** | 138 / 299 (`46.1%`) | **`483 / 823 (58.6%)`** |
+| **`webvtt`** (74 files) | 2 / 74 (`2.7%`) | **`51 / 74 (68.9%)`** | 4 / 43 (`9.3%`) | **`107 / 195 (54.8%)`** |
+| **`webaudio`** (301 files) | 17 / 301 (`5.6%`) | **`40 / 301 (13.2%)`** | 84 / 107 (`78.5%`) | **`1,619 / 2,373 (68.2%)`** |
+| **`css/css-text`** (385 files) | 51 / 385 (`13.2%`) | **`194 / 385 (50.3%)`** | 275 / 758 (`36.2%`) | **`1,204 / 2,730 (44.1%)`** |
+| **`css/css-writing-modes`** (92 files) | 9 / 92 (`9.7%`) | **`21 / 92 (22.8%)`** | 10 / 80 (`12.5%`) | **`125 / 300 (41.6%)`** |
+| **`css/css-fonts`** (179 files) | 24 / 179 (`13.4%`) | **`41 / 179 (22.9%)`** | 195 / 348 (`56.0%`) | **`1,236 / 3,129 (39.5%)`** |
+| **Combined Total (6 Chrome WPT Suites)** | **154 / 1,353 (`11.4%`)** | **`475 / 1,353 (35.1%)`** | **706 / 1,635** | **`4,774 / 9,550 (50.0%)` (6.8×)** |
+
+### 2.5 Official Chromium `media/test/data`, Blink `images/resources` & WPT `media/` Binary Codec Verification (vs `ffmpeg` / `libjpeg` / `libwebp`)
+
+| Format / Official Upstream Test Asset | Pure-Ichor Decoder Result | Reference Comparison (`ffmpeg` / `libjpeg` / `libwebp`) |
+|---|---|---|
+| **WAV PCM** (`sfx_s16le.wav`, `sfx_f32le.wav`, `speech.wav`) | 12,719 / 47,616 frames decoded | **`MAE = 0.0000 / 32768`, `max_err = 0`** (100% bit-exact) |
+| **FLAC Lossless** (Chromium `sfx.flac`) | 12,719 frames decoded | **`MAE = 0.0000 / 32768`, `max_err = 0`** (100% bit-exact vs `sfx_s16le.wav`) |
+| **MP3 Layer III** (Chromium `sfx.mp3`, WPT `sine440.mp3`, `sound_0.mp3`) | 13,824 / 222,336 / 3,456 frames | Exact sample rate, channels, duration + IMDCT & 32-band synthesis |
+| **Ogg Container** (WPT `sound_0.oga`) | `OggS` demux + Vorbis/Opus/FLAC detection | Exact `44100 Hz`, `1ch`, `50 ms` granule duration |
+| **WebM / VP8 Video** (`bear-320x240.webm`, `bear-vp8a.webm`, `test-av-...webm`, `white.webm`, `rgb100.webm`, `2x2-green.webm`) | **6 / 6 keyframes decoded** | **`RGB MAE = 0.00 – 1.01 / 255`** vs `ffmpeg`/`libvpx` (`bear-320x240.webm`: **`0.71 / 255`**) |
+| **MP4 / H.264 Video** (WPT `movie_5.mp4` Baseline + `2x2-green`/`white`/`bear`/`bear-1280x720`/`test.mp4`) | **6 / 6 demuxed**, `movie_5.mp4` (`320×240`) decoded | **`RGB MAE = 0.00 / 255`** across all 307,200 bytes vs `ffmpeg` |
+| **JPEG** (Blink `test-load.jpg`, `rgb-jpeg-red/blue.jpg`, WPT `arrow.jpg`) | **4 / 4 decoded** | **`MAE = 0.000 – 0.250 / 255`** (`test-load.jpg`: **100.00% exact**) |
+| **WebP** (Blink `webp-color-profile-lossless.webp`, `test.webp`, `webp-color-profile-lossy.webp`) | **3 / 3 decoded** (VP8L + VP8) | VP8L **`MAE = 0.000 / 255` (100% exact)** · VP8 **`0.210 – 0.669 / 255`** |
+
+**Honest Remaining Media/Typography Boundaries (`v0.8.4`)**:
+- H.264 pixel decoding covers Baseline/CAVLC I-slices (`movie_5.mp4`: `0.00/255 MAE`); Main/High CABAC & inter P/B frames report container dimensions/duration cleanly without pixel decode yet.
+- WebM/MP4/Ogg demuxers extract exact metadata for VP9, AV1, AAC, Opus, and Vorbis tracks; full bitstream decoders for VP9/AV1/AAC/Opus/Vorbis and hardware GPU video acceleration are future milestones.
+- Complex OpenType GSUB/GPOS shaping (Arabic/Indic cursive ligatures) and full WOFF2 Brotli remain future work (TrueType, OpenType CFF/CID CJK, WOFF 1.0, `@font-face`, Kinsoku & `vertical-rl`/`vertical-lr` are shipped in `v0.8.4`).
 
 ---
 

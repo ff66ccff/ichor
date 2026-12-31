@@ -3,6 +3,7 @@
 
 use browser.url
 use browser.dom
+use browser.font
 
 // Display constants
 const DISP_NONE: i64 = 0
@@ -86,13 +87,21 @@ struct Style {
     font_size: f64,
     font_weight: i64,
     font_italic: i64,
-    font_family: i64, // 0=sans, 1=serif, 2=mono
+    font_family: i64, // 0=sans, 1=serif, 2=mono, >=10=@font-face web font
+    font_family_raw: str,
     line_height: f64, // negative means multiplier (-1.35 => 1.35 * font_size)
     letter_spacing: f64,
     text_align: i64, // 0=left, 1=center, 2=right, 3=justify
     text_decor: i64, // 0=none, 1=underline, 2=line-through
     text_transform: i64, // 0=none, 1=upper, 2=lower, 3=cap
-    white_space: i64, // 0=normal, 1=nowrap, 2=pre, 3=pre-wrap
+    white_space: i64, // 0=normal, 1=nowrap, 2=pre, 3=pre-wrap, 4=pre-line, 5=break-spaces
+    writing_mode: i64, // 0=horizontal-tb, 1=vertical-rl, 2=vertical-lr, 3=sideways-rl, 4=sideways-lr
+    text_orientation: i64, // 0=mixed, 1=upright, 2=sideways
+    direction: i64, // 0=ltr, 1=rtl
+    word_break: i64, // 0=normal, 1=break-all, 2=keep-all, 3=break-word
+    overflow_wrap: i64, // 0=normal, 1=break-word, 2=anywhere
+    line_break: i64, // 0=auto, 1=loose, 2=normal, 3=strict, 4=anywhere
+    text_indent: f64,
     list_style: i64,  // 0=none, 1=disc, 2=decimal
     flex_dir: i64,    // 0=row, 1=col, 2=row-rev, 3=col-rev
     flex_wrap: i64,   // 0=nowrap, 1=wrap, 2=wrap-reverse
@@ -166,6 +175,10 @@ static mut CSS_PS_DSTART: Vec = 0
 static mut CSS_PS_DLEN: Vec = 0
 static mut CSS_PS_SPEC: Vec = 0
 static mut CSS_PS_ORDER: Vec = 0
+
+// @font-face declarations
+static mut CSS_FF_FAM: StrVec = 0
+static mut CSS_FF_SRC: StrVec = 0
 
 // Viewport & computed styles per DOM node
 static mut CSS_VW: f64 = 1280.0
@@ -334,6 +347,8 @@ pub fn reset(vw: f64, vh: f64) {
         CSS_PS_DLEN = Vec.with_capacity(64)
         CSS_PS_SPEC = Vec.with_capacity(64)
         CSS_PS_ORDER = Vec.with_capacity(64)
+        CSS_FF_FAM = StrVec.with_capacity(16)
+        CSS_FF_SRC = StrVec.with_capacity(16)
         CSS_READY = 1
     } else {
         CSS_RULE_SEL.clear(); CSS_RULE_DECL_START.clear(); CSS_RULE_DECL_LEN.clear()
@@ -345,8 +360,48 @@ pub fn reset(vw: f64, vh: f64) {
         CSS_VARS_MAP.clear(); CSS_VARS_VAL.clear()
         CSS_PS_SEL.clear(); CSS_PS_KIND.clear(); CSS_PS_DSTART.clear()
         CSS_PS_DLEN.clear(); CSS_PS_SPEC.clear(); CSS_PS_ORDER.clear()
+        CSS_FF_FAM.clear(); CSS_FF_SRC.clear()
     }
     load_ua_stylesheet()
+}
+
+pub fn font_face_count() -> i64 { if CSS_READY == 0 { return 0 }; CSS_FF_FAM.len() }
+pub fn font_face_family(i: i64) -> str { CSS_FF_FAM.get(i) }
+pub fn font_face_src(i: i64) -> str { CSS_FF_SRC.get(i) }
+
+fn strip_quotes(s: str) -> str {
+    let n = str.len(s)
+    if n >= 2 {
+        let a = str.byte_at(s, 0); let b = str.byte_at(s, n - 1)
+        if (a == 34 && b == 34) || (a == 39 && b == 39) {
+            return str.slice(s, 1, n - 1)
+        }
+    }
+    s
+}
+
+fn extract_css_url(s: str) -> str {
+    let low = url.lower_ascii(s)
+    let n = str.len(s)
+    var i: i64 = 0
+    while i + 4 < n {
+        if str.byte_at(low, i) == 117 && str.byte_at(low, i + 1) == 114 && str.byte_at(low, i + 2) == 108 && str.byte_at(low, i + 3) == 40 {
+            var j = i + 4
+            while j < n && str.byte_at(s, j) <= 32 { j += 1 }
+            let q = if j < n && (str.byte_at(s, j) == 34 || str.byte_at(s, j) == 39) { str.byte_at(s, j) } else { 0 }
+            if q != 0 { j += 1 }
+            let st = j
+            while j < n {
+                let c = str.byte_at(s, j)
+                if q != 0 { if c == q { break } }
+                else if c == 41 || c <= 32 { break }
+                j += 1
+            }
+            if j > st { return str.slice(s, st, j) }
+        }
+        i += 1
+    }
+    ""
 }
 
 pub fn rule_count() -> i64 { CSS_RULE_SEL.len() }
@@ -396,10 +451,13 @@ pub fn clone_style(s: Style) -> Style {
         bg_img: s.bg_img, bg_attach: s.bg_attach, bg_repeat: s.bg_repeat, bg_pos_x: s.bg_pos_x, bg_pos_y: s.bg_pos_y,
         content: s.content, has_content: s.has_content, parent_float: s.parent_float,
         shadow_x: s.shadow_x, shadow_y: s.shadow_y, shadow_blur: s.shadow_blur, shadow_color: s.shadow_color,
-        font_size: s.font_size, font_weight: s.font_weight, font_italic: s.font_italic, font_family: s.font_family,
+        font_size: s.font_size, font_weight: s.font_weight, font_italic: s.font_italic,
+        font_family: s.font_family, font_family_raw: s.font_family_raw,
         line_height: s.line_height, letter_spacing: s.letter_spacing,
         text_align: s.text_align, text_decor: s.text_decor, text_transform: s.text_transform,
-        white_space: s.white_space, list_style: s.list_style,
+        white_space: s.white_space, writing_mode: s.writing_mode, text_orientation: s.text_orientation,
+        direction: s.direction, word_break: s.word_break, overflow_wrap: s.overflow_wrap,
+        line_break: s.line_break, text_indent: s.text_indent, list_style: s.list_style,
         flex_dir: s.flex_dir, flex_wrap: s.flex_wrap, justify: s.justify, align_items: s.align_items,
         align_self: s.align_self, align_content: s.align_content, justify_items: s.justify_items, justify_self: s.justify_self,
         flex_grow: s.flex_grow, flex_shrink: s.flex_shrink, flex_basis: s.flex_basis, flex_basis_u: s.flex_basis_u,
@@ -1057,6 +1115,32 @@ pub fn parse_stylesheet(raw_css: str, origin: i64) {
                 if eval_media_query(prelude) == 1 { parse_stylesheet(inner, origin) }
             } else if str.eq(at_name, "layer") == 1 || str.eq(at_name, "supports") == 1 {
                 parse_stylesheet(inner, origin)
+            } else if str.eq(at_name, "font-face") == 1 {
+                let fds = CSS_DECL_PROP.len()
+                let fdl = parse_decls_into_arena(inner)
+                var ff_name = ""; var ff_src = ""
+                var fk: i64 = 0
+                while fk < fdl {
+                    let fp = CSS_DECL_PROP.get(fds + fk)
+                    let fv = CSS_DECL_VAL.get(fds + fk)
+                    if str.eq(fp, "font-family") == 1 {
+                        ff_name = url.lower_ascii(strip_quotes(url.trim_ws(fv)))
+                    } else if str.eq(fp, "src") == 1 {
+                        let u0 = extract_css_url(fv)
+                        if str.len(u0) > 0 { ff_src = u0 }
+                    }
+                    fk += 1
+                }
+                while CSS_DECL_PROP.len() > fds {
+                    let _ = CSS_DECL_PROP.pop(); let _ = CSS_DECL_VAL.pop(); let _ = CSS_DECL_IMP.pop()
+                }
+                if str.len(ff_name) > 0 && str.len(ff_src) > 0 {
+                    CSS_FF_FAM.push(ff_name); CSS_FF_SRC.push(ff_src)
+                    if str.starts_with(url.lower_ascii(ff_src), "data:") == 1 {
+                        let fbytes = url.decode_data_uri(ff_src)
+                        if fbytes.len() >= 44 { let _ = font.register_web_font(ff_name, fbytes) }
+                    }
+                }
             }
             continue
         }
@@ -1434,9 +1518,11 @@ pub fn default_style() -> Style {
         bg_img: "", bg_attach: 0, bg_repeat: 0, bg_pos_x: 0.0, bg_pos_y: 0.0,
         content: "", has_content: 0, parent_float: 0,
         shadow_x: 0.0, shadow_y: 0.0, shadow_blur: 0.0, shadow_color: 0,
-        font_size: 16.0, font_weight: 400, font_italic: 0, font_family: 0,
+        font_size: 16.0, font_weight: 400, font_italic: 0, font_family: 0, font_family_raw: "sans-serif",
         line_height: -1.35, letter_spacing: 0.0,
-        text_align: 0, text_decor: 0, text_transform: 0, white_space: 0, list_style: 0,
+        text_align: 0, text_decor: 0, text_transform: 0, white_space: 0,
+        writing_mode: 0, text_orientation: 0, direction: 0,
+        word_break: 0, overflow_wrap: 0, line_break: 0, text_indent: 0.0, list_style: 0,
         flex_dir: 0, flex_wrap: 0, justify: 0, align_items: 0, align_self: -1,
         align_content: 0, justify_items: 0, justify_self: -1,
         flex_grow: 0.0, flex_shrink: 1.0, flex_basis: 0.0, flex_basis_u: UNIT_AUTO,
@@ -1454,11 +1540,19 @@ pub fn inherit_from(parent: Style) -> Style {
     st.font_weight = parent.font_weight
     st.font_italic = parent.font_italic
     st.font_family = parent.font_family
+    st.font_family_raw = parent.font_family_raw
     st.line_height = parent.line_height
     st.letter_spacing = parent.letter_spacing
     st.text_align = parent.text_align
     st.text_transform = parent.text_transform
     st.white_space = parent.white_space
+    st.writing_mode = parent.writing_mode
+    st.text_orientation = parent.text_orientation
+    st.direction = parent.direction
+    st.word_break = parent.word_break
+    st.overflow_wrap = parent.overflow_wrap
+    st.line_break = parent.line_break
+    st.text_indent = parent.text_indent
     st.visibility = parent.visibility
     st.list_style = parent.list_style
     st.border_collapse = parent.border_collapse
@@ -1962,7 +2056,22 @@ pub fn apply_decl(st: Style, prop: str, raw_val: str, parent_color: i64) {
         st.font_italic = if str.eq(vlow, "italic") == 1 || str.eq(vlow, "oblique") == 1 { 1 } else { 0 }; return
     }
     if str.eq(prop, "font-family") == 1 {
-        if str.contains(vlow, "mono") == 1 || str.contains(vlow, "courier") == 1 || str.contains(vlow, "menlo") == 1 || str.contains(vlow, "code") == 1 { st.font_family = 2 }
+        st.font_family_raw = val
+        // Check registered @font-face families first (comma-separated fallback list)
+        var resolved_web: i64 = -1
+        var fp: i64 = 0; let flen = str.len(vlow)
+        while fp < flen {
+            var fc = fp
+            while fc < flen && str.byte_at(vlow, fc) != 44 { fc += 1 }
+            let fam = strip_quotes(url.trim_ws(str.slice(vlow, fp, fc)))
+            if str.len(fam) > 0 {
+                let wf = font.find_web_font(fam)
+                if wf >= 10 { resolved_web = wf; break }
+            }
+            fp = fc + 1
+        }
+        if resolved_web >= 10 { st.font_family = resolved_web }
+        else if str.contains(vlow, "mono") == 1 || str.contains(vlow, "courier") == 1 || str.contains(vlow, "menlo") == 1 || str.contains(vlow, "code") == 1 { st.font_family = 2 }
         else if str.contains(vlow, "serif") == 1 && str.contains(vlow, "sans-serif") == 0 { st.font_family = 1 }
         else { st.font_family = 0 }
         return
@@ -2007,8 +2116,54 @@ pub fn apply_decl(st: Style, prop: str, raw_val: str, parent_color: i64) {
     if str.eq(prop, "white-space") == 1 {
         if str.eq(vlow, "nowrap") == 1 { st.white_space = 1 }
         else if str.eq(vlow, "pre") == 1 { st.white_space = 2 }
-        else if str.eq(vlow, "pre-wrap") == 1 || str.eq(vlow, "pre-line") == 1 { st.white_space = 3 }
-        else { st.white_space = 0 }
+        else if str.eq(vlow, "pre-wrap") == 1 { st.white_space = 3 }
+        else if str.eq(vlow, "pre-line") == 1 { st.white_space = 4 }
+        else if str.eq(vlow, "break-spaces") == 1 { st.white_space = 5 }
+        else if str.eq(vlow, "normal") == 1 { st.white_space = 0 }
+        return
+    }
+    if str.eq(prop, "writing-mode") == 1 {
+        if str.eq(vlow, "vertical-rl") == 1 || str.eq(vlow, "tb-rl") == 1 { st.writing_mode = 1 }
+        else if str.eq(vlow, "vertical-lr") == 1 || str.eq(vlow, "tb-lr") == 1 { st.writing_mode = 2 }
+        else if str.eq(vlow, "sideways-rl") == 1 { st.writing_mode = 3 }
+        else if str.eq(vlow, "sideways-lr") == 1 { st.writing_mode = 4 }
+        else if str.eq(vlow, "horizontal-tb") == 1 || str.eq(vlow, "lr-tb") == 1 || str.eq(vlow, "rl-tb") == 1 { st.writing_mode = 0 }
+        return
+    }
+    if str.eq(prop, "text-orientation") == 1 {
+        if str.eq(vlow, "upright") == 1 { st.text_orientation = 1 }
+        else if str.eq(vlow, "sideways") == 1 || str.eq(vlow, "sideways-right") == 1 { st.text_orientation = 2 }
+        else if str.eq(vlow, "mixed") == 1 { st.text_orientation = 0 }
+        return
+    }
+    if str.eq(prop, "direction") == 1 {
+        if str.eq(vlow, "rtl") == 1 { st.direction = 1 }
+        else if str.eq(vlow, "ltr") == 1 { st.direction = 0 }
+        return
+    }
+    if str.eq(prop, "word-break") == 1 {
+        if str.eq(vlow, "break-all") == 1 { st.word_break = 1 }
+        else if str.eq(vlow, "keep-all") == 1 { st.word_break = 2 }
+        else if str.eq(vlow, "break-word") == 1 { st.word_break = 3 }
+        else if str.eq(vlow, "normal") == 1 { st.word_break = 0 }
+        return
+    }
+    if str.eq(prop, "overflow-wrap") == 1 || str.eq(prop, "word-wrap") == 1 {
+        if str.eq(vlow, "break-word") == 1 { st.overflow_wrap = 1 }
+        else if str.eq(vlow, "anywhere") == 1 { st.overflow_wrap = 2 }
+        else if str.eq(vlow, "normal") == 1 { st.overflow_wrap = 0 }
+        return
+    }
+    if str.eq(prop, "line-break") == 1 {
+        if str.eq(vlow, "loose") == 1 { st.line_break = 1 }
+        else if str.eq(vlow, "normal") == 1 { st.line_break = 2 }
+        else if str.eq(vlow, "strict") == 1 { st.line_break = 3 }
+        else if str.eq(vlow, "anywhere") == 1 { st.line_break = 4 }
+        else if str.eq(vlow, "auto") == 1 { st.line_break = 0 }
+        return
+    }
+    if str.eq(prop, "text-indent") == 1 {
+        st.text_indent = len_to_px_val(parse_length(vlow, st.font_size, CSS_CB_W), CSS_CB_W)
         return
     }
     if str.eq(prop, "list-style") == 1 || str.eq(prop, "list-style-type") == 1 {
@@ -2686,7 +2841,102 @@ fn load_ua_stylesheet() {
     parse_stylesheet("thead, tbody, tfoot { display: table-row-group; }", 0)
     parse_stylesheet("tr { display: table-row; }", 0)
     parse_stylesheet("td { display: table-cell; padding: 2px; } th { display: table-cell; font-weight: 700; padding: 4px; text-align: center; }", 0)
-    parse_stylesheet("img, svg, canvas { display: inline-block; }", 0)
+    parse_stylesheet("img, svg, canvas, video, audio { display: inline-block; }", 0)
     parse_stylesheet("input, button, select, textarea { display: inline-block; border: 1px solid #999999; padding: 4px 8px; background-color: #f4f4f4; color: #111111; border-radius: 3px; }", 0)
     parse_stylesheet("button { background-color: #e8e8e8; text-align: center; }", 0)
+}
+
+fn rgb_str(col: i64) -> str {
+    let r = (col >> 24) & 255; let g = (col >> 16) & 255; let b = (col >> 8) & 255; let a = col & 255
+    if a == 255 {
+        return str.concat("rgb(", str.concat(str.from_i64(r), str.concat(", ", str.concat(str.from_i64(g), str.concat(", ", str.concat(str.from_i64(b), ")"))))))
+    }
+    if a == 0 { return "rgba(0, 0, 0, 0)" }
+    str.concat("rgba(", str.concat(str.from_i64(r), str.concat(", ", str.concat(str.from_i64(g), str.concat(", ", str.concat(str.from_i64(b), str.concat(", ", str.concat(str.from_f64((a as f64) / 255.0), ")"))))))))
+}
+
+pub fn get_computed_prop(st: Style, prop_in: str) -> str {
+    let p = url.lower_ascii(prop_in)
+    if str.eq(p, "writing-mode") == 1 || str.eq(p, "writingmode") == 1 {
+        if st.writing_mode == 1 { return "vertical-rl" }
+        if st.writing_mode == 2 { return "vertical-lr" }
+        if st.writing_mode == 3 { return "sideways-rl" }
+        if st.writing_mode == 4 { return "sideways-lr" }
+        return "horizontal-tb"
+    }
+    if str.eq(p, "text-orientation") == 1 || str.eq(p, "textorientation") == 1 {
+        if st.text_orientation == 1 { return "upright" }
+        if st.text_orientation == 2 { return "sideways" }
+        return "mixed"
+    }
+    if str.eq(p, "direction") == 1 { return if st.direction == 1 { "rtl" } else { "ltr" } }
+    if str.eq(p, "word-break") == 1 || str.eq(p, "wordbreak") == 1 {
+        if st.word_break == 1 { return "break-all" }
+        if st.word_break == 2 { return "keep-all" }
+        if st.word_break == 3 { return "break-word" }
+        return "normal"
+    }
+    if str.eq(p, "overflow-wrap") == 1 || str.eq(p, "overflowwrap") == 1 || str.eq(p, "word-wrap") == 1 || str.eq(p, "wordwrap") == 1 {
+        if st.overflow_wrap == 1 { return "break-word" }
+        if st.overflow_wrap == 2 { return "anywhere" }
+        return "normal"
+    }
+    if str.eq(p, "line-break") == 1 || str.eq(p, "linebreak") == 1 {
+        if st.line_break == 1 { return "loose" }
+        if st.line_break == 2 { return "normal" }
+        if st.line_break == 3 { return "strict" }
+        if st.line_break == 4 { return "anywhere" }
+        return "auto"
+    }
+    if str.eq(p, "white-space") == 1 || str.eq(p, "whitespace") == 1 {
+        if st.white_space == 1 { return "nowrap" }
+        if st.white_space == 2 { return "pre" }
+        if st.white_space == 3 { return "pre-wrap" }
+        if st.white_space == 4 { return "pre-line" }
+        if st.white_space == 5 { return "break-spaces" }
+        return "normal"
+    }
+    if str.eq(p, "font-style") == 1 || str.eq(p, "fontstyle") == 1 { return if st.font_italic == 1 { "italic" } else { "normal" } }
+    if str.eq(p, "font-weight") == 1 || str.eq(p, "fontweight") == 1 { return str.from_i64(st.font_weight) }
+    if str.eq(p, "font-size") == 1 || str.eq(p, "fontsize") == 1 { return str.concat(str.from_i64((st.font_size + 0.5) as i64), "px") }
+    if str.eq(p, "font-family") == 1 || str.eq(p, "fontfamily") == 1 { return st.font_family_raw }
+    if str.eq(p, "text-align") == 1 || str.eq(p, "textalign") == 1 {
+        if st.text_align == 1 { return "center" }
+        if st.text_align == 2 { return "right" }
+        if st.text_align == 3 { return "justify" }
+        return "start"
+    }
+    if str.eq(p, "text-transform") == 1 || str.eq(p, "texttransform") == 1 {
+        if st.text_transform == 1 { return "uppercase" }
+        if st.text_transform == 2 { return "lowercase" }
+        if st.text_transform == 3 { return "capitalize" }
+        return "none"
+    }
+    if str.eq(p, "text-indent") == 1 || str.eq(p, "textindent") == 1 { return str.concat(str.from_i64((st.text_indent + 0.5) as i64), "px") }
+    if str.eq(p, "display") == 1 {
+        if st.display == DISP_NONE { return "none" }
+        if st.display == DISP_BLOCK { return "block" }
+        if st.display == DISP_INLINE_BLOCK { return "inline-block" }
+        if st.display == DISP_FLEX { return "flex" }
+        if st.display == DISP_INLINE_FLEX { return "inline-flex" }
+        if st.display == DISP_GRID { return "grid" }
+        if st.display == DISP_TABLE { return "table" }
+        if st.display == DISP_TABLE_ROW { return "table-row" }
+        if st.display == DISP_TABLE_CELL { return "table-cell" }
+        if st.display == DISP_LIST_ITEM { return "list-item" }
+        return "inline"
+    }
+    if str.eq(p, "position") == 1 {
+        if st.position == POS_RELATIVE { return "relative" }
+        if st.position == POS_ABSOLUTE { return "absolute" }
+        if st.position == POS_FIXED { return "fixed" }
+        if st.position == POS_STICKY { return "sticky" }
+        return "static"
+    }
+    if str.eq(p, "visibility") == 1 { return if st.visibility == 1 { "hidden" } else { "visible" } }
+    if str.eq(p, "color") == 1 { return rgb_str(st.color) }
+    if str.eq(p, "background-color") == 1 || str.eq(p, "backgroundcolor") == 1 { return rgb_str(st.bg_color) }
+    if str.eq(p, "width") == 1 && st.width_u == UNIT_PX { return str.concat(str.from_i64((st.width + 0.5) as i64), "px") }
+    if str.eq(p, "height") == 1 && st.height_u == UNIT_PX { return str.concat(str.from_i64((st.height + 0.5) as i64), "px") }
+    ""
 }
