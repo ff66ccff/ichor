@@ -11,7 +11,9 @@
 //   - Acyclic native host bridge (builtin_id >= 1000 dispatched to host_fn)
 
 use std.os as pos
+use std.encoding as enc
 use ivim.val as V
+use ivim.mpack as MP
 use ivim.utf8 as U
 use ivim.regex as RX
 use ivim.state as ST
@@ -212,6 +214,7 @@ const BI_DBG_TB: i64      = 242
 const BI_DBG_GETINFO: i64 = 243
 const BI_DBG_GETUPV: i64  = 244
 const BI_DBG_NOOP: i64    = 245
+const BI_DBG_SETUPV: i64  = 246
 const BI_PKG_LOAD_PRE: i64 = 250
 const BI_PKG_LOAD_LUA: i64 = 251
 const BI_PKG_LOADLIB: i64  = 252
@@ -305,6 +308,7 @@ static mut g_bc_kstr: StrVec = 0
 static mut g_bc_p_cstart: Vec[i64] = 0
 static mut g_bc_p_clen: Vec[i64] = 0
 static mut g_bc_p_kstart: Vec[i64] = 0
+static mut g_bc_p_klen: Vec[i64] = 0
 static mut g_bc_p_nparams: Vec[i64] = 0
 static mut g_bc_p_isva: Vec[i64] = 0
 static mut g_bc_p_maxregs: Vec[i64] = 0
@@ -312,6 +316,7 @@ static mut g_bc_p_uvstart: Vec[i64] = 0
 static mut g_bc_p_uvcnt: Vec[i64] = 0
 static mut g_bc_uv_isloc: Vec[i64] = 0
 static mut g_bc_uv_idx: Vec[i64] = 0
+static mut g_bc_uv_name: StrVec = 0
 static mut g_bc_regs: Vec[i64] = 0
 static mut g_bc_sp: i64 = 0
 static mut g_bc_top: i64 = 0
@@ -333,6 +338,8 @@ static mut g_cc_uv_name: StrVec = 0
 static mut g_cc_uv_isloc: Vec[i64] = 0
 static mut g_cc_uv_idx: Vec[i64] = 0
 static mut g_cc_code: Vec[i64] = 0
+static mut g_cc_line: Vec[i64] = 0
+static mut g_cc_cur_line: i64 = 1
 static mut g_cc_code_off: Vec[i64] = 0
 static mut g_cc_k: Vec[i64] = 0
 static mut g_cc_kstr: StrVec = 0
@@ -344,10 +351,13 @@ static mut g_cc_brk_pcs: Vec[i64] = 0
 static mut g_cc_brk_depth: Vec[i64] = 0
 static mut g_cc_loop_depth: i64 = 0
 static mut g_cc_fail: i64 = 0
+static mut g_bc_line: Vec[i64] = 0
 
 // Call stack source tracking (for debug.getinfo(level, what))
 static mut g_stack_src: StrVec = 0
 static mut g_stack_fn: Vec[i64] = 0
+static mut g_stack_line: Vec[i64] = 0
+static mut g_stack_tail: Vec[i64] = 0
 static mut g_err_stack: StrVec = 0
 static mut g_cur_co: i64 = -1
 
@@ -374,6 +384,7 @@ static mut g_yield_flag: i64 = 0
 static mut g_goto_lbl: str = ""
 static mut g_err_flag: i64 = 0
 static mut g_err_val: i64 = 0
+static mut g_err_is_syntax: i64 = 0
 static mut g_call_depth: i64 = 0
 static mut g_mret: Vec[i64] = 0
 static mut g_rng_state: i64 = 123456789
@@ -401,7 +412,38 @@ pub fn push_mret(v: i64) { g_mret.push(v) }
 pub fn mret_len() -> i64 { g_mret.len() }
 pub fn mret_get(i: i64) -> i64 { if i < 0 || i >= g_mret.len() { return VID_NIL }; g_mret[i] }
 pub fn has_err() -> i64 { g_err_flag }
+pub fn err_is_syntax() -> i64 { g_err_is_syntax }
 pub fn err_str() -> str { if g_err_flag == 0 { return "" }; V.as_str(g_err_val) }
+pub fn err_str_vim(chunk_lbl: str, host: fn(i64, i64) -> i64) -> str {
+    if g_err_flag == 0 { return "" }
+    let ev = g_err_val
+    let k = V.kind(ev)
+    if k == VK_NIL || k == VK_VIM_NIL { return "nil" }
+    if k == VK_BOOL { return if V.as_bool_i64(ev) == 1 { "true" } else { "false" } }
+    if k == VK_INT || k == VK_FLOAT {
+        return str.concat("[string \"", str.concat(chunk_lbl, str.concat("\"]:0: ", V.as_str(ev))))
+    }
+    if k == VK_STR {
+        let s = V.raw_str(ev)
+        if str.starts_with(s, "[string ") == 1 { return s }
+        return str.concat("[string \"", str.concat(chunk_lbl, str.concat("\"]:0: ", s)))
+    }
+    if k == VK_TABLE {
+        let mm = get_mm(ev, "__tostring")
+        if V.kind(mm) == VK_FUNC {
+            let saved_f = g_err_flag; let saved_v = g_err_val; let saved_sy = g_err_is_syntax
+            clear_err()
+            let ca = V.mk_list(); V.tbl_set_i(ca, 1, ev); V.tbl_set_argn(ca, 1)
+            let rv = call_val(mm, ca, host)
+            let failed = g_err_flag
+            g_err_flag = saved_f; g_err_val = saved_v; g_err_is_syntax = saved_sy
+            if failed == 1 || V.kind(rv) != VK_STR { return "[UNPRINTABLE ERROR]" }
+            return V.raw_str(rv)
+        }
+        return str.concat("table: 0x", str.from_i64(V.tbl_id(ev) + 100000))
+    }
+    V.as_str(ev)
+}
 fn snap_err_stack() {
     g_err_stack.clear()
     var i = g_stack_src.len() - 1
@@ -413,10 +455,40 @@ fn snap_err_stack() {
 }
 pub fn raise_err(msg: str) { g_err_flag = 1; g_err_val = V.mk_str(msg); snap_err_stack() }
 pub fn raise_err_val(v: i64) { g_err_flag = 1; g_err_val = v; snap_err_stack() }
-pub fn clear_err() { g_err_flag = 0; g_err_val = VID_NIL }
+pub fn clear_err() { g_err_flag = 0; g_err_val = VID_NIL; g_err_is_syntax = 0 }
 pub fn globals() -> i64 { init(); g_G }
 pub fn pkg_loaded() -> i64 { init(); g_pkg_loaded }
 pub fn pkg_preload() -> i64 { init(); g_pkg_preload }
+
+pub fn cur_user_src() -> str {
+    var i = g_stack_src.len() - 1
+    while i >= 0 {
+        let s = g_stack_src.get(i)
+        if str.len(s) > 1 && str.byte_at(s, 0) == 64 {
+            let p = str.slice(s, 1, str.len(s))
+            if str.contains(p, "/runtime/lua/vim/") == 0 {
+                return p
+            }
+        }
+        i -= 1
+    }
+    ""
+}
+
+pub fn cur_user_line() -> i64 {
+    var i = g_stack_src.len() - 1
+    while i >= 0 {
+        let s = g_stack_src.get(i)
+        if str.len(s) > 1 && str.byte_at(s, 0) == 64 {
+            let p = str.slice(s, 1, str.len(s))
+            if str.contains(p, "/runtime/lua/vim/") == 0 {
+                return if i < g_stack_line.len() { g_stack_line[i] } else { 1 }
+            }
+        }
+        i -= 1
+    }
+    0
+}
 
 // ===========================================================================
 // Environment Helpers (Zero-Allocation Flat Lexical Scope Pool!)
@@ -513,11 +585,14 @@ pub fn init() {
     g_cl_uvs = Vec.with_capacity(512)
     g_uv_val = Vec.with_capacity(512)
     g_bc_code = Vec.with_capacity(8192)
+    g_bc_line = Vec.with_capacity(8192)
+    g_cc_line = Vec.with_capacity(1024)
     g_bc_k = Vec.with_capacity(2048)
     g_bc_kstr = StrVec.with_capacity(2048)
     g_bc_p_cstart = Vec.with_capacity(256)
     g_bc_p_clen = Vec.with_capacity(256)
     g_bc_p_kstart = Vec.with_capacity(256)
+    g_bc_p_klen = Vec.with_capacity(256)
     g_bc_p_nparams = Vec.with_capacity(256)
     g_bc_p_isva = Vec.with_capacity(256)
     g_bc_p_maxregs = Vec.with_capacity(256)
@@ -525,6 +600,7 @@ pub fn init() {
     g_bc_p_uvcnt = Vec.with_capacity(256)
     g_bc_uv_isloc = Vec.with_capacity(512)
     g_bc_uv_idx = Vec.with_capacity(512)
+    g_bc_uv_name = StrVec.with_capacity(512)
     g_bc_regs = Vec.with_capacity(4096)
     g_bc_sp = 0
     g_bc_top = 0
@@ -557,6 +633,8 @@ pub fn init() {
     g_cc_fail = 0
     g_stack_src = StrVec.with_capacity(64)
     g_stack_fn = Vec.with_capacity(64)
+    g_stack_line = Vec.with_capacity(64)
+    g_stack_tail = Vec.with_capacity(64)
     g_err_stack = StrVec.with_capacity(32)
     g_cur_co = -1
     g_co_fn = Vec.with_capacity(32)
@@ -694,7 +772,6 @@ pub fn init() {
     reg_bi(itbl, "write", BI_IO_WRITE); reg_bi(itbl, "close", BI_IO_FCLOSE)
     reg_bi(itbl, "lines", BI_IO_LINES)
     reg_bi(itbl, "flush", BI_COLLECT)
-    V.tbl_set_s(g_G, "io", itbl)
     g_fh_mt = V.mk_table()
     let fh_idx = V.mk_table()
     reg_bi(fh_idx, "read", BI_IO_FREAD); reg_bi(fh_idx, "write", BI_IO_FWRITE)
@@ -702,6 +779,13 @@ pub fn init() {
     reg_bi(fh_idx, "seek", BI_IO_FSEEK)
     reg_bi(fh_idx, "flush", BI_COLLECT)
     V.tbl_set_s(g_fh_mt, "__index", fh_idx)
+    let f_stdin = V.mk_table(); V.tbl_set_s(f_stdin, "__fh", V.mk_int(-1)); V.tbl_set_mt(f_stdin, g_fh_mt)
+    let f_stdout = V.mk_table(); V.tbl_set_s(f_stdout, "__fh", V.mk_int(-2)); V.tbl_set_mt(f_stdout, g_fh_mt)
+    let f_stderr = V.mk_table(); V.tbl_set_s(f_stderr, "__fh", V.mk_int(-3)); V.tbl_set_mt(f_stderr, g_fh_mt)
+    V.tbl_set_s(itbl, "stdin", f_stdin)
+    V.tbl_set_s(itbl, "stdout", f_stdout)
+    V.tbl_set_s(itbl, "stderr", f_stderr)
+    V.tbl_set_s(g_G, "io", itbl)
 
     // coroutine
     let ctbl = V.mk_table()
@@ -716,7 +800,7 @@ pub fn init() {
     reg_bi(dtbl, "traceback", BI_DBG_TB)
     reg_bi(dtbl, "getinfo", BI_DBG_GETINFO)
     reg_bi(dtbl, "getupvalue", BI_DBG_GETUPV)
-    reg_bi(dtbl, "setupvalue", BI_DBG_NOOP)
+    reg_bi(dtbl, "setupvalue", BI_DBG_SETUPV)
     reg_bi(dtbl, "getlocal", BI_DBG_NOOP)
     reg_bi(dtbl, "sethook", BI_DBG_NOOP)
     V.tbl_set_s(g_G, "debug", dtbl)
@@ -797,7 +881,12 @@ pub fn lua_index_s(obj: i64, key: str, host: fn(i64, i64) -> i64) -> i64 {
             if V.kind(v) != VK_NIL { return v }
         }
         let mm = get_mm(cur, "__index")
-        if V.kind(mm) == VK_NIL { return VID_NIL }
+        if V.kind(mm) == VK_NIL {
+            if V.kind(cur) != VK_TABLE {
+                raise_err(str.concat("attempt to index a ", str.concat(V.lua_type_name(cur), " value")))
+            }
+            return VID_NIL
+        }
         if V.kind(mm) == VK_FUNC {
             let args = V.mk_list()
             V.tbl_set_i(args, 1, cur)
@@ -850,7 +939,12 @@ pub fn lua_index(obj: i64, key: i64, host: fn(i64, i64) -> i64) -> i64 {
             if V.kind(v) != VK_NIL { return v }
         }
         let mm = get_mm(cur, "__index")
-        if V.kind(mm) == VK_NIL { return VID_NIL }
+        if V.kind(mm) == VK_NIL {
+            if V.kind(cur) != VK_TABLE {
+                raise_err(str.concat("attempt to index a ", str.concat(V.lua_type_name(cur), " value")))
+            }
+            return VID_NIL
+        }
         if V.kind(mm) == VK_FUNC {
             let args = V.mk_list()
             V.tbl_set_i(args, 1, cur)
@@ -1364,6 +1458,7 @@ fn eval_block(blk: i64, parent_eid: i64, own_env: i64, host: fn(i64, i64) -> i64
 
 fn eval_stmt(st: i64, eid: i64, host: fn(i64, i64) -> i64) {
     if g_err_flag == 1 || g_yield_flag == 1 || st < 0 { return }
+    if g_stack_line.len() > 0 { g_stack_line[g_stack_line.len() - 1] = LP.nline(st) }
     let k = LP.nk(st)
     if k == LN_BLK { eval_block(st, eid, -1, host); return }
     if k == LN_EXPR_ST { let _ = eval_expr(LP.na(st), eid, host); return }
@@ -1679,10 +1774,14 @@ pub fn call_val(fn_vid: i64, args_vid: i64, host: fn(i64, i64) -> i64) -> i64 {
         g_mret.clear()
         g_stack_src.push(g_cl_src.get(cid))
         g_stack_fn.push(fn_vid)
+        g_stack_line.push(LP.nline(ast))
+        g_stack_tail.push(0)
         let body_blk = if is_chunk == 1 { ast } else { LP.na(ast) }
         eval_block(body_blk, penv, fe, host)
         let _ = g_stack_src.pop()
         let _ = g_stack_fn.pop()
+        let _ = g_stack_line.pop()
+        let _ = g_stack_tail.pop()
         if g_ret_flag == 1 && g_mret.len() > 0 { res = g_mret[0] }
         else if g_ret_flag == 0 && g_yield_flag == 0 { g_mret.clear(); res = VID_NIL }
         g_ret_flag = saved_ret
@@ -1695,6 +1794,9 @@ pub fn call_val(fn_vid: i64, args_vid: i64, host: fn(i64, i64) -> i64) -> i64 {
                 let _ = g_eb_name.pop(); let _ = g_eb_val.pop(); let _ = g_eb_next.pop()
             }
         }
+    } else if fid >= 1000000 {
+        // Standalone closure-backed string.gmatch iterator (works with or without for-in state arg!)
+        res = call_gmatch_iter(fid - 1000000)
     } else if fid >= 1000 {
         // Neovim Host API / vim.* builtin!
         g_mret.clear()
@@ -1711,6 +1813,31 @@ pub fn call_val(fn_vid: i64, args_vid: i64, host: fn(i64, i64) -> i64) -> i64 {
 // ===========================================================================
 // Lua 5.1 / LuaJIT Standard Library Implementation
 // ===========================================================================
+fn call_gmatch_iter(slot: i64) -> i64 {
+    g_mret.clear()
+    if slot < 0 || slot >= g_gm_pos.len() { g_mret.push(VID_NIL); return VID_NIL }
+    let gs = g_gm_str.get(slot)
+    let gp = g_gm_pat.get(slot)
+    let gi = g_gm_pos[slot]
+    let gsl = str.len(gs)
+    if gi > gsl { g_mret.push(VID_NIL); return VID_NIL }
+    var mo = Vec.with_capacity(2); mo.push(0); mo.push(0)
+    if RX.lua_pat_find(gs, gp, gi, mo) == 0 {
+        g_gm_pos[slot] = gsl + 1
+        g_mret.push(VID_NIL)
+        return VID_NIL
+    }
+    g_gm_pos[slot] = if mo[1] == mo[0] { mo[1] + 1 } else { mo[1] }
+    if RX.lua_pat_ncap() == 0 {
+        let r = V.mk_str(str.slice(gs, mo[0], mo[1]))
+        g_mret.push(r)
+        return r
+    }
+    var ci: i64 = 0
+    while ci < RX.lua_pat_ncap() { g_mret.push(lua_cap_val(gs, ci)); ci += 1 }
+    g_mret[0]
+}
+
 fn call_stdlib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
     let n = args_len(args)
     let a1 = V.tbl_get_i(args, 1)
@@ -1822,10 +1949,43 @@ fn call_stdlib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
         if V.kind(a1) == VK_TABLE { V.tbl_set_mt(a1, if V.kind(a2) == VK_TABLE { a2 } else { 0 }) }
         set_mret1(a1); return a1
     }
-    if fid == BI_ERROR { raise_err_val(if n >= 1 { a1 } else { V.mk_str("error") }); return VID_NIL }
+    if fid == BI_ERROR {
+        if n < 1 { raise_err_val(V.mk_str("error")); return VID_NIL }
+        let lvl = if n >= 2 && V.kind(a2) == VK_INT { V.as_int(a2) } else { 1 }
+        if lvl > 0 && V.kind(a1) == VK_STR {
+            var idx = g_stack_src.len() - 1
+            var rem = lvl
+            while idx >= 0 {
+                if idx >= g_stack_tail.len() || g_stack_tail[idx] == 0 {
+                    rem -= 1
+                    if rem == 0 { break }
+                }
+                idx -= 1
+            }
+            if idx >= 0 && idx < g_stack_src.len() {
+                let raw_s = g_stack_src.get(idx)
+                let disp_s = if str.len(raw_s) > 1 && str.byte_at(raw_s, 0) == 64 { str.slice(raw_s, 1, str.len(raw_s)) }
+                             else if str.len(raw_s) > 1 && str.byte_at(raw_s, 0) == 61 { str.slice(raw_s, 1, str.len(raw_s)) }
+                             else { raw_s }
+                let ln = if idx < g_stack_line.len() { g_stack_line[idx] } else { 1 }
+                raise_err_val(V.mk_str(str.concat(disp_s, str.concat(":", str.concat(str.from_i64(ln), str.concat(": ", V.raw_str(a1)))))))
+                return VID_NIL
+            }
+        }
+        raise_err_val(a1); return VID_NIL
+    }
     if fid == BI_ASSERT {
         if V.is_truthy_lua(a1) == 0 {
-            raise_err_val(if n >= 2 { a2 } else { V.mk_str("assertion failed!") })
+            let msg_v = if n >= 2 { a2 } else { V.mk_str("assertion failed!") }
+            if V.kind(msg_v) == VK_STR && g_stack_src.len() >= 1 {
+                let idx = g_stack_src.len() - 1
+                let raw_s = g_stack_src.get(idx)
+                let disp_s = if str.len(raw_s) > 1 && (str.byte_at(raw_s, 0) == 64 || str.byte_at(raw_s, 0) == 61) { str.slice(raw_s, 1, str.len(raw_s)) } else { raw_s }
+                let ln = if idx < g_stack_line.len() { g_stack_line[idx] } else { 1 }
+                raise_err_val(V.mk_str(str.concat(disp_s, str.concat(":", str.concat(str.from_i64(ln), str.concat(": ", V.raw_str(msg_v)))))))
+                return VID_NIL
+            }
+            raise_err_val(msg_v)
             return VID_NIL
         }
         g_mret.clear()
@@ -1881,8 +2041,13 @@ fn call_stdlib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
             code = V.as_str(a1)
         }
         let cname = if n >= 2 && V.kind(a2) == VK_STR { V.raw_str(a2) } else { "=(load)" }
-        let blk = LP.parse_chunk(code)
         g_mret.clear()
+        if bc_is_dumped(code) == 1 {
+            let fn_bc = bc_undump_closure(code, cname)
+            if fn_bc == VID_NIL { g_mret.push(VID_NIL); g_mret.push(V.mk_str("invalid bytecode chunk")); return VID_NIL }
+            g_mret.push(fn_bc); return fn_bc
+        }
+        let blk = LP.parse_chunk(code)
         if blk < 0 { g_mret.push(VID_NIL); g_mret.push(V.mk_str(LP.parse_err())); return VID_NIL }
         let fn_n = make_chunk_closure_named(blk, cname)
         g_mret.push(fn_n); return fn_n
@@ -2066,20 +2231,68 @@ fn call_stdlib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
             V.tbl_set_s(info, "currentline", V.mk_int(-1))
             set_mret1(info); return info
         }
-        let idx = g_stack_src.len() - lv
+        var idx = g_stack_src.len() - 1
+        var rem = lv
+        while idx >= 0 {
+            if idx >= g_stack_tail.len() || g_stack_tail[idx] == 0 {
+                rem -= 1
+                if rem == 0 { break }
+            }
+            idx -= 1
+        }
         if idx < 0 || idx >= g_stack_src.len() { set_mret1(VID_NIL); return VID_NIL }
         let src = g_stack_src.get(idx)
+        let cur_ln = if idx < g_stack_line.len() { g_stack_line[idx] } else { 1 }
         V.tbl_set_s(info, "source", V.mk_str(src))
         V.tbl_set_s(info, "short_src", V.mk_str(src))
         V.tbl_set_s(info, "what", V.mk_str("Lua"))
         V.tbl_set_s(info, "linedefined", V.mk_int(1))
         V.tbl_set_s(info, "lastlinedefined", V.mk_int(1))
-        V.tbl_set_s(info, "currentline", V.mk_int(1))
+        V.tbl_set_s(info, "currentline", V.mk_int(cur_ln))
         V.tbl_set_s(info, "nups", V.mk_int(0))
         if V.kind(g_stack_fn[idx]) == VK_FUNC { V.tbl_set_s(info, "func", g_stack_fn[idx]) }
         set_mret1(info); return info
     }
-    if fid == BI_DBG_GETUPV || fid == BI_DBG_NOOP { set_mret1(VID_NIL); return VID_NIL }
+    if fid == BI_DBG_GETUPV {
+        g_mret.clear()
+        if V.kind(a1) == VK_FUNC {
+            let fn_id = V.func_id(a1)
+            let ui = V.as_int(a2)
+            if fn_id < 0 && ui >= 1 {
+                let cid = (0 - fn_id) - 1
+                let pid = g_cl_proto[cid]
+                if pid >= 0 && ui <= g_bc_p_uvcnt[pid] {
+                    let uvs = g_bc_p_uvstart[pid]
+                    let cl_uo = g_cl_uv_off[cid]
+                    let unm = V.mk_str(g_bc_uv_name.get(uvs + ui - 1))
+                    let uval = g_uv_val[g_cl_uvs[cl_uo + ui - 1]]
+                    g_mret.push(unm); g_mret.push(uval)
+                    return unm
+                }
+            }
+        }
+        g_mret.push(VID_NIL); return VID_NIL
+    }
+    if fid == BI_DBG_SETUPV {
+        g_mret.clear()
+        if V.kind(a1) == VK_FUNC {
+            let fn_id = V.func_id(a1)
+            let ui = V.as_int(a2)
+            if fn_id < 0 && ui >= 1 {
+                let cid = (0 - fn_id) - 1
+                let pid = g_cl_proto[cid]
+                if pid >= 0 && ui <= g_bc_p_uvcnt[pid] {
+                    let uvs = g_bc_p_uvstart[pid]
+                    let cl_uo = g_cl_uv_off[cid]
+                    g_uv_val[g_cl_uvs[cl_uo + ui - 1]] = a3
+                    let unm = V.mk_str(g_bc_uv_name.get(uvs + ui - 1))
+                    g_mret.push(unm); return unm
+                }
+            }
+        }
+        g_mret.push(VID_NIL); return VID_NIL
+    }
+    if fid == BI_DBG_NOOP { set_mret1(VID_NIL); return VID_NIL }
     if fid == BI_DBG_TB {
         var sb = StringBuilder.with_capacity(128)
         let msg_v = if n >= 1 && V.kind(a1) == VK_THREAD { if n >= 2 { a2 } else { VID_NIL } } else { a1 }
@@ -2279,12 +2492,12 @@ fn call_str_lib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
     }
     if fid == BI_STR_GMATCH {
         let pat = V.as_str(V.tbl_get_i(args, 2))
-        let st = V.mk_table()
-        V.tbl_set_s(st, "s", V.mk_str(s))
-        V.tbl_set_s(st, "p", V.mk_str(pat))
-        V.tbl_set_s(st, "i", V.mk_int(0))
-        let it = V.mk_func(BI_GMATCH_IT, "gmatch_it")
-        g_mret.clear(); g_mret.push(it); g_mret.push(st); g_mret.push(VID_NIL)
+        let slot = g_gm_pos.len()
+        g_gm_str.push(s)
+        g_gm_pat.push(pat)
+        g_gm_pos.push(0)
+        let it = V.mk_func(1000000 + slot, "gmatch_it")
+        g_mret.clear(); g_mret.push(it)
         return it
     }
     if fid == BI_GMATCH_IT {
@@ -2297,7 +2510,7 @@ fn call_str_lib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
         if gi > gsl { g_mret.push(VID_NIL); return VID_NIL }
         var mo = Vec.with_capacity(2); mo.push(0); mo.push(0)
         if RX.lua_pat_find(gs, gp, gi, mo) == 0 { g_mret.push(VID_NIL); return VID_NIL }
-        V.tbl_set_s(st, "i", V.mk_int(if mo[1] == gi { gi + 1 } else { mo[1] }))
+        V.tbl_set_s(st, "i", V.mk_int(if mo[1] == mo[0] { mo[1] + 1 } else { mo[1] }))
         if RX.lua_pat_ncap() == 0 {
             let r = V.mk_str(str.slice(gs, mo[0], mo[1]))
             g_mret.push(r); return r
@@ -2371,6 +2584,18 @@ fn call_str_lib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
         set_mret1(out_s); return out_s
     }
     if fid == BI_STR_DUMP {
+        let f_arg = V.tbl_get_i(args, 1)
+        if V.kind(f_arg) == VK_FUNC {
+            let fn_id = V.func_id(f_arg)
+            if fn_id < 0 {
+                let cid = (0 - fn_id) - 1
+                let pid = g_cl_proto[cid]
+                if pid >= 0 {
+                    let dumped = V.mk_str(bc_dump_proto(pid))
+                    set_mret1(dumped); return dumped
+                }
+            }
+        }
         raise_err("unable to dump given function")
         return VID_NIL
     }
@@ -2497,12 +2722,33 @@ pub fn lua_str_format(fmt: str, args: i64, start_arg: i64, host: fn(i64, i64) ->
             }
             qsb.push_byte(34)
             piece = qsb.finish()
-        } else if sp == 100 || sp == 105 || sp == 117 { // %d %i %u
-            piece = str.from_i64(V.as_int(av))
-        } else if sp == 120 { piece = int_to_base(V.as_int(av), 16, 0) }
-        else if sp == 88 { piece = int_to_base(V.as_int(av), 16, 1) }
-        else if sp == 111 { piece = int_to_base(V.as_int(av), 8, 0) }
-        else if sp == 99 { piece = U.utf8_encode(V.as_int(av) & 255) }
+        } else if sp == 100 || sp == 105 || sp == 117 || sp == 120 || sp == 88 || sp == 111 { // %d %i %u %x %X %o
+            let iv = V.as_int(av)
+            var raw = if sp == 120 { int_to_base(iv, 16, 0) }
+                      else if sp == 88 { int_to_base(iv, 16, 1) }
+                      else if sp == 111 { int_to_base(iv, 8, 0) }
+                      else { str.from_i64(iv) }
+            if prec == 0 && iv == 0 {
+                raw = ""
+            } else if prec > 0 {
+                let is_neg = if str.len(raw) > 0 && str.byte_at(raw, 0) == 45 { 1 } else { 0 }
+                let digs = if is_neg == 1 { str.slice(raw, 1, str.len(raw)) } else { raw }
+                if prec > str.len(digs) {
+                    var psb = StringBuilder.with_capacity(prec + 2)
+                    if is_neg == 1 { psb.push_byte(45) }
+                    var pz = prec - str.len(digs)
+                    while pz > 0 { psb.push_byte(48); pz -= 1 }
+                    psb.push_str(digs)
+                    raw = psb.finish()
+                }
+            }
+            if prec >= 0 { pad_zero = 0 }
+            piece = raw
+        } else if sp == 99 {
+            var csb = StringBuilder.with_capacity(1)
+            csb.push_byte(V.as_int(av) & 255)
+            piece = csb.finish()
+        }
         else if sp == 102 { // %f with optional precision
             let fv = V.as_float(av)
             let p = if prec >= 0 { prec } else { 6 }
@@ -2542,7 +2788,32 @@ fn call_tbl_lib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
         set_mret1(VID_NIL); return VID_NIL
     }
     if fid == BI_TBL_REM {
-        let p = if n >= 2 && V.kind(V.tbl_get_i(args, 2)) != VK_NIL { V.as_int(V.tbl_get_i(args, 2)) } else { 0 }
+        let has_p = if n >= 2 && V.kind(V.tbl_get_i(args, 2)) != VK_NIL { 1 } else { 0 }
+        let p = if has_p == 1 { V.as_int(V.tbl_get_i(args, 2)) } else { 0 }
+        var hi = V.tbl_len(t)
+        if has_p == 1 && p >= 1 {
+            // LuaJIT #t border can extend past interior nils in dense array constructions like { pcall(f) }
+            var mx = hi
+            var e = V.tbl_first_ent(t)
+            while e >= 0 {
+                let kv = V.ent_key(e)
+                if V.kind(kv) == VK_INT {
+                    let ki = V.as_int(kv)
+                    if ki > mx && ki <= hi + 64 { mx = ki }
+                }
+                e = V.tbl_next_ent(e)
+            }
+            if mx > hi {
+                let old = V.tbl_get_i(t, p)
+                var i = p
+                while i < mx {
+                    V.tbl_set_i(t, i, V.tbl_get_i(t, i + 1))
+                    i += 1
+                }
+                V.tbl_set_i(t, mx, VID_NIL)
+                set_mret1(old); return old
+            }
+        }
         let r = V.tbl_remove_at(t, p)
         set_mret1(r); return r
     }
@@ -2797,12 +3068,42 @@ fn call_os_lib(fid: i64, args: i64) -> i64 {
     let a2 = V.tbl_get_i(args, 2)
     var r = VID_NIL
     if fid == BI_OS_CLOCK { r = V.mk_float(((pos.epoch_ms() - g_boot_ms) as f64) / 1000.0) }
-    else if fid == BI_OS_TIME { r = V.mk_int(pos.epoch_ms() / 1000) }
+    else if fid == BI_OS_TIME {
+        if V.kind(a1) == VK_TABLE {
+            let yv = V.tbl_get_s(a1, "year")
+            let mv = V.tbl_get_s(a1, "month")
+            let dv = V.tbl_get_s(a1, "day")
+            if V.kind(yv) == VK_NIL || V.kind(mv) == VK_NIL || V.kind(dv) == VK_NIL {
+                r = VID_NIL
+            } else {
+                var y = V.as_int(yv)
+                let m = V.as_int(mv)
+                let d = V.as_int(dv)
+                let hv = V.tbl_get_s(a1, "hour")
+                let minv = V.tbl_get_s(a1, "min")
+                let secv = V.tbl_get_s(a1, "sec")
+                let hr = if V.kind(hv) != VK_NIL { V.as_int(hv) } else { 12 }
+                let mn = if V.kind(minv) != VK_NIL { V.as_int(minv) } else { 0 }
+                let sc = if V.kind(secv) != VK_NIL { V.as_int(secv) } else { 0 }
+                // Howard Hinnant days_from_civil (exact inverse of format_epoch_date!)
+                if m <= 2 { y -= 1 }
+                let era = (if y >= 0 { y } else { y - 399 }) / 400
+                let yoe = y - era * 400
+                let mp = m + (if m > 2 { -3 } else { 9 })
+                let doy = (153 * mp + 2) / 5 + d - 1
+                let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+                let days = era * 146097 + doe - 719468
+                r = V.mk_int(days * 86400 + hr * 3600 + mn * 60 + sc)
+            }
+        } else {
+            r = V.mk_int(pos.epoch_ms() / 1000)
+        }
+    }
     else if fid == BI_OS_DIFF { r = V.mk_int(V.as_int(a1) - V.as_int(a2)) }
     else if fid == BI_OS_DATE {
         let fmt = if V.kind(a1) == VK_STR { V.raw_str(a1) } else { "%c" }
         let ts = if V.kind(a2) == VK_INT || V.kind(a2) == VK_FLOAT { V.as_int(a2) } else { pos.epoch_ms() / 1000 }
-        r = format_epoch_date(fmt, ts)
+        r = V.format_epoch_date(fmt, ts)
     }
     else if fid == BI_OS_GETENV {
         let nm = V.as_str(a1)
@@ -2890,22 +3191,41 @@ fn call_io_lib(fid: i64, args: i64) -> i64 {
             let r = V.mk_str(ln); set_mret1(r); return r
         }
         if fid == BI_IO_FREAD {
-            let fmt = if n >= 2 { V.as_str(a2) } else { "*l" }
             let buf = g_fh_buf.get(id)
             let p = g_fh_pos[id]
             let bl = str.len(buf)
-            if str.eq(fmt, "*a") == 1 || str.eq(fmt, "a") == 1 {
+            if n >= 2 && (V.kind(a2) == VK_INT || V.kind(a2) == VK_FLOAT) {
+                let want = V.as_int(a2)
+                if want == 0 {
+                    let r = if p < bl { V.mk_str("") } else { VID_NIL }
+                    set_mret1(r); return r
+                }
+                if p >= bl { set_mret1(VID_NIL); return VID_NIL }
+                let e = if p + want > bl { bl } else { p + want }
+                g_fh_pos[id] = e
+                let r = V.mk_str(str.slice(buf, p, e)); set_mret1(r); return r
+            }
+            let fmt = if n >= 2 { V.as_str(a2) } else { "*l" }
+            if str.starts_with(fmt, "*a") == 1 || str.starts_with(fmt, "a") == 1 {
                 g_fh_pos[id] = bl
                 let r = V.mk_str(str.slice(buf, p, bl)); set_mret1(r); return r
             }
             if p >= bl { set_mret1(VID_NIL); return VID_NIL }
             var e = p
             while e < bl && str.byte_at(buf, e) != 10 { e += 1 }
-            let ln = str.slice(buf, p, e)
+            let keep_nl = if str.starts_with(fmt, "*L") == 1 || str.starts_with(fmt, "L") == 1 { 1 } else { 0 }
+            let end_s = if keep_nl == 1 && e < bl { e + 1 } else { e }
+            let ln = str.slice(buf, p, end_s)
             g_fh_pos[id] = if e < bl { e + 1 } else { bl }
             let r = V.mk_str(ln); set_mret1(r); return r
         }
         if fid == BI_IO_FWRITE {
+            if id == -2 || id == -3 {
+                let fd = if id == -2 { 1 } else { 2 }
+                var i: i64 = 2
+                while i <= n { let _ = pos.write_fd_str(fd, V.as_str(V.tbl_get_i(args, i))); i += 1 }
+                set_mret1(a1); return a1
+            }
             var cur = g_fh_buf.get(id)
             var i: i64 = 2
             while i <= n { cur = str.concat(cur, V.as_str(V.tbl_get_i(args, i))); i += 1 }
@@ -3024,9 +3344,13 @@ fn call_co_lib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
         let sv_cd = g_call_depth
         var sv_ss = StrVec.with_capacity(g_stack_src.len() + 1)
         var sv_sf = Vec.with_capacity(g_stack_fn.len() + 1)
+        var sv_sl = Vec.with_capacity(g_stack_line.len() + 1)
+        var sv_st = Vec.with_capacity(g_stack_tail.len() + 1)
         i = 0; while i < g_stack_src.len() { sv_ss.push(g_stack_src.get(i)); i += 1 }
         i = 0; while i < g_stack_fn.len() { sv_sf.push(g_stack_fn[i]); i += 1 }
-        g_stack_src.clear(); g_stack_fn.clear()
+        i = 0; while i < g_stack_line.len() { sv_sl.push(g_stack_line[i]); i += 1 }
+        i = 0; while i < g_stack_tail.len() { sv_st.push(g_stack_tail[i]); i += 1 }
+        g_stack_src.clear(); g_stack_fn.clear(); g_stack_line.clear(); g_stack_tail.clear()
 
         g_cur_co = a1
         g_ret_flag = 0; g_brk_flag = 0; g_yield_flag = 0
@@ -3081,9 +3405,11 @@ fn call_co_lib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
         g_ret_flag = sv_ret; g_brk_flag = sv_brk; g_yield_flag = sv_yf
         g_err_flag = sv_err; g_err_val = sv_ev
         g_call_depth = sv_cd
-        g_stack_src.clear(); g_stack_fn.clear()
+        g_stack_src.clear(); g_stack_fn.clear(); g_stack_line.clear(); g_stack_tail.clear()
         i = 0; while i < sv_ss.len() { g_stack_src.push(sv_ss.get(i)); i += 1 }
         i = 0; while i < sv_sf.len() { g_stack_fn.push(sv_sf[i]); i += 1 }
+        i = 0; while i < sv_sl.len() { g_stack_line.push(sv_sl[i]); i += 1 }
+        i = 0; while i < sv_st.len() { g_stack_tail.push(sv_st[i]); i += 1 }
 
         if had_err == 1 {
             g_mret.clear(); g_mret.push(VID_FALSE); g_mret.push(V.tbl_get_i(res_list, 1))
@@ -3120,9 +3446,13 @@ fn call_co_lib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
         let sv_cd = g_call_depth
         var ch_ss = StrVec.with_capacity(g_stack_src.len() + 1)
         var ch_sf = Vec.with_capacity(g_stack_fn.len() + 1)
+        var ch_sl = Vec.with_capacity(g_stack_line.len() + 1)
+        var ch_st = Vec.with_capacity(g_stack_tail.len() + 1)
         i = 0; while i < g_stack_src.len() { ch_ss.push(g_stack_src.get(i)); i += 1 }
         i = 0; while i < g_stack_fn.len() { ch_sf.push(g_stack_fn[i]); i += 1 }
-        g_stack_src.clear(); g_stack_fn.clear()
+        i = 0; while i < g_stack_line.len() { ch_sl.push(g_stack_line[i]); i += 1 }
+        i = 0; while i < g_stack_tail.len() { ch_st.push(g_stack_tail[i]); i += 1 }
+        g_stack_src.clear(); g_stack_fn.clear(); g_stack_line.clear(); g_stack_tail.clear()
 
         let mu = g_co_mu[cid]
         let cv_go = g_co_cv_go[cid]
@@ -3138,9 +3468,11 @@ fn call_co_lib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
 
         // Resumed! Restore child stack & unpack resume arguments into g_mret
         g_call_depth = sv_cd
-        g_stack_src.clear(); g_stack_fn.clear()
+        g_stack_src.clear(); g_stack_fn.clear(); g_stack_line.clear(); g_stack_tail.clear()
         i = 0; while i < ch_ss.len() { g_stack_src.push(ch_ss.get(i)); i += 1 }
         i = 0; while i < ch_sf.len() { g_stack_fn.push(ch_sf[i]); i += 1 }
+        i = 0; while i < ch_sl.len() { g_stack_line.push(ch_sl[i]); i += 1 }
+        i = 0; while i < ch_st.len() { g_stack_tail.push(ch_st[i]); i += 1 }
 
         let ra = g_co_xfer[cid]
         let ran = args_len(ra)
@@ -3163,9 +3495,16 @@ pub fn run_code(code: str, args_vid: i64, host: fn(i64, i64) -> i64) -> i64 {
 pub fn run_code_named(code: str, src_name: str, args_vid: i64, host: fn(i64, i64) -> i64) -> i64 {
     init()
     clear_err()
+    if bc_is_dumped(code) == 1 {
+        let fn_bc = bc_undump_closure(code, src_name)
+        if fn_bc == VID_NIL { raise_err("invalid bytecode chunk"); return VID_NIL }
+        let va0 = if V.kind(args_vid) == VK_TABLE { args_vid } else { V.mk_list() }
+        return call_val(fn_bc, va0, host)
+    }
     let blk = LP.parse_chunk(code)
     if blk < 0 {
         raise_err(LP.parse_err())
+        g_err_is_syntax = 1
         return VID_NIL
     }
     let va = if V.kind(args_vid) == VK_TABLE { args_vid } else { V.mk_list() }
@@ -3180,9 +3519,13 @@ pub fn run_code_named(code: str, src_name: str, args_vid: i64, host: fn(i64, i64
     g_mret.clear()
     g_stack_src.push(src_name)
     g_stack_fn.push(VID_NIL)
+    g_stack_line.push(1)
+    g_stack_tail.push(0)
     eval_block(blk, g_root_env, fe, host)
     let _ = g_stack_src.pop()
     let _ = g_stack_fn.pop()
+    let _ = g_stack_line.pop()
+    let _ = g_stack_tail.pop()
     let out = if g_ret_flag == 1 && g_mret.len() > 0 { g_mret[0] } else { VID_NIL }
     g_ret_flag = saved_ret; g_brk_flag = saved_brk
     out
@@ -3192,11 +3535,37 @@ pub fn eval_expr_code(code: str, args_vid: i64, host: fn(i64, i64) -> i64) -> i6
     init()
     clear_err()
     let blk = LP.parse_expr_or_chunk(code)
-    if blk < 0 { raise_err(LP.parse_err()); return VID_NIL }
+    if blk < 0 { g_err_is_syntax = 1; raise_err(LP.parse_err()); return VID_NIL }
     let va = if V.kind(args_vid) == VK_TABLE { args_vid } else { V.mk_list() }
     let pid = bc_compile_chunk(blk)
     if pid >= 0 {
         return bc_exec_chunk(pid, "=[expr]", va, host)
+    }
+    let fe = new_env(g_root_env, va)
+    let saved_ret = g_ret_flag
+    let saved_brk = g_brk_flag
+    g_ret_flag = 0; g_brk_flag = 0
+    g_mret.clear()
+    eval_block(blk, g_root_env, fe, host)
+    let out = if g_ret_flag == 1 && g_mret.len() > 0 { g_mret[0] } else { VID_NIL }
+    g_ret_flag = saved_ret; g_brk_flag = saved_brk
+    out
+}
+
+pub fn eval_luaeval_code(code: str, host: fn(i64, i64) -> i64) -> i64 {
+    init()
+    clear_err()
+    let wrapped = str.concat("return (", str.concat(code, ")"))
+    let blk = LP.parse_chunk(wrapped)
+    if blk < 0 {
+        g_err_is_syntax = 1
+        raise_err(LP.parse_err())
+        return VID_NIL
+    }
+    let va = V.mk_list()
+    let pid = bc_compile_chunk(blk)
+    if pid >= 0 {
+        return bc_exec_chunk(pid, "=luaeval()", va, host)
     }
     let fe = new_env(g_root_env, va)
     let saved_ret = g_ret_flag
@@ -3221,11 +3590,13 @@ fn bc_pack_j(op: i64, a: i64, sbx: i64) -> i64 {
 fn bc_emit(op: i64, a: i64, b: i64, c: i64) -> i64 {
     let pc = g_cc_code.len()
     g_cc_code.push(bc_pack(op, a, b, c))
+    g_cc_line.push(g_cc_cur_line)
     pc
 }
 fn bc_emit_j(op: i64, a: i64, sbx: i64) -> i64 {
     let pc = g_cc_code.len()
     g_cc_code.push(bc_pack_j(op, a, sbx))
+    g_cc_line.push(g_cc_cur_line)
     pc
 }
 fn bc_patch_j(pc: i64, target_pc: i64) {
@@ -3419,6 +3790,8 @@ fn bc_is_multiret(nid: i64) -> i64 {
 // Compile expression into register `dst`; if `want == 0` and multi-ret, emits open multi-ret setting g_bc_top
 fn bc_comp_expr(fi: i64, nid: i64, dst: i64, want: i64) {
     if g_cc_fail == 1 || nid < 0 { return }
+    let nln = LP.nline(nid)
+    if nln > 0 { g_cc_cur_line = nln }
     let k = LP.nk(nid)
     if k == LN_NIL { let _ = bc_emit(BC_LOADNIL, dst, 0, 0); return }
     if k == LN_BOOL { let _ = bc_emit(BC_LOADBOOL, dst, LP.na(nid), 0); return }
@@ -3605,6 +3978,8 @@ fn bc_comp_expr(fi: i64, nid: i64, dst: i64, want: i64) {
         let total_fixed = argc + (if k == LN_MCALL { 1 } else { 0 })
         let b_arg = if is_open_arg == 1 { 0 } else { total_fixed + 1 }
         let c_res = if want == 0 { 0 } else { want + 1 }
+        let cln = LP.nline(nid)
+        if cln > 0 { g_cc_cur_line = cln }
         let _ = bc_emit(BC_CALL, fn_r, b_arg, c_res)
         if need_move == 1 {
             if want > 0 {
@@ -3662,6 +4037,8 @@ fn bc_store_ident(fi: i64, nm: str, val_r: i64) {
 
 fn bc_comp_stmt(fi: i64, st: i64) {
     if g_cc_fail == 1 || st < 0 { return }
+    let sln = LP.nline(st)
+    if sln > 0 { g_cc_cur_line = sln }
     let k = LP.nk(st)
     if k == LN_BLK { bc_comp_block(fi, st); return }
     if k == LN_EXPR_ST {
@@ -3792,6 +4169,7 @@ fn bc_comp_stmt(fi: i64, st: i64) {
                 let ro = bc_comp_expr_val(fi, LP.na(lhs))
                 let ki = bc_add_kstr(fi, LP.ns(lhs))
                 let rv = bc_comp_expr_val(fi, rhs)
+                let sln = LP.nline(st); if sln > 0 { g_cc_cur_line = sln }
                 let _ = bc_emit(BC_SETFIELD, ro, ki, rv)
                 g_cc_reg_top[fi] = saved_top
                 return
@@ -3800,6 +4178,7 @@ fn bc_comp_stmt(fi: i64, st: i64) {
                 let ro = bc_comp_expr_val(fi, LP.na(lhs))
                 let rk = bc_comp_expr_val(fi, LP.nb(lhs))
                 let rv = bc_comp_expr_val(fi, rhs)
+                let sln = LP.nline(st); if sln > 0 { g_cc_cur_line = sln }
                 let _ = bc_emit(BC_SETTABLE, ro, rk, rv)
                 g_cc_reg_top[fi] = saved_top
                 return
@@ -4001,7 +4380,7 @@ fn bc_compile_proto(ast: i64, is_chunk: i64, parent_fi: i64) -> i64 {
     let pid = g_bc_p_cstart.len()
     let np = if is_chunk == 1 { 0 } else { LP.nclen(ast) }
     let is_va = if is_chunk == 1 || LP.nb(ast) == 1 { 1 } else { 0 }
-    g_bc_p_cstart.push(0); g_bc_p_clen.push(0); g_bc_p_kstart.push(0)
+    g_bc_p_cstart.push(0); g_bc_p_clen.push(0); g_bc_p_kstart.push(0); g_bc_p_klen.push(0)
     g_bc_p_nparams.push(np); g_bc_p_isva.push(is_va); g_bc_p_maxregs.push(4)
     g_bc_p_uvstart.push(0); g_bc_p_uvcnt.push(0)
 
@@ -4043,9 +4422,14 @@ fn bc_compile_proto(ast: i64, is_chunk: i64, parent_fi: i64) -> i64 {
     // Flush this proto's contiguous bytecode and constants into global g_bc_code / g_bc_k!
     let cstart = g_bc_code.len()
     var ci = code_off
-    while ci < g_cc_code.len() { g_bc_code.push(g_cc_code[ci]); ci += 1 }
+    while ci < g_cc_code.len() {
+        g_bc_code.push(g_cc_code[ci])
+        g_bc_line.push(if ci < g_cc_line.len() { g_cc_line[ci] } else { 1 })
+        ci += 1
+    }
     let clen = g_bc_code.len() - cstart
     while g_cc_code.len() > code_off { let _ = g_cc_code.pop() }
+    while g_cc_line.len() > code_off { let _ = g_cc_line.pop() }
 
     let kstart = g_bc_k.len()
     var ki = k_off
@@ -4054,6 +4438,7 @@ fn bc_compile_proto(ast: i64, is_chunk: i64, parent_fi: i64) -> i64 {
         g_bc_kstr.push(g_cc_kstr.get(ki))
         ki += 1
     }
+    let klen = g_bc_k.len() - kstart
     while g_cc_k.len() > k_off { let _ = g_cc_k.pop(); let _ = g_cc_kstr.pop() }
 
     // Collect this proto's upvalues in order 0..uvc-1 and mark dead
@@ -4064,6 +4449,7 @@ fn bc_compile_proto(ast: i64, is_chunk: i64, parent_fi: i64) -> i64 {
         if g_cc_uv_owner[ui] == pid {
             g_bc_uv_isloc.push(g_cc_uv_isloc[ui])
             g_bc_uv_idx.push(g_cc_uv_idx[ui])
+            g_bc_uv_name.push(g_cc_uv_name.get(ui))
             g_cc_uv_owner[ui] = -1
         }
         ui += 1
@@ -4075,6 +4461,7 @@ fn bc_compile_proto(ast: i64, is_chunk: i64, parent_fi: i64) -> i64 {
     g_bc_p_cstart[pid] = cstart
     g_bc_p_clen[pid] = clen
     g_bc_p_kstart[pid] = kstart
+    g_bc_p_klen[pid] = klen
     g_bc_p_maxregs[pid] = g_cc_max_reg[fi] + 4
     g_bc_p_uvstart[pid] = uvs
     g_bc_p_uvcnt[pid] = uvc
@@ -4091,11 +4478,179 @@ fn bc_compile_proto(ast: i64, is_chunk: i64, parent_fi: i64) -> i64 {
     pid
 }
 
+fn bc_collect_protos(pid: i64, out_pids: Vec[i64]) -> i64 {
+    var i: i64 = 0
+    while i < out_pids.len() {
+        if out_pids[i] == pid { return i }
+        i += 1
+    }
+    let idx = out_pids.len()
+    out_pids.push(pid)
+    let cs = g_bc_p_cstart[pid]
+    let cl = g_bc_p_clen[pid]
+    var pc: i64 = 0
+    while pc < cl {
+        let inst = g_bc_code[cs + pc]
+        if (inst & 255) == BC_CLOSURE {
+            let cpid = (inst >> 20) & 65535
+            let _ = bc_collect_protos(cpid, out_pids)
+        }
+        pc += 1
+    }
+    idx
+}
+
+fn bc_find_in_vec(v: Vec[i64], target: i64) -> i64 {
+    var i: i64 = 0
+    while i < v.len() { if v[i] == target { return i }; i += 1 }
+    0
+}
+
+fn bc_dump_proto(root_pid: i64) -> str {
+    var pids = Vec.with_capacity(8)
+    let _ = bc_collect_protos(root_pid, pids)
+    let plist = V.mk_list()
+    var pi: i64 = 0
+    while pi < pids.len() {
+        let pid = pids[pi]
+        let pd = V.mk_empty_dict()
+        V.tbl_set_s(pd, "np", V.mk_int(g_bc_p_nparams[pid]))
+        V.tbl_set_s(pd, "va", V.mk_int(g_bc_p_isva[pid]))
+        V.tbl_set_s(pd, "mr", V.mk_int(g_bc_p_maxregs[pid]))
+        let code_l = V.mk_list()
+        let cs = g_bc_p_cstart[pid]
+        let cl = g_bc_p_clen[pid]
+        var pc: i64 = 0
+        while pc < cl {
+            var inst = g_bc_code[cs + pc]
+            if (inst & 255) == BC_CLOSURE {
+                let a = (inst >> 8) & 4095
+                let cpid = (inst >> 20) & 65535
+                let local_cpid = bc_find_in_vec(pids, cpid)
+                inst = bc_pack(BC_CLOSURE, a, local_cpid, 0)
+            }
+            V.tbl_set_i(code_l, pc + 1, V.mk_int(inst))
+            pc += 1
+        }
+        V.tbl_set_s(pd, "c", code_l)
+        let k_l = V.mk_list()
+        let ks = g_bc_p_kstart[pid]
+        let kl = g_bc_p_klen[pid]
+        var ki: i64 = 0
+        while ki < kl {
+            V.tbl_set_i(k_l, ki + 1, g_bc_k[ks + ki])
+            ki += 1
+        }
+        V.tbl_set_s(pd, "k", k_l)
+        let uv_l = V.mk_list()
+        let uvs = g_bc_p_uvstart[pid]
+        let uvc = g_bc_p_uvcnt[pid]
+        var ui: i64 = 0
+        while ui < uvc {
+            let ud = V.mk_empty_dict()
+            V.tbl_set_s(ud, "l", V.mk_int(g_bc_uv_isloc[uvs + ui]))
+            V.tbl_set_s(ud, "i", V.mk_int(g_bc_uv_idx[uvs + ui]))
+            V.tbl_set_s(ud, "n", V.mk_str(g_bc_uv_name.get(uvs + ui)))
+            V.tbl_set_i(uv_l, ui + 1, ud)
+            ui += 1
+        }
+        V.tbl_set_s(pd, "u", uv_l)
+        V.tbl_set_i(plist, pi + 1, pd)
+        pi += 1
+    }
+    let raw = MP.encode(plist)
+    let b64 = enc.base64_encode_bytes(raw)
+    str.concat(U.utf8_encode(27), str.concat("IVBC:", b64))
+}
+
+fn bc_is_dumped(code: str) -> i64 {
+    if str.len(code) > 6 && str.byte_at(code, 0) == 27 && str.starts_with(str.slice(code, 1, str.len(code)), "IVBC:") == 1 { return 1 }
+    0
+}
+
+fn bc_undump_closure(code: str, src_name: str) -> i64 {
+    let b64 = str.slice(code, 6, str.len(code))
+    let raw = enc.base64_decode(b64)
+    if raw.len() == 0 { return VID_NIL }
+    let plist = MP.decode(raw)
+    if V.kind(plist) != VK_TABLE { return VID_NIL }
+    let np_cnt = V.tbl_len(plist)
+    if np_cnt < 1 { return VID_NIL }
+    let base_pid = g_bc_p_cstart.len()
+    var pi: i64 = 1
+    while pi <= np_cnt {
+        let pd = V.tbl_get_i(plist, pi)
+        let cstart = g_bc_code.len()
+        let code_l = V.tbl_get_s(pd, "c")
+        let cl = V.tbl_len(code_l)
+        var pc: i64 = 1
+        while pc <= cl {
+            var inst = V.as_int(V.tbl_get_i(code_l, pc))
+            if (inst & 255) == BC_CLOSURE {
+                let a = (inst >> 8) & 4095
+                let local_cpid = (inst >> 20) & 65535
+                inst = bc_pack(BC_CLOSURE, a, base_pid + local_cpid, 0)
+            }
+            g_bc_code.push(inst)
+            g_bc_line.push(1)
+            pc += 1
+        }
+        let kstart = g_bc_k.len()
+        let k_l = V.tbl_get_s(pd, "k")
+        let kl = V.tbl_len(k_l)
+        var ki: i64 = 1
+        while ki <= kl {
+            let kv = V.tbl_get_i(k_l, ki)
+            g_bc_k.push(kv)
+            g_bc_kstr.push(if V.kind(kv) == VK_STR { V.raw_str(kv) } else { "" })
+            ki += 1
+        }
+        let uvs = g_bc_uv_isloc.len()
+        let uv_l = V.tbl_get_s(pd, "u")
+        let uvc = V.tbl_len(uv_l)
+        var ui: i64 = 1
+        while ui <= uvc {
+            let ud = V.tbl_get_i(uv_l, ui)
+            g_bc_uv_isloc.push(V.as_int(V.tbl_get_s(ud, "l")))
+            g_bc_uv_idx.push(V.as_int(V.tbl_get_s(ud, "i")))
+            g_bc_uv_name.push(V.as_str(V.tbl_get_s(ud, "n")))
+            ui += 1
+        }
+        g_bc_p_cstart.push(cstart)
+        g_bc_p_clen.push(cl)
+        g_bc_p_kstart.push(kstart)
+        g_bc_p_klen.push(kl)
+        g_bc_p_nparams.push(V.as_int(V.tbl_get_s(pd, "np")))
+        g_bc_p_isva.push(V.as_int(V.tbl_get_s(pd, "va")))
+        g_bc_p_maxregs.push(V.as_int(V.tbl_get_s(pd, "mr")))
+        g_bc_p_uvstart.push(uvs)
+        g_bc_p_uvcnt.push(uvc)
+        pi += 1
+    }
+    // Instantiate root closure with fresh upvalue boxes (initialized to nil for debug.setupvalue!)
+    let cid = g_cl_ast.len()
+    let cl_uo = g_cl_uvs.len()
+    let r_uvc = g_bc_p_uvcnt[base_pid]
+    var rui: i64 = 0
+    while rui < r_uvc {
+        let uid = g_uv_val.len()
+        g_uv_val.push(VID_NIL)
+        g_cl_uvs.push(uid)
+        rui += 1
+    }
+    g_cl_ast.push(-1)
+    g_cl_env.push(g_root_env)
+    g_cl_src.push(src_name)
+    g_cl_proto.push(base_pid)
+    g_cl_uv_off.push(cl_uo)
+    V.mk_func(0 - (cid + 1), src_name)
+}
+
 fn bc_compile_chunk(blk: i64) -> i64 {
     g_cc_fail = 0
     g_cc_loop_depth = 0
     g_cc_brk_pcs.clear(); g_cc_brk_depth.clear()
-    g_cc_code.clear(); g_cc_k.clear(); g_cc_kstr.clear()
+    g_cc_code.clear(); g_cc_line.clear(); g_cc_cur_line = 1; g_cc_k.clear(); g_cc_kstr.clear()
     g_cc_uv_owner.clear(); g_cc_uv_lidx.clear(); g_cc_uv_name.clear()
     g_cc_uv_isloc.clear(); g_cc_uv_idx.clear()
     bc_compile_proto(blk, 1, -1)
@@ -4112,10 +4667,14 @@ fn bc_exec_chunk(pid: i64, src_name: str, va_tbl: i64, host: fn(i64, i64) -> i64
     while vi < va_n { g_bc_regs[va_bp + vi] = V.tbl_get_i(va_tbl, vi + 1); vi += 1 }
     g_stack_src.push(src_name)
     g_stack_fn.push(VID_NIL)
+    g_stack_line.push(1)
+    g_stack_tail.push(0)
     g_mret.clear()
     let res = bc_run_frame(pid, 0, va_bp, va_n, host)
     let _ = g_stack_src.pop()
     let _ = g_stack_fn.pop()
+    let _ = g_stack_line.pop()
+    let _ = g_stack_tail.pop()
     if g_co_yield_epoch == saved_cye && g_co_alive == 0 { g_bc_sp = saved_sp }
     res
 }
@@ -4145,10 +4704,14 @@ fn bc_exec_from_args(cid: i64, fn_vid: i64, args_vid: i64, host: fn(i64, i64) ->
     }
     g_stack_src.push(g_cl_src.get(cid))
     g_stack_fn.push(fn_vid)
+    g_stack_line.push(1)
+    g_stack_tail.push(0)
     g_mret.clear()
     let res = bc_run_frame_at(pid, g_cl_uv_off[cid], bp, va_bp, va_n, host)
     let _ = g_stack_src.pop()
     let _ = g_stack_fn.pop()
+    let _ = g_stack_line.pop()
+    let _ = g_stack_tail.pop()
     if g_co_yield_epoch == saved_cye && g_co_alive == 0 { g_bc_sp = saved_sp }
     res
 }
@@ -4175,9 +4738,13 @@ fn bc_exec_direct(cid: i64, fn_vid: i64, arg_bp: i64, nargs: i64, host: fn(i64, 
     }
     g_stack_src.push(g_cl_src.get(cid))
     g_stack_fn.push(fn_vid)
+    g_stack_line.push(1)
+    g_stack_tail.push(0)
     let res = bc_run_frame_at(pid, g_cl_uv_off[cid], bp, va_bp, va_n, host)
     let _ = g_stack_src.pop()
     let _ = g_stack_fn.pop()
+    let _ = g_stack_line.pop()
+    let _ = g_stack_tail.pop()
     if g_co_yield_epoch == saved_cye && g_co_alive == 0 { g_bc_sp = saved_sp }
     g_call_depth -= 1
     res
@@ -4334,8 +4901,12 @@ fn bc_run_frame_at(pid: i64, uv_off: i64, bp: i64, va_bp: i64, va_n: i64, host: 
             continue
         }
         if op == BC_CALL {
+            if g_stack_line.len() > 0 { g_stack_line[g_stack_line.len() - 1] = g_bc_line[pc - 1] }
             let b = (inst >> 20) & 65535
             let c = (inst >> 36) & 65535
+            let is_tail_c = if c == 0 && pc < pc_end && (g_bc_code[pc] & 255) == BC_RETURN && ((g_bc_code[pc] >> 8) & 4095) == a && ((g_bc_code[pc] >> 20) & 65535) == 0 { 1 } else { 0 }
+            let tail_idx = if is_tail_c == 1 && g_stack_tail.len() > 0 { g_stack_tail.len() - 1 } else { -1 }
+            if tail_idx >= 0 { g_stack_tail[tail_idx] = 1 }
             let callee = g_bc_regs[bp + a]
             let arg_bp = bp + a + 1
             let nargs = if b == 0 { let d = g_bc_top - arg_bp; if d > 0 { d } else { 0 } } else { b - 1 }
@@ -4356,6 +4927,30 @@ fn bc_run_frame_at(pid: i64, uv_off: i64, bp: i64, va_bp: i64, va_n: i64, host: 
                 }
             }
             if handled == 0 {
+                var is_callable: i64 = 0
+                let ck = V.kind(callee)
+                if ck == VK_FUNC { is_callable = 1 }
+                else if ck == VK_TABLE {
+                    let mm = get_mm(callee, "__call")
+                    if V.kind(mm) == VK_FUNC { is_callable = 1 }
+                }
+                if is_callable == 0 && pc - 2 >= g_bc_p_cstart[pid] {
+                    let pinst = g_bc_code[pc - 2]
+                    let pop = pinst & 255
+                    let pa = (pinst >> 8) & 4095
+                    if pa == a && pop == BC_GETGLOBAL {
+                        let gnm = g_bc_kstr.get(ks + ((pinst >> 20) & 65535))
+                        if tail_idx >= 0 && tail_idx < g_stack_tail.len() { g_stack_tail[tail_idx] = 0 }
+                        raise_err(str.concat("attempt to call global '", str.concat(gnm, str.concat("' (a ", str.concat(V.lua_type_name(callee), " value)")))))
+                        return VID_NIL
+                    }
+                    if pa == a && pop == BC_GETFIELD {
+                        let fnm = g_bc_kstr.get(ks + ((pinst >> 36) & 65535))
+                        if tail_idx >= 0 && tail_idx < g_stack_tail.len() { g_stack_tail[tail_idx] = 0 }
+                        raise_err(str.concat("attempt to call field '", str.concat(fnm, str.concat("' (a ", str.concat(V.lua_type_name(callee), " value)")))))
+                        return VID_NIL
+                    }
+                }
                 let av = V.mk_list()
                 var ai: i64 = 0
                 while ai < nargs {
@@ -4366,6 +4961,7 @@ fn bc_run_frame_at(pid: i64, uv_off: i64, bp: i64, va_bp: i64, va_n: i64, host: 
                 if b == 0 && g_co_alive == 0 { g_bc_sp = frame_sp }
                 r0 = call_val(callee, av, host)
             }
+            if tail_idx >= 0 && tail_idx < g_stack_tail.len() { g_stack_tail[tail_idx] = 0 }
             if g_err_flag == 1 || g_yield_flag == 1 { return VID_NIL }
             if c == 0 {
                 let mr = g_mret.len()
@@ -4475,7 +5071,7 @@ fn bc_run_frame_at(pid: i64, uv_off: i64, bp: i64, va_bp: i64, va_n: i64, host: 
         if op == BC_EQ {
             let va = g_bc_regs[bp + ((inst >> 20) & 65535)]
             let vb = g_bc_regs[bp + ((inst >> 36) & 65535)]
-            if va == vb { g_bc_regs[bp + a] = VID_TRUE }
+            if va == vb && (va >= INT_TAG_VM || V.kind(va) != VK_FLOAT) { g_bc_regs[bp + a] = VID_TRUE }
             else if va >= INT_TAG_VM && vb >= INT_TAG_VM { g_bc_regs[bp + a] = VID_FALSE }
             else {
                 g_bc_regs[bp + a] = eval_binop(LOP_EQ, va, vb, host)
@@ -4486,7 +5082,7 @@ fn bc_run_frame_at(pid: i64, uv_off: i64, bp: i64, va_bp: i64, va_n: i64, host: 
         if op == BC_NEQ {
             let va = g_bc_regs[bp + ((inst >> 20) & 65535)]
             let vb = g_bc_regs[bp + ((inst >> 36) & 65535)]
-            if va == vb { g_bc_regs[bp + a] = VID_FALSE }
+            if va == vb && (va >= INT_TAG_VM || V.kind(va) != VK_FLOAT) { g_bc_regs[bp + a] = VID_FALSE }
             else if va >= INT_TAG_VM && vb >= INT_TAG_VM { g_bc_regs[bp + a] = VID_TRUE }
             else {
                 g_bc_regs[bp + a] = eval_binop(LOP_NEQ, va, vb, host)
@@ -4530,6 +5126,7 @@ fn bc_run_frame_at(pid: i64, uv_off: i64, bp: i64, va_bp: i64, va_n: i64, host: 
             if V.kind(obj) == VK_TABLE && V.tbl_get_mt(obj) <= 0 {
                 V.tbl_set_s(obj, fnm, val)
             } else {
+                if g_stack_line.len() > 0 { g_stack_line[g_stack_line.len() - 1] = g_bc_line[pc - 1] }
                 lua_newindex_s(obj, fnm, val, host)
                 if g_err_flag == 1 { return VID_NIL }
             }
@@ -4554,6 +5151,7 @@ fn bc_run_frame_at(pid: i64, uv_off: i64, bp: i64, va_bp: i64, va_n: i64, host: 
                 if key >= INT_TAG_VM { V.tbl_set_i(obj, (key - INT_TAG_VM) - INT_BIAS_VM, val) }
                 else { V.tbl_rawset(obj, key, val) }
             } else {
+                if g_stack_line.len() > 0 { g_stack_line[g_stack_line.len() - 1] = g_bc_line[pc - 1] }
                 lua_newindex(obj, key, val, host)
                 if g_err_flag == 1 { return VID_NIL }
             }

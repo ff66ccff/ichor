@@ -52,8 +52,28 @@ static mut g_last_crow: i64 = -1
 static mut g_last_ccol: i64 = -1
 static mut g_last_cshape: i64 = -1
 static mut g_dirty: i64 = 1
+static mut g_ui_rgb_mode: i64 = 1
+fn dec_cb_noop(phase: i64, w: i64, b: i64, top0: i64, bot0: i64) -> i64 { 0 }
+static mut g_dec_cb: fn(i64, i64, i64, i64, i64) -> i64 = dec_cb_noop
+static mut g_dec_cb_set: i64 = 0
+static mut g_dec_active: i64 = 0
+pub fn set_dec_cb(cb: fn(i64, i64, i64, i64, i64) -> i64) { g_dec_cb = cb; g_dec_cb_set = 1 }
+static mut g_ui_last_attach_gen: i64 = -1
+static mut g_ui_last_mouse_on: i64 = -1
+static mut g_ui_last_title: str = "\x01"
+static mut g_ui_last_icon: str = "\x01"
+static mut g_ui_cmdline_active: i64 = 0
+static mut g_ui_pum_active: i64 = 0
+static mut g_hlc_rev: i64 = -1
+static mut g_hlc_rgb: i64 = -1
+static mut g_hlc_map: StrMap = 0
+static mut g_hlc_fg: Vec[i64] = 0
+static mut g_hlc_bg: Vec[i64] = 0
+static mut g_hlc_at: Vec[i64] = 0
+static mut g_hlc_sp: Vec[i64] = 0
 
 pub fn mark_dirty() { g_dirty = 1 }
+pub fn clear_dirty() { g_dirty = 0 }
 pub fn is_dirty() -> i64 { g_dirty }
 pub fn is_tui_active() -> i64 { g_tui_active }
 pub fn grid_rows() -> i64 { g_rows }
@@ -128,30 +148,65 @@ fn ensure_grid(rows: i64, cols: i64) {
     }
 }
 
+fn hl_val_name(v: i64) -> str {
+    let k = V.kind(v)
+    if k == VK_STR { return V.raw_str(v) }
+    if k == VK_INT { return ST.hl_name_by_id(V.as_int(v)) }
+    ""
+}
+
 fn hl_resolve(ns: i64, name: str, out: Vec[i64]) {
     // out[0]=fg (-1=inherit), out[1]=bg (-1=inherit), out[2]=attrs, out[3]=sp (-1=none)
-    let opts = V.mk_empty_dict()
-    V.tbl_set_s(opts, "name", V.mk_str(name))
-    V.tbl_set_s(opts, "link", V.mk_bool(0))
-    let d = ST.hl_get(ns, opts)
+    let use_gui = if g_ui_rgb_mode == 1 || V.as_bool_i64(ST.get_option_val("termguicolors", 0, 0)) == 1 { 1 } else { 0 }
+    let cur_rev = ST.hl_rev()
+    if g_hlc_rev != cur_rev || g_hlc_rgb != use_gui {
+        g_hlc_rev = cur_rev
+        g_hlc_rgb = use_gui
+        g_hlc_map = StrMap.with_capacity(128)
+        g_hlc_fg = Vec.with_capacity(128)
+        g_hlc_bg = Vec.with_capacity(128)
+        g_hlc_at = Vec.with_capacity(128)
+        g_hlc_sp = Vec.with_capacity(128)
+    }
+    let ck = if ns == 0 { name } else { str.concat(str.from_i64(ns), str.concat(":", name)) }
+    let ci = g_hlc_map.get_or(ck, -1)
+    if ci >= 0 {
+        out[0] = g_hlc_fg[ci]; out[1] = g_hlc_bg[ci]; out[2] = g_hlc_at[ci]
+        if out.len() >= 4 { out[3] = g_hlc_sp[ci] }
+        return
+    }
+    let d = ST.hl_get_raw(ns, name)
     var fg: i64 = -1
     var bg: i64 = -1
     var at: i64 = 0
     var sp: i64 = -1
-    if V.kind(d) == VK_TABLE {
+    if d > 0 && V.kind(d) == VK_TABLE {
         if V.tbl_has_s(d, "fg") == 1 { fg = V.as_int(V.tbl_get_s(d, "fg")) }
         if V.tbl_has_s(d, "bg") == 1 { bg = V.as_int(V.tbl_get_s(d, "bg")) }
         if V.tbl_has_s(d, "sp") == 1 { sp = V.as_int(V.tbl_get_s(d, "sp")) }
-        if V.as_bool_i64(V.tbl_get_s(d, "bold")) == 1 { at = at | ATTR_BOLD }
-        if V.as_bool_i64(V.tbl_get_s(d, "italic")) == 1 { at = at | ATTR_ITALIC }
-        if V.as_bool_i64(V.tbl_get_s(d, "underline")) == 1 { at = at | ATTR_UNDERLINE }
-        if V.as_bool_i64(V.tbl_get_s(d, "undercurl")) == 1 { at = at | ATTR_UNDERCURL }
-        if V.as_bool_i64(V.tbl_get_s(d, "underdouble")) == 1 { at = at | ATTR_UNDERDOUBLE }
-        if V.as_bool_i64(V.tbl_get_s(d, "underdotted")) == 1 { at = at | ATTR_UNDERDOTTED }
-        if V.as_bool_i64(V.tbl_get_s(d, "underdashed")) == 1 { at = at | ATTR_UNDERDASHED }
-        if V.as_bool_i64(V.tbl_get_s(d, "strikethrough")) == 1 { at = at | ATTR_STRIKETHROUGH }
-        if V.as_bool_i64(V.tbl_get_s(d, "reverse")) == 1 { at = at | ATTR_REVERSE }
+        var ad = d
+        if use_gui == 0 {
+            if V.tbl_has_s(d, "cterm") == 1 && V.kind(V.tbl_get_s(d, "cterm")) == VK_TABLE {
+                ad = V.tbl_get_s(d, "cterm")
+            } else if V.tbl_has_s(d, "ctermfg") == 1 || V.tbl_has_s(d, "ctermbg") == 1 {
+                ad = 0
+            }
+        }
+        if ad > 0 {
+            if V.as_bool_i64(V.tbl_get_s(ad, "bold")) == 1 { at = at | ATTR_BOLD }
+            if V.as_bool_i64(V.tbl_get_s(ad, "italic")) == 1 { at = at | ATTR_ITALIC }
+            if V.as_bool_i64(V.tbl_get_s(ad, "underline")) == 1 { at = at | ATTR_UNDERLINE }
+            if V.as_bool_i64(V.tbl_get_s(ad, "undercurl")) == 1 { at = at | ATTR_UNDERCURL }
+            if V.as_bool_i64(V.tbl_get_s(ad, "underdouble")) == 1 { at = at | ATTR_UNDERDOUBLE }
+            if V.as_bool_i64(V.tbl_get_s(ad, "underdotted")) == 1 { at = at | ATTR_UNDERDOTTED }
+            if V.as_bool_i64(V.tbl_get_s(ad, "underdashed")) == 1 { at = at | ATTR_UNDERDASHED }
+            if V.as_bool_i64(V.tbl_get_s(ad, "strikethrough")) == 1 { at = at | ATTR_STRIKETHROUGH }
+            if V.as_bool_i64(V.tbl_get_s(ad, "reverse")) == 1 { at = at | ATTR_REVERSE }
+        }
     }
+    let idx = g_hlc_fg.len()
+    g_hlc_fg.push(fg); g_hlc_bg.push(bg); g_hlc_at.push(at); g_hlc_sp.push(sp)
+    g_hlc_map.insert(ck, idx)
     out[0] = fg; out[1] = bg; out[2] = at
     if out.len() >= 4 { out[3] = sp }
 }
@@ -187,23 +242,27 @@ fn hl_resolve_win(ns: i64, winhl: str, name: str, out: Vec[i64]) {
     hl_resolve(ns, mapped, out)
 }
 
-fn parse_eob_char(fcs: str) -> str {
-    if str.len(fcs) == 0 { return "~" }
+fn parse_fillchar(fcs: str, key: str, def_ch: str) -> str {
+    if str.len(fcs) == 0 { return def_ch }
+    let pref = str.concat(key, ":")
+    let plen = str.len(pref)
     let n = str.len(fcs)
     var st: i64 = 0
     var i: i64 = 0
     while i <= n {
         if i == n || str.byte_at(fcs, i) == 44 {
             let item = str.slice(fcs, st, i)
-            if str.starts_with(item, "eob:") == 1 && str.len(item) > 4 {
-                return str.slice(item, 4, str.len(item))
+            if str.starts_with(item, pref) == 1 && str.len(item) > plen {
+                return str.slice(item, plen, str.len(item))
             }
             st = i + 1
         }
         i += 1
     }
-    "~"
+    def_ch
 }
+
+fn parse_eob_char(fcs: str) -> str { parse_fillchar(fcs, "eob", "~") }
 
 fn put_cell_sp(row: i64, col: i64, ch: str, fg: i64, bg: i64, at: i64, sp: i64) {
     if row < 0 || row >= g_rows || col < 0 || col >= g_cols { return }
@@ -246,6 +305,18 @@ fn put_text_sp(row: i64, col: i64, max_w: i64, s: str, fg: i64, bg: i64, at: i64
         let ei = if i + sl <= n { i + sl } else { n }
         let cp = U.utf8_decode_at(s, i)
         let w = U.cp_width(cp)
+        if w == 0 {
+            if x > 0 {
+                var pc = col + x - 1
+                if pc >= 0 && pc < g_cols && str.len(g_cur_ch.get(row * g_cols + pc)) == 0 && pc > col { pc -= 1 }
+                if pc >= 0 && pc < g_cols {
+                    let pidx = row * g_cols + pc
+                    g_cur_ch.set(pidx, str.concat(g_cur_ch.get(pidx), str.slice(s, i, ei)))
+                }
+            }
+            i = ei
+            continue
+        }
         let cw = if w <= 0 { 1 } else { w }
         if x + cw > max_w { break }
         put_cell_sp(row, col + x, str.slice(s, i, ei), fg, bg, at, sp)
@@ -314,7 +385,15 @@ fn is_keyword(ft: str, w: str) -> i64 {
            str.eq(w, "True") == 1 || str.eq(w, "False") == 1 || str.eq(w, "None") == 1 { return 1 }
         return 0
     }
-    // Ichor / Rust / C / Go / JS / TS common keywords
+    if str.eq(ft, "c") == 1 || str.eq(ft, "cpp") == 1 {
+        if str.eq(w, "if") == 1 || str.eq(w, "else") == 1 || str.eq(w, "switch") == 1 ||
+           str.eq(w, "case") == 1 || str.eq(w, "default") == 1 || str.eq(w, "for") == 1 ||
+           str.eq(w, "while") == 1 || str.eq(w, "do") == 1 || str.eq(w, "return") == 1 ||
+           str.eq(w, "break") == 1 || str.eq(w, "continue") == 1 || str.eq(w, "goto") == 1 ||
+           str.eq(w, "sizeof") == 1 { return 1 }
+        return 0
+    }
+    // Ichor / Rust / Go / JS / TS common keywords
     if str.eq(w, "fn") == 1 || str.eq(w, "pub") == 1 || str.eq(w, "let") == 1 ||
        str.eq(w, "var") == 1 || str.eq(w, "const") == 1 || str.eq(w, "static") == 1 ||
        str.eq(w, "mut") == 1 || str.eq(w, "if") == 1 || str.eq(w, "else") == 1 ||
@@ -328,7 +407,19 @@ fn is_keyword(ft: str, w: str) -> i64 {
     0
 }
 
-fn is_type_name(w: str) -> i64 {
+fn is_type_name(ft: str, w: str) -> i64 {
+    if str.eq(ft, "c") == 1 || str.eq(ft, "cpp") == 1 {
+        if str.eq(w, "static") == 1 || str.eq(w, "const") == 1 || str.eq(w, "extern") == 1 ||
+           str.eq(w, "struct") == 1 || str.eq(w, "enum") == 1 || str.eq(w, "union") == 1 ||
+           str.eq(w, "typedef") == 1 || str.eq(w, "register") == 1 || str.eq(w, "volatile") == 1 ||
+           str.eq(w, "inline") == 1 || str.eq(w, "unsigned") == 1 || str.eq(w, "signed") == 1 ||
+           str.eq(w, "char") == 1 || str.eq(w, "short") == 1 || str.eq(w, "int") == 1 ||
+           str.eq(w, "long") == 1 || str.eq(w, "float") == 1 || str.eq(w, "double") == 1 ||
+           str.eq(w, "void") == 1 || str.eq(w, "bool") == 1 || str.eq(w, "size_t") == 1 ||
+           str.eq(w, "ssize_t") == 1 || str.eq(w, "ptrdiff_t") == 1 ||
+           str.eq(w, "intptr_t") == 1 || str.eq(w, "uintptr_t") == 1 { return 1 }
+        return 0
+    }
     if str.eq(w, "i64") == 1 || str.eq(w, "f64") == 1 || str.eq(w, "str") == 1 ||
        str.eq(w, "bool") == 1 || str.eq(w, "void") == 1 || str.eq(w, "int") == 1 ||
        str.eq(w, "Vec") == 1 || str.eq(w, "StrVec") == 1 || str.eq(w, "StrMap") == 1 ||
@@ -462,8 +553,8 @@ fn tokenize_syntax(ft: str, ln: str, tags: Vec[i64]) {
             let w = str.slice(ln, st, i)
             var t: i64 = 0
             if is_keyword(ft, w) == 1 { t = 4 }
-            else if is_type_name(w) == 1 { t = 5 }
-            else if i < n && str.byte_at(ln, i) == 40 { t = 6 }
+            else if is_type_name(ft, w) == 1 { t = 5 }
+            else if str.eq(ft, "c") == 0 && i < n && str.byte_at(ln, i) == 40 { t = 6 }
             if t > 0 {
                 var k = st
                 while k < i { tags[k] = t; k += 1 }
@@ -501,31 +592,40 @@ fn render_window(w: i64, is_cur: i64, is_float: i64) {
     // Resolve palette highlights (respecting window-local winhighlight!)
     let winhl = V.as_str(ST.get_option_val("winhighlight", 2, w))
     var h_norm = Vec.with_capacity(4); h_norm.push(0); h_norm.push(0); h_norm.push(0); h_norm.push(-1)
+    var d_fg: i64 = -1
+    var d_bg: i64 = -1
     if is_float == 1 {
         let m_fl = winhl_lookup(winhl, "NormalFloat")
         let m_nm = winhl_lookup(winhl, "Normal")
         if str.eq(m_fl, "NormalFloat") == 0 { hl_resolve(ns, m_fl, h_norm) }
         else if str.eq(m_nm, "Normal") == 0 { hl_resolve(ns, m_nm, h_norm) }
         else { hl_resolve(ns, "NormalFloat", h_norm) }
+        d_fg = h_norm[0]
+        d_bg = h_norm[1]
     } else {
-        hl_resolve_win(ns, winhl, "Normal", h_norm)
+        let m_nm = winhl_lookup(winhl, "Normal")
+        if str.eq(m_nm, "Normal") == 0 {
+            hl_resolve(ns, m_nm, h_norm)
+            d_fg = h_norm[0]
+            d_bg = h_norm[1]
+        }
     }
-    let d_fg = if h_norm[0] >= 0 { h_norm[0] } else { 0xe0e2ea }
-    let d_bg = if h_norm[1] >= 0 { h_norm[1] } else { 0x14161b }
 
     var h_tmp = Vec.with_capacity(4); h_tmp.push(0); h_tmp.push(0); h_tmp.push(0); h_tmp.push(-1)
-    hl_resolve_win(ns, winhl, "LineNr", h_tmp); let lnr_fg = if h_tmp[0] >= 0 { h_tmp[0] } else { 0x4f5258 }
-    hl_resolve_win(ns, winhl, "CursorLineNr", h_tmp); let clnr_fg = if h_tmp[0] >= 0 { h_tmp[0] } else { 0xe0e2ea }; let clnr_at = h_tmp[2]
+    hl_resolve_win(ns, winhl, "LineNr", h_tmp); let lnr_fg = if h_tmp[0] >= 0 { h_tmp[0] } else { 0x4f5258 }; let lnr_bg = h_tmp[1]; let lnr_at = h_tmp[2]
+    hl_resolve_win(ns, winhl, "LineNrAbove", h_tmp); let lnra_fg = if h_tmp[0] >= 0 { h_tmp[0] } else { lnr_fg }; let lnra_bg = if h_tmp[1] >= 0 { h_tmp[1] } else { lnr_bg }; let lnra_at = if h_tmp[0] >= 0 || h_tmp[1] >= 0 || h_tmp[2] != 0 { h_tmp[2] } else { lnr_at }
+    hl_resolve_win(ns, winhl, "LineNrBelow", h_tmp); let lnrb_fg = if h_tmp[0] >= 0 { h_tmp[0] } else { lnr_fg }; let lnrb_bg = if h_tmp[1] >= 0 { h_tmp[1] } else { lnr_bg }; let lnrb_at = if h_tmp[0] >= 0 || h_tmp[1] >= 0 || h_tmp[2] != 0 { h_tmp[2] } else { lnr_at }
+    hl_resolve_win(ns, winhl, "CursorLineNr", h_tmp); let clnr_fg = if h_tmp[0] >= 0 { h_tmp[0] } else { 0xe0e2ea }; let clnr_bg = h_tmp[1]; let clnr_at = h_tmp[2]
     hl_resolve_win(ns, winhl, "CursorLine", h_tmp); let cl_bg = if h_tmp[1] >= 0 { h_tmp[1] } else { 0x2c2e33 }
-    hl_resolve_win(ns, winhl, "Visual", h_tmp); let vis_bg = if h_tmp[1] >= 0 { h_tmp[1] } else { 0x4f5258 }
+    hl_resolve_win(ns, winhl, "Visual", h_tmp); let vis_fg = h_tmp[0]; let vis_bg = if h_tmp[1] >= 0 { h_tmp[1] } else { 0x4f5258 }; let vis_at = h_tmp[2]
     hl_resolve_win(ns, winhl, "Search", h_tmp); let srch_fg = if h_tmp[0] >= 0 { h_tmp[0] } else { 0x07080d }; let srch_bg = if h_tmp[1] >= 0 { h_tmp[1] } else { 0xfce094 }
-    hl_resolve_win(ns, winhl, "EndOfBuffer", h_tmp); let eob_fg = if h_tmp[0] >= 0 { h_tmp[0] } else { 0x4f5258 }
+    hl_resolve_win(ns, winhl, "EndOfBuffer", h_tmp); let eob_fg = if h_tmp[0] >= 0 { h_tmp[0] } else { 0x4f5258 }; let eob_bg = if h_tmp[1] >= 0 { h_tmp[1] } else { d_bg }; let eob_at = h_tmp[2]
     hl_resolve(ns, "Comment", h_tmp); let syn_cmt_fg = if h_tmp[0] >= 0 { h_tmp[0] } else { 0x9b9ea4 }; let syn_cmt_at = h_tmp[2]
-    hl_resolve(ns, "String", h_tmp); let syn_str_fg = if h_tmp[0] >= 0 { h_tmp[0] } else { 0xb3f6c0 }
-    hl_resolve(ns, "Number", h_tmp); let syn_num_fg = if h_tmp[0] >= 0 { h_tmp[0] } else { 0xfce094 }
-    hl_resolve(ns, "Keyword", h_tmp); let syn_kw_fg = if h_tmp[0] >= 0 { h_tmp[0] } else { 0xe0e2ea }; let syn_kw_at = h_tmp[2]
-    hl_resolve(ns, "Type", h_tmp); let syn_ty_fg = if h_tmp[0] >= 0 { h_tmp[0] } else { 0xa6dbff }
-    hl_resolve(ns, "Function", h_tmp); let syn_fn_fg = if h_tmp[0] >= 0 { h_tmp[0] } else { 0x8cf8f7 }
+    hl_resolve(ns, "String", h_tmp); let syn_str_fg = if h_tmp[0] >= 0 { h_tmp[0] } else { 0xb3f6c0 }; let syn_str_at = h_tmp[2]
+    hl_resolve(ns, "Number", h_tmp); let syn_num_fg = if h_tmp[0] >= 0 { h_tmp[0] } else { 0xfce094 }; let syn_num_at = h_tmp[2]
+    hl_resolve(ns, "Statement", h_tmp); let syn_kw_fg = if h_tmp[0] >= 0 { h_tmp[0] } else { 0xe0e2ea }; let syn_kw_at = h_tmp[2]
+    hl_resolve(ns, "Type", h_tmp); let syn_ty_fg = if h_tmp[0] >= 0 { h_tmp[0] } else { 0xa6dbff }; let syn_ty_at = h_tmp[2]
+    hl_resolve(ns, "Function", h_tmp); let syn_fn_fg = if h_tmp[0] >= 0 { h_tmp[0] } else { 0x8cf8f7 }; let syn_fn_at = h_tmp[2]
 
     // Draw floating window border if requested
     var tx = wx; var ty = wy; var tw = ww; var th = wh
@@ -558,14 +658,18 @@ fn render_window(w: i64, is_cur: i64, is_float: i64) {
     if has_wb == 1 {
         let wb_hl = if is_cur == 1 { "WinBar" } else { "WinBarNC" }
         hl_resolve_win(ns, winhl, wb_hl, h_tmp)
-        let wfg = if h_tmp[0] >= 0 { h_tmp[0] } else { d_fg }
-        let wbg = if h_tmp[1] >= 0 { h_tmp[1] } else { d_bg }
+        let wb_base_fg = if is_float == 1 { -1 } else { d_fg }
+        let wb_base_bg = if is_float == 1 { -1 } else { d_bg }
+        let wfg = if h_tmp[0] >= 0 { h_tmp[0] } else { wb_base_fg }
+        let wbg = if h_tmp[1] >= 0 { h_tmp[1] } else { wb_base_bg }
         let wat = h_tmp[2]
-        fill_rect(ty, tx, 1, tw, " ", wfg, wbg, wat)
+        let fcs_w = V.as_str(ST.get_option_val("fillchars", 2, w))
+        let wbr_ch = parse_fillchar(fcs_w, "wbr", " ")
+        fill_rect(ty, tx, 1, tw, wbr_ch, wfg, wbg, wat)
         let wb_ev = ST.win_get_eval_wb(w)
         let wb_src = if str.len(wb_ev) > 0 { wb_ev } else { ST.win_get_winbar_fmt(w) }
         let wb_exp = AC.expand_stl_items_keep_hl(wb_src, w)
-        render_rich_statusline(ty, tx, tw, wb_exp, ns, wfg, wbg, wat)
+        render_rich_statusline_fill(ty, tx, tw, wb_exp, ns, wfg, wbg, wat, wbr_ch)
         ty += 1
         th -= 1
     }
@@ -596,14 +700,40 @@ fn render_window(w: i64, is_cur: i64, is_float: i64) {
             g_cursor_col = tx + (if tcc < tw { tcc } else { tw - 1 })
         }
         if is_float == 0 {
-            render_win_chrome(w, is_cur, tx, chrome_y, tw, chrome_h, ns, winhl, d_bg)
+            render_win_chrome(w, is_cur, tx, chrome_y, tw, chrome_h, ns, winhl, d_fg, d_bg)
         }
         return
     }
 
-    // Fetch visible extmarks once for this window (extra lookahead supports conceal_lines!)
-    let ems = ST.extmark_get_range(b, -1, top - 1, 0, top + th * 2 + 16, -1, 1)
-    let n_ems = V.tbl_len(ems)
+    // Invoke decoration providers (on_win / on_line) before collecting extmarks for this window
+    if g_dec_active == 1 {
+        let lcnt_dec = ST.buf_line_count(b)
+        let bot0 = if top - 1 + th < lcnt_dec { top - 1 + th } else if lcnt_dec > 0 { lcnt_dec - 1 } else { 0 }
+        let _ = g_dec_cb(1, w, b, top - 1, bot0)
+    }
+
+    // Fetch visible extmark indices once with ZERO table/deepcopy/hash allocations!
+    ST.extmark_set_include_ephemeral(1)
+    var em_idx = Vec.with_capacity(64)
+    ST.extmark_collect_range(b, top - 1, top + th * 2 + 16, em_idx)
+    ST.extmark_set_include_ephemeral(0)
+    let n_ems = em_idx.len()
+    var em_fmask: i64 = 0
+    var em_has_ml: i64 = 0
+    var psc: i64 = 0
+    while psc < n_ems {
+        let eix = em_idx[psc]
+        em_fmask = em_fmask | ST.em_flags(eix)
+        if ST.em_erow(eix) > ST.em_row(eix) { em_has_ml = 1 }
+        psc += 1
+    }
+    let em_has_sign = if (em_fmask & 1) != 0 { 1 } else { 0 }
+    let em_has_clines = if (em_fmask & 2) != 0 { 1 } else { 0 }
+    let em_has_lhl = if (em_fmask & 4) != 0 { 1 } else { 0 }
+    let em_has_vt = if (em_fmask & 8) != 0 { 1 } else { 0 }
+    let em_has_inline_hl = if (em_fmask & (16 | 32 | 64)) != 0 { 1 } else { 0 }
+    let em_has_vl_below = if (em_fmask & 128) != 0 { 1 } else { 0 }
+    let em_has_vl_above = if (em_fmask & 256) != 0 { 1 } else { 0 }
 
     // Conceal options (conceallevel 0..3 & concealcursor n/v/i/c)
     let cole = V.as_int(ST.get_option_val("conceallevel", 2, w))
@@ -621,13 +751,8 @@ fn render_window(w: i64, is_cur: i64, is_float: i64) {
     let do_wrap = V.as_bool_i64(ST.get_option_val("wrap", 2, w))
     let sc_opt = V.as_str(ST.get_option_val("signcolumn", 2, w))
     var sign_w: i64 = if str.starts_with(sc_opt, "yes") == 1 { 2 } else { 0 }
-    if sign_w == 0 && str.starts_with(sc_opt, "auto") == 1 {
-        var si: i64 = 1
-        while si <= n_ems {
-            let det = V.tbl_get_i(V.tbl_get_i(ems, si), 4)
-            if V.tbl_has_s(det, "sign_text") == 1 { sign_w = 2; break }
-            si += 1
-        }
+    if sign_w == 0 && em_has_sign == 1 && str.starts_with(sc_opt, "auto") == 1 {
+        sign_w = 2
     }
     let lcnt = ST.buf_line_count(b)
     var num_w: i64 = 0
@@ -670,22 +795,26 @@ fn render_window(w: i64, is_cur: i64, is_float: i64) {
     var dy: i64 = 0
     var lnum1 = top
     var skipped_lines: i64 = 0
+    var em_row_s: i64 = 0
     while dy < th {
-        let srow = ty + dy
+        var srow = ty + dy
         let row0 = lnum1 - 1
+        if em_has_ml == 0 {
+            while em_row_s < n_ems && ST.em_row(em_idx[em_row_s]) < row0 { em_row_s += 1 }
+        }
+        let em_lo = if em_has_ml == 0 { em_row_s } else { 0 }
         let is_crow = if is_cur == 1 && lnum1 == crow { 1 } else { 0 }
         let row_conceal = if cole > 0 && (is_crow == 0 || conceal_on_crow == 1) { 1 } else { 0 }
 
         // Neovim 0.11+ conceal_lines extmarks hide whole lines when conceallevel > 0
-        if lnum1 <= lcnt && cole > 0 && is_crow == 0 && skipped_lines < 512 {
+        if lnum1 <= lcnt && em_has_clines == 1 && cole > 0 && is_crow == 0 && skipped_lines < 512 {
             var hide_line: i64 = 0
-            var hmi: i64 = 1
-            while hmi <= n_ems {
-                let hit = V.tbl_get_i(ems, hmi)
-                let hr0 = V.as_int(V.tbl_get_i(hit, 2))
-                let hdet = V.tbl_get_i(hit, 4)
-                let hr1 = if V.tbl_has_s(hdet, "end_row") == 1 { V.as_int(V.tbl_get_s(hdet, "end_row")) } else { hr0 }
-                if row0 >= hr0 && row0 <= hr1 && V.tbl_has_s(hdet, "conceal_lines") == 1 {
+            var hmi = em_lo
+            while hmi < n_ems {
+                let hix = em_idx[hmi]
+                let hr0 = ST.em_row(hix)
+                if hr0 > row0 { break }
+                if (ST.em_flags(hix) & 2) != 0 && row0 >= hr0 && row0 <= ST.em_erow(hix) {
                     hide_line = 1; break
                 }
                 hmi += 1
@@ -697,6 +826,52 @@ fn render_window(w: i64, is_cur: i64, is_float: i64) {
             }
         }
 
+        // Render `virt_lines` with `virt_lines_above = true` BEFORE this buffer line
+        if lnum1 <= lcnt && em_has_vl_above == 1 {
+            var vla_k = em_lo
+            while vla_k < n_ems && dy < th {
+                let vix = em_idx[vla_k]
+                let vr = ST.em_row(vix)
+                if vr > row0 { break }
+                if vr == row0 && (ST.em_flags(vix) & 256) != 0 {
+                    let vdet = ST.em_opts(vix)
+                    let vls = V.tbl_get_s(vdet, "virt_lines")
+                    let leftcol = V.as_bool_i64(V.tbl_get_s(vdet, "virt_lines_leftcol"))
+                    let base_x = if leftcol == 1 { tx } else { tx + gutter_w }
+                    let avail_w = if leftcol == 1 { tw } else { text_w }
+                    var vli: i64 = 1
+                    while vli <= V.tbl_len(vls) && dy < th {
+                        let vrow = ty + dy
+                        fill_rect(vrow, tx, 1, tw, " ", d_fg, d_bg, 0)
+                        let vline = V.tbl_get_i(vls, vli)
+                        var vcx: i64 = 0
+                        var vci: i64 = 1
+                        while vci <= V.tbl_len(vline) && vcx < avail_w {
+                            let chunk = V.tbl_get_i(vline, vci)
+                            let ctxt = V.as_str(V.tbl_get_i(chunk, 1))
+                            let chlv = V.tbl_get_i(chunk, 2)
+                            var vfg = d_fg; var vbg = d_bg; var vat: i64 = 0; var vsp: i64 = -1
+                            let chl = hl_val_name(chlv)
+                            if str.len(chl) > 0 {
+                                hl_resolve(ns, chl, h_tmp)
+                                if h_tmp[0] >= 0 { vfg = h_tmp[0] }
+                                if h_tmp[1] >= 0 { vbg = h_tmp[1] }
+                                vat = h_tmp[2]
+                                vsp = h_tmp[3]
+                            }
+                            vcx += put_text_sp(vrow, base_x + vcx, avail_w - vcx, ctxt, vfg, vbg, vat, vsp)
+                            vci += 1
+                        }
+                        dy += 1
+                        vli += 1
+                    }
+                }
+                vla_k += 1
+            }
+            if dy >= th { break }
+            srow = ty + dy
+        }
+
         var row_bg = if show_cl == 1 && is_crow == 1 { cl_bg } else { d_bg }
 
         // Clear full window row first
@@ -704,7 +879,8 @@ fn render_window(w: i64, is_cur: i64, is_float: i64) {
 
         if lnum1 > lcnt {
             if str.eq(eob_ch, " ") == 0 {
-                put_cell(srow, tx, eob_ch, eob_fg, d_bg, 0)
+                fill_rect(srow, tx, 1, tw, " ", eob_fg, eob_bg, eob_at)
+                put_cell(srow, tx, eob_ch, eob_fg, eob_bg, eob_at)
             }
             dy += 1
             lnum1 += 1
@@ -712,38 +888,41 @@ fn render_window(w: i64, is_cur: i64, is_float: i64) {
         }
 
         // Check line_hl_group from extmarks on this row
-        var em_k: i64 = 1
-        while em_k <= n_ems {
-            let it = V.tbl_get_i(ems, em_k)
-            if V.as_int(V.tbl_get_i(it, 2)) == row0 {
-                let det = V.tbl_get_i(it, 4)
-                if V.tbl_has_s(det, "line_hl_group") == 1 {
-                    let lhl = V.as_str(V.tbl_get_s(det, "line_hl_group"))
+        if em_has_lhl == 1 {
+            var em_k = em_lo
+            while em_k < n_ems {
+                let lix = em_idx[em_k]
+                let lr = ST.em_row(lix)
+                if lr > row0 { break }
+                if lr == row0 && (ST.em_flags(lix) & 4) != 0 {
+                    let lhl = V.as_str(V.tbl_get_s(ST.em_opts(lix), "line_hl_group"))
                     if str.len(lhl) > 0 {
                         hl_resolve(ns, lhl, h_tmp)
                         if h_tmp[1] >= 0 { row_bg = h_tmp[1]; fill_rect(srow, tx, 1, tw, " ", d_fg, row_bg, 0) }
                     }
                 }
+                em_k += 1
             }
-            em_k += 1
         }
 
         // Sign column
         if sign_w > 0 {
             var sign_ch = " "
             var sign_fg = d_fg
-            var ei: i64 = 1
-            while ei <= n_ems {
-                let it = V.tbl_get_i(ems, ei)
-                if V.as_int(V.tbl_get_i(it, 2)) == row0 {
-                    let det = V.tbl_get_i(it, 4)
-                    if V.tbl_has_s(det, "sign_text") == 1 {
+            if em_has_sign == 1 {
+                var ei = em_lo
+                while ei < n_ems {
+                    let six = em_idx[ei]
+                    let sr = ST.em_row(six)
+                    if sr > row0 { break }
+                    if sr == row0 && (ST.em_flags(six) & 1) != 0 {
+                        let det = ST.em_opts(six)
                         sign_ch = V.as_str(V.tbl_get_s(det, "sign_text"))
                         let shl = V.as_str(V.tbl_get_s(det, "sign_hl_group"))
                         if str.len(shl) > 0 { hl_resolve(ns, shl, h_tmp); if h_tmp[0] >= 0 { sign_fg = h_tmp[0] } }
                     }
+                    ei += 1
                 }
-                ei += 1
             }
             let _ = put_text(srow, tx, sign_w, sign_ch, sign_fg, row_bg, 0)
         }
@@ -756,16 +935,27 @@ fn render_window(w: i64, is_cur: i64, is_float: i64) {
             }
             let ns_str = str.from_i64(disp_n)
             let pad = num_w - 1 - str.len(ns_str)
-            let nfg = if is_crow == 1 { clnr_fg } else { lnr_fg }
-            let nat = if is_crow == 1 { clnr_at } else { 0 }
-            let _ = put_text(srow, tx + sign_w + (if pad > 0 { pad } else { 0 }), num_w, ns_str, nfg, row_bg, nat)
+            let nfg = if is_crow == 1 { clnr_fg } else if lnum1 < crow { lnra_fg } else { lnrb_fg }
+            let nbg_raw = if is_crow == 1 { clnr_bg } else if lnum1 < crow { lnra_bg } else { lnrb_bg }
+            let nbg = if nbg_raw >= 0 { nbg_raw } else { row_bg }
+            let nat = if is_crow == 1 { clnr_at } else if lnum1 < crow { lnra_at } else { lnrb_at }
+            fill_rect(srow, tx + sign_w, 1, num_w, " ", nfg, nbg, nat)
+            let _ = put_text(srow, tx + sign_w + (if pad > 0 { pad } else { 0 }), num_w, ns_str, nfg, nbg, nat)
         }
 
         // Line text with syntax + extmark hl_group spans + search + visual + multicursors + soft wrap!
         let ln = ST.buf_get_line(b, row0)
         let ll = str.len(ln)
         var syn_tags = Vec.with_capacity(ll + 1)
-        tokenize_syntax(ft, ln, syn_tags)
+        let syn_opt = V.as_str(ST.get_option_val("syntax", 1, b))
+        if str.len(syn_opt) > 0 {
+            tokenize_syntax(syn_opt, ln, syn_tags)
+        } else if ST.is_embed() == 0 && g_dec_active == 0 {
+            tokenize_syntax(ft, ln, syn_tags)
+        } else {
+            var zt: i64 = 0
+            while zt < ll { syn_tags.push(0); zt += 1 }
+        }
 
         // Pre-collect inline extmark highlight spans, conceal spans, and inline virt_text on this row
         var em_s = Vec.with_capacity(4)
@@ -774,6 +964,7 @@ fn render_window(w: i64, is_cur: i64, is_float: i64) {
         var em_bg = Vec.with_capacity(4)
         var em_at = Vec.with_capacity(4)
         var em_sp = Vec.with_capacity(4)
+        var em_pr = Vec.with_capacity(4)
         var cn_s = Vec.with_capacity(4)
         var cn_e = Vec.with_capacity(4)
         var cn_ch = StrVec.with_capacity(4)
@@ -783,40 +974,78 @@ fn render_window(w: i64, is_cur: i64, is_float: i64) {
         var cn_sp = Vec.with_capacity(4)
         var iv_col = Vec.with_capacity(4)
         var iv_vt = Vec.with_capacity(4)
-        em_k = 1
-        while em_k <= n_ems {
-            let it = V.tbl_get_i(ems, em_k)
-            let er0 = V.as_int(V.tbl_get_i(it, 2))
-            let ec0 = V.as_int(V.tbl_get_i(it, 3))
-            let det = V.tbl_get_i(it, 4)
-            let er1 = if V.tbl_has_s(det, "end_row") == 1 { V.as_int(V.tbl_get_s(det, "end_row")) } else { er0 }
-            if row0 >= er0 && row0 <= er1 {
-                let cs = if row0 == er0 { ec0 } else { 0 }
-                let ce = if row0 == er1 && V.tbl_has_s(det, "end_col") == 1 { V.as_int(V.tbl_get_s(det, "end_col")) } else { ll }
-                var h_has: i64 = 0
-                if V.tbl_has_s(det, "hl_group") == 1 {
-                    let hgn = V.as_str(V.tbl_get_s(det, "hl_group"))
-                    if str.len(hgn) > 0 {
-                        hl_resolve(ns, hgn, h_tmp)
-                        h_has = 1
-                        em_s.push(cs); em_e.push(ce); em_fg.push(h_tmp[0]); em_bg.push(h_tmp[1]); em_at.push(h_tmp[2]); em_sp.push(h_tmp[3])
+        if em_has_inline_hl == 1 {
+            var em_k = em_lo
+            while em_k < n_ems {
+                let ix = em_idx[em_k]
+                let er0 = ST.em_row(ix)
+                if er0 > row0 { break }
+                let efl = ST.em_flags(ix)
+                if (efl & (16 | 32 | 64)) != 0 {
+                    let er1 = ST.em_erow(ix)
+                    if row0 >= er0 && row0 <= er1 {
+                        let ec0 = ST.em_col(ix)
+                        let det = ST.em_opts(ix)
+                        let cs = if row0 == er0 { ec0 } else { 0 }
+                        var ce = if row0 == er1 && ST.em_has_end(ix) == 1 { ST.em_ecol(ix) } else { ll }
+                        if ce < 0 || ce > ll { ce = ll }
+                        var h_has: i64 = 0
+                        if (efl & 32) != 0 {
+                            let hgv = V.tbl_get_s(det, "hl_group")
+                            let prio = if V.tbl_has_s(det, "priority") == 1 { V.as_int(V.tbl_get_s(det, "priority")) } else { 4096 }
+                            if V.kind(hgv) == VK_TABLE {
+                                var hli: i64 = 1
+                                while hli <= V.tbl_len(hgv) {
+                                    let hgn = hl_val_name(V.tbl_get_i(hgv, hli))
+                                    if str.len(hgn) > 0 {
+                                        hl_resolve(ns, hgn, h_tmp)
+                                        h_has = 1
+                                        em_s.push(cs); em_e.push(ce); em_fg.push(h_tmp[0]); em_bg.push(h_tmp[1]); em_at.push(h_tmp[2]); em_sp.push(h_tmp[3]); em_pr.push(prio)
+                                    }
+                                    hli += 1
+                                }
+                            } else {
+                                let hgn = hl_val_name(hgv)
+                                if str.len(hgn) > 0 {
+                                    hl_resolve(ns, hgn, h_tmp)
+                                    h_has = 1
+                                    em_s.push(cs); em_e.push(ce); em_fg.push(h_tmp[0]); em_bg.push(h_tmp[1]); em_at.push(h_tmp[2]); em_sp.push(h_tmp[3]); em_pr.push(prio)
+                                }
+                            }
+                        }
+                        if row_conceal == 1 && (efl & 64) != 0 && ce > cs {
+                            let cch = V.as_str(V.tbl_get_s(det, "conceal"))
+                            cn_s.push(cs); cn_e.push(ce); cn_ch.push(cch)
+                            if h_has == 1 {
+                                cn_fg.push(if h_tmp[0] >= 0 { h_tmp[0] } else { conc_def_fg })
+                                cn_bg.push(h_tmp[1]); cn_at.push(h_tmp[2]); cn_sp.push(h_tmp[3])
+                            } else {
+                                cn_fg.push(conc_def_fg); cn_bg.push(conc_def_bg); cn_at.push(conc_def_at); cn_sp.push(conc_def_sp)
+                            }
+                        }
+                        if er0 == row0 && (efl & 16) != 0 {
+                            iv_col.push(ec0); iv_vt.push(V.tbl_get_s(det, "virt_text"))
+                        }
                     }
                 }
-                if row_conceal == 1 && V.tbl_has_s(det, "conceal") == 1 && ce > cs {
-                    let cch = V.as_str(V.tbl_get_s(det, "conceal"))
-                    cn_s.push(cs); cn_e.push(ce); cn_ch.push(cch)
-                    if h_has == 1 {
-                        cn_fg.push(if h_tmp[0] >= 0 { h_tmp[0] } else { conc_def_fg })
-                        cn_bg.push(h_tmp[1]); cn_at.push(h_tmp[2]); cn_sp.push(h_tmp[3])
-                    } else {
-                        cn_fg.push(conc_def_fg); cn_bg.push(conc_def_bg); cn_at.push(conc_def_at); cn_sp.push(conc_def_sp)
-                    }
-                }
+                em_k += 1
             }
-            if er0 == row0 && V.tbl_has_s(det, "virt_text") == 1 && str.eq(V.as_str(V.tbl_get_s(det, "virt_text_pos")), "inline") == 1 {
-                iv_col.push(ec0); iv_vt.push(V.tbl_get_s(det, "virt_text"))
+        }
+        // Stable insertion sort extmark highlight spans by priority ascending (higher priority overrides last!)
+        var em_si: i64 = 1
+        while em_si < em_pr.len() {
+            let ks = em_s[em_si]; let ke = em_e[em_si]; let kfg = em_fg[em_si]
+            let kbg = em_bg[em_si]; let kat = em_at[em_si]; let ksp = em_sp[em_si]; let kpr = em_pr[em_si]
+            var em_sj = em_si - 1
+            while em_sj >= 0 && em_pr[em_sj] > kpr {
+                em_s[em_sj + 1] = em_s[em_sj]; em_e[em_sj + 1] = em_e[em_sj]; em_fg[em_sj + 1] = em_fg[em_sj]
+                em_bg[em_sj + 1] = em_bg[em_sj]; em_at[em_sj + 1] = em_at[em_sj]; em_sp[em_sj + 1] = em_sp[em_sj]
+                em_pr[em_sj + 1] = em_pr[em_sj]
+                em_sj -= 1
             }
-            em_k += 1
+            em_s[em_sj + 1] = ks; em_e[em_sj + 1] = ke; em_fg[em_sj + 1] = kfg
+            em_bg[em_sj + 1] = kbg; em_at[em_sj + 1] = kat; em_sp[em_sj + 1] = ksp; em_pr[em_sj + 1] = kpr
+            em_si += 1
         }
 
         // Highlight search span on this row if active
@@ -848,11 +1077,11 @@ fn render_window(w: i64, is_cur: i64, is_float: i64) {
                         let chunk = V.tbl_get_i(ivt, ici)
                         let ctxt = V.as_str(V.tbl_get_i(chunk, 1))
                         let chlv = V.tbl_get_i(chunk, 2)
-                        var vfg = syn_cmt_fg; var vbg = row_bg; var vat: i64 = 0; var vsp: i64 = -1
+                        var vfg = d_fg; var vbg = row_bg; var vat: i64 = 0; var vsp: i64 = -1
                         if V.kind(chlv) == 7 {
                             var hi: i64 = 1
                             while hi <= V.tbl_len(chlv) {
-                                let gn = V.as_str(V.tbl_get_i(chlv, hi))
+                                let gn = hl_val_name(V.tbl_get_i(chlv, hi))
                                 if str.len(gn) > 0 {
                                     hl_resolve(ns, gn, h_tmp)
                                     if h_tmp[0] >= 0 { vfg = h_tmp[0] }
@@ -863,7 +1092,7 @@ fn render_window(w: i64, is_cur: i64, is_float: i64) {
                                 hi += 1
                             }
                         } else {
-                            let chl = V.as_str(chlv)
+                            let chl = hl_val_name(chlv)
                             if str.len(chl) > 0 {
                                 hl_resolve(ns, chl, h_tmp)
                                 if h_tmp[0] >= 0 { vfg = h_tmp[0] }
@@ -934,6 +1163,18 @@ fn render_window(w: i64, is_cur: i64, is_float: i64) {
             let sl = U.utf8_seq_len(b0)
             let ei = if bi + sl <= ll { bi + sl } else { ll }
             let cp = U.utf8_decode_at(ln, bi)
+            if b0 != 9 && U.cp_width(cp) == 0 {
+                if vcol >= leftcol && screen_x > 0 {
+                    var pc = tx + gutter_w + screen_x - 1
+                    if pc >= 0 && pc < g_cols && str.len(g_cur_ch.get(cur_srow * g_cols + pc)) == 0 && pc > tx + gutter_w { pc -= 1 }
+                    if pc >= 0 && pc < g_cols {
+                        let pidx = cur_srow * g_cols + pc
+                        g_cur_ch.set(pidx, str.concat(g_cur_ch.get(pidx), str.slice(ln, bi, ei)))
+                    }
+                }
+                bi = ei
+                continue
+            }
             let cw = if b0 == 9 { 4 - (vcol % 4) } else { let w0 = U.cp_width(cp); if w0 <= 0 { 1 } else { w0 } }
 
             if do_wrap == 1 && screen_x + cw > text_w && screen_x > 0 {
@@ -953,11 +1194,11 @@ fn render_window(w: i64, is_cur: i64, is_float: i64) {
                 var csp: i64 = -1
                 let stg = syn_tags[bi]
                 if stg == 1 { cfg = syn_cmt_fg; cat = syn_cmt_at }
-                else if stg == 2 { cfg = syn_str_fg }
-                else if stg == 3 { cfg = syn_num_fg }
+                else if stg == 2 { cfg = syn_str_fg; cat = syn_str_at }
+                else if stg == 3 { cfg = syn_num_fg; cat = syn_num_at }
                 else if stg == 4 { cfg = syn_kw_fg; cat = syn_kw_at }
-                else if stg == 5 { cfg = syn_ty_fg }
-                else if stg == 6 { cfg = syn_fn_fg }
+                else if stg == 5 { cfg = syn_ty_fg; cat = syn_ty_at }
+                else if stg == 6 { cfg = syn_fn_fg; cat = syn_fn_at }
 
                 // Extmark hl_group spans override syntax highlights (dashboard, render-markdown, diagnostics undercurl, etc.)
                 var ek: i64 = 0
@@ -974,18 +1215,23 @@ fn render_window(w: i64, is_cur: i64, is_float: i64) {
                 // Search highlight
                 if srch_s >= 0 && bi >= srch_s && bi < srch_e { cfg = srch_fg; cbg = srch_bg }
 
-                // Visual highlight
+                // Visual highlight (preserves explicit Visual fg/bg/attrs & respects 'selection=exclusive'!)
                 if is_vis == 1 && row0 >= vr1 && row0 <= vr2 {
                     var in_v: i64 = 0
                     if str.eq(mode, "V") == 1 { in_v = 1 }
                     else if str.eq(mode, U.utf8_encode(22)) == 1 {
                         if bi >= vc1 && bi <= vc2 { in_v = 1 }
                     } else {
+                        let sel_excl = str.eq(V.as_str(ST.get_option_val("selection", 0, 0)), "exclusive")
                         let s_ok = if row0 > vr1 || bi >= vc1 { 1 } else { 0 }
-                        let e_ok = if row0 < vr2 || bi <= vc2 { 1 } else { 0 }
+                        let e_ok = if row0 < vr2 || (if sel_excl == 1 { bi < vc2 } else { bi <= vc2 }) { 1 } else { 0 }
                         if s_ok == 1 && e_ok == 1 { in_v = 1 }
                     }
-                    if in_v == 1 { cbg = vis_bg }
+                    if in_v == 1 {
+                        if vis_fg >= 0 { cfg = vis_fg }
+                        if vis_bg >= 0 { cbg = vis_bg }
+                        cat = cat | vis_at
+                    }
                 }
 
                 // Multicursor secondary cursor highlight (v0.13.0)
@@ -1030,11 +1276,11 @@ fn render_window(w: i64, is_cur: i64, is_float: i64) {
                     let chunk = V.tbl_get_i(ivt, ici)
                     let ctxt = V.as_str(V.tbl_get_i(chunk, 1))
                     let chlv = V.tbl_get_i(chunk, 2)
-                    var vfg = syn_cmt_fg; var vbg = row_bg; var vat: i64 = 0; var vsp: i64 = -1
+                    var vfg = d_fg; var vbg = row_bg; var vat: i64 = 0; var vsp: i64 = -1
                     if V.kind(chlv) == 7 {
                         var hi: i64 = 1
                         while hi <= V.tbl_len(chlv) {
-                            let gn = V.as_str(V.tbl_get_i(chlv, hi))
+                            let gn = hl_val_name(V.tbl_get_i(chlv, hi))
                             if str.len(gn) > 0 {
                                 hl_resolve(ns, gn, h_tmp)
                                 if h_tmp[0] >= 0 { vfg = h_tmp[0] }
@@ -1044,7 +1290,7 @@ fn render_window(w: i64, is_cur: i64, is_float: i64) {
                             hi += 1
                         }
                     } else {
-                        let chl = V.as_str(chlv)
+                        let chl = hl_val_name(chlv)
                         if str.len(chl) > 0 {
                             hl_resolve(ns, chl, h_tmp)
                             if h_tmp[0] >= 0 { vfg = h_tmp[0] }
@@ -1066,92 +1312,101 @@ fn render_window(w: i64, is_cur: i64, is_float: i64) {
         }
 
         // Extmark virt_text overlays (overlay / eol / right_align) on this row (inline already emitted above)
-        var emi: i64 = 1
-        while emi <= n_ems {
-            let it = V.tbl_get_i(ems, emi)
-            if V.as_int(V.tbl_get_i(it, 2)) == row0 {
-                let ecol = V.as_int(V.tbl_get_i(it, 3))
-                let det = V.tbl_get_i(it, 4)
-                if V.tbl_has_s(det, "virt_text") == 1 {
-                    let vt = V.tbl_get_s(det, "virt_text")
-                    let vpos = V.as_str(V.tbl_get_s(det, "virt_text_pos"))
-                    if str.eq(vpos, "inline") == 0 {
-                        var vx = if str.eq(vpos, "overlay") == 1 { ecol }
-                                 else if str.eq(vpos, "right_align") == 1 {
-                                     var tot_vw: i64 = 0
-                                     var rci: i64 = 1
-                                     while rci <= V.tbl_len(vt) {
-                                         tot_vw += U.strwidth(V.as_str(V.tbl_get_i(V.tbl_get_i(vt, rci), 1)))
-                                         rci += 1
-                                     }
-                                     if text_w > tot_vw { text_w - tot_vw } else { 0 }
-                                 } else { screen_x + 1 }
-                        var vt_row = if str.eq(vpos, "overlay") == 1 { srow } else { cur_srow }
-                        var ci: i64 = 1
-                        while ci <= V.tbl_len(vt) && vx < text_w {
-                            let chunk = V.tbl_get_i(vt, ci)
-                            let ctxt = V.as_str(V.tbl_get_i(chunk, 1))
-                            let chlv = V.tbl_get_i(chunk, 2)
-                            var vfg = syn_cmt_fg; var vbg = row_bg; var vat: i64 = 0; var vsp: i64 = -1
-                            if V.kind(chlv) == 7 { // VK_TABLE: array of highlight groups!
-                                var hi: i64 = 1
-                                while hi <= V.tbl_len(chlv) {
-                                    let gn = V.as_str(V.tbl_get_i(chlv, hi))
-                                    if str.len(gn) > 0 {
-                                        hl_resolve(ns, gn, h_tmp)
+        if em_has_vt == 1 || em_has_vl_below == 1 {
+            var emi = em_lo
+            while emi < n_ems {
+                let eix = em_idx[emi]
+                let er = ST.em_row(eix)
+                if er > row0 { break }
+                if er == row0 {
+                    let efl = ST.em_flags(eix)
+                    if (efl & (8 | 128)) != 0 {
+                        let ecol = ST.em_col(eix)
+                        let det = ST.em_opts(eix)
+                        if (efl & 8) != 0 && (efl & 16) == 0 {
+                            let vt = V.tbl_get_s(det, "virt_text")
+                            let vpos = V.as_str(V.tbl_get_s(det, "virt_text_pos"))
+                            var vx = if str.eq(vpos, "overlay") == 1 { ecol }
+                                     else if str.eq(vpos, "right_align") == 1 {
+                                         var tot_vw: i64 = 0
+                                         var rci: i64 = 1
+                                         while rci <= V.tbl_len(vt) {
+                                             tot_vw += U.strwidth(V.as_str(V.tbl_get_i(V.tbl_get_i(vt, rci), 1)))
+                                             rci += 1
+                                         }
+                                         if text_w > tot_vw { text_w - tot_vw } else { 0 }
+                                     } else { screen_x + 1 }
+                            var vt_row = if str.eq(vpos, "overlay") == 1 { srow } else { cur_srow }
+                            var ci: i64 = 1
+                            while ci <= V.tbl_len(vt) && vx < text_w {
+                                let chunk = V.tbl_get_i(vt, ci)
+                                let ctxt = V.as_str(V.tbl_get_i(chunk, 1))
+                                let chlv = V.tbl_get_i(chunk, 2)
+                                var vfg = d_fg; var vbg = row_bg; var vat: i64 = 0; var vsp: i64 = -1
+                                if V.kind(chlv) == 7 { // VK_TABLE: array of highlight groups!
+                                    var hi: i64 = 1
+                                    while hi <= V.tbl_len(chlv) {
+                                        let gn = V.as_str(V.tbl_get_i(chlv, hi))
+                                        if str.len(gn) > 0 {
+                                            hl_resolve(ns, gn, h_tmp)
+                                            if h_tmp[0] >= 0 { vfg = h_tmp[0] }
+                                            if h_tmp[1] >= 0 { vbg = h_tmp[1] }
+                                            vat = vat | h_tmp[2]
+                                            if h_tmp[3] >= 0 { vsp = h_tmp[3] }
+                                        }
+                                        hi += 1
+                                    }
+                                } else if V.kind(chlv) == 5 {
+                                    let chl = V.raw_str(chlv)
+                                    if str.len(chl) > 0 {
+                                        hl_resolve(ns, chl, h_tmp)
                                         if h_tmp[0] >= 0 { vfg = h_tmp[0] }
                                         if h_tmp[1] >= 0 { vbg = h_tmp[1] }
-                                        vat = vat | h_tmp[2]
-                                        if h_tmp[3] >= 0 { vsp = h_tmp[3] }
+                                        vat = h_tmp[2]
+                                        vsp = h_tmp[3]
                                     }
-                                    hi += 1
                                 }
-                            } else {
-                                let chl = V.as_str(chlv)
-                                if str.len(chl) > 0 {
-                                    hl_resolve(ns, chl, h_tmp)
-                                    if h_tmp[0] >= 0 { vfg = h_tmp[0] }
-                                    if h_tmp[1] >= 0 { vbg = h_tmp[1] }
-                                    vat = h_tmp[2]
-                                    vsp = h_tmp[3]
-                                }
+                                vx += put_text_sp(vt_row, tx + gutter_w + vx, text_w - vx, ctxt, vfg, vbg, vat, vsp)
+                                ci += 1
                             }
-                            vx += put_text_sp(vt_row, tx + gutter_w + vx, text_w - vx, ctxt, vfg, vbg, vat, vsp)
-                            ci += 1
+                        }
+                        // Multi-line virtual text (`virt_lines`, below line unless `virt_lines_above` is true)
+                        if (efl & 128) != 0 {
+                            let vls = V.tbl_get_s(det, "virt_lines")
+                            let leftcol = V.as_bool_i64(V.tbl_get_s(det, "virt_lines_leftcol"))
+                            let base_x = if leftcol == 1 { tx } else { tx + gutter_w }
+                            let avail_w = if leftcol == 1 { tw } else { text_w }
+                            var vli: i64 = 1
+                            while vli <= V.tbl_len(vls) && dy + 1 < th {
+                                dy += 1
+                                let vrow = ty + dy
+                                fill_rect(vrow, tx, 1, tw, " ", d_fg, d_bg, 0)
+                                let vline = V.tbl_get_i(vls, vli)
+                                var vcx: i64 = 0
+                                var vci: i64 = 1
+                                while vci <= V.tbl_len(vline) && vcx < avail_w {
+                                    let chunk = V.tbl_get_i(vline, vci)
+                                    let ctxt = V.as_str(V.tbl_get_i(chunk, 1))
+                                    let chlv = V.tbl_get_i(chunk, 2)
+                                    var vfg = d_fg; var vbg = d_bg; var vat: i64 = 0; var vsp: i64 = -1
+                                    let chl = hl_val_name(chlv)
+                                    if str.len(chl) > 0 {
+                                        hl_resolve(ns, chl, h_tmp)
+                                        if h_tmp[0] >= 0 { vfg = h_tmp[0] }
+                                        if h_tmp[1] >= 0 { vbg = h_tmp[1] }
+                                        vat = h_tmp[2]
+                                        vsp = h_tmp[3]
+                                    }
+                                    vcx += put_text_sp(vrow, base_x + vcx, avail_w - vcx, ctxt, vfg, vbg, vat, vsp)
+                                    vci += 1
+                                }
+                                vli += 1
+                            }
                         }
                     }
                 }
-                // Multi-line virtual text (`virt_lines`, e.g. supermaven-nvim ghost text & diagnostics)
-                if V.tbl_has_s(det, "virt_lines") == 1 {
-                    let vls = V.tbl_get_s(det, "virt_lines")
-                    var vli: i64 = 1
-                    while vli <= V.tbl_len(vls) && dy + 1 < th {
-                        dy += 1
-                        let vrow = ty + dy
-                        fill_rect(vrow, tx, 1, tw, " ", d_fg, d_bg, 0)
-                        let vline = V.tbl_get_i(vls, vli)
-                        var vcx: i64 = 0
-                        var vci: i64 = 1
-                        while vci <= V.tbl_len(vline) && vcx < text_w {
-                            let chunk = V.tbl_get_i(vline, vci)
-                            let ctxt = V.as_str(V.tbl_get_i(chunk, 1))
-                            let chl = V.as_str(V.tbl_get_i(chunk, 2))
-                            var vfg = syn_cmt_fg; var vbg = d_bg; var vat: i64 = 0; var vsp: i64 = -1
-                            if str.len(chl) > 0 {
-                                hl_resolve(ns, chl, h_tmp)
-                                if h_tmp[0] >= 0 { vfg = h_tmp[0] }
-                                if h_tmp[1] >= 0 { vbg = h_tmp[1] }
-                                vat = h_tmp[2]
-                                vsp = h_tmp[3]
-                            }
-                            vcx += put_text_sp(vrow, tx + gutter_w + vcx, text_w - vcx, ctxt, vfg, vbg, vat, vsp)
-                            vci += 1
-                        }
-                        vli += 1
-                    }
-                }
+                emi += 1
             }
-            emi += 1
         }
 
         dy += 1
@@ -1160,16 +1415,16 @@ fn render_window(w: i64, is_cur: i64, is_float: i64) {
 
     // Statusline and 2D WinSeparators for non-floating windows
     if is_float == 0 {
-        render_win_chrome(w, is_cur, tx, chrome_y, tw, chrome_h, ns, winhl, d_bg)
+        render_win_chrome(w, is_cur, tx, chrome_y, tw, chrome_h, ns, winhl, d_fg, d_bg)
     }
 }
 
-fn render_win_chrome(w: i64, is_cur: i64, tx: i64, ty: i64, tw: i64, th: i64, ns: i64, winhl: str, d_bg: i64) {
+fn render_win_chrome(w: i64, is_cur: i64, tx: i64, ty: i64, tw: i64, th: i64, ns: i64, winhl: str, d_fg: i64, d_bg: i64) {
     let ct = ST.cur_tab()
     let cmdh = V.as_int(ST.get_option_val("cmdheight", 3, ct))
-    let ch = if cmdh > 0 { cmdh } else { 1 }
+    let ch = if ST.ui_has_ext("ext_messages") == 1 { 0 } else if cmdh >= 0 { cmdh } else { 1 }
     let stl = V.as_int(ST.get_option_val("showtabline", 0, 0))
-    let top_off = if stl == 2 || (stl == 1 && ST.tab_valid_count() > 1) { 1 } else { 0 }
+    let top_off = if ST.ui_has_ext("ext_tabline") == 1 { 0 } else if stl == 2 || (stl == 1 && ST.tab_valid_count() > 1) { 1 } else { 0 }
     let avail_h = if g_rows > ch + top_off { g_rows - ch - top_off } else { 1 }
     let ls = V.as_int(ST.get_option_val("laststatus", 0, 0))
     let nw = ST.tab_normal_win_count(ct)
@@ -1180,7 +1435,7 @@ fn render_win_chrome(w: i64, is_cur: i64, tx: i64, ty: i64, tw: i64, th: i64, ns
 
     var h_tmp = Vec.with_capacity(3); h_tmp.push(0); h_tmp.push(0); h_tmp.push(0)
     hl_resolve_win(ns, winhl, "WinSeparator", h_tmp)
-    let sep_fg = if h_tmp[0] >= 0 { h_tmp[0] } else { 0x4f5258 }
+    let sep_fg = if h_tmp[0] >= 0 { h_tmp[0] } else { d_fg }
     let sep_bg = if h_tmp[1] >= 0 { h_tmp[1] } else { d_bg }
     let sep_at = h_tmp[2]
 
@@ -1189,19 +1444,23 @@ fn render_win_chrome(w: i64, is_cur: i64, tx: i64, ty: i64, tw: i64, th: i64, ns
         if sl_row < bottom_limit {
             let sl_name = if is_cur == 1 { "StatusLine" } else { "StatusLineNC" }
             hl_resolve_win(ns, winhl, sl_name, h_tmp)
-            let sfg = if h_tmp[0] >= 0 { h_tmp[0] } else { 0xe0e2ea }
-            let sbg = if h_tmp[1] >= 0 { h_tmp[1] } else { 0x2c2e33 }
+            let sfg = if h_tmp[0] >= 0 { h_tmp[0] } else { d_fg }
+            let sbg = if h_tmp[1] >= 0 { h_tmp[1] } else { d_bg }
             let sat = h_tmp[2]
-            fill_rect(sl_row, tx, 1, tw, " ", sfg, sbg, sat)
+            let fcs_sl = V.as_str(ST.get_option_val("fillchars", 2, w))
+            let sl_fill = parse_fillchar(fcs_sl, if is_cur == 1 { "stl" } else { "stlnc" }, " ")
+            // Neovim extends a window's statusline 1 col over the vertical separator column to its right
+            let sl_w = if tx + tw < g_cols { tw + 1 } else { tw }
+            fill_rect(sl_row, tx, 1, sl_w, sl_fill, sfg, sbg, sat)
             let eval_s = if is_cur == 1 { ST.eval_stl() } else { "" }
             let sl_fmt = V.as_str(ST.get_option_val("statusline", 2, w))
             if str.len(eval_s) > 0 {
-                render_rich_statusline(sl_row, tx, tw, eval_s, ns, sfg, sbg, sat)
+                render_rich_statusline_fill(sl_row, tx, sl_w, eval_s, ns, sfg, sbg, sat, sl_fill)
             } else if str.contains(sl_fmt, "%#") == 1 && str.contains(sl_fmt, "StatusLineRemote") == 0 {
-                render_rich_statusline(sl_row, tx, tw, sl_fmt, ns, sfg, sbg, sat)
+                render_rich_statusline_fill(sl_row, tx, sl_w, sl_fmt, ns, sfg, sbg, sat, sl_fill)
             } else {
-                let sl_txt = AC.eval_statusline_width(sl_fmt, w, tw)
-                let _ = put_text(sl_row, tx, tw, sl_txt, sfg, sbg, sat)
+                let sl_txt = AC.eval_statusline_width(sl_fmt, w, sl_w)
+                let _ = put_text(sl_row, tx, sl_w, sl_txt, sfg, sbg, sat)
             }
         }
     } else {
@@ -1216,9 +1475,9 @@ fn render_win_chrome(w: i64, is_cur: i64, tx: i64, ty: i64, tw: i64, th: i64, ns
         }
     }
 
-    // Vertical 2D WinSeparator on right edge if not touching screen edge
+    // Vertical 2D WinSeparator on right edge if not touching screen edge (never overwrite statusline row!)
     if tx + tw < g_cols {
-        let end_y = if per_win_sl == 1 { ty + th } else { ty + th - 1 }
+        let end_y = ty + th - 1
         var ry = ty
         while ry <= end_y && ry < bottom_limit {
             put_cell(ry, tx + tw, "│", sep_fg, sep_bg, sep_at)
@@ -1322,6 +1581,10 @@ fn measure_rich_stl_width(s: str, from_i: i64, to_i: i64) -> i64 {
 }
 
 fn render_rich_statusline(row: i64, x0: i64, tw: i64, raw: str, ns: i64, def_fg: i64, def_bg: i64, def_at: i64) {
+    render_rich_statusline_fill(row, x0, tw, raw, ns, def_fg, def_bg, def_at, " ")
+}
+
+fn render_rich_statusline_fill(row: i64, x0: i64, tw: i64, raw: str, ns: i64, def_fg: i64, def_bg: i64, def_at: i64, fill_ch: str) {
     let n = str.len(raw)
     var h_tmp = Vec.with_capacity(4); h_tmp.push(0); h_tmp.push(0); h_tmp.push(0); h_tmp.push(-1)
     var cur_fg = def_fg; var cur_bg = def_bg; var cur_at = def_at; var cur_sp: i64 = -1
@@ -1331,7 +1594,7 @@ fn render_rich_statusline(row: i64, x0: i64, tw: i64, raw: str, ns: i64, def_fg:
         let c = str.byte_at(raw, i)
         if c == 37 && i + 1 < n {
             let nx = str.byte_at(raw, i + 1)
-            if nx == 35 { // %#Group#
+            if nx == 35 { // %#Group# — combines with base statusline/winbar/tabline attributes!
                 var j = i + 2
                 while j < n && str.byte_at(raw, j) != 35 { j += 1 }
                 let gnm = str.slice(raw, i + 2, j)
@@ -1341,7 +1604,7 @@ fn render_rich_statusline(row: i64, x0: i64, tw: i64, raw: str, ns: i64, def_fg:
                     hl_resolve(ns, gnm, h_tmp)
                     cur_fg = if h_tmp[0] >= 0 { h_tmp[0] } else { def_fg }
                     cur_bg = if h_tmp[1] >= 0 { h_tmp[1] } else { def_bg }
-                    cur_at = h_tmp[2]
+                    cur_at = def_at | h_tmp[2]
                     cur_sp = h_tmp[3]
                 }
                 i = if j < n { j + 1 } else { n }
@@ -1357,7 +1620,10 @@ fn render_rich_statusline(row: i64, x0: i64, tw: i64, raw: str, ns: i64, def_fg:
             if nx == 61 { // %= right align
                 let rw = measure_rich_stl_width(raw, i + 2, n)
                 let target_x = tw - rw
-                if target_x > x { x = target_x }
+                while x < target_x && x < tw {
+                    put_cell_sp(row, x0 + x, fill_ch, cur_fg, cur_bg, cur_at, cur_sp)
+                    x += 1
+                }
                 i += 2; continue
             }
             if nx == 37 { put_cell_sp(row, x0 + x, "%", cur_fg, cur_bg, cur_at, cur_sp); x += 1; i += 2; continue }
@@ -1385,53 +1651,112 @@ fn render_rich_statusline(row: i64, x0: i64, tw: i64, raw: str, ns: i64, def_fg:
         x += cw
         i = ei
     }
+    while x < tw {
+        put_cell_sp(row, x0 + x, fill_ch, cur_fg, cur_bg, cur_at, cur_sp)
+        x += 1
+    }
 }
 
 pub fn compose_screen() {
     ensure_grid(ST.screen_rows(), ST.screen_cols())
-    var h_tmp = Vec.with_capacity(3); h_tmp.push(0); h_tmp.push(0); h_tmp.push(0)
-    hl_resolve(0, "Normal", h_tmp)
-    let d_fg = if h_tmp[0] >= 0 { h_tmp[0] } else { 0xe0e2ea }
-    let d_bg = if h_tmp[1] >= 0 { h_tmp[1] } else { 0x14161b }
+    var h_tmp = Vec.with_capacity(4); h_tmp.push(0); h_tmp.push(0); h_tmp.push(0); h_tmp.push(-1)
+    let d_fg: i64 = -1
+    let d_bg: i64 = -1
     fill_rect(0, 0, g_rows, g_cols, " ", d_fg, d_bg, 0)
 
-    // 1. Tabline if visible
+    // 1. Tabline if visible (skipped when external UI handles ext_tabline!)
     let stl = V.as_int(ST.get_option_val("showtabline", 0, 0))
     let tcnt = ST.tab_valid_count()
-    if stl == 2 || (stl == 1 && tcnt > 1) {
+    let has_ext_tl = ST.ui_has_ext("ext_tabline")
+    let show_tl = if has_ext_tl == 0 && (stl == 2 || (stl == 1 && tcnt > 1)) { 1 } else { 0 }
+    if show_tl == 1 {
         hl_resolve(0, "TabLineFill", h_tmp)
-        let ffg = if h_tmp[0] >= 0 { h_tmp[0] } else { 0x9b9ea4 }
-        let fbg = if h_tmp[1] >= 0 { h_tmp[1] } else { 0x07080d }
-        fill_rect(0, 0, 1, g_cols, " ", ffg, fbg, 0)
+        let ffg = if h_tmp[0] >= 0 { h_tmp[0] } else { d_fg }
+        let fbg = if h_tmp[1] >= 0 { h_tmp[1] } else { d_bg }
+        let fat = h_tmp[2]
+        fill_rect(0, 0, 1, g_cols, " ", ffg, fbg, fat)
         let etl = ST.eval_tabline()
+        let tl_opt = V.as_str(ST.get_option_val("tabline", 0, 0))
         if str.len(etl) > 0 {
-            render_rich_statusline(0, 0, g_cols, etl, 0, ffg, fbg, 0)
+            render_rich_statusline_fill(0, 0, g_cols, etl, 0, ffg, fbg, fat, " ")
+        } else if str.len(tl_opt) > 0 {
+            let tl_exp = AC.expand_stl_items_keep_hl(tl_opt, ST.cur_win())
+            render_rich_statusline_fill(0, 0, g_cols, tl_exp, 0, ffg, fbg, fat, " ")
         } else {
             hl_resolve(0, "TabLineSel", h_tmp)
-            let sfg = if h_tmp[0] >= 0 { h_tmp[0] } else { 0xe0e2ea }
-            let sbg = if h_tmp[1] >= 0 { h_tmp[1] } else { 0x2c2e33 }
+            let sfg = if h_tmp[0] >= 0 { h_tmp[0] } else { ffg }
+            let sbg = if h_tmp[1] >= 0 { h_tmp[1] } else { fbg }
+            let sat = h_tmp[2]
+            hl_resolve(0, "TabLine", h_tmp)
+            let tfg = if h_tmp[0] >= 0 { h_tmp[0] } else { ffg }
+            let tbg = if h_tmp[1] >= 0 { h_tmp[1] } else { fbg }
+            let tat = h_tmp[2]
+            hl_resolve(0, "Title", h_tmp)
+            let ttl_fg = h_tmp[0]; let ttl_bg = h_tmp[1]; let ttl_at = h_tmp[2]
             var x: i64 = 0
             var ti: i64 = 1
-            while ti <= ST.tab_count_slots() && x < g_cols {
+            while ti <= ST.tab_count_slots() && x < g_cols - 4 {
                 if ST.tab_is_valid(ti) == 1 {
+                    let active = if ti == ST.cur_tab() { 1 } else { 0 }
+                    let afg = if active == 1 { sfg } else { tfg }
+                    let abg = if active == 1 { sbg } else { tbg }
+                    let aat = if active == 1 { sat } else { tat }
                     let tw = ST.tab_get_win(ti)
                     let tb = ST.win_get_buf(tw)
+                    // Count focusable windows and check modified flag (Neovim draw_tabline)
+                    var wcnt: i64 = 0
+                    var any_mod: i64 = 0
+                    var tw_list = Vec.with_capacity(8)
+                    ST.tab_win_order(ti, tw_list)
+                    var wi2: i64 = 0
+                    while wi2 < tw_list.len() {
+                        let w2 = tw_list[wi2]
+                        var is_foc: i64 = 1
+                        if ST.win_is_float(w2) == 1 {
+                            let fcfg = ST.win_get_cfg(w2)
+                            if V.kind(fcfg) == VK_TABLE && V.tbl_has_s(fcfg, "focusable") == 1 && V.as_bool_i64(V.tbl_get_s(fcfg, "focusable")) == 0 {
+                                is_foc = 0
+                            }
+                        }
+                        if is_foc == 1 {
+                            wcnt += 1
+                            let b2 = ST.win_get_buf(w2)
+                            if ST.buf_is_valid(b2) == 1 && V.as_bool_i64(ST.get_option_val("modified", 1, b2)) == 1 { any_mod = 1 }
+                        }
+                        wi2 += 1
+                    }
+                    x += put_text(0, x, g_cols - x, " ", afg, abg, aat)
+                    if any_mod == 1 || wcnt > 1 {
+                        if wcnt > 1 {
+                            let nfg = if ttl_fg >= 0 { ttl_fg } else { afg }
+                            let nbg = if ttl_bg >= 0 { ttl_bg } else { abg }
+                            let nat = aat | ttl_at
+                            x += put_text(0, x, g_cols - x, str.from_i64(wcnt), nfg, nbg, nat)
+                        }
+                        if any_mod == 1 { x += put_text(0, x, g_cols - x, "+", afg, abg, aat) }
+                        x += put_text(0, x, g_cols - x, " ", afg, abg, aat)
+                    }
                     let bn = AC.path_basename(ST.buf_get_name(tb))
-                    let lbl = str.concat(" ", str.concat(str.from_i64(ti), str.concat(":", str.concat(if str.len(bn) > 0 { bn } else { "[No Name]" }, " "))))
-                    let active = if ti == ST.cur_tab() { 1 } else { 0 }
-                    x += put_text(0, x, g_cols - x, lbl, if active == 1 { sfg } else { ffg }, if active == 1 { sbg } else { fbg }, if active == 1 { ATTR_BOLD } else { 0 })
+                    let nm_s = if str.len(bn) > 0 { bn } else { "[No Name]" }
+                    x += put_text(0, x, g_cols - x - 1, nm_s, afg, abg, aat)
+                    x += put_text(0, x, g_cols - x, " ", afg, abg, aat)
                 }
                 ti += 1
+            }
+            if tcnt > 1 && g_cols > 0 {
+                put_cell(0, g_cols - 1, "X", tfg, tbg, tat)
             }
         }
     }
 
     // 2. Normal non-floating windows on current tab (in 2D split tree order)
+    g_dec_active = if g_dec_cb_set == 1 && ST.dp_count() > 0 { g_dec_cb(0, 0, 0, 0, 0) } else { 0 }
     let cw = ST.cur_win()
     let ct = ST.cur_tab()
-    let top_off = if stl == 2 || (stl == 1 && tcnt > 1) { 1 } else { 0 }
+    let top_off = show_tl
     let cmdh = V.as_int(ST.get_option_val("cmdheight", 3, ct))
-    let ch = if cmdh > 0 { cmdh } else { 1 }
+    let has_ext_msg = ST.ui_has_ext("ext_messages")
+    let ch = if has_ext_msg == 1 { 0 } else if cmdh >= 0 { cmdh } else { 1 }
     let avail_h = if g_rows > ch + top_off { g_rows - ch - top_off } else { 1 }
     let ls = V.as_int(ST.get_option_val("laststatus", 0, 0))
     let nw_cnt = ST.tab_normal_win_count(ct)
@@ -1454,7 +1779,7 @@ pub fn compose_screen() {
     // 2b. Patch 2D WinSeparator box-drawing junctions (├ ┤ ┬ ┴ ┼) when horizontal separators are active
     if per_win_sl == 0 && nw_cnt > 1 {
         hl_resolve(0, "WinSeparator", h_tmp)
-        let j_fg = if h_tmp[0] >= 0 { h_tmp[0] } else { 0x4f5258 }
+        let j_fg = if h_tmp[0] >= 0 { h_tmp[0] } else { d_fg }
         let j_bg = if h_tmp[1] >= 0 { h_tmp[1] } else { d_bg }
         oi_w = 0
         while oi_w < ord_wins.len() {
@@ -1476,8 +1801,8 @@ pub fn compose_screen() {
         let sl_ns = ST.win_get_hl_ns(sl_w)
         let sl_whl = V.as_str(ST.get_option_val("winhighlight", 2, sl_w))
         hl_resolve_win(sl_ns, sl_whl, "StatusLine", h_tmp)
-        let sfg = if h_tmp[0] >= 0 { h_tmp[0] } else { 0xe0e2ea }
-        let sbg = if h_tmp[1] >= 0 { h_tmp[1] } else { 0x2c2e33 }
+        let sfg = if h_tmp[0] >= 0 { h_tmp[0] } else { d_fg }
+        let sbg = if h_tmp[1] >= 0 { h_tmp[1] } else { d_bg }
         let sat = h_tmp[2]
         fill_rect(bottom_limit, 0, 1, g_cols, " ", sfg, sbg, sat)
         let eval_s = ST.eval_stl()
@@ -1492,9 +1817,11 @@ pub fn compose_screen() {
         }
     }
 
-    // 3. Floating windows on top — sorted by (zindex, paired_order, sub_rank)
-    // Pairs plenary/Telescope non-focusable border windows directly behind their own content window (wh - 1),
-    // while keeping newer popups (Telescope, WhichKey) cleanly above older floats (DashboardPreview)!
+    // 3. Floating windows on top — sorted by (zindex, curwin_boost, paired_order, sub_rank)
+    // Matches Neovim ui_compositor.c: curwin floats always rise above equal-zindex siblings,
+    // and non-focusable plenary/Telescope border floats that geometrically enclose a sibling
+    // content window draw strictly behind that content window (even when unfocused!).
+    let cur_w_id = ST.cur_win()
     var fl_wins = Vec.with_capacity(8)
     var fl_keys = Vec.with_capacity(8)
     var wi: i64 = 0
@@ -1504,20 +1831,28 @@ pub fn compose_screen() {
             let cfg = ST.win_get_cfg(wh)
             let zi = if V.kind(cfg) == VK_TABLE && V.tbl_has_s(cfg, "zindex") == 1 { V.as_int(V.tbl_get_s(cfg, "zindex")) } else { 50 }
             let foc = if V.kind(cfg) == VK_TABLE && V.tbl_has_s(cfg, "focusable") == 1 && V.as_bool_i64(V.tbl_get_s(cfg, "focusable")) == 0 { 0 } else { 1 }
+            let is_cur_fl = if wh == cur_w_id { 1 } else { 0 }
             var order_id = wi
             var sub_rank: i64 = 1
-            if foc == 0 && wi > 0 {
+            if is_cur_fl == 0 && foc == 0 && wi > 0 {
                 let prev_w = wh - 1
                 if ST.win_is_valid(prev_w) == 1 && ST.win_is_float(prev_w) == 1 && ST.win_get_tab(prev_w) == ct {
                     let pcfg = ST.win_get_cfg(prev_w)
                     let pzi = if V.kind(pcfg) == VK_TABLE && V.tbl_has_s(pcfg, "zindex") == 1 { V.as_int(V.tbl_get_s(pcfg, "zindex")) } else { 50 }
-                    if pzi == zi {
+                    let wx_b = ST.win_get_x(wh); let wy_b = ST.win_get_y(wh)
+                    let ww_b = ST.win_get_w(wh); let wh_b = ST.win_get_h(wh)
+                    let px_b = ST.win_get_x(prev_w); let py_b = ST.win_get_y(prev_w)
+                    let pw_b = ST.win_get_w(prev_w); let ph_b = ST.win_get_h(prev_w)
+                    let encloses_prev = if wx_b <= px_b && wy_b <= py_b &&
+                                           wx_b + ww_b >= px_b + pw_b && wy_b + wh_b >= py_b + ph_b &&
+                                           (ww_b > pw_b || wh_b > ph_b) { 1 } else { 0 }
+                    if pzi == zi && encloses_prev == 1 {
                         order_id = wi - 1
                         sub_rank = 0
                     }
                 }
             }
-            let key = zi * 1000000 + order_id * 10 + sub_rank
+            let key = zi * 10000000 + is_cur_fl * 1000000 + order_id * 10 + sub_rank
             fl_wins.push(wh)
             fl_keys.push(key)
         }
@@ -1537,9 +1872,13 @@ pub fn compose_screen() {
         render_window(wh, if wh == cw { 1 } else { 0 }, 1)
         fi += 1
     }
+    if g_dec_active == 1 {
+        let _ = g_dec_cb(2, 0, 0, 0, 0)
+        g_dec_active = 0
+    }
 
-    // 4. Popupmenu overlay (Pmenu / PmenuSel)
-    if ST.pum_visible() == 1 {
+    // 4. Popupmenu overlay (Pmenu / PmenuSel — skipped when external UI handles ext_popupmenu!)
+    if ST.pum_visible() == 1 && ST.ui_has_ext("ext_popupmenu") == 0 {
         let items = ST.pum_items()
         let n_it = V.tbl_len(items)
         if n_it > 0 {
@@ -1574,39 +1913,68 @@ pub fn compose_screen() {
         }
     }
 
-    // 5. Command-line & Message row (bottom row)
-    let cmd_row = g_rows - 1
-    fill_rect(cmd_row, 0, 1, g_cols, " ", d_fg, d_bg, 0)
-    let mode = ST.get_mode()
-    if str.eq(mode, "c") == 1 {
-        let pfx = U.utf8_encode(ST.cmd_prefix())
-        let cbuf = ST.cmd_buf()
-        let _ = put_text(cmd_row, 0, g_cols, str.concat(pfx, cbuf), d_fg, d_bg, 0)
-        g_cursor_row = cmd_row
-        let cp = 1 + ST.cmd_pos()
-        g_cursor_col = if cp < g_cols { cp } else { g_cols - 1 }
-    } else if str.len(ST.last_err()) > 0 {
-        hl_resolve(0, "ErrorMsg", h_tmp)
-        let efg = if h_tmp[0] >= 0 { h_tmp[0] } else { 0xffc0b9 }
-        let _ = put_text(cmd_row, 0, g_cols, single_line_msg(ST.last_err()), efg, d_bg, ATTR_BOLD)
-    } else if str.len(ST.status_msg()) > 0 {
-        let _ = put_text(cmd_row, 0, g_cols, single_line_msg(ST.status_msg()), d_fg, d_bg, 0)
-    } else if V.as_bool_i64(ST.get_option_val("showmode", 0, 0)) == 1 {
-        var mtxt = ""
-        if str.eq(mode, "i") == 1 { mtxt = "-- INSERT --" }
-        else if str.eq(mode, "t") == 1 { mtxt = "-- TERMINAL --" }
-        else if str.eq(mode, "R") == 1 { mtxt = "-- REPLACE --" }
-        else if str.eq(mode, "v") == 1 { mtxt = "-- VISUAL --" }
-        else if str.eq(mode, "V") == 1 { mtxt = "-- VISUAL LINE --" }
-        else if str.eq(mode, U.utf8_encode(22)) == 1 { mtxt = "-- VISUAL BLOCK --" }
-        if ST.rec_reg() > 0 {
-            let rec_s = str.concat("recording @", U.utf8_encode(ST.rec_reg()))
-            mtxt = if str.len(mtxt) > 0 { str.concat(mtxt, str.concat(" ", rec_s)) } else { rec_s }
+    // 5. Command-line & Message row (bottom row — skipped when ext_messages is active!)
+    let has_ext_cmd = ST.ui_has_ext("ext_cmdline")
+    if ch > 0 {
+        let cmd_row = g_rows - 1
+        fill_rect(cmd_row, 0, 1, g_cols, " ", d_fg, d_bg, 0)
+        let mode = ST.get_mode()
+        if str.eq(mode, "c") == 1 && has_ext_cmd == 0 {
+            let pfx = U.utf8_encode(ST.cmd_prefix())
+            let cbuf = ST.cmd_buf()
+            let _ = put_text(cmd_row, 0, g_cols, str.concat(pfx, cbuf), d_fg, d_bg, 0)
+            g_cursor_row = cmd_row
+            let cp = 1 + ST.cmd_pos()
+            g_cursor_col = if cp < g_cols { cp } else { g_cols - 1 }
+        } else if str.len(ST.last_err()) > 0 {
+            hl_resolve(0, "ErrorMsg", h_tmp)
+            let efg = if h_tmp[0] >= 0 { h_tmp[0] } else { d_fg }
+            let ebg = if h_tmp[1] >= 0 { h_tmp[1] } else { d_bg }
+            let eat = h_tmp[2]
+            let _ = put_text(cmd_row, 0, g_cols, single_line_msg(ST.last_err()), efg, ebg, eat)
+        } else if str.len(ST.status_msg()) > 0 {
+            let _ = put_text(cmd_row, 0, g_cols, single_line_msg(ST.status_msg()), d_fg, d_bg, 0)
+        } else if V.as_bool_i64(ST.get_option_val("showmode", 0, 0)) == 1 {
+            var mtxt = ""
+            if str.eq(mode, "i") == 1 { mtxt = "-- INSERT --" }
+            else if str.eq(mode, "t") == 1 { mtxt = "-- TERMINAL --" }
+            else if str.eq(mode, "R") == 1 { mtxt = "-- REPLACE --" }
+            else if str.eq(mode, "v") == 1 { mtxt = "-- VISUAL --" }
+            else if str.eq(mode, "V") == 1 { mtxt = "-- VISUAL LINE --" }
+            else if str.eq(mode, U.utf8_encode(22)) == 1 { mtxt = "-- VISUAL BLOCK --" }
+            if ST.rec_reg() > 0 {
+                let rec_s = str.concat("recording @", U.utf8_encode(ST.rec_reg()))
+                mtxt = if str.len(mtxt) > 0 { str.concat(mtxt, str.concat(" ", rec_s)) } else { rec_s }
+            }
+            if str.len(mtxt) > 0 {
+                hl_resolve(0, "ModeMsg", h_tmp)
+                let mfg = if h_tmp[0] >= 0 { h_tmp[0] } else { d_fg }
+                let mbg = if h_tmp[1] >= 0 { h_tmp[1] } else { d_bg }
+                let mat = h_tmp[2]
+                let _ = put_text(cmd_row, 0, g_cols, mtxt, mfg, mbg, mat)
+            }
         }
-        if str.len(mtxt) > 0 {
-            hl_resolve(0, "ModeMsg", h_tmp)
-            let mfg = if h_tmp[0] >= 0 { h_tmp[0] } else { 0xb3f6c0 }
-            let _ = put_text(cmd_row, 0, g_cols, mtxt, mfg, d_bg, ATTR_BOLD)
+        // Right-aligned ruler in command line when &ruler is on and no statusline is displayed
+        if str.eq(mode, "c") == 0 && str.len(ST.last_err()) == 0 && str.len(ST.status_msg()) == 0 &&
+           per_win_sl == 0 && global_sl == 0 && V.as_bool_i64(ST.get_option_val("ruler", 0, 0)) == 1 && g_cols >= 20 {
+            let rw = ST.cur_win()
+            let rb = ST.win_get_buf(rw)
+            let cr = ST.win_get_crow(rw)
+            let cc = ST.win_get_ccol(rw) + 1
+            let bln = ST.buf_line_count(rb)
+            let rtop = ST.win_get_top(rw)
+            let rwh = ST.win_get_h(rw)
+            var pct = "All"
+            if bln > rwh {
+                if rtop <= 1 { pct = "Top" }
+                else if rtop + rwh - 1 >= bln { pct = "Bot" }
+                else { pct = str.concat(str.from_i64(((rtop - 1) * 100) / (bln - rwh)), "%") }
+            }
+            let pos_s = str.concat(str.from_i64(cr), str.concat(",", str.from_i64(cc)))
+            let r_start = g_cols - 18
+            let _ = put_text(cmd_row, r_start, 14, pos_s, d_fg, d_bg, 0)
+            let pct_x = g_cols - str.len(pct)
+            let _ = put_text(cmd_row, pct_x, str.len(pct), pct, d_fg, d_bg, 0)
         }
     }
 }
@@ -1648,9 +2016,10 @@ pub fn tui_refresh_size() {
     if sz > 0 {
         let rows = (sz >> 32) & 65535
         let cols = sz & 65535
-        if rows >= 3 && cols >= 10 && (rows != ST.screen_rows() || cols != ST.screen_cols()) {
-            ST.set_screen_size(rows, cols)
-            g_dirty = 1
+        if rows >= 3 && cols >= 10 {
+            let pr = ST.screen_rows(); let pc = ST.screen_cols()
+            ST.set_tui_size(rows, cols)
+            if ST.screen_rows() != pr || ST.screen_cols() != pc { g_dirty = 1 }
         }
     }
 }
@@ -1692,6 +2061,11 @@ pub fn tui_render(force: i64) {
     tui_refresh_size()
     if force == 0 && g_dirty == 0 { return }
     compose_screen()
+    var h_tn = Vec.with_capacity(4); h_tn.push(0); h_tn.push(0); h_tn.push(0); h_tn.push(-1)
+    hl_resolve(0, "Normal", h_tn)
+    let tui_is_light = str.eq(V.as_str(ST.get_option_val("background", 0, 0)), "light")
+    let tui_def_fg = if h_tn[0] >= 0 { h_tn[0] } else if tui_is_light == 1 { 0x000000 } else { 0xe0e2ea }
+    let tui_def_bg = if h_tn[1] >= 0 { h_tn[1] } else if tui_is_light == 1 { 0xffffff } else { 0x14161b }
 
     var sb = StringBuilder.with_capacity(4096)
     var any_cell: i64 = 0
@@ -1708,10 +2082,13 @@ pub fn tui_render(force: i64) {
         while c < g_cols {
             let idx = r * g_cols + c
             let ch = g_cur_ch.get(idx)
-            let fg = g_cur_fg[idx]
-            let bg = g_cur_bg[idx]
-            let at = g_cur_at[idx]
+            var fg = if g_cur_fg[idx] >= 0 { g_cur_fg[idx] } else { tui_def_fg }
+            let bg = if g_cur_bg[idx] >= 0 { g_cur_bg[idx] } else { tui_def_bg }
+            var at = g_cur_at[idx]
             let sp = g_cur_sp[idx]
+            if str.eq(ch, " ") == 1 && at == 0 {
+                fg = -1
+            }
             let changed = if force == 1 || str.eq(ch, g_prv_ch.get(idx)) == 0 || fg != g_prv_fg[idx] || bg != g_prv_bg[idx] || at != g_prv_at[idx] || sp != g_prv_sp[idx] { 1 } else { 0 }
             if changed == 1 {
                 if any_cell == 0 {
@@ -1766,20 +2143,514 @@ pub fn tui_render(force: i64) {
 // ===========================================================================
 // UI RPC `redraw` Event Batch Builder (for attached remote Msgpack-RPC UIs)
 // ===========================================================================
-pub fn build_ui_redraw_events() -> i64 {
+fn rgb_to_cterm256(rgb: i64) -> i64 {
+    if rgb < 0 { return -1 }
+    if rgb == 0x000000 { return 0 }
+    if rgb == 0x800000 || rgb == 0xcd3131 { return 1 }
+    if rgb == 0x008000 || rgb == 0x0dbc79 { return 2 }
+    if rgb == 0x808000 || rgb == 0xe5e510 { return 3 }
+    if rgb == 0x000080 || rgb == 0x2472c8 { return 4 }
+    if rgb == 0x800080 || rgb == 0xbc3fbc { return 5 }
+    if rgb == 0x008080 || rgb == 0x11a8cd { return 6 }
+    if rgb == 0xc0c0c0 || rgb == 0xe5e5e5 { return 7 }
+    if rgb == 0x808080 || rgb == 0x666666 { return 8 }
+    if rgb == 0xff0000 || rgb == 0xf14c4c { return 9 }
+    if rgb == 0x00ff00 || rgb == 0x23d18b { return 10 }
+    if rgb == 0xffff00 || rgb == 0xf5f543 { return 11 }
+    if rgb == 0x0000ff || rgb == 0x3b8eea || rgb == 0x4f5258 { return 12 }
+    if rgb == 0xff00ff || rgb == 0xd670d6 { return 13 }
+    if rgb == 0x00ffff || rgb == 0x29b8db { return 14 }
+    if rgb == 0xffffff { return 15 }
+    let r = (rgb >> 16) & 255; let g = (rgb >> 8) & 255; let b = rgb & 255
+    let ri = (r * 5 + 127) / 255; let gi = (g * 5 + 127) / 255; let bi = (b * 5 + 127) / 255
+    16 + 36 * ri + 6 * gi + bi
+}
+
+fn ui_mk_mode_info(nm: str, sn: str, shape: str, pct: i64) -> i64 {
+    let d = V.mk_empty_dict()
+    V.tbl_set_s(d, "name", V.mk_str(nm))
+    V.tbl_set_s(d, "short_name", V.mk_str(sn))
+    V.tbl_set_s(d, "cursor_shape", V.mk_str(shape))
+    V.tbl_set_s(d, "cell_percentage", V.mk_int(pct))
+    d
+}
+
+fn ui_trans_bufname(b: i64) -> str {
+    let fnm = ST.buf_get_name(b)
+    if str.len(fnm) == 0 { return "[No Name]" }
+    let cwd = ST.effective_cwd()
+    if str.len(cwd) > 0 && str.starts_with(fnm, cwd) == 1 && str.len(fnm) > str.len(cwd) && str.byte_at(fnm, str.len(cwd)) == 47 {
+        return str.slice(fnm, str.len(cwd) + 1, str.len(fnm))
+    }
+    fnm
+}
+
+fn ui_push_opt(os_ev: i64, name: str, val: i64) {
+    let p = V.mk_list(); V.tbl_push(p, V.mk_str(name)); V.tbl_push(p, val)
+    V.tbl_push(os_ev, p)
+}
+
+fn ui_push_ext_opt(os_ev: i64, uopts: i64, name: str) {
+    let v = if V.tbl_has_s(uopts, name) == 1 && V.as_bool_i64(V.tbl_get_s(uopts, name)) == 1 { 1 } else { 0 }
+    ui_push_opt(os_ev, name, V.mk_bool(v))
+}
+
+fn ui_append_mode_change(batch: i64) {
+    let mc_ev = V.mk_list()
+    V.tbl_push(mc_ev, V.mk_str("mode_change"))
+    let mc_args = V.mk_list()
+    let m = ST.get_mode()
+    var mname = "normal"; var midx: i64 = 0
+    if ST.replace_pending() == 1 { mname = "replace"; midx = 3 }
+    else if str.eq(m, "n") == 1 && ST.op_pending() == 1 { mname = "operator"; midx = 7 }
+    else if str.eq(m, "v") == 1 || str.eq(m, "V") == 1 || str.eq(m, "\x16") == 1 {
+        if str.eq(V.as_str(ST.get_option_val("selection", 0, 0)), "exclusive") == 1 { mname = "visual_select"; midx = 8 }
+        else { mname = "visual"; midx = 1 }
+    }
+    else if str.eq(m, "i") == 1 { mname = "insert"; midx = 2 }
+    else if str.eq(m, "R") == 1 { mname = "replace"; midx = 3 }
+    else if str.eq(m, "c") == 1 {
+        if ST.cmd_pos() < str.len(ST.cmd_buf()) {
+            if ST.cmd_replace() == 1 { mname = "cmdline_replace"; midx = 6 }
+            else { mname = "cmdline_insert"; midx = 5 }
+        } else {
+            mname = "cmdline_normal"; midx = 4
+        }
+    }
+    else if str.eq(m, "no") == 1 { mname = "operator"; midx = 7 }
+    else if str.eq(m, "s") == 1 { mname = "visual_select"; midx = 8 }
+    else if str.eq(m, "t") == 1 { mname = "terminal"; midx = 9 }
+    V.tbl_push(mc_args, V.mk_str(mname)); V.tbl_push(mc_args, V.mk_int(midx))
+    V.tbl_push(mc_ev, mc_args)
+    V.tbl_push(batch, mc_ev)
+}
+
+fn ui_format_title_default() -> str {
+    let b = ST.cur_buf()
+    let fnm = ST.buf_get_name(b)
+    let mod_s = if ST.buf_is_modified(b) == 1 { " +" } else { "" }
+    if str.len(fnm) == 0 {
+        return str.concat("[No Name]", str.concat(mod_s, str.concat(" (", str.concat(ST.effective_cwd(), ") - Nvim"))))
+    }
+    var p = fnm
+    if str.len(p) > 1 && str.byte_at(p, str.len(p) - 1) == 47 { p = str.slice(p, 0, str.len(p) - 1) }
+    var sl = str.len(p) - 1
+    while sl >= 0 && str.byte_at(p, sl) != 47 { sl -= 1 }
+    var base = p
+    var dir = ST.effective_cwd()
+    if sl >= 0 {
+        base = str.slice(p, sl + 1, str.len(p))
+        dir = if sl == 0 { "/" } else { str.slice(p, 0, sl) }
+    }
+    str.concat(base, str.concat(mod_s, str.concat(" (", str.concat(dir, ") - Nvim"))))
+}
+
+fn ui_format_icon_default() -> str {
+    let b = ST.cur_buf()
+    let fnm = ST.buf_get_name(b)
+    if str.len(fnm) == 0 { return "[No Name]" }
+    var p = fnm
+    if str.len(p) > 1 && str.byte_at(p, str.len(p) - 1) == 47 { p = str.slice(p, 0, str.len(p) - 1) }
+    var sl = str.len(p) - 1
+    while sl >= 0 && str.byte_at(p, sl) != 47 { sl -= 1 }
+    if sl >= 0 { str.slice(p, sl + 1, str.len(p)) } else { p }
+}
+
+fn ui_truncate_title(s: str) -> str {
+    let tlen = V.as_int(ST.get_option_val("titlelen", 0, 0))
+    if tlen <= 0 { return s }
+    var maxl = (g_cols * tlen) / 100
+    if maxl < 10 { maxl = 10 }
+    if str.len(s) <= maxl { return s }
+    str.concat("<", str.slice(s, str.len(s) - (maxl - 1), str.len(s)))
+}
+
+fn append_ui_common_events(batch: i64, uopts: i64) {
+    let agen = ST.ui_attach_gen()
+    if agen != g_ui_last_attach_gen {
+        g_ui_last_attach_gen = agen
+        g_ui_last_mouse_on = -1
+        g_ui_last_title = "\x01"
+        g_ui_last_icon = "\x01"
+    }
+
+    // 1. option_set (all 16 Vim UI options + 9 ext_* UI extension flags)
+    let os_ev = V.mk_list()
+    V.tbl_push(os_ev, V.mk_str("option_set"))
+    ui_push_opt(os_ev, "ambiwidth", ST.get_option_val("ambiwidth", 0, 0))
+    ui_push_opt(os_ev, "arabicshape", ST.get_option_val("arabicshape", 0, 0))
+    ui_push_opt(os_ev, "emoji", ST.get_option_val("emoji", 0, 0))
+    ui_push_opt(os_ev, "guifont", ST.get_option_val("guifont", 0, 0))
+    ui_push_opt(os_ev, "guifontwide", ST.get_option_val("guifontwide", 0, 0))
+    ui_push_opt(os_ev, "linespace", ST.get_option_val("linespace", 0, 0))
+    ui_push_opt(os_ev, "pumblend", ST.get_option_val("pumblend", 0, 0))
+    ui_push_opt(os_ev, "mousefocus", ST.get_option_val("mousefocus", 0, 0))
+    ui_push_opt(os_ev, "mousehide", ST.get_option_val("mousehide", 0, 0))
+    ui_push_opt(os_ev, "mousemoveevent", ST.get_option_val("mousemoveevent", 0, 0))
+    ui_push_opt(os_ev, "showtabline", ST.get_option_val("showtabline", 0, 0))
+    ui_push_opt(os_ev, "termguicolors", ST.get_option_val("termguicolors", 0, 0))
+    ui_push_opt(os_ev, "termsync", ST.get_option_val("termsync", 0, 0))
+    ui_push_opt(os_ev, "ttimeout", ST.get_option_val("ttimeout", 0, 0))
+    ui_push_opt(os_ev, "ttimeoutlen", ST.get_option_val("ttimeoutlen", 0, 0))
+    ui_push_opt(os_ev, "verbose", ST.get_option_val("verbose", 0, 0))
+    ui_push_ext_opt(os_ev, uopts, "ext_cmdline")
+    ui_push_ext_opt(os_ev, uopts, "ext_popupmenu")
+    ui_push_ext_opt(os_ev, uopts, "ext_tabline")
+    ui_push_ext_opt(os_ev, uopts, "ext_wildmenu")
+    ui_push_ext_opt(os_ev, uopts, "ext_linegrid")
+    ui_push_ext_opt(os_ev, uopts, "ext_hlstate")
+    ui_push_ext_opt(os_ev, uopts, "ext_multigrid")
+    ui_push_ext_opt(os_ev, uopts, "ext_messages")
+    ui_push_ext_opt(os_ev, uopts, "ext_termcolors")
+    V.tbl_push(batch, os_ev)
+
+    // 2. mouse_on / mouse_off (emitted on attach and transitions)
+    let m_on = if str.len(V.as_str(ST.get_option_val("mouse", 0, 0))) > 0 { 1 } else { 0 }
+    if m_on != g_ui_last_mouse_on {
+        let mev = V.mk_list()
+        V.tbl_push(mev, V.mk_str(if m_on == 1 { "mouse_on" } else { "mouse_off" }))
+        V.tbl_push(mev, V.mk_list())
+        V.tbl_push(batch, mev)
+        g_ui_last_mouse_on = m_on
+    }
+
+    // 3. set_title / set_icon (emitted on attach and changes when &title / &icon is on)
+    if V.as_bool_i64(ST.get_option_val("title", 0, 0)) == 1 {
+        let raw_ts = V.as_str(ST.get_option_val("titlestring", 0, 0))
+        var ts = ""
+        if str.len(raw_ts) == 0 {
+            ts = ui_format_title_default()
+        } else {
+            let ev_t = ST.eval_title()
+            let src_t = if str.len(ev_t) > 0 { ev_t } else { raw_ts }
+            ts = if str.contains(src_t, "%") == 1 { AC.eval_statusline_width(src_t, ST.cur_win(), 0) } else { src_t }
+        }
+        ts = ui_truncate_title(ts)
+        if str.eq(ts, g_ui_last_title) == 0 {
+            let tev = V.mk_list(); V.tbl_push(tev, V.mk_str("set_title"))
+            let ta = V.mk_list(); V.tbl_push(ta, V.mk_str(ts)); V.tbl_push(tev, ta)
+            V.tbl_push(batch, tev)
+            g_ui_last_title = ts
+        }
+    }
+    if V.as_bool_i64(ST.get_option_val("icon", 0, 0)) == 1 {
+        let raw_ic = V.as_str(ST.get_option_val("iconstring", 0, 0))
+        var ics = ""
+        if str.len(raw_ic) == 0 {
+            ics = ui_format_icon_default()
+        } else {
+            let ev_i = ST.eval_icon()
+            let src_i = if str.len(ev_i) > 0 { ev_i } else { raw_ic }
+            ics = if str.contains(src_i, "%") == 1 { AC.eval_statusline_width(src_i, ST.cur_win(), 0) } else { src_i }
+        }
+        if str.eq(ics, g_ui_last_icon) == 0 {
+            let iev = V.mk_list(); V.tbl_push(iev, V.mk_str("set_icon"))
+            let ia = V.mk_list(); V.tbl_push(ia, V.mk_str(ics)); V.tbl_push(iev, ia)
+            V.tbl_push(batch, iev)
+            g_ui_last_icon = ics
+        }
+    }
+
+    // 4. bell / visual_bell
+    if ST.take_bell() == 1 {
+        let bev = V.mk_list()
+        let vb = V.as_bool_i64(ST.get_option_val("visualbell", 0, 0))
+        V.tbl_push(bev, V.mk_str(if vb == 1 { "visual_bell" } else { "bell" }))
+        V.tbl_push(bev, V.mk_list())
+        V.tbl_push(batch, bev)
+    }
+
+    // 5. Optional ext_tabline: tabline_update [curtab, tabs, curbuf, bufs]
+    if V.tbl_has_s(uopts, "ext_tabline") == 1 && V.as_bool_i64(V.tbl_get_s(uopts, "ext_tabline")) == 1 {
+        let tl_ev = V.mk_list()
+        V.tbl_push(tl_ev, V.mk_str("tabline_update"))
+        let tabs_l = V.mk_list()
+        var ti: i64 = 1
+        while ti <= ST.tab_count_slots() {
+            if ST.tab_is_valid(ti) == 1 {
+                let tw = ST.tab_get_win(ti)
+                let tb = ST.win_get_buf(tw)
+                let td = V.mk_empty_dict()
+                V.tbl_set_s(td, "tab", V.mk_ext(2, ti))
+                V.tbl_set_s(td, "name", V.mk_str(ui_trans_bufname(tb)))
+                V.tbl_push(tabs_l, td)
+            }
+            ti += 1
+        }
+        let bufs_l = V.mk_list()
+        var bi: i64 = 1
+        while bi <= ST.buf_count_slots() {
+            if ST.buf_is_valid(bi) == 1 && V.as_bool_i64(ST.get_option_val("buflisted", 1, bi)) == 1 {
+                let bd = V.mk_empty_dict()
+                V.tbl_set_s(bd, "buffer", V.mk_ext(0, bi))
+                V.tbl_set_s(bd, "name", V.mk_str(ui_trans_bufname(bi)))
+                V.tbl_push(bufs_l, bd)
+            }
+            bi += 1
+        }
+        let tl_args = V.mk_list()
+        V.tbl_push(tl_args, V.mk_ext(2, ST.cur_tab()))
+        V.tbl_push(tl_args, tabs_l)
+        V.tbl_push(tl_args, V.mk_ext(0, ST.cur_buf()))
+        V.tbl_push(tl_args, bufs_l)
+        V.tbl_push(tl_ev, tl_args)
+        V.tbl_push(batch, tl_ev)
+    }
+
+    // 6. Optional ext_cmdline: cmdline_show / cmdline_hide
+    if V.tbl_has_s(uopts, "ext_cmdline") == 1 && V.as_bool_i64(V.tbl_get_s(uopts, "ext_cmdline")) == 1 {
+        if str.eq(ST.get_mode(), "c") == 1 {
+            let cs_ev = V.mk_list(); V.tbl_push(cs_ev, V.mk_str("cmdline_show"))
+            let chunks = V.mk_list()
+            let ch0 = V.mk_list(); V.tbl_push(ch0, V.mk_int(0)); V.tbl_push(ch0, V.mk_str(ST.cmd_buf()))
+            V.tbl_push(chunks, ch0)
+            let ca = V.mk_list()
+            V.tbl_push(ca, chunks)
+            V.tbl_push(ca, V.mk_int(ST.cmd_pos()))
+            V.tbl_push(ca, V.mk_str(U.utf8_encode(ST.cmd_prefix())))
+            V.tbl_push(ca, V.mk_str(""))
+            V.tbl_push(ca, V.mk_int(0))
+            V.tbl_push(ca, V.mk_int(1))
+            V.tbl_push(ca, V.mk_int(-1))
+            V.tbl_push(cs_ev, ca)
+            V.tbl_push(batch, cs_ev)
+            g_ui_cmdline_active = 1
+        } else if g_ui_cmdline_active == 1 {
+            let ch_ev = V.mk_list(); V.tbl_push(ch_ev, V.mk_str("cmdline_hide"))
+            let cha = V.mk_list(); V.tbl_push(cha, V.mk_int(1)); V.tbl_push(cha, V.mk_bool(ST.cmd_aborted()))
+            V.tbl_push(ch_ev, cha)
+            V.tbl_push(batch, ch_ev)
+            g_ui_cmdline_active = 0
+        }
+    }
+
+    // 7. Optional ext_popupmenu: popupmenu_show / popupmenu_hide
+    if V.tbl_has_s(uopts, "ext_popupmenu") == 1 && V.as_bool_i64(V.tbl_get_s(uopts, "ext_popupmenu")) == 1 {
+        if ST.pum_visible() == 1 {
+            let items = ST.pum_items()
+            let n_it = V.tbl_len(items)
+            let p_items = V.mk_list()
+            var pi: i64 = 1
+            while pi <= n_it {
+                let it = V.tbl_get_i(items, pi)
+                let tup = V.mk_list()
+                if V.kind(it) == VK_TABLE {
+                    let ab = V.as_str(V.tbl_get_s(it, "abbr"))
+                    let wd = if str.len(ab) > 0 { ab } else { V.as_str(V.tbl_get_s(it, "word")) }
+                    V.tbl_push(tup, V.mk_str(wd))
+                    V.tbl_push(tup, V.mk_str(V.as_str(V.tbl_get_s(it, "kind"))))
+                    V.tbl_push(tup, V.mk_str(V.as_str(V.tbl_get_s(it, "menu"))))
+                    V.tbl_push(tup, V.mk_str(V.as_str(V.tbl_get_s(it, "info"))))
+                } else {
+                    V.tbl_push(tup, V.mk_str(V.as_str(it)))
+                    V.tbl_push(tup, V.mk_str("")); V.tbl_push(tup, V.mk_str("")); V.tbl_push(tup, V.mk_str(""))
+                }
+                V.tbl_push(p_items, tup)
+                pi += 1
+            }
+            let ps_ev = V.mk_list(); V.tbl_push(ps_ev, V.mk_str("popupmenu_show"))
+            let pa = V.mk_list()
+            V.tbl_push(pa, p_items); V.tbl_push(pa, V.mk_int(ST.pum_sel()))
+            V.tbl_push(pa, V.mk_int(g_cursor_row)); V.tbl_push(pa, V.mk_int(g_cursor_col)); V.tbl_push(pa, V.mk_int(1))
+            V.tbl_push(ps_ev, pa)
+            V.tbl_push(batch, ps_ev)
+            g_ui_pum_active = 1
+        } else if g_ui_pum_active == 1 {
+            let ph_ev = V.mk_list(); V.tbl_push(ph_ev, V.mk_str("popupmenu_hide")); V.tbl_push(ph_ev, V.mk_list())
+            V.tbl_push(batch, ph_ev)
+            g_ui_pum_active = 0
+        }
+    }
+}
+
+pub fn build_ui_redraw_events_for(chan_id: i64) -> i64 {
+    let uopts_pre = if chan_id > 0 { ST.chan_ui_opts(chan_id) } else { V.mk_empty_dict() }
+    g_ui_rgb_mode = if V.tbl_has_s(uopts_pre, "rgb") == 1 && V.as_bool_i64(V.tbl_get_s(uopts_pre, "rgb")) == 0 { 0 } else { 1 }
     compose_screen()
     let batch = V.mk_list()
 
-    // default_colors_set (cterm_fg & cterm_bg must be non-negative for Neovim ui_client!)
+    // Determine Normal default colors (respects background=light vs dark & colorscheme Normal!)
+    let is_light = str.eq(V.as_str(ST.get_option_val("background", 0, 0)), "light")
+    var h_norm = Vec.with_capacity(4); h_norm.push(0); h_norm.push(0); h_norm.push(0); h_norm.push(-1)
+    hl_resolve(0, "Normal", h_norm)
+    let def_fg = if h_norm[0] >= 0 { h_norm[0] } else if is_light == 1 { 0x000000 } else { 0xe0e2ea }
+    let def_bg = if h_norm[1] >= 0 { h_norm[1] } else if is_light == 1 { 0xffffff } else { 0x14161b }
+    let def_sp = if h_norm[3] >= 0 { h_norm[3] } else { 0xff0000 }
+
+    let uopts = if chan_id > 0 { ST.chan_ui_opts(chan_id) } else { V.mk_empty_dict() }
+    let use_linegrid = if V.tbl_has_s(uopts, "ext_linegrid") == 1 && V.as_bool_i64(V.tbl_get_s(uopts, "ext_linegrid")) == 0 { 0 } else { 1 }
+
+    // Legacy char-based UI protocol (ext_linegrid = false)
+    if use_linegrid == 0 {
+        let ufg = V.mk_list(); V.tbl_push(ufg, V.mk_str("update_fg")); let ufga = V.mk_list(); V.tbl_push(ufga, V.mk_int(def_fg)); V.tbl_push(ufg, ufga); V.tbl_push(batch, ufg)
+        let ubg = V.mk_list(); V.tbl_push(ubg, V.mk_str("update_bg")); let ubga = V.mk_list(); V.tbl_push(ubga, V.mk_int(def_bg)); V.tbl_push(ubg, ubga); V.tbl_push(batch, ubg)
+        let usp = V.mk_list(); V.tbl_push(usp, V.mk_str("update_sp")); let uspa = V.mk_list(); V.tbl_push(uspa, V.mk_int(def_sp)); V.tbl_push(usp, uspa); V.tbl_push(batch, usp)
+        let rs_ev = V.mk_list(); V.tbl_push(rs_ev, V.mk_str("resize")); let rsa = V.mk_list(); V.tbl_push(rsa, V.mk_int(g_cols)); V.tbl_push(rsa, V.mk_int(g_rows)); V.tbl_push(rs_ev, rsa); V.tbl_push(batch, rs_ev)
+        let cl_ev = V.mk_list(); V.tbl_push(cl_ev, V.mk_str("clear")); V.tbl_push(cl_ev, V.mk_list()); V.tbl_push(batch, cl_ev)
+
+        let mi_ev = V.mk_list()
+        V.tbl_push(mi_ev, V.mk_str("mode_info_set"))
+        let mi_list = V.mk_list()
+        V.tbl_push(mi_list, ui_mk_mode_info("normal", "n", "block", 100))
+        V.tbl_push(mi_list, ui_mk_mode_info("visual", "v", "block", 100))
+        V.tbl_push(mi_list, ui_mk_mode_info("insert", "i", "vertical", 25))
+        V.tbl_push(mi_list, ui_mk_mode_info("replace", "r", "horizontal", 20))
+        V.tbl_push(mi_list, ui_mk_mode_info("cmdline_normal", "c", "block", 100))
+        V.tbl_push(mi_list, ui_mk_mode_info("cmdline_insert", "ci", "vertical", 25))
+        V.tbl_push(mi_list, ui_mk_mode_info("cmdline_replace", "cr", "horizontal", 20))
+        V.tbl_push(mi_list, ui_mk_mode_info("operator", "o", "horizontal", 50))
+        V.tbl_push(mi_list, ui_mk_mode_info("visual_select", "ve", "vertical", 25))
+        V.tbl_push(mi_list, ui_mk_mode_info("terminal", "t", "block", 100))
+        let mi_args = V.mk_list(); V.tbl_push(mi_args, V.mk_bool(1)); V.tbl_push(mi_args, mi_list)
+        V.tbl_push(mi_ev, mi_args); V.tbl_push(batch, mi_ev)
+
+        var last_fg: i64 = -999; var last_bg: i64 = -999; var last_sp: i64 = -999; var last_at: i64 = -999
+        var r: i64 = 0
+        while r < g_rows {
+            let cg = V.mk_list(); V.tbl_push(cg, V.mk_str("cursor_goto")); let cga = V.mk_list(); V.tbl_push(cga, V.mk_int(r)); V.tbl_push(cga, V.mk_int(0)); V.tbl_push(cg, cga); V.tbl_push(batch, cg)
+            var c: i64 = 0
+            while c < g_cols {
+                let idx = r * g_cols + c
+                let fg = g_cur_fg[idx]; let bg = g_cur_bg[idx]; let sp = g_cur_sp[idx]; let at = g_cur_at[idx]
+                let nfg = if fg < 0 { -1 } else { fg }
+                let nbg = if bg < 0 { -1 } else { bg }
+                if nfg != last_fg || nbg != last_bg || sp != last_sp || at != last_at {
+                    last_fg = nfg; last_bg = nbg; last_sp = sp; last_at = at
+                    let hd = V.mk_empty_dict()
+                    if nfg >= 0 { V.tbl_set_s(hd, "foreground", V.mk_int(nfg)) }
+                    if nbg >= 0 { V.tbl_set_s(hd, "background", V.mk_int(nbg)) }
+                    if sp >= 0 { V.tbl_set_s(hd, "special", V.mk_int(sp)) }
+                    if (at & 1) != 0 { V.tbl_set_s(hd, "bold", V.mk_bool(1)) }
+                    if (at & 2) != 0 { V.tbl_set_s(hd, "italic", V.mk_bool(1)) }
+                    if (at & 4) != 0 { V.tbl_set_s(hd, "underline", V.mk_bool(1)) }
+                    if (at & 8) != 0 { V.tbl_set_s(hd, "reverse", V.mk_bool(1)) }
+                    if (at & 16) != 0 { V.tbl_set_s(hd, "undercurl", V.mk_bool(1)) }
+                    if (at & 32) != 0 { V.tbl_set_s(hd, "underdouble", V.mk_bool(1)) }
+                    if (at & 64) != 0 { V.tbl_set_s(hd, "underdotted", V.mk_bool(1)) }
+                    if (at & 128) != 0 { V.tbl_set_s(hd, "underdashed", V.mk_bool(1)) }
+                    if (at & 256) != 0 { V.tbl_set_s(hd, "strikethrough", V.mk_bool(1)) }
+                    let hs = V.mk_list(); V.tbl_push(hs, V.mk_str("highlight_set")); let hsa = V.mk_list(); V.tbl_push(hsa, hd); V.tbl_push(hs, hsa); V.tbl_push(batch, hs)
+                }
+                let pt = V.mk_list(); V.tbl_push(pt, V.mk_str("put")); let pta = V.mk_list(); V.tbl_push(pta, V.mk_str(g_cur_ch.get(idx))); V.tbl_push(pt, pta); V.tbl_push(batch, pt)
+                c += 1
+            }
+            r += 1
+        }
+
+        append_ui_common_events(batch, uopts)
+        ui_append_mode_change(batch)
+
+        let fcg = V.mk_list(); V.tbl_push(fcg, V.mk_str("cursor_goto")); let fcga = V.mk_list(); V.tbl_push(fcga, V.mk_int(g_cursor_row)); V.tbl_push(fcga, V.mk_int(g_cursor_col)); V.tbl_push(fcg, fcga); V.tbl_push(batch, fcg)
+        let fl_ev = V.mk_list(); V.tbl_push(fl_ev, V.mk_str("flush")); V.tbl_push(fl_ev, V.mk_list()); V.tbl_push(batch, fl_ev)
+        g_dirty = 0
+        return batch
+    }
+
+    // 1. default_colors_set
     let dc_ev = V.mk_list()
     V.tbl_push(dc_ev, V.mk_str("default_colors_set"))
     let dc_args = V.mk_list()
-    V.tbl_push(dc_args, V.mk_int(0xe0e2ea)); V.tbl_push(dc_args, V.mk_int(0x14161b)); V.tbl_push(dc_args, V.mk_int(0xffc0b9))
+    V.tbl_push(dc_args, V.mk_int(def_fg)); V.tbl_push(dc_args, V.mk_int(def_bg)); V.tbl_push(dc_args, V.mk_int(def_sp))
     V.tbl_push(dc_args, V.mk_int(0)); V.tbl_push(dc_args, V.mk_int(0))
     V.tbl_push(dc_ev, dc_args)
     V.tbl_push(batch, dc_ev)
 
-    // grid_resize [1, cols, rows]
+    // 2. Build dynamic hl_attr_define palette from active cells on grid (id 0 = default Normal)
+    var pal_fg = Vec.with_capacity(32)
+    var pal_bg = Vec.with_capacity(32)
+    var pal_sp = Vec.with_capacity(32)
+    var pal_at = Vec.with_capacity(32)
+    let total_cells = g_rows * g_cols
+    var cell_hl = Vec.with_capacity(total_cells + 1)
+    var ci: i64 = 0
+    while ci < total_cells {
+        let fg = g_cur_fg[ci]; let bg = g_cur_bg[ci]; let sp = g_cur_sp[ci]; let at = g_cur_at[ci]
+        let is_def_fg = if fg < 0 { 1 } else { 0 }
+        let is_def_bg = if bg < 0 { 1 } else { 0 }
+        if is_def_fg == 1 && is_def_bg == 1 && sp < 0 && at == 0 {
+            cell_hl.push(0)
+        } else {
+            let nfg = if is_def_fg == 1 { -1 } else { fg }
+            let nbg = if is_def_bg == 1 { -1 } else { bg }
+            var hid: i64 = -1
+            var pi: i64 = 0
+            while pi < pal_fg.len() {
+                if pal_fg[pi] == nfg && pal_bg[pi] == nbg && pal_sp[pi] == sp && pal_at[pi] == at {
+                    hid = pi + 1; break
+                }
+                pi += 1
+            }
+            if hid < 0 {
+                pal_fg.push(nfg); pal_bg.push(nbg); pal_sp.push(sp); pal_at.push(at)
+                hid = pal_fg.len()
+            }
+            cell_hl.push(hid)
+        }
+        ci += 1
+    }
+    if pal_fg.len() > 0 {
+        let ha_ev = V.mk_list()
+        V.tbl_push(ha_ev, V.mk_str("hl_attr_define"))
+        var pi: i64 = 0
+        while pi < pal_fg.len() {
+            let rgb = V.mk_empty_dict()
+            if pal_fg[pi] >= 0 { V.tbl_set_s(rgb, "foreground", V.mk_int(pal_fg[pi])) }
+            if pal_bg[pi] >= 0 { V.tbl_set_s(rgb, "background", V.mk_int(pal_bg[pi])) }
+            if pal_sp[pi] >= 0 { V.tbl_set_s(rgb, "special", V.mk_int(pal_sp[pi])) }
+            let at = pal_at[pi]
+            if (at & 1) != 0 { V.tbl_set_s(rgb, "bold", V.mk_bool(1)) }
+            if (at & 2) != 0 { V.tbl_set_s(rgb, "italic", V.mk_bool(1)) }
+            if (at & 4) != 0 { V.tbl_set_s(rgb, "underline", V.mk_bool(1)) }
+            if (at & 8) != 0 { V.tbl_set_s(rgb, "reverse", V.mk_bool(1)) }
+            if (at & 16) != 0 { V.tbl_set_s(rgb, "undercurl", V.mk_bool(1)) }
+            if (at & 32) != 0 { V.tbl_set_s(rgb, "underdouble", V.mk_bool(1)) }
+            if (at & 64) != 0 { V.tbl_set_s(rgb, "underdotted", V.mk_bool(1)) }
+            if (at & 128) != 0 { V.tbl_set_s(rgb, "underdashed", V.mk_bool(1)) }
+            if (at & 256) != 0 { V.tbl_set_s(rgb, "strikethrough", V.mk_bool(1)) }
+            let entry = V.mk_list()
+            V.tbl_push(entry, V.mk_int(pi + 1))
+            let cterm = V.mk_empty_dict()
+            if pal_fg[pi] >= 0 { V.tbl_set_s(cterm, "foreground", V.mk_int(rgb_to_cterm256(pal_fg[pi]))) }
+            if pal_bg[pi] >= 0 { V.tbl_set_s(cterm, "background", V.mk_int(rgb_to_cterm256(pal_bg[pi]))) }
+            if (at & 1) != 0 { V.tbl_set_s(cterm, "bold", V.mk_bool(1)) }
+            if (at & 2) != 0 { V.tbl_set_s(cterm, "italic", V.mk_bool(1)) }
+            if (at & 4) != 0 { V.tbl_set_s(cterm, "underline", V.mk_bool(1)) }
+            if (at & 8) != 0 { V.tbl_set_s(cterm, "reverse", V.mk_bool(1)) }
+            if (at & 16) != 0 { V.tbl_set_s(cterm, "undercurl", V.mk_bool(1)) }
+            if (at & 32) != 0 { V.tbl_set_s(cterm, "underdouble", V.mk_bool(1)) }
+            if (at & 64) != 0 { V.tbl_set_s(cterm, "underdotted", V.mk_bool(1)) }
+            if (at & 128) != 0 { V.tbl_set_s(cterm, "underdashed", V.mk_bool(1)) }
+            if (at & 256) != 0 { V.tbl_set_s(cterm, "strikethrough", V.mk_bool(1)) }
+            V.tbl_push(entry, rgb)
+            V.tbl_push(entry, cterm)
+            V.tbl_push(entry, V.mk_list())
+            V.tbl_push(ha_ev, entry)
+            pi += 1
+        }
+        V.tbl_push(batch, ha_ev)
+    }
+
+    // 3. mode_info_set (MUST precede mode_change for Neovim Screen!)
+    let mi_ev = V.mk_list()
+    V.tbl_push(mi_ev, V.mk_str("mode_info_set"))
+    let mi_list = V.mk_list()
+    V.tbl_push(mi_list, ui_mk_mode_info("normal", "n", "block", 100))         // 0
+    V.tbl_push(mi_list, ui_mk_mode_info("visual", "v", "block", 100))         // 1
+    V.tbl_push(mi_list, ui_mk_mode_info("insert", "i", "vertical", 25))       // 2
+    V.tbl_push(mi_list, ui_mk_mode_info("replace", "r", "horizontal", 20))    // 3
+    V.tbl_push(mi_list, ui_mk_mode_info("cmdline_normal", "c", "block", 100)) // 4
+    V.tbl_push(mi_list, ui_mk_mode_info("cmdline_insert", "ci", "vertical", 25)) // 5
+    V.tbl_push(mi_list, ui_mk_mode_info("cmdline_replace", "cr", "horizontal", 20)) // 6
+    V.tbl_push(mi_list, ui_mk_mode_info("operator", "o", "horizontal", 50))   // 7
+    V.tbl_push(mi_list, ui_mk_mode_info("visual_select", "ve", "vertical", 25)) // 8
+    V.tbl_push(mi_list, ui_mk_mode_info("terminal", "t", "block", 100))       // 9
+    let mi_args = V.mk_list()
+    V.tbl_push(mi_args, V.mk_bool(1))
+    V.tbl_push(mi_args, mi_list)
+    V.tbl_push(mi_ev, mi_args)
+    V.tbl_push(batch, mi_ev)
+
+    // 4. grid_resize [1, cols, rows]
     let gr_ev = V.mk_list()
     V.tbl_push(gr_ev, V.mk_str("grid_resize"))
     let gr_args = V.mk_list()
@@ -1787,19 +2658,36 @@ pub fn build_ui_redraw_events() -> i64 {
     V.tbl_push(gr_ev, gr_args)
     V.tbl_push(batch, gr_ev)
 
-    // grid_line for each row
+    // 5. grid_line for each row (with RLE [text, hl_id, repeat] for O(runs) large screens!)
     let gl_ev = V.mk_list()
     V.tbl_push(gl_ev, V.mk_str("grid_line"))
     var r: i64 = 0
     while r < g_rows {
         let cells = V.mk_list()
         var c: i64 = 0
+        var prev_hl: i64 = -1
         while c < g_cols {
+            let idx = r * g_cols + c
+            let ch = g_cur_ch.get(idx)
+            let hl = cell_hl[idx]
+            var run: i64 = 1
+            while c + run < g_cols {
+                let nidx = idx + run
+                if cell_hl[nidx] != hl || str.eq(g_cur_ch.get(nidx), ch) == 0 { break }
+                run += 1
+            }
             let cell = V.mk_list()
-            V.tbl_push(cell, V.mk_str(g_cur_ch.get(r * g_cols + c)))
-            V.tbl_push(cell, V.mk_int(0))
+            V.tbl_push(cell, V.mk_str(ch))
+            if run > 1 {
+                V.tbl_push(cell, V.mk_int(hl))
+                V.tbl_push(cell, V.mk_int(run))
+                prev_hl = hl
+            } else if hl != prev_hl {
+                V.tbl_push(cell, V.mk_int(hl))
+                prev_hl = hl
+            }
             V.tbl_push(cells, cell)
-            c += 1
+            c += run
         }
         let row_args = V.mk_list()
         V.tbl_push(row_args, V.mk_int(1)); V.tbl_push(row_args, V.mk_int(r))
@@ -1809,17 +2697,13 @@ pub fn build_ui_redraw_events() -> i64 {
     }
     V.tbl_push(batch, gl_ev)
 
-    // mode_change
-    let mc_ev = V.mk_list()
-    V.tbl_push(mc_ev, V.mk_str("mode_change"))
-    let mc_args = V.mk_list()
-    let m = ST.get_mode()
-    let mname = if str.eq(m, "i") == 1 { "insert" } else if str.eq(m, "c") == 1 { "cmdline_normal" } else if str.eq(m, "R") == 1 { "replace" } else if str.eq(m, "v") == 1 || str.eq(m, "V") == 1 { "visual" } else { "normal" }
-    V.tbl_push(mc_args, V.mk_str(mname)); V.tbl_push(mc_args, V.mk_int(0))
-    V.tbl_push(mc_ev, mc_args)
-    V.tbl_push(batch, mc_ev)
+    // 6. Common UI events (option_set, mouse_on/off, set_title/icon, bell, ext_tabline, ext_cmdline, ext_popupmenu)
+    append_ui_common_events(batch, uopts)
 
-    // grid_cursor_goto
+    // 7. mode_change (matching mode_info_set index!)
+    ui_append_mode_change(batch)
+
+    // 8. grid_cursor_goto
     let cg_ev = V.mk_list()
     V.tbl_push(cg_ev, V.mk_str("grid_cursor_goto"))
     let cg_args = V.mk_list()
@@ -1827,11 +2711,16 @@ pub fn build_ui_redraw_events() -> i64 {
     V.tbl_push(cg_ev, cg_args)
     V.tbl_push(batch, cg_ev)
 
-    // flush
+    // 9. flush
     let fl_ev = V.mk_list()
     V.tbl_push(fl_ev, V.mk_str("flush"))
     V.tbl_push(fl_ev, V.mk_list())
     V.tbl_push(batch, fl_ev)
 
+    g_dirty = 0
     batch
+}
+
+pub fn build_ui_redraw_events() -> i64 {
+    build_ui_redraw_events_for(0)
 }

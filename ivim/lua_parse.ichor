@@ -127,12 +127,15 @@ static mut g_ns: StrVec = 0
 static mut g_nc_off: Vec[i64] = 0
 static mut g_nc_len: Vec[i64] = 0
 static mut g_nch: Vec[i64] = 0
+static mut g_nline: Vec[i64] = 0
 
 // Per-parse lexer token stream
 static mut g_tk: Vec[i64] = 0
 static mut g_ti: Vec[i64] = 0
 static mut g_tf: Vec[f64] = 0
 static mut g_ts: StrVec = 0
+static mut g_tline: Vec[i64] = 0
+static mut g_lex_line: i64 = 1
 static mut g_tp: i64 = 0
 static mut g_parse_err: str = ""
 static mut g_parse_depth: i64 = 0
@@ -149,10 +152,12 @@ pub fn init() {
     g_nc_off = Vec.with_capacity(2048)
     g_nc_len = Vec.with_capacity(2048)
     g_nch = Vec.with_capacity(4096)
+    g_nline = Vec.with_capacity(2048)
     g_tk = Vec.with_capacity(512)
     g_ti = Vec.with_capacity(512)
     g_tf = Vec.with_capacity(512)
     g_ts = StrVec.with_capacity(512)
+    g_tline = Vec.with_capacity(512)
 }
 
 pub fn nk(id: i64) -> i64 { g_nk[id] }
@@ -163,6 +168,7 @@ pub fn nf(id: i64) -> f64 { g_nf[id] }
 pub fn ns(id: i64) -> str { g_ns.get(id) }
 pub fn nclen(id: i64) -> i64 { g_nc_len[id] }
 pub fn nch(id: i64, idx: i64) -> i64 { g_nch[g_nc_off[id] + idx] }
+pub fn nline(id: i64) -> i64 { if id >= 0 && id < g_nline.len() { g_nline[id] } else { 1 } }
 pub fn parse_err() -> str { g_parse_err }
 
 fn mk_node(k: i64, a: i64, b: i64, c: i64, fv: f64, sv: str) -> i64 {
@@ -170,6 +176,7 @@ fn mk_node(k: i64, a: i64, b: i64, c: i64, fv: f64, sv: str) -> i64 {
     g_nk.push(k); g_na.push(a); g_nb.push(b); g_nc.push(c)
     g_nf.push(fv); g_ns.push(sv)
     g_nc_off.push(0); g_nc_len.push(0)
+    g_nline.push(cur_line())
     id
 }
 
@@ -231,7 +238,17 @@ fn kw_kind(s: str) -> i64 {
 }
 
 fn push_tok(k: i64, iv: i64, fv: f64, sv: str) {
-    g_tk.push(k); g_ti.push(iv); g_tf.push(fv); g_ts.push(sv)
+    g_tk.push(k); g_ti.push(iv); g_tf.push(fv); g_ts.push(sv); g_tline.push(g_lex_line)
+}
+
+fn count_newlines(src: str, s: i64, e: i64) -> i64 {
+    var cnt: i64 = 0
+    var j = s
+    while j < e {
+        if str.byte_at(src, j) == 10 { cnt += 1 }
+        j += 1
+    }
+    cnt
 }
 
 // Check long bracket starting at `pos`: returns number of '=' (>=0), or -1 if not `[=*[`
@@ -267,7 +284,8 @@ fn read_long_str(src: str, pos_v: Vec[i64], eqs: i64) -> str {
 }
 
 fn lex_lua(src: str) {
-    g_tk.clear(); g_ti.clear(); g_tf.clear(); g_ts.clear()
+    g_tk.clear(); g_ti.clear(); g_tf.clear(); g_ts.clear(); g_tline.clear()
+    g_lex_line = 1
     let n = str.len(src)
     var i: i64 = 0
     // Skip Unix shebang #! on line 1
@@ -277,15 +295,20 @@ fn lex_lua(src: str) {
     var pv = Vec.with_capacity(2); pv.push(0)
     while i < n {
         let c = str.byte_at(src, i)
-        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11 { i += 1; continue }
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11 {
+            if c == 10 { g_lex_line += 1 }
+            i += 1; continue
+        }
         // Comments --
         if c == 45 && i + 1 < n && str.byte_at(src, i + 1) == 45 {
             i += 2
             let eqs = long_brack_eqs(src, i)
             if eqs >= 0 {
+                let st_i = i
                 pv[0] = i
                 let _ = read_long_str(src, pv, eqs)
                 i = pv[0]
+                g_lex_line += count_newlines(src, st_i, i)
             } else {
                 while i < n && str.byte_at(src, i) != 10 { i += 1 }
             }
@@ -295,16 +318,22 @@ fn lex_lua(src: str) {
         if c == 91 {
             let eqs = long_brack_eqs(src, i)
             if eqs >= 0 {
+                let st_i = i
+                let tok_ln = g_lex_line
                 pv[0] = i
                 let s = read_long_str(src, pv, eqs)
                 i = pv[0]
+                g_lex_line = tok_ln
                 push_tok(LT_STR, 0, 0.0, s)
+                g_lex_line = tok_ln + count_newlines(src, st_i, i)
                 continue
             }
         }
         // Quoted string '...' or "..."
         if c == 34 || c == 39 {
             let q = c
+            let tok_ln = g_lex_line
+            let st_i = i
             i += 1
             var sb = StringBuilder.with_capacity(32)
             while i < n && str.byte_at(src, i) != q {
@@ -342,7 +371,9 @@ fn lex_lua(src: str) {
                 }
             }
             if i < n { i += 1 } else { fail_parse("unfinished string") }
+            g_lex_line = tok_ln
             push_tok(LT_STR, 0, 0.0, sb.finish())
+            g_lex_line = tok_ln + count_newlines(src, st_i, i)
             continue
         }
         // Numbers
@@ -433,6 +464,7 @@ fn cur_k() -> i64 { if g_tp < g_tk.len() { g_tk[g_tp] } else { LT_EOF } }
 fn cur_s() -> str { if g_tp < g_ts.len() { g_ts.get(g_tp) } else { "" } }
 fn cur_i() -> i64 { if g_tp < g_ti.len() { g_ti[g_tp] } else { 0 } }
 fn cur_f() -> f64 { if g_tp < g_tf.len() { g_tf[g_tp] } else { 0.0 } }
+fn cur_line() -> i64 { if g_tp < g_tline.len() { g_tline[g_tp] } else if g_tline.len() > 0 { g_tline[g_tline.len() - 1] } else { 1 } }
 fn adv() { if g_tp + 1 < g_tk.len() { g_tp += 1 } }
 fn expect(k: i64, msg: str) {
     if cur_k() == k { adv() } else { fail_parse(msg) }
@@ -443,6 +475,7 @@ fn is_blk_end(k: i64) -> i64 {
 }
 
 fn parse_func_body(is_method: i64) -> i64 {
+    let fn_ln = cur_line()
     expect(LT_LPAREN, "expected '(' in function")
     var params = Vec.with_capacity(8)
     var is_va: i64 = 0
@@ -466,6 +499,7 @@ fn parse_func_body(is_method: i64) -> i64 {
     let body = parse_block()
     expect(LT_END, "expected 'end' closing function")
     let fn_n = mk_node(LN_FUNC, body, is_va, is_method, 0.0, "")
+    g_nline[fn_n] = fn_ln
     attach_children(fn_n, params)
     fn_n
 }
@@ -520,6 +554,7 @@ fn parse_call_args() -> Vec[i64] {
 fn parse_primary() -> i64 {
     g_parse_depth += 1
     if g_parse_depth > 200 { fail_parse("nesting too deep"); g_parse_depth -= 1; return mk_node(LN_NIL, 0, 0, 0, 0.0, "") }
+    let p_ln = cur_line()
     let k = cur_k()
     var base: i64 = -1
     if k == LT_NIL { adv(); base = mk_node(LN_NIL, 0, 0, 0, 0.0, "") }
@@ -542,6 +577,7 @@ fn parse_primary() -> i64 {
         adv()
         base = mk_node(LN_NIL, 0, 0, 0, 0.0, "")
     }
+    if base >= 0 && base < g_nline.len() { g_nline[base] = p_ln }
 
     // Postfix chain: .field, [idx], :method(args), (args), "str", {...}
     loop {
@@ -557,16 +593,20 @@ fn parse_primary() -> i64 {
             expect(LT_RBRACK, "expected ']'")
             base = mk_node(LN_INDEX, base, idx, 0, 0.0, "")
         } else if pk == LT_COLON {
+            let call_ln = cur_line()
             adv()
             let mnm = cur_s()
             expect(LT_IDENT, "expected method name after ':'")
             let args = parse_call_args()
             let mc = mk_node(LN_MCALL, base, 0, 0, 0.0, mnm)
+            g_nline[mc] = call_ln
             attach_children(mc, args)
             base = mc
         } else if pk == LT_LPAREN || pk == LT_STR || pk == LT_LBRACE {
+            let call_ln = cur_line()
             let args = parse_call_args()
             let cn = mk_node(LN_CALL, base, 0, 0, 0.0, "")
+            g_nline[cn] = call_ln
             attach_children(cn, args)
             base = cn
         } else {
@@ -780,6 +820,7 @@ fn parse_stmt() -> i64 {
         return an
     }
     // Assignment or function call statement
+    let st_ln = cur_line()
     let e0 = parse_primary()
     if cur_k() == LT_EQ || cur_k() == LT_COMMA {
         var ch = Vec.with_capacity(8)
@@ -794,10 +835,13 @@ fn parse_stmt() -> i64 {
             if cur_k() == LT_COMMA { adv() } else { break }
         }
         let an = mk_node(LN_ASSIGN, nlhs, 0, 0, 0.0, "")
+        g_nline[an] = st_ln
         attach_children(an, ch)
         return an
     }
-    mk_node(LN_EXPR_ST, e0, 0, 0, 0.0, "")
+    let es = mk_node(LN_EXPR_ST, e0, 0, 0, 0.0, "")
+    g_nline[es] = st_ln
+    es
 }
 
 fn parse_block() -> i64 {

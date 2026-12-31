@@ -198,11 +198,13 @@ pub fn str_upper(s: str) -> str {
 pub const K_SPECIAL: i64 = 0x80
 pub const KS_MOD: i64    = 0xfc
 pub const KS_EXTRA: i64  = 0xfd
+pub const KS_SPECIAL: i64 = 0xfe
+pub const KE_FILLER: i64 = 0x58
 pub const KE_PLUG: i64   = 0x53
 pub const KE_CMD: i64    = 0x70
 pub const KE_NOP: i64    = 0x4e
 pub const KE_IGNORE: i64 = 0x49
-pub const KE_MOUSE: i64  = 0x4d
+pub const KE_MOUSE: i64  = 0x2c
 
 fn push_kspec(sb: StringBuilder, k1: i64, k2: i64) {
     sb.push_byte(K_SPECIAL)
@@ -213,6 +215,7 @@ fn push_kspec(sb: StringBuilder, k1: i64, k2: i64) {
 fn push_mod_key(sb: StringBuilder, mod_bits: i64, ch: i64) {
     if mod_bits == 0 {
         if ch == 127 { sb.push_byte(8); return }
+        if ch == K_SPECIAL { push_kspec(sb, KS_SPECIAL, KE_FILLER); return }
         sb.push_byte(ch); return
     }
     if mod_bits == 4 { // Pure Ctrl
@@ -230,17 +233,91 @@ fn push_mod_key(sb: StringBuilder, mod_bits: i64, ch: i64) {
         if ch == 9 { push_kspec(sb, 107, 66); return } // <S-Tab>
     }
     push_kspec(sb, KS_MOD, mod_bits)
+    if ch == K_SPECIAL { push_kspec(sb, KS_SPECIAL, KE_FILLER); return }
     sb.push_byte(ch)
+}
+
+fn parse_char_code(s: str) -> i64 {
+    let n = str.len(s)
+    if n == 0 { return -1 }
+    if n >= 3 && str.byte_at(s, 0) == 48 && (str.byte_at(s, 1) == 120 || str.byte_at(s, 1) == 88) {
+        var acc: i64 = 0
+        var i: i64 = 2
+        while i < n {
+            let c = str.byte_at(s, i)
+            var d: i64 = -1
+            if c >= 48 && c <= 57 { d = c - 48 }
+            else if c >= 97 && c <= 102 { d = c - 87 }
+            else if c >= 65 && c <= 70 { d = c - 55 }
+            else { return -1 }
+            acc = acc * 16 + d
+            i += 1
+        }
+        return acc
+    }
+    if n >= 2 && str.byte_at(s, 0) == 48 {
+        var acc: i64 = 0
+        var i: i64 = 1
+        while i < n {
+            let c = str.byte_at(s, i)
+            if c < 48 || c > 55 { return -1 }
+            acc = acc * 8 + (c - 48)
+            i += 1
+        }
+        return acc
+    }
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let c = str.byte_at(s, i)
+        if c < 48 || c > 57 { return -1 }
+        acc = acc * 10 + (c - 48)
+        i += 1
+    }
+    acc
+}
+
+fn push_utf8_escaped(sb: StringBuilder, cp: i64) {
+    let s = utf8_encode(cp)
+    var i: i64 = 0
+    while i < str.len(s) {
+        let b = str.byte_at(s, i)
+        if b == K_SPECIAL { push_kspec(sb, KS_SPECIAL, KE_FILLER) }
+        else { sb.push_byte(b) }
+        i += 1
+    }
 }
 
 fn parse_named_key(sb: StringBuilder, raw_name: str, mod_bits: i64, leader: str, localleader: str) -> i64 {
     let low = str_lower(raw_name)
+    if str.starts_with(low, "char-") == 1 && str.len(low) > 5 {
+        let cp = parse_char_code(str.slice(low, 5, str.len(low)))
+        if cp >= 0 && cp <= 0x10ffff {
+            if mod_bits != 0 {
+                if cp < 128 { push_mod_key(sb, mod_bits, cp); return 1 }
+                push_kspec(sb, KS_MOD, mod_bits)
+            }
+            push_utf8_escaped(sb, cp)
+            return 1
+        }
+    }
+    if str.len(raw_name) == 4 && str.byte_at(raw_name, 0) == 116 && str.byte_at(raw_name, 1) == 95 {
+        if mod_bits != 0 { push_kspec(sb, KS_MOD, mod_bits) }
+        push_kspec(sb, str.byte_at(raw_name, 2), str.byte_at(raw_name, 3))
+        return 1
+    }
     if str.eq(low, "cr") == 1 || str.eq(low, "return") == 1 || str.eq(low, "enter") == 1 {
         if mod_bits != 0 { push_kspec(sb, KS_MOD, mod_bits) }
         sb.push_byte(13); return 1
     }
-    if str.eq(low, "nl") == 1 || str.eq(low, "linefeed") == 1 { sb.push_byte(10); return 1 }
-    if str.eq(low, "esc") == 1 { sb.push_byte(27); return 1 }
+    if str.eq(low, "nl") == 1 || str.eq(low, "linefeed") == 1 {
+        if mod_bits != 0 { push_kspec(sb, KS_MOD, mod_bits) }
+        sb.push_byte(10); return 1
+    }
+    if str.eq(low, "esc") == 1 {
+        if mod_bits != 0 { push_kspec(sb, KS_MOD, mod_bits) }
+        sb.push_byte(27); return 1
+    }
     if str.eq(low, "tab") == 1 {
         if mod_bits == 2 { push_kspec(sb, 107, 66); return 1 } // kB = S-Tab
         if mod_bits != 0 { push_kspec(sb, KS_MOD, mod_bits) }
@@ -258,10 +335,10 @@ fn parse_named_key(sb: StringBuilder, raw_name: str, mod_bits: i64, leader: str,
         if mod_bits != 0 { push_mod_key(sb, mod_bits, 32); return 1 }
         sb.push_byte(32); return 1
     }
-    if str.eq(low, "bar") == 1 { sb.push_byte(124); return 1 }
-    if str.eq(low, "bslash") == 1 { sb.push_byte(92); return 1 }
-    if str.eq(low, "lt") == 1 { sb.push_byte(60); return 1 }
-    if str.eq(low, "nul") == 1 { sb.push_byte(0); return 1 }
+    if str.eq(low, "bar") == 1 { push_mod_key(sb, mod_bits, 124); return 1 }
+    if str.eq(low, "bslash") == 1 { push_mod_key(sb, mod_bits, 92); return 1 }
+    if str.eq(low, "lt") == 1 { push_mod_key(sb, mod_bits, 60); return 1 }
+    if str.eq(low, "nul") == 1 { push_mod_key(sb, mod_bits, 0); return 1 }
     if str.eq(low, "up") == 1 { if mod_bits != 0 { push_kspec(sb, KS_MOD, mod_bits) }; push_kspec(sb, 107, 117); return 1 }
     if str.eq(low, "down") == 1 { if mod_bits != 0 { push_kspec(sb, KS_MOD, mod_bits) }; push_kspec(sb, 107, 100); return 1 }
     if str.eq(low, "left") == 1 { if mod_bits != 0 { push_kspec(sb, KS_MOD, mod_bits) }; push_kspec(sb, 107, 108); return 1 }
@@ -297,7 +374,25 @@ fn parse_named_key(sb: StringBuilder, raw_name: str, mod_bits: i64, leader: str,
         }
     }
     if str.len(raw_name) == 1 {
-        push_mod_key(sb, mod_bits, str.byte_at(raw_name, 0))
+        let b0 = str.byte_at(raw_name, 0)
+        if b0 == 127 && mod_bits != 0 {
+            push_kspec(sb, KS_MOD, mod_bits)
+            sb.push_byte(127)
+            return 1
+        }
+        push_mod_key(sb, mod_bits, b0)
+        return 1
+    }
+    // Single multi-byte UTF-8 character with modifiers (e.g. <A-ó>)
+    if str.len(raw_name) > 1 && str.len(raw_name) == utf8_seq_len(str.byte_at(raw_name, 0)) && mod_bits != 0 {
+        push_kspec(sb, KS_MOD, mod_bits)
+        var ui: i64 = 0
+        while ui < str.len(raw_name) {
+            let ub = str.byte_at(raw_name, ui)
+            if ub == K_SPECIAL { push_kspec(sb, KS_SPECIAL, KE_FILLER) }
+            else { sb.push_byte(ub) }
+            ui += 1
+        }
         return 1
     }
     0
@@ -310,25 +405,35 @@ pub fn replace_termcodes(s: str, replace_lt: i64, replace_special: i64, leader: 
     var i: i64 = 0
     while i < n {
         let c = str.byte_at(s, i)
+        if c == K_SPECIAL {
+            push_kspec(sb, KS_SPECIAL, KE_FILLER)
+            i += 1
+            continue
+        }
         if c == 60 { // '<'
-            var j = i + 1
-            while j < n && str.byte_at(s, j) != 62 && str.byte_at(s, j) != 60 && j - i < 32 { j += 1 }
-            if j < n && str.byte_at(s, j) == 62 && j > i + 1 {
-                let inner = str.slice(s, i + 1, j)
-                // Parse modifier prefixes: S-, C-, M-, A-, D-
-                var mod_bits: i64 = 0
-                var k: i64 = 0
-                let in_len = str.len(inner)
-                while k + 2 <= in_len && str.byte_at(inner, k + 1) == 45 {
-                    let mc = str.byte_at(inner, k)
-                    if mc == 83 || mc == 115 { mod_bits = mod_bits | 2; k += 2 }
-                    else if mc == 67 || mc == 99 { mod_bits = mod_bits | 4; k += 2 }
-                    else if mc == 77 || mc == 109 || mc == 65 || mc == 97 { mod_bits = mod_bits | 8; k += 2 }
-                    else if mc == 68 || mc == 100 { mod_bits = mod_bits | 16; k += 2 }
-                    else { break }
-                }
-                let body = str.slice(inner, k, in_len)
-                if replace_lt == 0 && str.eq(str_lower(body), "lt") == 1 {
+            // Check modifier prefix + possible literal '>' or 't_XX'
+            var k = i + 1
+            var mod_bits: i64 = 0
+            while k + 2 <= n && str.byte_at(s, k + 1) == 45 {
+                let mc = str.byte_at(s, k)
+                if mc == 83 || mc == 115 { mod_bits = mod_bits | 2; k += 2 }
+                else if mc == 67 || mc == 99 { mod_bits = mod_bits | 4; k += 2 }
+                else if mc == 77 || mc == 109 || mc == 65 || mc == 97 { mod_bits = mod_bits | 8; k += 2 }
+                else if mc == 68 || mc == 100 { mod_bits = mod_bits | 16; k += 2 }
+                else if mc == 84 || mc == 116 { mod_bits = mod_bits | 32; k += 2 }
+                else { break }
+            }
+            var j = k
+            if k + 4 < n && str.byte_at(s, k) == 116 && str.byte_at(s, k + 1) == 95 && str.byte_at(s, k + 4) == 62 {
+                j = k + 4
+            } else if k + 1 < n && str.byte_at(s, k) == 62 && str.byte_at(s, k + 1) == 62 && mod_bits != 0 {
+                j = k + 1
+            } else {
+                while j < n && str.byte_at(s, j) != 62 && str.byte_at(s, j) != 60 && j - i < 32 { j += 1 }
+            }
+            if j < n && str.byte_at(s, j) == 62 && j > k {
+                let body = str.slice(s, k, j)
+                if replace_lt == 0 && mod_bits == 0 && str.eq(str_lower(body), "lt") == 1 {
                     sb.push_str(str.slice(s, i, j + 1))
                     i = j + 1
                     continue
@@ -347,8 +452,40 @@ pub fn replace_termcodes(s: str, replace_lt: i64, replace_special: i64, leader: 
     sb.finish()
 }
 
-pub fn keytrans(s: str) -> str {
+fn keytrans_special_name(k1: i64, k2: i64) -> str {
+    if k1 == 107 && k2 == 117 { return "Up" }
+    if k1 == 107 && k2 == 100 { return "Down" }
+    if k1 == 107 && k2 == 108 { return "Left" }
+    if k1 == 107 && k2 == 114 { return "Right" }
+    if k1 == 107 && k2 == 68 { return "Del" }
+    if k1 == 107 && k2 == 104 { return "Home" }
+    if k1 == 64 && k2 == 55 { return "End" }
+    if k1 == 107 && k2 == 80 { return "PageUp" }
+    if k1 == 107 && k2 == 78 { return "PageDown" }
+    if k1 == 107 && k2 == 73 { return "Insert" }
+    if k1 == 107 && k2 == 66 { return "S-Tab" }
+    if k1 == 107 && k2 >= 49 && k2 <= 57 { return str.concat("F", str.from_i64(k2 - 48)) }
+    if k1 == 107 && k2 == 59 { return "F10" }
+    if k1 == 70 && k2 == 49 { return "F11" }
+    if k1 == 70 && k2 == 50 { return "F12" }
+    if k1 == KS_EXTRA && k2 == KE_CMD { return "Cmd" }
+    if k1 == KS_EXTRA && k2 == KE_PLUG { return "Plug" }
+    if k1 == KS_EXTRA && k2 == KE_NOP { return "Nop" }
+    if k1 == KS_EXTRA && k2 == KE_MOUSE { return "LeftMouse" }
+    var sb = StringBuilder.with_capacity(6)
+    sb.push_str("t_")
+    sb.push_byte(k1)
+    sb.push_byte(k2)
+    sb.finish()
+}
+
+fn keytrans_impl(s: str, escape_bar_bslash: i64) -> str {
     let n = str.len(s)
+    // Find first and last non-space byte so leading/trailing spaces become <Space>
+    var first_ns: i64 = 0
+    while first_ns < n && str.byte_at(s, first_ns) == 32 { first_ns += 1 }
+    var last_ns: i64 = n - 1
+    while last_ns >= 0 && str.byte_at(s, last_ns) == 32 { last_ns -= 1 }
     var sb = StringBuilder.with_capacity(n * 2 + 8)
     var i: i64 = 0
     while i < n {
@@ -357,47 +494,80 @@ pub fn keytrans(s: str) -> str {
             let k1 = str.byte_at(s, i + 1)
             let k2 = str.byte_at(s, i + 2)
             i += 3
-            if k1 == 107 && k2 == 117 { sb.push_str("<Up>") }
-            else if k1 == 107 && k2 == 100 { sb.push_str("<Down>") }
-            else if k1 == 107 && k2 == 108 { sb.push_str("<Left>") }
-            else if k1 == 107 && k2 == 114 { sb.push_str("<Right>") }
-            else if k1 == 107 && k2 == 68 { sb.push_str("<Del>") }
-            else if k1 == 107 && k2 == 104 { sb.push_str("<Home>") }
-            else if k1 == 64 && k2 == 55 { sb.push_str("<End>") }
-            else if k1 == 107 && k2 == 80 { sb.push_str("<PageUp>") }
-            else if k1 == 107 && k2 == 78 { sb.push_str("<PageDown>") }
-            else if k1 == 107 && k2 == 73 { sb.push_str("<Insert>") }
-            else if k1 == 107 && k2 == 66 { sb.push_str("<S-Tab>") }
-            else if k1 == KS_EXTRA && k2 == KE_CMD { sb.push_str("<Cmd>") }
-            else if k1 == KS_EXTRA && k2 == KE_PLUG { sb.push_str("<Plug>") }
-            else if k1 == KS_EXTRA && k2 == KE_NOP { sb.push_str("<Nop>") }
-            else if k1 == KS_MOD && i < n {
+            if k1 == KS_SPECIAL && k2 == KE_FILLER {
+                sb.push_byte(K_SPECIAL)
+            } else if k1 == KS_MOD && i < n {
                 sb.push_str("<")
-                if (k2 & 2) != 0 { sb.push_str("S-") }
-                if (k2 & 4) != 0 { sb.push_str("C-") }
                 if (k2 & 8) != 0 { sb.push_str("M-") }
+                if (k2 & 32) != 0 { sb.push_str("T-") }
+                if (k2 & 4) != 0 { sb.push_str("C-") }
+                if (k2 & 2) != 0 { sb.push_str("S-") }
                 if (k2 & 16) != 0 { sb.push_str("D-") }
-                sb.push_byte(str.byte_at(s, i))
+                if str.byte_at(s, i) == K_SPECIAL && i + 2 < n {
+                    let sk1 = str.byte_at(s, i + 1)
+                    let sk2 = str.byte_at(s, i + 2)
+                    i += 3
+                    sb.push_str(keytrans_special_name(sk1, sk2))
+                } else {
+                    let bc = str.byte_at(s, i)
+                    if bc >= 0x80 {
+                        let sl = utf8_seq_len(bc)
+                        let end_u = if i + sl <= n { i + sl } else { n }
+                        while i < end_u {
+                            if str.byte_at(s, i) == K_SPECIAL && i + 2 < n && str.byte_at(s, i + 1) == KS_SPECIAL && str.byte_at(s, i + 2) == KE_FILLER {
+                                sb.push_byte(K_SPECIAL); i += 3
+                            } else {
+                                sb.push_byte(str.byte_at(s, i)); i += 1
+                            }
+                        }
+                    } else {
+                        i += 1
+                        if bc == 32 { sb.push_str("Space") }
+                        else if bc == 9 { sb.push_str("Tab") }
+                        else if bc == 13 { sb.push_str("CR") }
+                        else if bc == 27 { sb.push_str("Esc") }
+                        else if bc == 8 { sb.push_str("BS") }
+                        else if bc == 127 { sb.push_str("^?") }
+                        else if bc == 124 && escape_bar_bslash == 1 { sb.push_str("Bar") }
+                        else if bc == 92 && escape_bar_bslash == 1 { sb.push_str("Bslash") }
+                        else if bc == 60 { sb.push_str("lt") }
+                        else if (k2 & 4) != 0 && bc >= 97 && bc <= 122 { sb.push_byte(bc - 32) }
+                        else { sb.push_byte(bc) }
+                    }
+                }
                 sb.push_str(">")
-                i += 1
             } else {
-                sb.push_str("<Special>")
+                sb.push_str("<")
+                sb.push_str(keytrans_special_name(k1, k2))
+                sb.push_str(">")
             }
-        } else if c == 13 { sb.push_str("<CR>"); i += 1 }
+        } else if c == 32 && (i < first_ns || i > last_ns) { sb.push_str("<Space>"); i += 1 }
+        else if c == 13 { sb.push_str("<CR>"); i += 1 }
         else if c == 27 { sb.push_str("<Esc>"); i += 1 }
         else if c == 9 { sb.push_str("<Tab>"); i += 1 }
-        else if c == 8 || c == 127 { sb.push_str("<BS>"); i += 1 }
+        else if c == 8 { sb.push_str("<BS>"); i += 1 }
+        else if c == 127 { if escape_bar_bslash == 1 { sb.push_byte(127) } else { sb.push_str("<BS>") }; i += 1 }
         else if c == 10 { sb.push_str("<NL>"); i += 1 }
+        else if c == 0 { sb.push_str("<Nul>"); i += 1 }
         else if c >= 1 && c <= 26 {
             sb.push_str("<C-")
-            sb.push_byte(c + 96)
+            sb.push_byte(c + 64)
             sb.push_str(">")
             i += 1
-        } else if c == 60 { sb.push_str("<lt>"); i += 1 }
+        } else if c == 28 { sb.push_str("<C-\\>"); i += 1 }
+        else if c == 29 { sb.push_str("<C-]>"); i += 1 }
+        else if c == 30 { sb.push_str("<C-^>"); i += 1 }
+        else if c == 31 { sb.push_str("<C-_>"); i += 1 }
+        else if c == 60 { sb.push_str("<lt>"); i += 1 }
+        else if c == 124 && escape_bar_bslash == 1 { sb.push_str("<Bar>"); i += 1 }
+        else if c == 92 && escape_bar_bslash == 1 { sb.push_str("<Bslash>"); i += 1 }
         else { sb.push_byte(c); i += 1 }
     }
     sb.finish()
 }
+
+pub fn keytrans(s: str) -> str { keytrans_impl(s, 0) }
+pub fn keytrans_fn(s: str) -> str { keytrans_impl(s, 1) }
 
 // ===========================================================================
 // 3. VT100 / xterm / CSI / SS3 / Kitty CSI-u / Bracketed Paste Input Decoder
