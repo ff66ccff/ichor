@@ -10,6 +10,61 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 - **Compiler path-separator determinism** (`compiler/ichorc.ichor`, `tests/windows_native_test.ichor`): native output identifiers now use the basename for both `/` and `\\` separators, so the same cross-target build remains byte-identical when invoked with Windows-style or slash-style source paths. Added a Windows x64 regression assertion that builds the same macOS ARM64 artifact through both path forms.
 
+## [0.21.1] - 2027-01-01
+
+### Summary — `ivim`: Fix `nvim-tree` Split & Dashboard Hero GIF Overlap (`nvim_win_get_config`) + Fix `--embed` Orphan Stdin-EOF Spin / OOM Leak
+
+- **`nvim_win_get_config` Normal & Floating Window Parity ([`ivim/state.ichor`](ivim/state.ichor), [`ivim/api_core.ichor`](ivim/api_core.ichor))**:
+  - Added `ST.win_get_config_api()` returning Neovim v0.13-compatible window configuration metadata for non-floating windows (`{ relative = "", external = false, focusable = true, hide = false, width, height, split }`) and complete default/live fields for floating windows (`anchor`, `zindex`, `focusable`, `external`, `hide`, `row`, `col`, `width`, `height`, `relative`), plus `check_valid_win` validation in `nvim_win_get_config`.
+  - Fixes `nvim-tree`'s `usable_win_ids()` rejecting the main Dashboard window (because `win_config.focusable` was `nil` on `{}`), which previously caused opening a file from `nvim-tree` to `:vsplit` inside the 30-column `NvimTree` pane (creating a cramped ~14-column editor split) while leaving both the `dashboard` window and its floating `dashboardpreview` Hero GIF alive on top of `nvim-tree` and the opened file. Opening a file from `nvim-tree` now replaces the Dashboard window cleanly at full width (`89×38` in a `40×120` terminal), triggers `bufhidden=wipe` → `BufWipeout`, and closes the Hero GIF float immediately (`WINS=2`).
+- **`--embed` Stdin EOF / Stdout `EPIPE` Clean Shutdown Guard ([`ivim/rpc.ichor`](ivim/rpc.ichor), [`ivim/engine.ichor`](ivim/engine.ichor))**:
+  - Fixed `embed_poll_nonblock()` ignoring stdin EOF (`chunk.len() <= 0` / `last_read_rc() <= 0`), added `EPIPE` shutdown checks on `send_ui_redraw` / `flush_rpc_notifications` for stdio RPC channels, and wired `ST.is_running() == 0` abort checks into `HB_WAIT`, `HB_WAIT_POLL`, and `uv.run()`.
+  - Prevents orphaned `--embed` child processes (e.g. when a test runner terminates while the child is inside `vim.wait()` / `wait()` / `uv.run()`) from spinning at 100% CPU and leaking unbounded memory; verified an `--embed` child inside `vim.wait(60000)` now exits cleanly in `0.14s` on stdin EOF.
+- **Verification**:
+  - **12/12 internal conformance layers** (`mote`), **9/9 `killpg`-isolated regression specs (`502/502` tests, `0` fail)** (`mote`: `keymap 326/326`, `autocmd 94/94`, `tabpage 21/21`, `shada 21/21`, `mode 9/9`, `tabline 8/8`, `wait 8/8`, `inspect_tree 8/8`, `difftool 7/7`), bit-identical `PATH=/nonexistent` cross-arch double-builds (`mote`), `codesign --verify --strict` on `darwin-arm64`, `--embed` `vim.wait(60000)` stdin-EOF `0.14s` exit test (`hq`), and live `40×120` PTY verification against `~/.config/nvim` (`hq`: `NvimTree` → `compiler/arm64_enc.ichor` opens at `89×38` with `dashboardpreview` closed, plus Dashboard `<CR>` → `List Projects` & `Find File`).
+
+### Verified Cross-Arch Bit-Identical `ivim v0.21.1` Binaries
+
+```text
+33ee6ea97d1546bcd20252d22a8ccd59d52cfa5d7e713b1f53b2e3edb8e4572e  ivim-0.21.1-darwin-arm64  (3,468,951 B)
+40a29e6b560d0834dc5da95c401a5068fdf1c3fc94226cd28d7fcd1e187d2a0a  ivim-0.21.1-linux-x64     (3,688,416 B)
+43d68c5bd79907e4b13c943994e23d6e545b155bf0ffcfe02f117b10575bfe27  ivim-0.21.1-linux-arm64   (3,483,592 B)
+```
+
+---
+
+## [0.21.0] - 2027-01-01
+
+### Summary — `ivim`: Dashboard `<CR>` / Telescope End-to-End Fix & Neovim v0.13.0 Parity Milestone (**156 / 492 Specs 100% PASS**, `+29` New 100%-Passing Specs, `api/keymap_spec` `326/326`, `api/autocmd_spec` `94/94`, `plugin/lsp/semantic_tokens_spec` `30/30`, ABI-15 Tree-sitter Parsers)
+
+Fixed four root causes blocking interactive `dashboard-nvim` `<CR>` execution and end-to-end `telescope.nvim` / `project.nvim` / `plenary.nvim` workflows, and completed Waves 63–64f of upstream Neovim v0.13.0 functional test parity across pure-Ichor `ivim` (`15` `.ichor` files, `+3,655 / -455` lines, `0%` C / Go / Rust / Python / Lua):
+
+- **Interactive `dashboard-nvim` `<CR>`, `telescope.nvim`, `plenary.nvim` & `project.nvim` End-to-End Fixes ([`ivim/lua_parse.ichor`](ivim/lua_parse.ichor), [`ivim/engine.ichor`](ivim/engine.ichor))**:
+  - **Strict Lua 5.1/LuaJIT statement grammar (`parse_stmt` / `parse_call_args`)**: Rejected bare non-call expressions (`Telescope projects`, `Telescope find_files`, `Telescope live_grep`, `lua require(...)`), invalid assignment targets, missing method-call arguments, and statements after `return`. Fixes `dashboard-nvim`'s `<CR>` handler (`loadstring(action)` returning a no-op function instead of `nil, err` and skipping `vim.cmd(action)`).
+  - **Module-level libuv handle APIs**: Added `uv.check_start`, `uv.check_stop`, `uv.idle_start`, `uv.idle_stop`, and `uv.async_send` so `plenary.job`'s shutdown check completes immediately instead of timing out after `5000ms` (unblocking `Recent Files` / `telescope-file-browser`).
+  - **LibUV pipe `read_start()` + `read_stop()` EOF preservation**: Checked `self._cb` instead of local `cb` after delivering buffered `self._data`, preventing loss of buffered EOF when a callback calls `read_stop()` (fixing `telescope.nvim`'s `LinesPipe:read()` hanging before `process_complete()` so Telescope selects results and `<CR>` opens the chosen file while closing Dashboard + preview).
+  - **Async callbacks on remaining `uv.fs_*` wrappers**: Wrapped `uv.fs_mkdir`, `uv.fs_rmdir`, `uv.fs_unlink`, `uv.fs_rename`, `uv.fs_realpath`, `uv.fs_readlink`, and `uv.fs_access` to invoke optional async callbacks while preserving all 3 libuv error returns `(nil, err, ename)` on sync calls (fixing `project.nvim` history loading so `List Projects` displays all recent projects and switches on `<CR>`).
+- **Measured Full-Suite Progress (upstream Neovim `test/functional/` 492 specs)**:
+  - **Baseline (`v0.19.0`, commit `8cb00fc`)**: `127 / 492` specs 100% PASS.
+  - **Clean isolated full sweep (`mote`, `macos-arm64`, `-P`/`-X` per-spec isolation, `workers=4`, `timeout=45s`, `492` specs)**: **`156 / 492` specs 100% PASS (`+29` since `v0.19.0`)** | **`4,360 PASS / 1,530 FAIL / 1 ERR / 58 SKIP`** (`74.0%` of executed tests), including **`shada/` `9/9` (`290/290`)**, **`script/` `4/4` (`121/121`)**, **`vimscript/` `25/44` (`463` passes)**, **`lua/` `20/47` (`1,193` passes)**, **`ex_cmds/` `19/46` (`257` passes)**, **`api/` `10/19` (`648` passes)**, **`treesitter/` `6/10` (`127` passes)**, **`plugin/lsp/` `8/15` (`195` passes)**, **`autocmd/` `11/26` (`119` passes)**, and **`legacy/` `18/131` (`228` passes)**.
+  - **Highlights of newly 100%-passing upstream specs**: `api/keymap_spec.lua` (`326/326`), `api/autocmd_spec.lua` (`94/94`, 1 skip), `api/command_spec.lua` (`17/17`), `api/tabpage_spec.lua` (`21/21`), `plugin/lsp/semantic_tokens_spec.lua` (`30/30`), `treesitter/language_spec.lua` (`8/8`, alongside `node_spec` `14/14`, `query_spec` `26/26`, `inspect_tree_spec` `8/8` on ABI-15 parsers), `ui/mode_spec.lua` (`9/9`), `lua/filetype_spec.lua` (`20/20`), `lua/json_spec.lua` (`20/20`), `lua/mpack_spec.lua` (`8/8`), `lua/loader_spec.lua` (`5/5`), `lua/spell_spec.lua` (`2/2`), `vimscript/printf_spec.lua` (`14/14`), `vimscript/wait_spec.lua` (`8/8`), `vimscript/has_spec.lua` (`7/7`, 1 skip), `vimscript/sort_spec.lua` (`4/4`), `autocmd/recording_spec.lua` (`7/7`), `ex_cmds/{drop,edit,normal,oldfiles,print_commands}_spec.lua`, `editor/operator_spec.lua`, and `options/{autochdir,shortmess}_spec.lua`.
+- **Keymap, Vimscript, RPC & Stability Parity ([`ivim/normal.ichor`](ivim/normal.ichor), [`ivim/vimscript.ichor`](ivim/vimscript.ichor), [`ivim/rpc.ichor`](ivim/rpc.ichor), [`ivim/state.ichor`](ivim/state.ichor), [`ivim/utf8.ichor`](ivim/utf8.ichor), [`ivim/lua_vm.ichor`](ivim/lua_vm.ichor))**:
+  - Completed `cpo` `B` flag backslash parsing, unconditional `\|` bar unescaping in `:map`, `keytrans` vs `keytrans_maparg` edge-space rules, `g_map_pending` in `--embed` mode, `<Insert>` (`kI`) in Normal mode, `<C-x><C-v>` priority in Insert mode, and UTF-8 `K_SPECIAL` decoding.
+  - Added `foreach()`, strict `has()` (`nvim-x.y.z`, `patch-x.y.z`, `patch[0-9]+`, `gui_running`), `:73cquit` exit-code count, `sort()` float/comparator validation (`E362`/`E891`-`E894`/`E907`/`E745`/`E728`) and `vim_fmt_f64` formatting, and reentrant `wait()` with `<C-c>` (`-2`), error (`-3`), Vimscript lambdas, and non-blocking `nvim_input` RPC reply.
+  - Fixed NULL fn-pointer guard in `ST.call_embed_poll_cb()` (fixing `plugin/difftool_spec.lua` `7/7`), macOS case-insensitive `shada_path_key()` deduplication (`shada/shada_spec.lua` `21/21` on both Linux & macOS), `package.path` `LUA_PATH` `;;` expansion, `uv.new_timer` `:is_active()`, `CmdwinEnter`/`CmdwinLeave` non-file autocmds, `ENG.flush_win_scrolled()` in `send_ui_redraw`, and `ST.defer_input()` ordering inside `:browse oldfiles`.
+- **Verification**:
+  - **12/12 internal conformance layers passing** (`mica`), **14/14 targeted post-fix regression specs (`603/603` tests, `0` fail)** (`mica`), bit-identical `PATH=/nonexistent` cross-arch double-builds (`darwin-arm64`, `linux-x64`, `linux-arm64`) (`mica`), `codesign --verify --strict` on `darwin-arm64` (`mica`), and live `40×120` PTY end-to-end verification against `~/.config/nvim` (`hq`: all 4 Dashboard `<CR>` items, `List Projects` loading all 12 recent projects, and `Find File` → `README` → `<CR>` opening `README.md` with Dashboard & preview cleanly closed).
+
+### Verified Cross-Arch Bit-Identical `ivim v0.21.0` Binaries
+
+```text
+8dfe735a634b400870280590c54025190faaa9637fccefa1eba033496dd82d71  ivim-0.21.0-darwin-arm64  (3,468,951 B)
+344c84b14ca22a77b69564e9282b4e88205a145209e877be1c5aba34ac30c114  ivim-0.21.0-linux-x64     (3,684,320 B)
+0a8ea9eabd27122efcccd4193880c281055fa7118867b12f4c029eb304c6e73f  ivim-0.21.0-linux-arm64   (3,483,592 B)
+```
+
+---
+
 ## [0.20.0] - 2027-01-01
 
 ### Summary — **IchorCast**: Real-Time Exchange Rates (`open.er-api.com`), Timestamped Persistent Cache & Natural Chinese/Symbol Currency Conversion
