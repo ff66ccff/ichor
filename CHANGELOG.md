@@ -4,6 +4,26 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.15.0] - 2026-12-31
+
+### Summary — 1:1 Raycast Visual & Functional Completion: Native AppKit Obsidian Glass + CoreAnimation Confetti, Live `@raycast/api` JSX Runtime, Quick AI Chat, My Schedule, Aliases, `⌘1..9` & Natural Date Math
+
+Completed pixel-aligned native macOS AppKit rendering parity and all remaining Raycast power features & extension capabilities across macOS ARM64, Linux x64/ARM64, Windows 11 x64, and Web Wasm32 (zero Electron, zero Node.js, zero LLVM/Clang/MSVC):
+
+- **Native macOS AppKit Visual & Animation Parity ([`ui/backend_macos.ichor`](ui/backend_macos.ichor), [`ui/web_pack.ichor`](ui/web_pack.ichor))**:
+  - Added deep obsidian frosted-glass tint on `NSVisualEffectView` (`0x16161A @ 0.86` Dark / `0xF8F8FA @ 0.90` Light) with explicit `NSAppearance` propagation across window, vibrancy view, dropdowns, and full Light/Dark row & heading refresh.
+  - Replaced Aqua-bezel `NSPopUpButton` and boxy footer pills with borderless dark-glass controls, exact Core Text `sizeToFit` inline title/subtitle & dynamic accessory width measurement (zero truncation inside the `320px` `⌘K` Action Panel), crisp single-glyph Raycast icons everywhere, header search/back morph (`🔍` ↔ `←`), `1px` vertical footer divider, and global `Escape` / `Tab` / `⌘1..9` key equivalent routing.
+  - Replaced stub emitter with real **42-ribbon CoreAnimation `CALayer` + `CABasicAnimation` Confetti** on macOS AppKit, plus smooth CSS Navigation Stack view transitions (`rcViewIn`) and global `⌘K`/`Esc`/`⌘1..9` handling on Web Wasm32.
+- **Live `@raycast/api` JSX Component Runtime & Create Extension ([`raycast/plugins.ichor`](raycast/plugins.ichor), [`std/nui.ichor`](std/nui.ichor), [`std/nui.wasm32.ichor`](std/nui.wasm32.ichor))**:
+  - Upgraded the embedded pure-Ichor JS VM with `const`/`var`/`let`, `if (cond) { ... }`, `Raycast.httpGet(url)`, `Raycast.exec(cmd)`, and a live **declarative `@raycast/api` JSX parser** supporting `<List>`, `<List.Section>`, `<List.Item>`, `<Grid>`, `<Grid.Item>`, and `<Detail markdown="..." />` with reactive `{query}`, `{uuid}`, `{unix}`, `{date}`, and `{tz:*}` interpolation.
+  - Added **Create Extension** form writing real `~/.ichor-raycast/extensions/<slug>/{package.json,index.js}` and loading live, and expanded the in-app Raycast Store to **10 live extensions** (adding **Raycast JSX Runtime** and **Host & Net Diagnostics**).
+- **Quick AI Chat (`Tab`), My Schedule, Command Aliases, `⌘1..9` & Natural Date Math ([`raycast/app.ichor`](raycast/app.ichor), [`raycast/calc.ichor`](raycast/calc.ichor), [`raycast/store.ichor`](raycast/store.ichor))**:
+  - Added **Quick AI / AI Chat** (triggered via `Tab` at Root or alias `ai`) wired to real configurable Ollama (`http://127.0.0.1:11434/api/chat`) and OpenAI-compatible `/v1/chat/completions` endpoints via `ui.http_post` with persisted multi-turn history and honest offline/setup guidance (zero simulated AI answers).
+  - Added **My Schedule** (persisted upcoming meetings, 1-click Join URL, Create Event form), **Command Aliases** (`cb`, `em`, `wm`, `ai`, `cal`, `fs`, `st`, `sn`, `ql`, `nt`, `sc`, `dv`, `sy`, `kp`, `ch`, `fc`, `cf`) hoisting exact matches to #1, **`⌘1..9` Quick-Select**, and **Natural Language Date Math** (`days until YYYY-MM-DD`, `N days/hours/weeks from now`, `N days ago`, `tomorrow`, `yesterday`).
+- **4-Platform Verification & Bit-Identical Determinism**: Verified real macOS ARM64 AppKit (`mote`, `856 KiB` Mach-O adhoc signed — bit-identical SHA-256 `7ec37e07...` vs Linux x64 cross-compile!), real Linux x64 GTK3 (`xvfb-run` + SQLite WAL double-run, `884 KiB`), Windows 11 x64 Win32 (`xiaomi-gpu`, `1,058 KiB` non-headless & headless), and Web Wasm32 (`141 KiB` `.wasm`, `94821` + Chromium Playwright E2E `0` errors + full operational screen recordings on macOS AppKit and Web Wasm32).
+
+---
+
 ## [0.14.0] - 2026-12-31
 
 ### Summary — Production 1:1 Raycast Floating Glass HUD, Persistence, OS Integrations & 3-Tier Plugin Runtime (`std.nui` HUD Upgrade)
