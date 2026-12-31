@@ -162,6 +162,7 @@ const HB_SPELL_CHECK: i64   = 1135
 const HB_TIMER_ACTIVE: i64  = 1136
 const HB_SET_ON_KEY_FN: i64 = 1137
 const HB_SET_ON_KEY_CNT: i64 = 1138
+const HB_SCREENATTR: i64    = 1139
 
 pub fn process_tui_raw_input(raw: Bytes) -> i64 {
     let n = raw.len()
@@ -369,7 +370,7 @@ pub fn has_matching_autocmd(ev_nm: str, pat_s: str, target_b: i64) -> i64 {
 }
 
 fn is_nonfile_event(ev_nm: str) -> i64 {
-    if str.eq(ev_nm, "User") == 1 || str.eq(ev_nm, "FileType") == 1 || str.eq(ev_nm, "OptionSet") == 1 ||
+    if str.eq(ev_nm, "User") == 1 || str.eq(ev_nm, "FileType") == 1 || str.eq(ev_nm, "Syntax") == 1 || str.eq(ev_nm, "OptionSet") == 1 ||
        str.eq(ev_nm, "ColorScheme") == 1 || str.eq(ev_nm, "ColorSchemePre") == 1 || str.eq(ev_nm, "ModeChanged") == 1 ||
        str.eq(ev_nm, "CmdlineChanged") == 1 || str.eq(ev_nm, "CmdlineEnter") == 1 || str.eq(ev_nm, "CmdlineLeave") == 1 ||
        str.eq(ev_nm, "CmdwinEnter") == 1 || str.eq(ev_nm, "CmdwinLeave") == 1 ||
@@ -377,6 +378,7 @@ fn is_nonfile_event(ev_nm: str) -> i64 {
        str.eq(ev_nm, "TermResponse") == 1 || str.eq(ev_nm, "WinClosed") == 1 || str.eq(ev_nm, "WinResized") == 1 ||
        str.eq(ev_nm, "WinScrolled") == 1 || str.eq(ev_nm, "WinNew") == 1 || str.eq(ev_nm, "TabMoved") == 1 ||
        str.eq(ev_nm, "RecordingEnter") == 1 || str.eq(ev_nm, "RecordingLeave") == 1 ||
+       str.eq(ev_nm, "TabClosed") == 1 || str.eq(ev_nm, "MarkSet") == 1 ||
        str.eq(ev_nm, "DiagnosticChanged") == 1 || str.eq(ev_nm, "Signal") == 1 ||
        str.eq(ev_nm, "UIEnter") == 1 || str.eq(ev_nm, "UILeave") == 1 ||
        str.starts_with(ev_nm, "Lsp") == 1 || str.starts_with(ev_nm, "QuickFixCmd") == 1 {
@@ -503,7 +505,7 @@ fn exec_autocmds_impl(events_vid: i64, opts_vid: i64) {
     ST.save_search_state(saved_ss, saved_si)
     if need_ctx_sw == 1 {
         ST.noautocmd_inc()
-        let vis_w = ST.win_find_by_buf(target_b)
+        let vis_w = ST.win_find_by_buf_in_tab(target_b, ST.cur_tab())
         if vis_w > 0 && ST.win_is_valid(vis_w) == 1 {
             sw_win = vis_w
             sw_win_prev_b = target_b
@@ -626,9 +628,17 @@ fn exec_autocmds_impl(events_vid: i64, opts_vid: i64) {
                 if V.kind(cs_v) == VK_NIL || str.len(V.as_str(cs_v)) == 0 {
                     g_ft_loading = 1
                     let prev_b = ST.cur_buf()
-                    if target_b != prev_b && ST.buf_is_valid(target_b) == 1 { let _ = ST.win_set_buf(ST.cur_win(), target_b) }
+                    if target_b != prev_b && ST.buf_is_valid(target_b) == 1 {
+                        ST.noautocmd_inc()
+                        let _ = ST.win_set_buf(ST.cur_win(), target_b)
+                        ST.noautocmd_dec()
+                    }
                     let _ = VS.exec_ex_line(str.concat("runtime! syntax/", str.concat(pat_s, str.concat(".vim syntax/", str.concat(pat_s, str.concat(".lua syntax/", str.concat(pat_s, str.concat("/*.vim syntax/", str.concat(pat_s, "/*.lua")))))))), host_cb())
-                    if target_b != prev_b && ST.buf_is_valid(prev_b) == 1 { let _ = ST.win_set_buf(ST.cur_win(), prev_b) }
+                    if target_b != prev_b && ST.buf_is_valid(prev_b) == 1 {
+                        ST.noautocmd_inc()
+                        let _ = ST.win_set_buf(ST.cur_win(), prev_b)
+                        ST.noautocmd_dec()
+                    }
                     g_ft_loading = 0
                 }
             }
@@ -678,8 +688,8 @@ pub fn flush_pending_autocmds() -> i64 {
         let ao = V.mk_empty_dict()
         if ev_buf > 0 { V.tbl_set_s(ao, "buffer", V.mk_int(ev_buf)) }
         if str.len(ev_pat) > 0 { V.tbl_set_s(ao, "pattern", V.mk_str(ev_pat)) }
-        if str.eq(ev_nm, "TermRequest") == 1 {
-            if ev_buf > 0 && ST.buf_is_valid(ev_buf) == 0 { fired += 1; continue }
+        if str.eq(ev_nm, "TermRequest") == 1 || str.eq(ev_nm, "MarkSet") == 1 {
+            if str.eq(ev_nm, "TermRequest") == 1 && ev_buf > 0 && ST.buf_is_valid(ev_buf) == 0 { fired += 1; continue }
             if ev_vv > 0 && V.kind(ev_vv) == VK_TABLE && V.tbl_has_s(ev_vv, "event") == 1 {
                 V.tbl_set_s(ao, "data", V.tbl_get_s(ev_vv, "event"))
             }
@@ -1875,6 +1885,21 @@ fn rpc_dispatch_inner(method: str, args: i64, chan_id: i64) -> i64 {
         feed_keys(raw, 1)
         return V.mk_int(str.len(V.as_str(a1)))
     }
+    if str.eq(method, "nvim_win_close") == 1 {
+        let w = AC.check_valid_win(V.as_int(a1))
+        if w < 0 { return VID_NIL }
+        let force = V.as_bool_i64(a2)
+        let wb = ST.win_get_buf(w)
+        if ST.is_noautocmd() == 0 && wb > 0 && ST.buf_is_valid(wb) == 1 && ST.buf_win_count(wb) <= 1 {
+            let ho = V.mk_empty_dict(); V.tbl_set_s(ho, "buffer", V.mk_int(wb))
+            exec_autocmds(V.mk_str("BufHidden"), ho)
+        }
+        if ST.win_is_valid(w) == 1 {
+            let _ = ST.win_close(w, force)
+        }
+        if ST.au_ev_count() > 0 { let _ = flush_pending_autocmds() }
+        return VID_NIL
+    }
     if str.eq(method, "nvim_buf_delete") == 1 {
         let tb = ST.resolve_buf(V.as_int(a1))
         if ST.buf_is_valid(tb) == 0 {
@@ -1900,6 +1925,7 @@ fn rpc_dispatch_inner(method: str, args: i64, chan_id: i64) -> i64 {
         }
         let _ = ST.buf_delete_impl(tb, force, unload, 0)
         let _ = flush_buf_attach_events()
+        if ST.au_ev_count() > 0 { let _ = flush_pending_autocmds() }
         return VID_NIL
     }
     if str.eq(method, "nvim_input_mouse") == 1 {
@@ -3079,6 +3105,8 @@ pub fn host_dispatch(fid: i64, args: i64) -> i64 {
         V.tbl_set_s(d, "size", V.mk_int(pos.stat_size(p)))
         V.tbl_set_s(d, "mode", V.mk_int(pos.stat_mode(p)))
         V.tbl_set_s(d, "ino", V.mk_int(ST.stat_ino(p)))
+        V.tbl_set_s(d, "uid", V.mk_int(ST.stat_uid(p)))
+        V.tbl_set_s(d, "gid", V.mk_int(ST.stat_gid(p)))
         let mt = V.mk_empty_dict(); V.tbl_set_s(mt, "sec", V.mk_int(pos.stat_mtime(p))); V.tbl_set_s(mt, "nsec", V.mk_int(ST.stat_mtime_nsec(p)))
         V.tbl_set_s(d, "mtime", mt)
         return d
@@ -3837,8 +3865,8 @@ pub fn host_dispatch(fid: i64, args: i64) -> i64 {
             else { gc_cur_mode = 0 }
         }
         if has_cur_opt == 0 && ST.cmd_msg_active() == 1 { gc_cur_mode = 1 }
-        // Blocking getchar() in --embed mode with attached UI: pump RPC until input arrives!
-        if ST.is_embed() == 1 && ST.has_any_ui() == 1 {
+        // Blocking getchar() in --embed mode: pump RPC until input arrives!
+        if ST.is_embed() == 1 {
             if ST.input_has() == 0 {
                 let prev_defer = ST.defer_input()
                 let prev_gcm = ST.getchar_cursor_mode()
@@ -4110,16 +4138,11 @@ pub fn host_dispatch(fid: i64, args: i64) -> i64 {
         return V.mk_int(0)
     }
     if fid == HB_UV_ENVIRON {
-        let d = V.mk_empty_dict()
-        let keys = "HOME,USER,PATH,SHELL,TERM,LANG,TMPDIR,XDG_CONFIG_HOME,XDG_DATA_HOME,XDG_STATE_HOME,XDG_CACHE_HOME,NVIM,NVIM_APPNAME"
-        let kl = AC.split_str_by_byte(keys, 44)
-        var i: i64 = 1
-        while i <= V.tbl_len(kl) {
-            let k = V.as_str(V.tbl_get_i(kl, i))
-            if pos.has_env(k) == 1 { V.tbl_set_s(d, k, V.mk_str(pos.getenv(k))) }
-            i += 1
-        }
-        return d
+        return NDL.read_os_environ()
+    }
+    if fid == HB_SCREENATTR {
+        UI.compose_screen()
+        return V.mk_int(UI.screen_attr_at(V.as_int(a1) - 1, V.as_int(a2) - 1))
     }
     VID_NIL
 }
@@ -4819,7 +4842,7 @@ vim.v = setmetatable({}, {
   __newindex = function(_, k, v) vim.api.nvim_set_vvar(k, v) end
 })
 vim.env = setmetatable({}, {
-  __index = function(_, k) return B.env_get(k) end,
+  __index = function(_, k) local v = B.env_get(k); if v == '' then return nil end return v end,
   __newindex = function(_, k, v) B.env_set(k, v) end
 })
 vim.o = setmetatable({}, {
@@ -6389,7 +6412,7 @@ function vim.lsp.start(cfg, opts)
 
   local init_params = {
     processId = vim.fn.getpid(),
-    clientInfo = { name = 'ivim', version = '0.22.0' },
+    clientInfo = { name = 'ivim', version = '0.25.0' },
     rootPath = root_dir,
     rootUri = (root_dir and root_dir ~= '') and vim.uri_from_fname(root_dir) or vim.NIL,
     workspaceFolders = wfolders,

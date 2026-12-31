@@ -46,6 +46,32 @@ pub fn stat_ino(path: str) -> i64 {
     ino
 }
 
+pub fn stat_uid(path: str) -> i64 {
+    if str.len(path) == 0 { return 0 }
+    let buf = NDL.alloc_bytes(256)
+    let rc = c_sext32(c_stat(path, buf))
+    var uid: i64 = 0
+    if rc == 0 {
+        let off = if NDL.is_macos() == 1 { 16 } else if NDL.is_x64_linux() == 1 { 28 } else { 24 }
+        uid = NDL.mem_load32(buf, off)
+    }
+    NDL.free_ptr(buf)
+    uid
+}
+
+pub fn stat_gid(path: str) -> i64 {
+    if str.len(path) == 0 { return 0 }
+    let buf = NDL.alloc_bytes(256)
+    let rc = c_sext32(c_stat(path, buf))
+    var gid: i64 = 0
+    if rc == 0 {
+        let off = if NDL.is_macos() == 1 { 20 } else if NDL.is_x64_linux() == 1 { 32 } else { 28 }
+        gid = NDL.mem_load32(buf, off)
+    }
+    NDL.free_ptr(buf)
+    gid
+}
+
 pub fn stat_mtime_nsec(path: str) -> i64 {
     if str.len(path) == 0 { return 0 }
     let buf = NDL.alloc_bytes(256)
@@ -195,6 +221,13 @@ static mut g_syn_kw_grp: StrVec = 0
 static mut g_syn_kw_word: StrVec = 0
 static mut g_syn_isk_buf: Vec[i64] = 0
 static mut g_syn_isk_val: StrVec = 0
+static mut g_syn_m_buf: Vec[i64] = 0
+static mut g_syn_m_grp: StrVec = 0
+static mut g_syn_m_pat: StrVec = 0
+static mut g_syn_r_buf: Vec[i64] = 0
+static mut g_syn_r_grp: StrVec = 0
+static mut g_syn_r_start: StrVec = 0
+static mut g_syn_r_end: StrVec = 0
 static mut g_did_filetype: i64 = 0
 static mut g_textlock: i64 = 0
 static mut g_winnewpre_lock: i64 = 0
@@ -661,6 +694,8 @@ static mut g_ch_on_out: Vec[i64] = 0  // Lua callback vid
 static mut g_ch_on_err: Vec[i64] = 0
 static mut g_ch_on_exit: Vec[i64] = 0
 static mut g_ch_argv: Vec[i64] = 0    // optional argv list vid
+static mut g_ch_opts: Vec[i64] = 0    // optional jobstart opts dict vid
+static mut g_ch_exit_rc: Vec[i64] = 0 // -999 while running, >=0 after exit
 
 // Buffer attach callbacks + queued on_lines / on_bytes events
 static mut g_ba_buf: Vec[i64] = 0
@@ -732,6 +767,7 @@ pub fn init() {
     V.tbl_set_s(g_vars_v, "warningmsg", V.mk_str(""))
     V.tbl_set_s(g_vars_v, "statusmsg", V.mk_str(""))
     V.tbl_set_s(g_vars_v, "hlsearch", V.mk_int(0))
+    V.tbl_set_s(g_vars_v, "profiling", V.mk_int(0))
     g_messages = StrVec.with_capacity(64)
     g_echo_cap_stack = StrVec.with_capacity(8)
     g_stdout_lines = StrVec.with_capacity(32)
@@ -830,6 +866,7 @@ pub fn init() {
     V.tbl_set_s(g_vars_v, "count1", V.mk_int(1))
     V.tbl_set_s(g_vars_v, "register", V.mk_str("\""))
     V.tbl_set_s(g_vars_v, "hlsearch", V.mk_int(0))
+    V.tbl_set_s(g_vars_v, "profiling", V.mk_int(0))
     V.tbl_set_s(g_vars_v, "true", V.mk_bool(1))
     V.tbl_set_s(g_vars_v, "false", V.mk_bool(0))
     V.tbl_set_s(g_vars_v, "null", V.mk_vim_nil())
@@ -1233,6 +1270,8 @@ pub fn init() {
     g_ch_on_err = Vec.with_capacity(16)
     g_ch_on_exit = Vec.with_capacity(16)
     g_ch_argv = Vec.with_capacity(16)
+    g_ch_opts = Vec.with_capacity(16)
+    g_ch_exit_rc = Vec.with_capacity(16)
 
     g_ba_buf = Vec.with_capacity(16)
     g_ba_chan = Vec.with_capacity(16)
@@ -1495,8 +1534,8 @@ fn init_default_colors_and_hls() {
     set_hl_rgb(0, "FloatBorder", 0x9b9ea4, 0x07080d, 0)
     set_hl_rgb(0, "Comment", 0x9b9ea4, -1, 2)
     set_hl_rgb(0, "Constant", 0xe0e2ea, -1, 0)
-    set_hl_rgb(0, "String", 0xb3f6c0, -1, 0)
-    set_hl_rgb(0, "Number", 0xe0e2ea, -1, 0)
+    set_hl_link(0, "String", "Constant")
+    set_hl_link(0, "Number", "Constant")
     set_hl_rgb(0, "Identifier", 0xa6dbff, -1, 0)
     set_hl_rgb(0, "Function", 0x8cf8f7, -1, 0)
     set_hl_rgb(0, "Statement", 0xe0e2ea, -1, 1)
@@ -1506,6 +1545,7 @@ fn init_default_colors_and_hls() {
     set_hl_rgb(0, "LineNr", 0x4f5258, -1, 0)
     set_hl_rgb(0, "CursorLineNr", 0xe0e2ea, -1, 1)
     set_hl_rgb(0, "CursorLine", -1, 0x2c2e33, 0)
+    set_hl_link(0, "CursorColumn", "CursorLine")
     set_hl_rgb(0, "Visual", -1, 0x4f5258, 0)
     set_hl_rgb(0, "Search", 0x07080d, 0xfce094, 0)
     set_hl_rgb(0, "IncSearch", 0x07080d, 0xffc0b9, 0)
@@ -2600,7 +2640,7 @@ pub fn set_last_search_ex(pat: str, dir: i64, has_off: i64, off_end: i64, off_li
     g_last_search_off_end = off_end
     g_last_search_off_line = off_line
     g_last_search_off_num = off_num
-    g_hlsearch_active = if str.len(pat) > 0 { 1 } else { 0 }
+    g_hlsearch_active = if str.len(pat) > 0 && V.as_bool_i64(get_option_val("hlsearch", 0, 0)) == 1 { 1 } else { 0 }
     V.tbl_set_s(g_vars_v, "hlsearch", V.mk_int(g_hlsearch_active))
     V.tbl_set_s(g_vars_v, "searchforward", V.mk_int(if dir >= 0 { 1 } else { 0 }))
     reg_set("/", pat, 0)
@@ -2686,6 +2726,13 @@ fn syn_ensure_init() {
     g_syn_kw_word = StrVec.with_capacity(32)
     g_syn_isk_buf = Vec.with_capacity(8)
     g_syn_isk_val = StrVec.with_capacity(8)
+    g_syn_m_buf = Vec.with_capacity(32)
+    g_syn_m_grp = StrVec.with_capacity(32)
+    g_syn_m_pat = StrVec.with_capacity(32)
+    g_syn_r_buf = Vec.with_capacity(16)
+    g_syn_r_grp = StrVec.with_capacity(16)
+    g_syn_r_start = StrVec.with_capacity(16)
+    g_syn_r_end = StrVec.with_capacity(16)
 }
 
 pub fn syn_clear_buf(b_raw: i64) {
@@ -2701,6 +2748,35 @@ pub fn syn_clear_buf(b_raw: i64) {
         if g_syn_isk_buf[i] == b { g_syn_isk_val.set(i, "") }
         i += 1
     }
+    i = 0
+    while i < g_syn_m_buf.len() {
+        if g_syn_m_buf[i] == b { g_syn_m_buf[i] = -1 }
+        i += 1
+    }
+    i = 0
+    while i < g_syn_r_buf.len() {
+        if g_syn_r_buf[i] == b { g_syn_r_buf[i] = -1 }
+        i += 1
+    }
+}
+
+pub fn syn_add_match(b_raw: i64, grp: str, pat: str) {
+    syn_ensure_init()
+    let b = resolve_buf(b_raw)
+    if hl_id_by_name(grp) == 0 { hl_set(0, grp, V.mk_empty_dict()) }
+    g_syn_m_buf.push(b)
+    g_syn_m_grp.push(grp)
+    g_syn_m_pat.push(pat)
+}
+
+pub fn syn_add_region(b_raw: i64, grp: str, start_pat: str, end_pat: str) {
+    syn_ensure_init()
+    let b = resolve_buf(b_raw)
+    if hl_id_by_name(grp) == 0 { hl_set(0, grp, V.mk_empty_dict()) }
+    g_syn_r_buf.push(b)
+    g_syn_r_grp.push(grp)
+    g_syn_r_start.push(start_pat)
+    g_syn_r_end.push(end_pat)
 }
 
 pub fn syn_add_keyword(b_raw: i64, grp: str, word: str) {
@@ -2776,28 +2852,107 @@ fn syn_byte_in_isk(c: i64, spec: str) -> i64 {
     res
 }
 
-pub fn syn_id_at(b_raw: i64, lnum: i64, col1: i64) -> i64 {
+pub fn syn_stack_at(b_raw: i64, lnum: i64, col1: i64) -> i64 {
     syn_ensure_init()
+    let out = V.mk_list()
     let b = resolve_buf(b_raw)
-    if buf_is_valid(b) == 0 || lnum < 1 || lnum > buf_line_count(b) { return 0 }
-    let line = buf_get_line(b, lnum - 1)
+    if buf_is_valid(b) == 0 || lnum < 1 || lnum > buf_line_count(b) { return out }
+    let target_r = lnum - 1
+    let line = buf_get_line(b, target_r)
     let ln = str.len(line)
-    if col1 < 1 || col1 > ln { return 0 }
-    let isk = syn_get_iskeyword(b)
+    if col1 < 1 { return out }
     let pos0 = col1 - 1
-    if syn_byte_in_isk(str.byte_at(line, pos0), isk) == 0 { return 0 }
-    var s = pos0
-    while s > 0 && syn_byte_in_isk(str.byte_at(line, s - 1), isk) == 1 { s -= 1 }
-    var e = pos0 + 1
-    while e < ln && syn_byte_in_isk(str.byte_at(line, e), isk) == 1 { e += 1 }
-    let word = str.slice(line, s, e)
-    var i = g_syn_kw_buf.len() - 1
-    while i >= 0 {
-        if g_syn_kw_buf[i] == b && str.eq(g_syn_kw_word.get(i), word) == 1 {
-            return hl_id_by_name(g_syn_kw_grp.get(i))
+
+    // 1. Check syntax regions (spanning lines, including EOL and empty lines inside region)
+    var ri: i64 = 0
+    while ri < g_syn_r_buf.len() {
+        if g_syn_r_buf[ri] == b {
+            let sp = g_syn_r_start.get(ri)
+            let ep = g_syn_r_end.get(ri)
+            var in_reg: i64 = 0
+            var r: i64 = 0
+            while r <= target_r {
+                let rl = buf_get_line(b, r)
+                let rll = str.len(rl)
+                var p: i64 = 0
+                let lim = if r == target_r { pos0 } else { rll + 1 }
+                while p <= rll {
+                    if in_reg == 0 {
+                        if RX.vim_search(sp, rl, p, 0) == 0 { break }
+                        let ms = RX.last_match_start(0)
+                        let me = RX.last_match_end(0)
+                        if r == target_r && ms > pos0 { break }
+                        in_reg = 1
+                        if r == target_r && pos0 >= ms && pos0 < me { break }
+                        p = if me > ms { me } else { ms + 1 }
+                    } else {
+                        if RX.vim_search(ep, rl, p, 0) == 0 { break }
+                        let ms = RX.last_match_start(0)
+                        let me = RX.last_match_end(0)
+                        if r == target_r && me > pos0 { break }
+                        in_reg = 0
+                        p = if me > ms { me } else { ms + 1 }
+                    }
+                    if r == target_r && p > lim { break }
+                }
+                r += 1
+            }
+            if in_reg == 1 {
+                let hid = hl_id_by_name(g_syn_r_grp.get(ri))
+                if hid > 0 { V.tbl_push(out, V.mk_int(hid)) }
+            }
         }
-        i -= 1
+        ri += 1
     }
+
+    if pos0 < ln {
+        // 2. Check syntax matches on current line
+        var mi: i64 = 0
+        while mi < g_syn_m_buf.len() {
+            if g_syn_m_buf[mi] == b {
+                let pat = g_syn_m_pat.get(mi)
+                var p: i64 = 0
+                while p < ln {
+                    if RX.vim_search(pat, line, p, 0) == 0 { break }
+                    let ms = RX.last_match_start(0)
+                    let me = RX.last_match_end(0)
+                    if ms > pos0 { break }
+                    if pos0 >= ms && pos0 < me {
+                        let hid = hl_id_by_name(g_syn_m_grp.get(mi))
+                        if hid > 0 { V.tbl_push(out, V.mk_int(hid)) }
+                        break
+                    }
+                    p = if me > ms { me } else { ms + 1 }
+                }
+            }
+            mi += 1
+        }
+        // 3. Check syntax keywords on current line
+        let isk = syn_get_iskeyword(b)
+        if syn_byte_in_isk(str.byte_at(line, pos0), isk) == 1 {
+            var s = pos0
+            while s > 0 && syn_byte_in_isk(str.byte_at(line, s - 1), isk) == 1 { s -= 1 }
+            var e = pos0 + 1
+            while e < ln && syn_byte_in_isk(str.byte_at(line, e), isk) == 1 { e += 1 }
+            let word = str.slice(line, s, e)
+            var i = g_syn_kw_buf.len() - 1
+            while i >= 0 {
+                if g_syn_kw_buf[i] == b && str.eq(g_syn_kw_word.get(i), word) == 1 {
+                    let hid = hl_id_by_name(g_syn_kw_grp.get(i))
+                    if hid > 0 { V.tbl_push(out, V.mk_int(hid)) }
+                    break
+                }
+                i -= 1
+            }
+        }
+    }
+    out
+}
+
+pub fn syn_id_at(b_raw: i64, lnum: i64, col1: i64) -> i64 {
+    let st = syn_stack_at(b_raw, lnum, col1)
+    let sl = V.tbl_len(st)
+    if sl > 0 { return V.as_int(V.tbl_get_i(st, sl)) }
     0
 }
 pub fn did_filetype() -> i64 { g_did_filetype }
@@ -3213,15 +3368,35 @@ pub fn buf_delete_impl(b_raw: i64, force: i64, unload_only: i64, queue_au: i64) 
     while guard < 128 {
         var found_wi: i64 = -1
         var total_norm: i64 = 0
+        var b_win_cnt: i64 = 0
+        var cur_tab_norm: i64 = 0
         var wi: i64 = 0
         while wi < g_win_valid.len() {
             if g_win_valid[wi] == 1 {
-                if g_win_is_float[wi] == 0 { total_norm += 1 }
-                if g_win_buf[wi] == b && found_wi < 0 { found_wi = wi }
+                if g_win_is_float[wi] == 0 {
+                    total_norm += 1
+                    if g_win_tab[wi] == g_cur_tab { cur_tab_norm += 1 }
+                }
+                if g_win_buf[wi] == b { b_win_cnt += 1 }
             }
             wi += 1
         }
+        // Pick first matching window in tab-order (so bdelete closes earlier tabs first!)
+        var ti_o: i64 = 0
+        while ti_o < g_tab_order.len() && found_wi < 0 {
+            let th_o = g_tab_order[ti_o]
+            var wj: i64 = 0
+            while wj < g_win_valid.len() {
+                if g_win_valid[wj] == 1 && g_win_tab[wj] == th_o && g_win_buf[wj] == b {
+                    found_wi = wj; break
+                }
+                wj += 1
+            }
+            ti_o += 1
+        }
         if found_wi < 0 { break }
+        let is_sole_cur_last = if g_win_is_float[found_wi] == 0 && g_win_tab[found_wi] == g_cur_tab && cur_tab_norm <= 1 && b_win_cnt <= 1 { 1 } else { 0 }
+        if is_sole_cur_last == 1 { break }
         if g_win_is_float[found_wi] == 1 || total_norm > 1 {
             if win_close(1000 + found_wi, 1) == 0 { break }
         } else {
@@ -4369,6 +4544,7 @@ pub fn buf_load_file(b_raw: i64, path: str) -> i64 {
     g_buf_fsize[bi] = pos.stat_size(full)
     g_buf_fhash[bi] = buf_content_hash(b)
     V.tbl_set_s(g_buf_opts[bi], "modified", V.mk_bool(0))
+    V.tbl_set_s(g_buf_opts[bi], "endofline", V.mk_bool(if n == 0 || str.byte_at(content, n - 1) == 10 { 1 } else { 0 }))
     V.tbl_set_s(g_buf_opts[bi], "fileencoding", V.mk_str("utf-8"))
     if g_buf_listed[bi] == 1 { record_oldfile(full) }
     if V.as_int(get_option_val("undofile", 1, b)) == 1 {
@@ -4391,11 +4567,12 @@ pub fn buf_write_file(b_raw: i64, path_in: str) -> i64 {
     }
     let full = if str.byte_at(p, 0) != 47 { str.concat(g_cur_cwd, str.concat("/", p)) } else { p }
     let n = g_buf_lcnt[bi]
+    let add_eol = if V.as_bool_i64(get_option_val("eol", 1, b)) == 1 || V.as_bool_i64(get_option_val("fixeol", 1, b)) == 1 { 1 } else { 0 }
     var sb = StringBuilder.with_capacity(n * 32 + 16)
     var i: i64 = 0
     while i < n {
         sb.push_str(buf_get_line(b, i))
-        sb.push_byte(10)
+        if i + 1 < n || add_eol == 1 { sb.push_byte(10) }
         i += 1
     }
     let text = sb.finish()
@@ -4904,6 +5081,7 @@ pub fn win_find_for_autocmd(b: i64, ev_nm: str) -> i64 {
 }
 
 pub fn win_get_left(w_raw: i64) -> i64 { let w = resolve_win(w_raw); if win_is_valid(w) == 0 { return 0 }; g_win_left[w - 1000] }
+pub fn win_set_left(w_raw: i64, lc: i64) { let w = resolve_win(w_raw); if win_is_valid(w) == 1 { g_win_left[w - 1000] = if lc < 0 { 0 } else { lc } } }
 pub fn win_get_x(w_raw: i64) -> i64 { let w = resolve_win(w_raw); if win_is_valid(w) == 0 { return 0 }; g_win_x[w - 1000] }
 pub fn win_get_y(w_raw: i64) -> i64 { let w = resolve_win(w_raw); if win_is_valid(w) == 0 { return 0 }; g_win_y[w - 1000] }
 pub fn win_get_w(w_raw: i64) -> i64 { let w = resolve_win(w_raw); if win_is_valid(w) == 0 { return 80 }; g_win_w[w - 1000] }
@@ -5146,6 +5324,10 @@ pub fn set_cur_win(w_raw: i64) -> i64 {
     g_tab_curwin[g_cur_tab - 1] = w
     V.tbl_set_s(g_vars_g, "actual_curwin", V.mk_int(w))
     V.tbl_set_s(g_vars_g, "statusline_winid", V.mk_int(w))
+    if w != old_w {
+        let eff_sw = effective_cwd()
+        if str.len(eff_sw) > 0 { let _ = pos.chdir(eff_sw) }
+    }
     if w != old_w && g_win_is_float[w - 1000] == 0 {
         let wiw = V.as_int(get_option_val("winwidth", 0, 0))
         if wiw > 1 && g_win_w[w - 1000] < wiw {
@@ -5494,7 +5676,7 @@ pub fn tab_open_at(b_raw: i64, enter: i64, after_idx: i64) -> i64 {
     t
 }
 
-pub fn tab_open_pre(file_path: str) -> i64 {
+pub fn tab_open_pre_at(file_path: str, after_pos: i64) -> i64 {
     let old_tab = g_cur_tab
     let old_w = g_cur_win
     let old_b = cur_buf()
@@ -5503,7 +5685,18 @@ pub fn tab_open_pre(file_path: str) -> i64 {
         au_ev_push("TabLeave", buf_get_name(old_b), old_b, 0)
     }
     let t = tab_create_raw()
-    tab_order_insert_after(old_tab, t)
+    if after_pos == 0 {
+        // Insert at start of tab order
+        var no = Vec.with_capacity(g_tab_order.len() + 1)
+        no.push(t)
+        var oi: i64 = 0
+        while oi < g_tab_order.len() { no.push(g_tab_order[oi]); oi += 1 }
+        g_tab_order = no
+    } else if after_pos > 0 && after_pos <= g_tab_order.len() {
+        tab_order_insert_after(g_tab_order[after_pos - 1], t)
+    } else {
+        tab_order_insert_after(old_tab, t)
+    }
     if tab_is_valid(old_tab) == 1 && str.len(g_tab_dir.get(old_tab - 1)) > 0 {
         g_tab_dir.set(t - 1, g_tab_dir.get(old_tab - 1))
     }
@@ -5527,15 +5720,20 @@ pub fn tab_open_pre(file_path: str) -> i64 {
     t
 }
 
+pub fn tab_open_pre(file_path: str) -> i64 {
+    tab_open_pre_at(file_path, -1)
+}
+
 pub fn tab_open_post(file_path: str) {
     let old_eff = effective_cwd()
-    let b = buf_create(1, 0)
+    let ex_b = if str.len(file_path) > 0 { buf_find_by_name(file_path) } else { 0 }
+    let b = if ex_b > 0 { ex_b } else { buf_create(1, 0) }
     let w = g_cur_win
     if win_is_valid(w) == 1 {
         g_win_buf[w - 1000] = b
         g_win_crow[w - 1000] = 1; g_win_ccol[w - 1000] = 0; g_win_top[w - 1000] = 1
     }
-    if str.len(file_path) > 0 { let _ = buf_load_file(b, file_path) }
+    if str.len(file_path) > 0 && (ex_b <= 0 || g_buf_loaded[b - 1] == 0) { let _ = buf_load_file(b, file_path) }
     check_dir_changed_transition(old_eff, 0)
     if g_noautocmd_depth == 0 {
         let fnm = buf_get_name(b)
@@ -5561,12 +5759,18 @@ pub fn tab_close(t_raw: i64) -> i64 {
     }
     if valid_cnt <= 1 { return 0 }
     let removed_idx = tab_order_remove(t)
+    let closed_nr = removed_idx + 1
+    var closed_tab_b: i64 = 0
+    if g_tab_curwin[t - 1] >= 1000 && win_is_valid(g_tab_curwin[t - 1]) == 1 {
+        closed_tab_b = g_win_buf[g_tab_curwin[t - 1] - 1000]
+    }
     g_tab_valid[t - 1] = 0
     g_tab_root[t - 1] = -1
     var wi: i64 = 0
     while wi < g_win_valid.len() {
         if g_win_valid[wi] == 1 && g_win_tab[wi] == t {
             let closed_b = g_win_buf[wi]
+            if closed_tab_b == 0 { closed_tab_b = closed_b }
             if closed_b > 0 && buf_is_valid(closed_b) == 1 && str.len(buf_get_name(closed_b)) > 0 {
                 let _ = buf_set_mark(closed_b, "\"", g_win_crow[wi], g_win_ccol[wi])
             }
@@ -5581,6 +5785,10 @@ pub fn tab_close(t_raw: i64) -> i64 {
     if g_cur_tab == t && g_tab_order.len() > 0 {
         let nxt_idx = if removed_idx >= 0 && removed_idx < g_tab_order.len() { removed_idx } else { g_tab_order.len() - 1 }
         let _ = set_cur_tab(g_tab_order[nxt_idx])
+    }
+    if g_noautocmd_depth == 0 && has_autocmd_for("TabClosed") == 1 {
+        let tc_b = if closed_tab_b > 0 && buf_is_valid(closed_tab_b) == 1 { closed_tab_b } else { cur_buf() }
+        au_ev_push("TabClosed", str.from_i64(closed_nr), tc_b, 0)
     }
     1
 }
@@ -6612,6 +6820,9 @@ pub fn win_close(w_raw: i64, force: i64) -> i64 {
             if str.len(cbh) > 0 || has_autocmd_for("BufHidden") == 1 {
                 au_ev_push("_IvimBufHidden", cbh, closed_b, 0)
             }
+            if V.as_bool_i64(get_option_val("hidden", 0, 0)) == 0 && force == 0 && str.len(cbh) == 0 && g_buf_mod[closed_b - 1] == 0 {
+                g_buf_loaded[closed_b - 1] = 0
+            }
         }
     }
     if g_cur_win == w {
@@ -7409,6 +7620,9 @@ pub fn set_option_val_ex(name: str, val_vid: i64, scope_kind: i64, handle: i64, 
             OPT.set_global("langremap", V.mk_bool(if V.as_bool_i64(nv) == 1 { 0 } else { 1 }))
         } else if str.eq(full, "langremap") == 1 {
             OPT.set_global("langnoremap", V.mk_bool(if V.as_bool_i64(nv) == 1 { 0 } else { 1 }))
+        } else if str.eq(full, "hlsearch") == 1 {
+            let h_on = if V.as_bool_i64(nv) == 1 && str.len(g_last_search) > 0 { 1 } else { 0 }
+            set_hlsearch_active(h_on)
         }
     } else if sc == 1 {
         let b = resolve_buf(handle)
@@ -7623,7 +7837,7 @@ pub fn reg_set(nm: str, text: str, rtype: i64) {
         g_last_search_ts = pos.epoch_ms() / 1000
         g_last_search_cleared = if str.len(text) == 0 { 1 } else { 0 }
         g_last_search_dict = 0
-        g_hlsearch_active = if str.len(text) > 0 { 1 } else { 0 }
+        g_hlsearch_active = if str.len(text) > 0 && V.as_bool_i64(get_option_val("hlsearch", 0, 0)) == 1 { 1 } else { 0 }
         V.tbl_set_s(g_vars_v, "hlsearch", V.mk_int(g_hlsearch_active))
         return
     }
@@ -7682,7 +7896,7 @@ pub fn reg_set_list(nm: str, lv_in: i64, rtype: i64, rwidth: i64, is_app_opt: i6
         g_last_search_ts = pos.epoch_ms() / 1000
         g_last_search_cleared = if str.len(final_s) == 0 { 1 } else { 0 }
         g_last_search_dict = 0
-        g_hlsearch_active = if str.len(final_s) > 0 { 1 } else { 0 }
+        g_hlsearch_active = if str.len(final_s) > 0 && V.as_bool_i64(get_option_val("hlsearch", 0, 0)) == 1 { 1 } else { 0 }
         V.tbl_set_s(g_vars_v, "hlsearch", V.mk_int(g_hlsearch_active))
         return
     }
@@ -7747,7 +7961,7 @@ pub fn reg_set_explicit(nm: str, text: str, rtype: i64, rwidth: i64, is_app_opt:
         g_last_search_ts = pos.epoch_ms() / 1000
         g_last_search_cleared = if str.len(final_s) == 0 { 1 } else { 0 }
         g_last_search_dict = 0
-        g_hlsearch_active = if str.len(final_s) > 0 { 1 } else { 0 }
+        g_hlsearch_active = if str.len(final_s) > 0 && V.as_bool_i64(get_option_val("hlsearch", 0, 0)) == 1 { 1 } else { 0 }
         V.tbl_set_s(g_vars_v, "hlsearch", V.mk_int(g_hlsearch_active))
         return
     }
@@ -7917,6 +8131,19 @@ pub fn buf_set_mark_off(b_raw: i64, name: str, row: i64, col: i64, off: i64) -> 
     1
 }
 
+pub fn queue_mark_set(b_raw: i64, name: str, row1: i64, col0: i64) {
+    if g_noautocmd_depth > 0 || str.len(name) == 0 { return }
+    if has_autocmd_for("MarkSet") == 0 { return }
+    let b = resolve_buf(b_raw)
+    let ev = V.mk_empty_dict()
+    V.tbl_set_s(ev, "name", V.mk_str(str.slice(name, 0, 1)))
+    V.tbl_set_s(ev, "line", V.mk_int(row1))
+    V.tbl_set_s(ev, "col", V.mk_int(col0))
+    let vv = V.mk_empty_dict()
+    V.tbl_set_s(vv, "event", ev)
+    au_ev_push("MarkSet", str.slice(name, 0, 1), b, vv)
+}
+
 pub fn buf_set_mark(b_raw: i64, name: str, row: i64, col: i64) -> i64 {
     buf_set_mark_off(b_raw, name, row, col, 0)
 }
@@ -7995,17 +8222,23 @@ pub fn buf_del_mark(b_raw: i64, name: str) -> i64 {
     let c = str.byte_at(name, 0)
     let now_ts = pos.epoch_ms() / 1000
     if (c >= 65 && c <= 90) || (c >= 48 && c <= 57) {
+        let had = if g_gmark_row[c] > 0 { 1 } else { 0 }
+        let old_b = if g_gmark_buf[c] > 0 { g_gmark_buf[c] } else { resolve_buf(b_raw) }
         g_gmark_buf[c] = 0; g_gmark_row[c] = 0; g_gmark_col[c] = 0; g_gmark_file.set(c, "")
         g_gmark_ts[c] = now_ts; g_gmark_extra[c] = 0
+        if had == 1 { queue_mark_set(old_b, name, 0, 0) }
         return 1
     }
     let b = resolve_buf(b_raw)
     if buf_is_valid(b) == 0 { return 0 }
+    let prev_m = V.tbl_get_s(g_buf_marks[b - 1], name)
+    let had_m = if V.kind(prev_m) == VK_TABLE && V.as_int(V.tbl_get_i(prev_m, 1)) > 0 { 1 } else { 0 }
     V.tbl_set_s(g_buf_marks[b - 1], name, VID_NIL)
     if (c >= 97 && c <= 122) || c == 34 || c == 46 || c == 94 {
         let fnm = buf_get_name(b)
         if str.len(fnm) > 0 { fmark_set_entry(fnm, c, 0, 0, now_ts, 0, 1) }
     }
+    if had_m == 1 { queue_mark_set(b, name, 0, 0) }
     1
 }
 
@@ -8366,6 +8599,14 @@ fn extmark_build_details(i: i64) -> i64 {
     if V.tbl_has_s(d, "virt_text") == 1 && V.tbl_has_s(d, "virt_text_repeat_linebreak") == 0 {
         V.tbl_set_s(d, "virt_text_repeat_linebreak", VID_FALSE)
     }
+    if V.tbl_has_s(d, "hl_group") == 1 && V.tbl_has_s(d, "hl_eol") == 0 {
+        V.tbl_set_s(d, "hl_eol", VID_FALSE)
+    }
+    if (V.tbl_has_s(d, "hl_group") == 1 || V.tbl_has_s(d, "sign_text") == 1 || V.tbl_has_s(d, "virt_text") == 1 ||
+        V.tbl_has_s(d, "virt_lines") == 1 || V.tbl_has_s(d, "line_hl_group") == 1 || V.tbl_has_s(d, "conceal") == 1) &&
+       V.tbl_has_s(d, "priority") == 0 {
+        V.tbl_set_s(d, "priority", V.mk_int(4096))
+    }
     d
 }
 
@@ -8427,10 +8668,12 @@ fn extmark_cmp_order(a: i64, b: i64) -> i64 {
     if g_em_row[a] > g_em_row[b] { return 1 }
     if g_em_col[a] < g_em_col[b] { return -1 }
     if g_em_col[a] > g_em_col[b] { return 1 }
-    if g_em_ns[a] < g_em_ns[b] { return -1 }
-    if g_em_ns[a] > g_em_ns[b] { return 1 }
+    if g_em_rgrav[a] < g_em_rgrav[b] { return -1 }
+    if g_em_rgrav[a] > g_em_rgrav[b] { return 1 }
     if g_em_id[a] < g_em_id[b] { return -1 }
     if g_em_id[a] > g_em_id[b] { return 1 }
+    if g_em_ns[a] < g_em_ns[b] { return -1 }
+    if g_em_ns[a] > g_em_ns[b] { return 1 }
     0
 }
 
@@ -10003,11 +10246,102 @@ pub fn autocmd_clear(opts_vid: i64) {
     }
 }
 
+static mut g_fchar_ch: str = ""
+static mut g_fchar_fwd: i64 = 1
+static mut g_fchar_until: i64 = 0
+static mut g_crb_prev_win: i64 = 0
+static mut g_crb_prev_buf: i64 = 0
+static mut g_crb_prev_tick: i64 = -1
+static mut g_crb_prev_row: i64 = -1
+static mut g_crb_prev_col: i64 = -1
+
+pub fn charsearch_set_op(op: i64, ch: str) {
+    g_fchar_ch = ch
+    g_fchar_fwd = if op == 102 || op == 116 { 1 } else { 0 }
+    g_fchar_until = if op == 116 || op == 84 { 1 } else { 0 }
+}
+pub fn charsearch_op() -> i64 {
+    if str.len(g_fchar_ch) == 0 { return 0 }
+    if g_fchar_fwd == 1 { if g_fchar_until == 1 { 116 } else { 102 } }
+    else { if g_fchar_until == 1 { 84 } else { 70 } }
+}
+pub fn charsearch_ch_byte() -> i64 {
+    if str.len(g_fchar_ch) == 0 { return 0 }
+    str.byte_at(g_fchar_ch, 0)
+}
+pub fn charsearch_get_dict() -> i64 {
+    let d = V.mk_empty_dict()
+    V.tbl_set_s(d, "char", V.mk_str(g_fchar_ch))
+    V.tbl_set_s(d, "forward", V.mk_int(g_fchar_fwd))
+    V.tbl_set_s(d, "until", V.mk_int(g_fchar_until))
+    d
+}
+pub fn charsearch_set_dict(d: i64) {
+    if V.kind(d) != VK_TABLE { return }
+    if V.tbl_has_s(d, "char") == 1 { g_fchar_ch = V.as_str(V.tbl_get_s(d, "char")) }
+    if V.tbl_has_s(d, "forward") == 1 { g_fchar_fwd = if V.as_int(V.tbl_get_s(d, "forward")) != 0 { 1 } else { 0 } }
+    if V.tbl_has_s(d, "until") == 1 { g_fchar_until = if V.as_int(V.tbl_get_s(d, "until")) != 0 { 1 } else { 0 } }
+}
+
+pub fn sync_cursorbind() {
+    let cw = g_cur_win
+    if win_is_valid(cw) == 0 { return }
+    if V.as_bool_i64(get_option_val("cursorbind", 2, cw)) == 0 {
+        g_crb_prev_win = 0
+        return
+    }
+    let cb = win_get_buf(cw)
+    let tick = buf_changedtick(cb)
+    let crow = win_get_crow(cw)
+    let ccol = win_get_ccol(cw)
+    if cw == g_crb_prev_win && cb == g_crb_prev_buf && tick == g_crb_prev_tick && crow == g_crb_prev_row && ccol == g_crb_prev_col {
+        return
+    }
+    g_crb_prev_win = cw
+    g_crb_prev_buf = cb
+    g_crb_prev_tick = tick
+    g_crb_prev_row = crow
+    g_crb_prev_col = ccol
+    let ct = g_cur_tab
+    var i: i64 = 0
+    while i < g_win_valid.len() {
+        if g_win_valid[i] == 1 && g_win_tab[i] == ct && g_win_is_float[i] == 0 {
+            let ow = 1000 + i
+            if ow != cw && V.as_bool_i64(get_option_val("cursorbind", 2, ow)) == 1 {
+                let ob = g_win_buf[i]
+                let nln = buf_line_count(ob)
+                var tr = crow
+                if tr < 1 { tr = 1 }
+                if tr > nln { tr = if nln > 0 { nln } else { 1 } }
+                let oln = buf_get_line(ob, tr - 1)
+                let oll = str.len(oln)
+                var tc = ccol
+                if tc < 0 { tc = 0 }
+                if oll == 0 { tc = 0 }
+                else if tc >= oll { tc = U.char_prev_off(oln, oll) }
+                g_win_crow[i] = tr
+                g_win_ccol[i] = tc
+            }
+        }
+        i += 1
+    }
+}
+
 pub fn win_find_by_buf(b_raw: i64) -> i64 {
     let b = resolve_buf(b_raw)
     var i: i64 = 0
     while i < g_win_valid.len() {
         if g_win_valid[i] == 1 && g_win_buf[i] == b { return 1000 + i }
+        i += 1
+    }
+    0
+}
+
+pub fn win_find_by_buf_in_tab(b_raw: i64, tab_id: i64) -> i64 {
+    let b = resolve_buf(b_raw)
+    var i: i64 = 0
+    while i < g_win_valid.len() {
+        if g_win_valid[i] == 1 && g_win_buf[i] == b && g_win_tab[i] == tab_id { return 1000 + i }
         i += 1
     }
     0
@@ -10268,9 +10602,14 @@ fn el_slot_nr(owner: i64, slot: i64) -> i64 {
 
 fn el_sync_buf(owner: i64) {
     let ok = str.from_i64(owner)
+    let slot = el_find_slot(owner, 0, "", 0, 0)
+    let qfw = g_el_winid.get_or(ok, 0)
+    if qfw > 0 && win_is_valid(qfw) == 1 {
+        let qft = if slot >= 0 { g_el_title.get(slot) } else { "" }
+        V.tbl_set_s(win_vars(qfw), "quickfix_title", V.mk_str(qft))
+    }
     let b = g_el_bufnr.get_or(ok, 0)
     if b <= 0 || buf_is_valid(b) == 0 { return }
-    let slot = el_find_slot(owner, 0, "", 0, 0)
     let lines = V.mk_list()
     if slot >= 0 {
         let items = g_el_items[slot]
@@ -11376,7 +11715,30 @@ pub fn chan_create(stream: str, mode: str, fd_in: i64, fd_out: i64, fd_err: i64,
     g_ch_ui.push(0); g_ch_ui_w.push(80); g_ch_ui_h.push(24); g_ch_ui_opts.push(V.mk_empty_dict())
     g_ch_on_out.push(VID_NIL); g_ch_on_err.push(VID_NIL); g_ch_on_exit.push(VID_NIL)
     g_ch_argv.push(VID_NIL)
+    g_ch_opts.push(VID_NIL)
+    g_ch_exit_rc.push(-999)
     slot + 1
+}
+pub fn chan_set_opts(cid: i64, opts_vid: i64) {
+    if chan_is_valid(cid) == 1 { g_ch_opts[cid - 1] = opts_vid }
+}
+pub fn chan_opts(cid: i64) -> i64 {
+    if chan_is_valid(cid) == 0 { return VID_NIL }
+    g_ch_opts[cid - 1]
+}
+pub fn chan_exit_rc(cid: i64) -> i64 {
+    if cid < 1 || cid > g_ch_exit_rc.len() { return -3 }
+    g_ch_exit_rc[cid - 1]
+}
+pub fn chan_mark_exited(cid: i64, rc: i64) {
+    if cid < 1 || cid > g_ch_exit_rc.len() { return }
+    let ci = cid - 1
+    g_ch_exit_rc[ci] = rc
+    g_ch_pid[ci] = 0
+    if g_ch_fd_in[ci] > 2 { let _ = pos.close_fd(g_ch_fd_in[ci]); g_ch_fd_in[ci] = -1 }
+    if g_ch_fd_out[ci] > 2 { let _ = pos.close_fd(g_ch_fd_out[ci]); g_ch_fd_out[ci] = -1 }
+    if g_ch_fd_err[ci] > 2 { let _ = pos.close_fd(g_ch_fd_err[ci]); g_ch_fd_err[ci] = -1 }
+    g_ch_valid[ci] = 0
 }
 pub fn chan_set_argv(cid: i64, argv_vid: i64) {
     if chan_is_valid(cid) == 1 { g_ch_argv[cid - 1] = argv_vid }

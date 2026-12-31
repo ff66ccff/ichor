@@ -4,6 +4,35 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.25.0] - 2027-01-01
+
+### Summary — `ivim`: Neovim v0.13.0 Parity Milestone (**220 / 492 Specs 100% PASS**, `+25` Net New Passing Specs, `0` Regressions)
+
+Completed Waves 66a–66d of upstream Neovim v0.13.0 functional test parity across pure-Ichor `ivim` (`13` `.ichor` files, `0%` C / Go / Rust / Python / Lua), adding **`+25` newly 100%-passing upstream specs** (`195 -> 220 / 492`, `9/9` `shada/` = 100%) with **zero regressions**:
+
+- **Live OS `environ`, Startup Deduplication & Non-Terminal `jobwait()` ([`ivim/native_dl.ichor`](ivim/native_dl.ichor), [`ivim/main.ichor`](ivim/main.ichor), [`ivim/api_core.ichor`](ivim/api_core.ichor), [`ivim/engine.ichor`](ivim/engine.ichor), [`ivim/state.ichor`](ivim/state.ichor), [`ivim/vimscript.ichor`](ivim/vimscript.ichor), [`ivim/options.ichor`](ivim/options.ichor))**:
+  - Implemented live process `environ` reader (`_NSGetEnviron` via libffi on macOS, `environ` via `dlsym` on Linux) and startup deduplicator (`#43472`), wired `environ()` and `uv.os_environ()`, fixed `vim.fn.getenv()` empty-string `vim.NIL` handling, multibyte `$VAR` parsing across Vimscript/options/quickfix, and non-terminal `jobwait()` stdout/stderr draining + `stdout_buffered`/`stderr_buffered` (`vimscript/environ_spec.lua` `10/10`).
+- **Syntax Inspector, Extmark Ordering & `:profile` + Real `stat` `uid`/`gid` ([`ivim/state.ichor`](ivim/state.ichor), [`ivim/vimscript.ichor`](ivim/vimscript.ichor), [`ivim/engine.ichor`](ivim/engine.ichor))**:
+  - Implemented `syntax match`/`syntax region`, multi-line `synstack()` (including EOL & empty lines across regions), `:syntax on` across all valid buffers without clearing `&syntax` on `syntax clear`, `Syntax` non-file `ev.match`, `extmark_cmp_order` (`row`, `col`, `right_gravity`, `id`, `ns`), and default `priority = 4096` / `hl_eol = false` in extmark details (`lua/inspector_spec.lua` `8/8`).
+  - Added `v:profiling`, `:profile start/func/file/pause/continue/dump/stop`, `:profdel`, and cross-platform `stat_uid`/`stat_gid` in `uv.fs_stat`/`uv.fs_lstat` (`ex_cmds/profile_spec.lua` `4/4`).
+- **Window/Buffer Lifecycle, Arglist & Close Commands ([`ivim/vimscript.ichor`](ivim/vimscript.ichor), [`ivim/state.ichor`](ivim/state.ichor), [`ivim/normal.ichor`](ivim/normal.ichor))**:
+  - Implemented `can_abandon` enforcement across `:edit`, `:next`, `:previous`, `:rewind`/`:first`/`:last`, `:close`, and `:quit`, `:all`/`:all!`/`:sall`, `:unhide`, `:ball`/`:sball` (`BufReadPost` wipe abort), `:q!` abandoning modified buffers even under `'hidden'`, last-window `E162` hidden-modified switch, `[count]<C-w>c`, window-number addresses on `:close`/`:hide`, `nohidden` buffer unloading, and `win_find_by_buf_in_tab` autocmd context restoration (`legacy/007_ball_buffer_list`, `legacy/031_close_commands`, `legacy/close_count`, `autocmd/tabclose`, `api/autocmd` `94/94`).
+- **Search, Cursorbind, Numeric Inc/Dec, Highlight Search & Legacy Vimscript Parity ([`ivim/regex.ichor`](ivim/regex.ichor), [`ivim/normal.ichor`](ivim/normal.ichor), [`ivim/ui.ichor`](ivim/ui.ichor), [`ivim/api_core.ichor`](ivim/api_core.ichor), [`ivim/vimscript.ichor`](ivim/vimscript.ichor))**:
+  - Added `E951` `\%<N>c/l/v` overflow checks, `\%V` visual-region atom, `gn`/`gN` search-match textobject + `cgn`/`dgn` dot-repeat (`editor/search_spec.lua` `3/3`), `cursorbind` sync + horizontal `sidescroll`/`sidescrolloff`/`leftcol` + `cursorcolumn` (`options/cursorbind_spec.lua` `1/1`), full 64-bit unsigned `nrformats` `<C-a>`/`<C-x>` (`legacy/035_increment_and_decrement`), `screenattr()` + `v:hlsearch`/`&hlsearch` sync (`legacy/101_hlsearch`), `wordcount()` + Visual statusline eval (`legacy/wordcount`), `getcharsearch()`/`setcharsearch()` (`legacy/charsearch`), full `fnamemodify()` modifiers (`legacy/fnamemodify`), `getbufvar`/`gettabvar`/`getwinvar`/`gettabwinvar` (`legacy/091_context_variables`), `eol`/`fixeol` + multi-arg `:bwipe` (`legacy/fixeol`), curly-brace function names (`legacy/nested_function`), interactive multi-line Ex blocks (`legacy/changelist`), `winbufnr()` tab-order + `lcd` cwd isolation (`legacy/getcwd`), `w:quickfix_title` (`legacy/qf_title`), `MarkSet` (`autocmd/markset`), `min()`/`max()` (`vimscript/minmax_functions`), `:log` (`ex_cmds/log`), and `editor/lang_spec`.
+- **Verification**:
+  - **12/12 internal conformance layers** (`mote`), **clean killpg-isolated 492-spec sweep** (`mote`, `-j 3`, `20s` timeout, `0` orphan processes: `214/492` direct + `6` targeted verifications for the `3` fixed regressions, `2` load-sensitive `api/` specs, and clean-state `shada/shada_spec.lua`): **`220 / 492` specs 100% PASS (`+25` net new vs `v0.22.0`, `0` regressions)**, plus `31/31` newly-added/regression-checked specs re-verified on `mote`.
+  - Bit-identical `PATH=/nonexistent` double-builds across `darwin-arm64`, `linux-x64`, and `linux-arm64` (`mote`), `codesign --verify --strict` on `darwin-arm64`, independent GitHub Release SHA-256 verification, and live `~/.config/nvim` PTY smoke verification (`hq`).
+
+### Verified Cross-Arch Bit-Identical `ivim v0.25.0` Binaries
+
+```text
+0eb829e545aa47f82cf785195f57d0d5185f24dff21c9d4983b1c3a474e223f2  ivim-0.25.0-darwin-arm64  (3,700,119 B)
+023085eb6e5b01afe34a42c82bbc23a945a86c359aca4dc7ca7a0ef6a39309ed  ivim-0.25.0-linux-x64     (3,942,824 B)
+ef8bbf638a3813341008865a4d43b934debdbc21b28af059b4a60bb4ff48e341  ivim-0.25.0-linux-arm64   (3,680,656 B)
+```
+
+---
+
 ## [0.24.0] - 2027-01-01
 
 ### Summary — **IchorCast** Zero-Leak Native Heap Overhaul (`+2.41 MiB → +32 B` over 106 Search Pairs) & 1:1 Raycast `v2.18.0.0` macOS Tahoe Pixel-Level UI/UX Alignment
