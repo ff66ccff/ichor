@@ -8,7 +8,7 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ### Fixed
 
-- **Compiler path-separator determinism** (`compiler/ichorc.ichor`, `tests/windows_native_test.ichor`): native output identifiers now use the basename for both `/` and `\\` separators, so the same cross-target build remains byte-identical when invoked with Windows-style or slash-style source paths. Added a Windows x64 regression assertion that builds the same macOS ARM64 artifact through both path forms.
+- **Compiler path-separator determinism** (`compiler/ichorc.ichor`, `tests/windows_native_test.ichor`): source locations and native output identifiers now use the basename for both `/` and `\\` separators. The Windows x64 suite compares every output byte for both path spellings across Windows x64, Linux x64, Linux ARM64 and macOS ARM64.
 
 ## [0.21.1] - 2027-01-01
 
