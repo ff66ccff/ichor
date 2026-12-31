@@ -36,6 +36,7 @@ const VK_FUNC: i64    = 8
 static mut g_count: i64 = 0
 static mut g_reg: str = ""
 static mut g_op: i64 = 0          // 0=none, 'd', 'c', 'y', '>', '<', '=', 'u'(gu), 'U'(gU), '~'(g~), 'C'(gc), '!'
+static mut g_op_force: i64 = 0    // 0=none, 1=charwise(v), 2=linewise(V), 3=blockwise(<C-v>)
 static mut g_prefix: i64 = 0      // 0=none, 'g', 'z', 'q', '@', '"', 'm', '\'', '`', 'f','F','t','T', 'r', 'W'(<C-w>), '[' , ']'
 static mut g_tobj_prefix: i64 = 0 // 0=none, 'i', 'a'
 static mut g_last_f_op: i64 = 0   // 'f','F','t','T'
@@ -85,7 +86,7 @@ pub fn flush_pending_map(ex_fn: fn(str) -> i64, lua_fn: fn(i64, i64) -> i64, exp
 }
 
 pub fn reset_pending() {
-    g_count = 0; g_reg = ""; g_op = 0; g_prefix = 0; g_tobj_prefix = 0
+    g_count = 0; g_reg = ""; g_op = 0; g_op_force = 0; g_prefix = 0; g_tobj_prefix = 0
     ST.set_op_pending(0)
     ST.set_replace_pending(0)
     ST.set_showcmd_str("")
@@ -438,13 +439,46 @@ fn apply_operator(op: i64, sr0_in: i64, sc0_in: i64, er0_in: i64, ec0_in: i64, l
                 let _ = ST.win_set_cursor(w, sr + 1, sc)
             } else {
                 ST.reg_record_delete(reg_nm, txt, 0)
-                if op == 99 { ST.undo_group_begin() }
-                let _ = ST.buf_set_text(b, sr, sc, er, ec, V.mk_list())
-                if op == 99 {
-                    ST.set_mode("i")
-                    ST.win_set_cursor_insert(w, sr + 1, sc)
-                } else {
+                if op == 100 && er > sr {
+                    // Neovim ops.c multi-line charwise delete: 5 atomic on_lines steps + 1 coalesced on_bytes!
+                    let sbyte_d = ST.buf_get_offset(b, sr) + sc
+                    let fln_d = ST.buf_get_line(b, sr)
+                    var obytes_d = (str.len(fln_d) - sc) + 1
+                    var rmd = sr + 1
+                    while rmd < er { obytes_d += str.len(ST.buf_get_line(b, rmd)) + 1; rmd += 1 }
+                    obytes_d += ec
+                    let old_er_rel = er - sr
+                    ST.undo_group_begin()
+                    ST.buf_ba_suppress_bytes_inc()
+                    if sc < str.len(fln_d) {
+                        let _ = ST.buf_set_text(b, sr, sc, sr, str.len(fln_d), V.mk_list())
+                    }
+                    if er > sr + 1 {
+                        let _ = ST.buf_set_lines(b, sr + 1, er, V.mk_list(), 1)
+                    }
+                    if ec > 0 {
+                        let _ = ST.buf_set_text(b, sr + 1, 0, sr + 1, ec, V.mk_list())
+                    }
+                    let rem_l = ST.buf_get_line(b, sr + 1)
+                    if str.len(rem_l) > 0 {
+                        let rlv_m = V.mk_list(); V.tbl_set_i(rlv_m, 1, V.mk_str(rem_l))
+                        let _ = ST.buf_set_text(b, sr, sc, sr, sc, rlv_m)
+                    }
+                    let _ = ST.buf_set_lines(b, sr + 1, sr + 2, V.mk_list(), 1)
+                    ST.buf_ba_suppress_bytes_dec()
+                    ST.undo_group_end()
+                    if er == sr + 1 { ST.buf_tick_bump(b) }
+                    ST.buf_push_on_bytes(b, sr, sc, sbyte_d, old_er_rel, ec, obytes_d, 0, 0, 0)
                     let _ = ST.win_set_cursor(w, sr + 1, sc)
+                } else {
+                    if op == 99 { ST.undo_group_begin() }
+                    let _ = ST.buf_set_text(b, sr, sc, er, ec, V.mk_list())
+                    if op == 99 {
+                        ST.set_mode("i")
+                        ST.win_set_cursor_insert(w, sr + 1, sc)
+                    } else {
+                        let _ = ST.win_set_cursor(w, sr + 1, sc)
+                    }
                 }
             }
         }
@@ -874,6 +908,8 @@ fn finish_visual_op(op: i64) {
         } else if op == 100 || op == 99 {
             ST.reg_record_delete(reg_nm, sb.finish(), 2)
             ST.undo_group_begin()
+            ST.buf_tick_bump(b)
+            ST.buf_tick_hold_inc()
             var dr = r1
             while dr <= r2 {
                 let ln = ST.buf_get_line(b, dr); let ll = str.len(ln)
@@ -885,6 +921,7 @@ fn finish_visual_op(op: i64) {
                 }
                 dr += 1
             }
+            ST.buf_tick_hold_dec()
             if op == 99 {
                 g_vblock_ins_mode = 1; g_vblock_r1 = r1; g_vblock_r2 = r2; g_vblock_col = c1; g_vblock_buf = ""
                 ST.set_mode("i"); ST.win_set_cursor_insert(w, r1 + 1, c1)
@@ -1289,6 +1326,7 @@ fn handle_insert_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn: fn(i64, 
         var ind = ""
         let do_ai = V.as_bool_i64(ST.get_option_val("autoindent", 1, b))
         let do_ci = V.as_bool_i64(ST.get_option_val("cindent", 1, b))
+        var strip_blank_ai: i64 = 0
         if do_ai == 1 || do_ci == 1 {
             let ts_raw = V.as_int(ST.get_option_val("tabstop", 1, b))
             let ts = if ts_raw > 0 { ts_raw } else { 8 }
@@ -1304,11 +1342,20 @@ fn handle_insert_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn: fn(i64, 
             }
             if do_ci == 1 && icols != m[1] { ind = format_indent_str(icols, ts, et) }
             else { ind = str.slice(left, 0, m[0]) }
+            if c > 0 && m[0] == c && str.len(ln) == c { strip_blank_ai = 1 }
         }
         let lv = V.mk_list()
         V.tbl_set_i(lv, 1, V.mk_str(""))
         V.tbl_set_i(lv, 2, V.mk_str(ind))
-        let _ = ST.buf_set_text(b, r - 1, c, r - 1, c, lv)
+        if strip_blank_ai == 1 {
+            ST.buf_tick_bump(b)
+            ST.buf_tick_hold_inc()
+            let _ = ST.buf_set_text(b, r - 1, 0, r - 1, c, V.mk_list())
+            let _ = ST.buf_set_text(b, r - 1, 0, r - 1, 0, lv)
+            ST.buf_tick_hold_dec()
+        } else {
+            let _ = ST.buf_set_text(b, r - 1, c, r - 1, c, lv)
+        }
         ST.win_set_cursor_insert(w, r + 1, str.len(ind))
         return
     }
@@ -1460,6 +1507,8 @@ fn handle_insert_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn: fn(i64, 
             else if k1 == 107 && k2 == 114 && c < str.len(ln) { ST.win_set_cursor_insert(w, r, U.char_next_off(ln, c)) }
             else if k1 == 107 && k2 == 117 && r > 1 { ST.win_set_cursor_insert(w, r - 1, c) }
             else if k1 == 107 && k2 == 100 && r < ST.buf_line_count(b) { ST.win_set_cursor_insert(w, r + 1, c) }
+            else if k1 == 107 && k2 == 104 { ST.win_set_cursor_insert(w, r, 0) }
+            else if k1 == 64 && k2 == 55 { ST.win_set_cursor_insert(w, r, str.len(ln)) }
             else if k1 == 107 && k2 == 68 && c < str.len(ln) { // <Del>
                 let nxt = U.char_next_off(ln, c)
                 let _ = ST.buf_set_text(b, r - 1, c, r - 1, nxt, V.mk_list())
@@ -1716,6 +1765,12 @@ fn handle_cmdline_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn: fn(i64,
                 let h = ST.hist_get(kind, g_cmd_hist_idx + 1)
                 ST.set_cmd_buf(h); ST.set_cmd_pos(str.len(h))
             } else { g_cmd_hist_idx = -1; ST.set_cmd_buf(""); ST.set_cmd_pos(0) }
+        } else {
+            let kt = U.keytrans(k_str)
+            if str.len(kt) > 0 {
+                ST.set_cmd_buf(str.concat(str.slice(buf, 0, p), str.concat(kt, str.slice(buf, p, str.len(buf)))))
+                ST.set_cmd_pos(p + str.len(kt))
+            }
         }
         return
     }
@@ -2090,7 +2145,7 @@ fn feed_keys_impl(raw_keys_in: str, remap: i64, force_flush: i64, ex_fn: fn(str)
             }
             if post_w == pre_w && (post_r != pre_r || post_c != pre_c) {
                 if now_ins == 1 { let _ = ex_fn("doautocmd <nomodeline> CursorMovedI") }
-                else if str.eq(nm, "c") == 0 && str.eq(nm, "t") == 0 { let _ = ex_fn("doautocmd <nomodeline> CursorMoved") }
+                else if str.eq(nm, "c") == 0 && str.eq(nm, "t") == 0 { ST.cm_sync(); let _ = ex_fn("doautocmd <nomodeline> CursorMoved") }
             }
         }
     }
@@ -2479,6 +2534,49 @@ fn handle_normal_or_visual_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn
                 if pt > 0 && ST.tab_is_valid(pt) == 1 { let _ = ST.set_cur_tab(pt) }
                 reset_pending(); return
             }
+            if is_vis == 1 && (k == 1 || k == 24) { // Visual g<C-a> / g<C-x> sequential increment/decrement!
+                let base_d = if k == 1 { cnt } else { 0 - cnt }
+                var vb = Vec.with_capacity(4); vb.push(0); vb.push(0); vb.push(0); vb.push(0)
+                get_visual_bounds(vb)
+                let vr1 = vb[0]; let vc1 = vb[1]; let vr2 = vb[2]; let vc2 = vb[3]
+                let is_blk = if str.eq(m, U.utf8_encode(22)) == 1 { 1 } else { 0 }
+                ST.save_last_vis(m, vr1 + 1, vc1, vr2 + 1, vc2)
+                ST.set_mode("n")
+                ST.undo_group_begin()
+                var step: i64 = 1
+                var rr = vr1
+                while rr <= vr2 {
+                    let lnr = ST.buf_get_line(b, rr); let llr = str.len(lnr)
+                    let lo = if is_blk == 1 { if vc1 < llr { vc1 } else { llr } } else { 0 }
+                    let hi = if is_blk == 1 { if vc2 + 1 < llr { vc2 + 1 } else { llr } } else { llr }
+                    var di = lo
+                    while di < hi && !(str.byte_at(lnr, di) >= 48 && str.byte_at(lnr, di) <= 57) { di += 1 }
+                    if di < hi {
+                        var ds = di
+                        while ds > lo && str.byte_at(lnr, ds - 1) >= 48 && str.byte_at(lnr, ds - 1) <= 57 { ds -= 1 }
+                        if ds > lo && str.byte_at(lnr, ds - 1) == 45 { ds -= 1 }
+                        var de = di
+                        while de < hi && str.byte_at(lnr, de) >= 48 && str.byte_at(lnr, de) <= 57 { de += 1 }
+                        let nv = str.to_i64(str.slice(lnr, ds, de)) + base_d * step
+                        let ns = str.from_i64(nv)
+                        // Neovim op_addsub emits delete old digits then insert new digits
+                        let _ = ST.buf_set_text(b, rr, ds, rr, de, V.mk_list())
+                        let ilv = V.mk_list(); V.tbl_set_i(ilv, 1, V.mk_str(ns))
+                        let _ = ST.buf_set_text(b, rr, ds, rr, ds, ilv)
+                        step += 1
+                    }
+                    rr += 1
+                }
+                ST.undo_group_end()
+                if vr2 > vr1 {
+                    var ob_a: i64 = 0
+                    var r_a = vr1
+                    while r_a <= vr2 { ob_a += str.len(ST.buf_get_line(b, r_a)) + 1; r_a += 1 }
+                    ST.buf_push_on_lines(b, vr1, vr2 + 1, vr2 + 1, ob_a)
+                }
+                let _ = ST.win_set_cursor(w, vr1 + 1, vc1)
+                reset_pending(); return
+            }
             if k == 74 { join_lines(b, w, r0, cnt, 0); reset_pending(); return } // gJ
             if k == 59 { var gi: i64 = 0; while gi < cnt { let _ = ST.chg_back(); gi += 1 }; reset_pending(); return } // g;
             if k == 44 { var gi: i64 = 0; while gi < cnt { let _ = ST.chg_fwd(); gi += 1 }; reset_pending(); return } // g,
@@ -2713,9 +2811,18 @@ fn handle_normal_or_visual_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn
     // Mode switches & direct Normal commands
     if k == 58 { ST.set_mode("c"); ST.set_cmd_prefix(58); ST.set_cmd_buf(""); ST.set_cmd_pos(0); reset_pending(); return }
     if k == 47 || k == 63 { ST.set_mode("c"); ST.set_cmd_prefix(k); ST.set_cmd_buf(""); ST.set_cmd_pos(0); reset_pending(); return }
-    if k == 118 { ST.set_mode("v"); ST.set_vis_anchor(r0 + 1, c0); reset_pending(); return }
-    if k == 86 { ST.set_mode("V"); ST.set_vis_anchor(r0 + 1, c0); reset_pending(); return }
-    if k == 22 { ST.set_mode(U.utf8_encode(22)); ST.set_vis_anchor(r0 + 1, c0); reset_pending(); return } // <C-v>
+    if k == 118 {
+        if g_op != 0 { g_op_force = 1; return }
+        ST.set_mode("v"); ST.set_vis_anchor(r0 + 1, c0); reset_pending(); return
+    }
+    if k == 86 {
+        if g_op != 0 { g_op_force = 2; return }
+        ST.set_mode("V"); ST.set_vis_anchor(r0 + 1, c0); reset_pending(); return
+    }
+    if k == 22 { // <C-v>
+        if g_op != 0 { g_op_force = 3; return }
+        ST.set_mode(U.utf8_encode(22)); ST.set_vis_anchor(r0 + 1, c0); reset_pending(); return
+    }
     if k == 82 { ST.undo_group_begin(); ST.set_mode("R"); g_ins_buf = ""; reset_pending(); return } // R Replace
     if k == 105 {
         if str.eq(V.as_str(ST.get_option_val("buftype", 1, b)), "terminal") == 1 { ST.set_mode("t"); reset_pending(); return }
@@ -3080,19 +3187,36 @@ fn do_put_cmd(is_after: i64, cursor_after: i64, adjust_indent: i64, is_vis: i64,
                 dr += 1
             }
             if is_after == 1 { ST.reg_set("\"", dsb.finish(), 2) }
-            var first_rep_len: i64 = 0
+            // Neovim visual-block paste: delete all block rows FIRST (shared tick), then insert pasted text!
+            ST.buf_tick_bump(b)
+            ST.buf_tick_hold_inc()
             dr = r1
             while dr <= r2 {
                 let ln = ST.buf_get_line(b, dr); let ll = str.len(ln)
                 let s = if c1 < ll { c1 } else { ll }
                 let e = if c2 + 1 < ll { c2 + 1 } else { ll }
+                if e > s {
+                    let elv = V.mk_list(); V.tbl_set_i(elv, 1, V.mk_str(""))
+                    let _ = ST.buf_set_text(b, dr, s, dr, e, elv)
+                }
+                dr += 1
+            }
+            ST.buf_tick_hold_dec()
+            ST.buf_tick_bump(b)
+            var first_rep_len: i64 = 0
+            dr = r1
+            while dr <= r2 {
+                let ln = ST.buf_get_line(b, dr); let ll = str.len(ln)
+                let s = if c1 < ll { c1 } else { ll }
                 let idx_l = (dr - r1) + 1
                 let piece = if rt == 2 { if idx_l <= ln_cnt { V.as_str(V.tbl_get_i(lv, idx_l)) } else { "" } }
                             else { V.as_str(V.tbl_get_i(lv, 1)) }
                 let rep_s = repeat_str_n(piece, cnt)
                 if dr == r1 { first_rep_len = str.len(rep_s) }
-                let plv = V.mk_list(); V.tbl_set_i(plv, 1, V.mk_str(rep_s))
-                let _ = ST.buf_set_text(b, dr, s, dr, e, plv)
+                if str.len(rep_s) > 0 {
+                    let plv = V.mk_list(); V.tbl_set_i(plv, 1, V.mk_str(rep_s))
+                    let _ = ST.buf_set_text(b, dr, s, dr, s, plv)
+                }
                 dr += 1
             }
             ST.undo_group_end()
@@ -3194,7 +3318,10 @@ fn do_put_cmd(is_after: i64, cursor_after: i64, adjust_indent: i64, is_vis: i64,
             ST.split_str_lines(rep_txt)
         }
         let nr_lns = V.tbl_len(rlv)
-        let _ = ST.buf_set_text(b, r1, c1, del_er, ec2, rlv)
+        // Neovim visual charwise paste: delete selection first, then insert pasted text!
+        let _ = ST.buf_set_text(b, r1, c1, del_er, ec2, V.mk_list())
+        ST.buf_tick_bump(b)
+        let _ = ST.buf_set_text(b, r1, c1, r1, c1, rlv)
         ST.undo_group_end()
         ST.chg_push(b, r1 + 1, c1)
         let end_r = r1 + 1 + nr_lns - 1
@@ -3272,31 +3399,54 @@ fn do_put_cmd(is_after: i64, cursor_after: i64, adjust_indent: i64, is_vis: i64,
         var col = ccol
         if is_after == 1 && ll > 0 { col = U.char_next_off(cur_ln, col) }
         if col > ll { col = ll }
+        let start_r0 = crow - 1
+        let orig_lcnt = ST.buf_line_count(b)
+        let old_r_end = if start_r0 + ln_cnt <= orig_lcnt { start_r0 + ln_cnt } else { orig_lcnt }
+        let added_lns = (start_r0 + ln_cnt) - old_r_end
+        var old_lbytes: i64 = 0
+        var ori = start_r0
+        while ori < old_r_end { old_lbytes += str.len(ST.buf_get_line(b, ori)) + 1; ori += 1 }
         var last_rep_len: i64 = 0
+        ST.buf_tick_bump(b)
+        ST.buf_tick_hold_inc()
+        ST.buf_ba_suppress_lines_inc()
         var ri: i64 = 1
         while ri <= ln_cnt {
-            let rr = crow - 1 + (ri - 1)
-            if rr >= ST.buf_line_count(b) {
-                let el = V.mk_list(); V.tbl_set_i(el, 1, V.mk_str(""))
-                let _ = ST.buf_set_lines(b, rr, rr, el, 1)
-            }
-            let rln = ST.buf_get_line(b, rr); let rll = str.len(rln)
+            let rr = start_r0 + (ri - 1)
             let piece = repeat_str_n(V.as_str(V.tbl_get_i(lv, ri)), cnt)
             last_rep_len = str.len(piece)
-            var ins_s = piece
-            var ic = col
-            if rll < col {
-                var sb = StringBuilder.with_capacity(col - rll + str.len(piece) + 1)
-                var pi: i64 = rll
+            if rr >= ST.buf_line_count(b) {
+                var sb = StringBuilder.with_capacity(col + str.len(piece) + 1)
+                var pi: i64 = 0
                 while pi < col { sb.push_byte(32); pi += 1 }
                 sb.push_str(piece)
-                ins_s = sb.finish()
-                ic = rll
+                let new_ln_s = sb.finish()
+                let sbyte_a = ST.buf_get_offset(b, rr)
+                ST.buf_ba_suppress_bytes_inc()
+                let el = V.mk_list(); V.tbl_set_i(el, 1, V.mk_str(new_ln_s))
+                let _ = ST.buf_set_lines(b, rr, rr, el, 1)
+                ST.buf_ba_suppress_bytes_dec()
+                ST.buf_push_on_bytes(b, rr, 0, sbyte_a, 0, 0, 0, 0, str.len(new_ln_s) + 1, str.len(new_ln_s) + 1)
+            } else {
+                let rln = ST.buf_get_line(b, rr); let rll = str.len(rln)
+                var ins_s = piece
+                var ic = col
+                if rll < col {
+                    var sb = StringBuilder.with_capacity(col - rll + str.len(piece) + 1)
+                    var pi: i64 = rll
+                    while pi < col { sb.push_byte(32); pi += 1 }
+                    sb.push_str(piece)
+                    ins_s = sb.finish()
+                    ic = rll
+                }
+                let plv = V.mk_list(); V.tbl_set_i(plv, 1, V.mk_str(ins_s))
+                let _ = ST.buf_set_text(b, rr, ic, rr, ic, plv)
             }
-            let plv = V.mk_list(); V.tbl_set_i(plv, 1, V.mk_str(ins_s))
-            let _ = ST.buf_set_text(b, rr, ic, rr, ic, plv)
             ri += 1
         }
+        ST.buf_ba_suppress_lines_dec()
+        ST.buf_tick_hold_dec()
+        ST.buf_push_on_lines(b, start_r0, old_r_end, start_r0 + ln_cnt, old_lbytes + added_lns)
         ST.undo_group_end()
         ST.chg_push(b, crow, col)
         if cursor_after == 1 {
@@ -3369,8 +3519,22 @@ fn do_put_cmd(is_after: i64, cursor_after: i64, adjust_indent: i64, is_vis: i64,
 fn apply_motion_target(mo: Vec[i64], is_vis: i64) {
     let b = ST.cur_buf(); let w = ST.cur_win()
     let r0 = ST.win_get_crow(w) - 1; let c0 = ST.win_get_ccol(w)
-    let tr = mo[0]; let tc = mo[1]; let incl = mo[2]; let lw = mo[3]
+    let tr = mo[0]; let tc = mo[1]; let incl = mo[2]; var lw = mo[3]
     if g_op != 0 {
+        if g_op_force == 3 {
+            // Forced blockwise operator (e.g. d<C-v>2j, y<C-v>2j, c<C-v>2j)
+            let br1 = if r0 < tr { r0 } else { tr }
+            let br2 = if r0 > tr { r0 } else { tr }
+            let bc1 = if c0 < tc { c0 } else { tc }
+            let bc2 = if c0 > tc { c0 } else { tc }
+            ST.set_mode(U.utf8_encode(22))
+            ST.set_vis_anchor(br1 + 1, bc1)
+            let _ = ST.win_set_cursor(w, br2 + 1, bc2)
+            finish_visual_op(g_op)
+            return
+        }
+        if g_op_force == 1 { lw = 0 }
+        else if g_op_force == 2 { lw = 1 }
         var ec = tc
         if lw == 0 && incl == 1 {
             let tln = ST.buf_get_line(b, tr)
@@ -3407,15 +3571,25 @@ fn join_lines(b: i64, w: i64, r0: i64, cnt: i64, add_space: i64) {
         let l0 = ST.buf_get_line(b, r0)
         let l1 = ST.buf_get_line(b, r0 + 1)
         let len0 = str.len(l0)
+        let sbyte_j = ST.buf_get_offset(b, r0) + len0
         var lead: i64 = 0
         if add_space == 1 {
             while lead < str.len(l1) && (str.byte_at(l1, lead) == 32 || str.byte_at(l1, lead) == 9) { lead += 1 }
         }
-        let rest_len = str.len(l1) - lead
+        let rest_s = str.slice(l1, lead, str.len(l1))
+        let rest_len = str.len(rest_s)
         let need_sp = if add_space == 1 && len0 > 0 && rest_len > 0 && str.byte_at(l0, len0 - 1) != 32 && str.byte_at(l0, len0 - 1) != 9 { 1 } else { 0 }
-        let rep = V.mk_list()
-        V.tbl_set_i(rep, 1, V.mk_str(if need_sp == 1 { " " } else { "" }))
-        let _ = ST.buf_set_text(b, r0, len0, r0 + 1, lead, rep)
+        let app_s = if need_sp == 1 { str.concat(" ", rest_s) } else { rest_s }
+        // Neovim do_join: 2 atomic on_lines steps (append onto r0, delete r0+1) + 1 coalesced on_bytes!
+        ST.buf_ba_suppress_bytes_inc()
+        if str.len(app_s) > 0 {
+            let rep = V.mk_list(); V.tbl_set_i(rep, 1, V.mk_str(app_s))
+            let _ = ST.buf_set_text(b, r0, len0, r0, len0, rep)
+        }
+        let tick_j = ST.buf_changedtick(b)
+        let _ = ST.buf_set_lines(b, r0 + 1, r0 + 2, V.mk_list(), 1)
+        ST.buf_ba_suppress_bytes_dec()
+        ST.buf_push_on_bytes_tick(b, tick_j, r0, len0, sbyte_j, 1, lead, 1 + lead, 0, need_sp, need_sp)
         last_col = len0
         ji += 1
     }

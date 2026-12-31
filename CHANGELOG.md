@@ -4,6 +4,35 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.18.0] - 2026-12-31
+
+### Summary — `ivim`: Neovim v0.13.0 Upstream Functional Test Parity Milestone (**100 / 492 Specs 100% PASS**, `+28` New 100%-Passing Specs, `+287` Passes, `-29` Timeouts)
+
+Completed Waves 55–60 of upstream Neovim v0.13.0 functional test parity across pure-Ichor `ivim` (`7` `.ichor` files, `+1,741 / -369` lines, `0%` C / Go / Rust / Python / Lua):
+
+- **Measured Full-Suite Progress (`xiaomi-gpu` WSL2, `SWEEP_WORKERS=24`, `SWEEP_TIMEOUT=35` on upstream Neovim `test/functional/` 492 specs)**:
+  - **Baseline (`v0.16.0`, commit `00ea016`)**: `3,914 PASS / 2,208 FAIL / 2 ERR / 52 SKIP` | **`72 / 492` specs 100% PASS** | `118` timeouts | `19` zero-run specs.
+  - **Post-Wave 59 full sweep + Wave 60 targeted verification (`v0.18.0`)**: **`4,201+ PASS` (`+287` passes in full sweep, plus 8 additional specs brought to 100% in Wave 60)** | **`100 / 492` specs 100% PASS (`+28`)** | **`89` timeouts (`-29`)** | **`6` zero-run specs (`-13`)**.
+  - **28 Newly 100%-Passing Upstream Specs**: `autocmd/tabnewentered_spec.lua` (`61/61`), `autocmd/tabnew_spec.lua` (`2/2`), `autocmd/cursormoved_spec.lua` (`5/5`), `autocmd/filetype_spec.lua` (`3/3`), `autocmd/bufenter_spec.lua` (`3/3`), `api/deprecated_spec.lua` (`19/19`), `editor/runtime_spec.lua` (`20/20`), `ex_cmds/menu_spec.lua` (`15/15`), `ex_cmds/script_spec.lua` (`16/16`), `ex_cmds/undojoin_spec.lua` (`3/3`), `legacy/delete_spec.lua` (`5/5`), `legacy/glob2regpat_spec.lua` (`2/2`), `lua/base64_spec.lua` (`2/2`), `lua/uri_spec.lua` (`23/23`), `plugin/difftool_spec.lua` (`7/7`), `plugin/lsp/incremental_sync_spec.lua` (`25/25`), `treesitter/inspect_tree_spec.lua` (`8/8`), `ui/tabline_spec.lua` (`8/8`), `vimscript/executable_spec.lua` (`8/8`), `vimscript/exepath_spec.lua` (`3/3`), `vimscript/functions_spec.lua` (`7/7`), `vimscript/glob_spec.lua` (`5/5`), `vimscript/null_spec.lua` (`90/90`), `vimscript/setpos_spec.lua` (`5/5`), `vimscript/special_vars_spec.lua` (`16/16`), `vimscript/string_spec.lua` (`35/35`), plus large jumps on `lua/buffer_updates_spec.lua` (`59 → 84 PASS`), `lua/with_spec.lua` (`66 → 69/70 PASS`), `ui/float_spec.lua` (`26 → 56 PASS`), and `ui/statusline_spec.lua` (`48/77 PASS`, all click & mouse-drag tests passing with `0` timeouts).
+- **UI Compositor, Statusline/Tabline Clicks & Floating Border Geometry ([`ivim/ui.ichor`](ivim/ui.ichor), [`ivim/engine.ichor`](ivim/engine.ichor), [`ivim/state.ichor`](ivim/state.ichor))**:
+  - Fixed floating window outer border coordinates (`bx0=wx, by0=wy`, interior `tx=wx+1, ty=wy+1`) and `anchor` `S`/`E` border sizing, and fixed Neovim 0.13 default `statusline` detection (`nvim_eval_statusline('%h%w%m%r'`) so UI tests no longer render literal expressions onto statuslines.
+  - Added full statusline/winbar/tabline click regions (`%<n>@fn@...%X/%T`, 1..4 multi-click, `"T"` Meta modifier), `%$Group$` highlight attributes, control-char `^X` display, tabline `%<n>T`/`%<n>X` left-truncation (`<`), 18-column ruler formatting (`%-14s %3s`, empty-buffer `0,0-1`), `fillchars` `stl`/`stlnc`, `b:keymap_name`, and mouse-dragging window separators & global statuslines (`win_move_statusline()`, `win_move_separator()`).
+- **Synchronous `nvim_buf_attach` (`on_lines`/`on_bytes`/`on_detach`) & Editing Parity ([`ivim/state.ichor`](ivim/state.ichor), [`ivim/normal.ichor`](ivim/normal.ichor), [`ivim/api_core.ichor`](ivim/api_core.ichor))**:
+  - Wired synchronous `on_lines`/`on_bytes` callback flushing, undo-group coalescing in `buf_undo`/`buf_redo`, coalesced multi-line charwise deletes and `J` joins, operator-pending motionwise forcing (`v`/`V`/`<C-v>`), visual `p` & `g<C-a>`/`g<C-x>`, autoindent blank-line `<CR>` strip, `:caddexpr` incremental updates, `:diffsplit`, `on_detach` ordering + `E1159` guard, and `|` command splitting in interactive/mapped `:` commands (`VS.exec_ex_command`) + `:undojoin`.
+- **Autocmd, Runtime, Vimscript & Base64 Parity ([`ivim/vimscript.ichor`](ivim/vimscript.ichor), [`ivim/main.ichor`](ivim/main.ichor), [`ivim/engine.ichor`](ivim/engine.ichor))**:
+  - Implemented 2-step `:tabnew` (`TabNew` → `TabEnter` → `TabNewEntered`), `CursorMoved` tracking, `QuitPre`, post-`Syntax`-autocmd runtime loading (`synload`), `:help` split window in headless/embed mode, `v:argv`/`v:argf`, `function('s:...')` `<SNR>{sid}_` resolution + dict auto-partials + `E724` cycle detection, `:lua << EOF` heredoc `try/catch`, `:filter` + `:browse oldfiles`, `??` operator, `hlID()`, `getftype` symlinks, `glob2regpat` anchors, and strict RFC 4648 native `vim.base64` (`HB_B64_ENC`/`HB_B64_DEC`).
+- **Verification**: **12/12 conformance layers passing** (`xiaomi-gpu` WSL2), bit-identical `PATH=/nonexistent` cross-arch builds (`linux-x64`, `linux-arm64`, `darwin-arm64`), macOS ARM64 Mach-O adhoc codesign & runtime verification (`mote`), and live `~/.config/nvim` smoke check (`hq`).
+
+### Verified Cross-Arch Bit-Identical `ivim v0.18.0` Binaries
+
+```text
+29265f10516c58442464914edbae2152491ec2d46f92e2e32bdff3d7891b939b  ivim-0.18.0-darwin-arm64  (3,171,735 B)
+56cdb6ba5c4f48ca214595a0f3e0dafed315d641d92c858a4c689070cd39ea35  ivim-0.18.0-linux-x64     (3,364,336 B)
+8f007c953540462748aec9e8898e822351f1b283074f73603ae2227f41c35763  ivim-0.18.0-linux-arm64   (3,220,952 B)
+```
+
+---
+
 ## [0.17.0] - 2026-12-31
 
 ### Summary — **IchorCast** Rebrand & Studio Visual Overhaul: Native `CAGradientLayer` Satin Squircles, Apple SF Symbols, Pure-DOM Vector Icons, Carbon Obsidian & Architectural Alabaster Glass

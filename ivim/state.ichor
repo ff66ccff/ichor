@@ -67,6 +67,10 @@ static mut g_running: i64 = 1
 static mut g_ui_rev: i64 = 1
 static mut g_hl_rev: i64 = 1
 static mut g_term_vis_rev: i64 = 1
+static mut g_cm_win: i64 = 0
+static mut g_cm_buf: i64 = 0
+static mut g_cm_row: i64 = 0
+static mut g_cm_col: i64 = 0
 static mut g_exit_code: i64 = 0
 static mut g_headless: i64 = 0
 static mut g_embed: i64 = 0
@@ -94,6 +98,7 @@ static mut g_last_vis_ecol: i64 = 0
 static mut g_vars_g: i64 = 0
 static mut g_vars_v: i64 = 0
 static mut g_err_msg: str = ""
+static mut g_fn_err_emitted: i64 = 0
 static mut g_status_msg: str = ""
 static mut g_messages: StrVec = 0
 static mut g_echo_cap_stack: StrVec = 0
@@ -211,6 +216,7 @@ static mut g_em_last_uid: i64 = -1
 static mut g_undo_group_id: i64 = 0
 static mut g_undo_grouping: i64 = 0
 static mut g_undo_grp_saved: i64 = 0
+static mut g_undo_join_next: i64 = 0
 static mut g_undo_grp_r: i64 = 1
 static mut g_undo_grp_c: i64 = 0
 static mut g_undo_grp_want: i64 = 0
@@ -595,6 +601,13 @@ static mut g_ba_ev_sc: Vec[i64] = 0
 static mut g_ba_ev_oec: Vec[i64] = 0
 static mut g_ba_ev_nec: Vec[i64] = 0
 static mut g_ba_suppress_bytes: i64 = 0
+static mut g_ba_ext_suppress_bytes: i64 = 0
+static mut g_ba_ext_suppress_lines: i64 = 0
+static mut g_ba_suppress_all: i64 = 0
+static mut g_buf_closing: i64 = 0
+static mut g_ba_flush_cb_set: i64 = 0
+static mut g_ba_flush_cb: fn() -> i64 = 0
+static mut g_ba_in_flush: i64 = 0
 
 // Shared decoded keystroke queue (links TUI stdin loop <-> vim.fn.getchar)
 static mut g_input_queue: str = ""
@@ -1685,6 +1698,21 @@ pub fn ui_rev() -> i64 { g_ui_rev }
 pub fn ui_rev_bump() { g_ui_rev += 1 }
 pub fn hl_rev() -> i64 { g_hl_rev }
 pub fn term_vis_rev() -> i64 { g_term_vis_rev }
+pub fn cm_sync() {
+    g_cm_win = g_cur_win
+    g_cm_buf = cur_buf()
+    g_cm_row = win_get_crow(g_cur_win)
+    g_cm_col = win_get_ccol(g_cur_win)
+}
+pub fn cm_check_and_update() -> i64 {
+    let w = g_cur_win
+    let b = cur_buf()
+    let r = win_get_crow(w)
+    let c = win_get_ccol(w)
+    if g_cm_win == w && g_cm_buf == b && g_cm_row == r && g_cm_col == c { return 0 }
+    g_cm_win = w; g_cm_buf = b; g_cm_row = r; g_cm_col = c
+    1
+}
 pub fn get_mode() -> str { g_mode }
 pub fn set_mode(m: str) { if str.eq(g_mode, m) == 0 { g_ui_rev += 1 }; g_mode = m }
 pub fn op_pending() -> i64 { g_op_pending }
@@ -1695,6 +1723,87 @@ pub fn ins_one_normal() -> i64 { g_ins_one_normal }
 pub fn set_ins_one_normal(v: i64) { g_ins_one_normal = v }
 pub fn buf_tick_hold_inc() { g_buf_hold_tick += 1 }
 pub fn buf_tick_hold_dec() { if g_buf_hold_tick > 0 { g_buf_hold_tick -= 1 } }
+pub fn buf_ba_suppress_bytes_inc() { g_ba_ext_suppress_bytes += 1 }
+pub fn buf_ba_suppress_bytes_dec() { if g_ba_ext_suppress_bytes > 0 { g_ba_ext_suppress_bytes -= 1 } }
+pub fn buf_ba_suppress_lines_inc() { g_ba_ext_suppress_lines += 1 }
+pub fn buf_ba_suppress_lines_dec() { if g_ba_ext_suppress_lines > 0 { g_ba_ext_suppress_lines -= 1 } }
+pub fn set_ba_flush_cb(cb: fn() -> i64) { g_ba_flush_cb = cb; g_ba_flush_cb_set = 1 }
+pub fn ba_flush_now() {
+    if g_ba_flush_cb_set == 1 && g_ba_in_flush == 0 && g_ba_ev_buf.len() > 0 {
+        g_ba_in_flush = 1
+        let _ = g_ba_flush_cb()
+        g_ba_in_flush = 0
+    }
+}
+pub fn buf_closing_inc() { g_buf_closing += 1 }
+pub fn buf_closing_dec() { if g_buf_closing > 0 { g_buf_closing -= 1 } }
+pub fn buf_closing() -> i64 { g_buf_closing }
+pub fn buf_push_on_bytes_tick(b_raw: i64, tick_val: i64, sr: i64, sc: i64, sbyte: i64, old_er: i64, old_ec: i64, old_bytes: i64, new_er: i64, new_ec: i64, new_bytes: i64) {
+    let b = resolve_buf(b_raw)
+    if buf_is_valid(b) == 0 { return }
+    var has_ob: i64 = 0
+    var obi: i64 = 0
+    while obi < g_ba_buf.len() {
+        if g_ba_dead[obi] == 0 && g_ba_buf[obi] == b && V.kind(g_ba_on_bytes[obi]) == VK_FUNC { has_ob = 1; break }
+        obi += 1
+    }
+    if has_ob == 0 { return }
+    g_ba_ev_buf.push(b); g_ba_ev_tick.push(tick_val)
+    g_ba_ev_s.push(sr); g_ba_ev_e.push(old_er); g_ba_ev_ne.push(new_er)
+    g_ba_ev_obytes.push(old_bytes); g_ba_ev_ou32.push(0); g_ba_ev_ou16.push(0)
+    g_ba_ev_sbyte.push(sbyte); g_ba_ev_nbytes.push(new_bytes)
+    g_ba_ev_kind.push(2)
+    g_ba_ev_sc.push(sc); g_ba_ev_oec.push(old_ec); g_ba_ev_nec.push(new_ec)
+    ba_flush_now()
+}
+pub fn buf_push_on_bytes(b_raw: i64, sr: i64, sc: i64, sbyte: i64, old_er: i64, old_ec: i64, old_bytes: i64, new_er: i64, new_ec: i64, new_bytes: i64) {
+    let b = resolve_buf(b_raw)
+    if buf_is_valid(b) == 0 { return }
+    buf_push_on_bytes_tick(b, g_buf_tick[b - 1], sr, sc, sbyte, old_er, old_ec, old_bytes, new_er, new_ec, new_bytes)
+}
+pub fn buf_push_on_lines(b_raw: i64, s: i64, e: i64, ne: i64, obytes: i64) {
+    let b = resolve_buf(b_raw)
+    if buf_is_valid(b) == 0 { return }
+    var has_ol: i64 = 0
+    var obi: i64 = 0
+    while obi < g_ba_buf.len() {
+        if g_ba_dead[obi] == 0 && g_ba_buf[obi] == b && V.kind(g_ba_on_lines[obi]) == VK_FUNC { has_ol = 1; break }
+        obi += 1
+    }
+    if has_ol == 0 { return }
+    g_ba_ev_buf.push(b); g_ba_ev_tick.push(g_buf_tick[b - 1])
+    g_ba_ev_s.push(s); g_ba_ev_e.push(e); g_ba_ev_ne.push(ne)
+    g_ba_ev_obytes.push(obytes); g_ba_ev_ou32.push(0); g_ba_ev_ou16.push(0)
+    g_ba_ev_sbyte.push(0); g_ba_ev_nbytes.push(0)
+    g_ba_ev_kind.push(3)
+    g_ba_ev_sc.push(0); g_ba_ev_oec.push(0); g_ba_ev_nec.push(0)
+    ba_flush_now()
+}
+pub fn ba_queue_detach(b_raw: i64) {
+    let b = resolve_buf(b_raw)
+    if b < 1 || b > g_buf_valid.len() { return }
+    let bi = b - 1
+    var bai: i64 = 0
+    var has_det: i64 = 0
+    while bai < g_ba_buf.len() {
+        if g_ba_dead[bai] == 0 && g_ba_buf[bai] == b {
+            if V.kind(g_ba_on_detach[bai]) == VK_FUNC { has_det = 1 }
+            else if g_ba_chan[bai] > 0 {
+                let da = V.mk_list(); V.tbl_push(da, V.mk_ext(0, b))
+                rpc_ev_push(g_ba_chan[bai], "nvim_buf_detach_event", da)
+                g_ba_dead[bai] = 1
+            }
+        }
+        bai += 1
+    }
+    if has_det == 1 {
+        g_ba_ev_buf.push(b); g_ba_ev_tick.push(g_buf_tick[bi])
+        g_ba_ev_s.push(0); g_ba_ev_e.push(0); g_ba_ev_ne.push(0)
+        g_ba_ev_obytes.push(0); g_ba_ev_ou32.push(0); g_ba_ev_ou16.push(0)
+        g_ba_ev_sbyte.push(0); g_ba_ev_nbytes.push(0)
+        g_ba_ev_kind.push(4); g_ba_ev_sc.push(0); g_ba_ev_oec.push(0); g_ba_ev_nec.push(0)
+    }
+}
 pub fn buf_tick_bump(b_raw: i64) {
     let b = resolve_buf(b_raw)
     if buf_is_valid(b) == 1 { g_buf_tick[b - 1] = g_buf_tick[b - 1] + 1 }
@@ -1730,9 +1839,11 @@ pub fn last_vis_ecol() -> i64 { g_last_vis_ecol }
 pub fn vars_g() -> i64 { g_vars_g }
 pub fn vars_v() -> i64 { g_vars_v }
 pub fn last_err() -> str { g_err_msg }
-pub fn clear_err() { g_err_msg = "" }
+pub fn clear_err() { g_err_msg = ""; g_fn_err_emitted = 0 }
+pub fn fn_err_emitted() -> i64 { g_fn_err_emitted }
 pub fn set_err(s: str) {
     g_err_msg = s
+    if str.len(s) == 0 { g_fn_err_emitted = 0 }
     V.tbl_set_s(g_vars_v, "errmsg", V.mk_str(s))
     g_messages.push(s)
     g_ui_rev += 1
@@ -1747,6 +1858,7 @@ pub fn set_status_msg(s: str) {
 }
 pub fn emit_fn_err(s: str) {
     g_err_msg = s
+    g_fn_err_emitted = 1
     V.tbl_set_s(g_vars_v, "errmsg", V.mk_str(s))
     g_messages.push(s)
     if g_redir_mode != 0 {
@@ -1756,6 +1868,19 @@ pub fn emit_fn_err(s: str) {
     if g_echo_cap_stack.len() > 0 {
         let top = g_echo_cap_stack.len() - 1
         g_echo_cap_stack.set(top, str.concat(g_echo_cap_stack.get(top), str.concat("\n", s)))
+    }
+}
+pub fn emit_err_display(s: str) {
+    g_messages.push(s)
+    if g_redir_mode != 0 {
+        g_redir_buf = str.concat(g_redir_buf, str.concat("\n", s))
+        redir_sync_var()
+    }
+    if g_echo_cap_stack.len() > 0 {
+        let top = g_echo_cap_stack.len() - 1
+        g_echo_cap_stack.set(top, str.concat(g_echo_cap_stack.get(top), str.concat("\n", s)))
+    } else if g_headless == 1 && g_embed == 0 && g_redir_mode == 0 {
+        let _ = pos.write_fd_str(2, str.concat(s, "\n"))
     }
 }
 
@@ -2352,6 +2477,8 @@ pub fn buf_delete_impl(b_raw: i64, force: i64, unload_only: i64, queue_au: i64) 
         return 0
     }
     if unload_only == 1 {
+        ba_queue_detach(b)
+        ba_flush_now()
         g_buf_loaded[bi] = 0
         extmark_on_buf_unload(b)
         return 1
@@ -2383,6 +2510,11 @@ pub fn buf_delete_impl(b_raw: i64, force: i64, unload_only: i64, queue_au: i64) 
         }
         dwi += 1
     }
+    // Fire on_detach strictly BEFORE marking unloaded/invalid and BEFORE BufUnload/BufDelete/BufWipeout!
+    ba_queue_detach(b)
+    buf_closing_inc()
+    ba_flush_now()
+    buf_closing_dec()
     g_buf_valid[bi] = 0
     g_buf_loaded[bi] = 0
     g_buf_listed[bi] = 0
@@ -2430,27 +2562,6 @@ pub fn buf_delete_impl(b_raw: i64, force: i64, unload_only: i64, queue_au: i64) 
         }
         g_chg_file = nc_f; g_chg_row = nc_r; g_chg_col = nc_c; g_chg_ts = nc_t; g_chg_extra = nc_e
         if g_chg_idx > g_chg_row.len() { g_chg_idx = g_chg_row.len() }
-    }
-    // Emit on_detach for any attached Lua/RPC listeners on this wiped buffer
-    var bai: i64 = 0
-    var has_det: i64 = 0
-    while bai < g_ba_buf.len() {
-        if g_ba_dead[bai] == 0 && g_ba_buf[bai] == b {
-            if V.kind(g_ba_on_detach[bai]) == VK_FUNC { has_det = 1 }
-            else if g_ba_chan[bai] > 0 {
-                let da = V.mk_list(); V.tbl_push(da, V.mk_ext(0, b))
-                rpc_ev_push(g_ba_chan[bai], "nvim_buf_detach_event", da)
-                g_ba_dead[bai] = 1
-            }
-        }
-        bai += 1
-    }
-    if has_det == 1 {
-        g_ba_ev_buf.push(b); g_ba_ev_tick.push(g_buf_tick[bi])
-        g_ba_ev_s.push(0); g_ba_ev_e.push(0); g_ba_ev_ne.push(0)
-        g_ba_ev_obytes.push(0); g_ba_ev_ou32.push(0); g_ba_ev_ou16.push(0)
-        g_ba_ev_sbyte.push(0); g_ba_ev_nbytes.push(0)
-        g_ba_ev_kind.push(4); g_ba_ev_sc.push(0); g_ba_ev_oec.push(0); g_ba_ev_nec.push(0)
     }
     let del_afile = g_buf_name.get(bi)
     if queue_au == 1 {
@@ -2668,12 +2779,24 @@ pub fn undo_group_end() {
     g_undo_grp_saved = 0
 }
 
+pub fn undo_join_next() {
+    g_undo_join_next = 1
+}
+
 fn push_undo_entry(bi: i64, start: i64, old_lv: i64, new_lv: i64, crow: i64, ccol: i64) {
     let uid = g_un_buf.len()
     let seq = g_buf_undo_seq[bi] + 1
     g_buf_undo_seq[bi] = seq
     let par = g_buf_undo_cur[bi]
-    if g_undo_grouping == 0 { g_undo_group_id += 1 }
+    if g_undo_grouping == 0 {
+        if g_undo_join_next == 1 && par >= 0 {
+            g_undo_group_id = g_un_group[par]
+            g_undo_join_next = 0
+        } else {
+            g_undo_group_id += 1
+            g_undo_join_next = 0
+        }
+    }
     var sr = crow
     var sc = ccol
     var swant = ccol
@@ -2750,6 +2873,7 @@ fn buf_apply_lines_raw(bi: i64, s: i64, e: i64, rep_lv: i64) {
     let b_id = bi + 1
     var has_lua_ba: i64 = 0
     var bai: i64 = 0
+    if g_ba_suppress_all == 0 {
     while bai < g_ba_buf.len() {
         if g_ba_dead[bai] == 0 && g_ba_buf[bai] == b_id {
             let is_lua_cb = if V.kind(g_ba_on_lines[bai]) == VK_FUNC || V.kind(g_ba_on_bytes[bai]) == VK_FUNC || V.kind(g_ba_on_tick[bai]) == VK_FUNC { 1 } else { 0 }
@@ -2773,6 +2897,7 @@ fn buf_apply_lines_raw(bi: i64, s: i64, e: i64, rep_lv: i64) {
             }
         }
         bai += 1
+    }
     }
     if has_lua_ba == 1 {
         var sbyte: i64 = 0
@@ -2805,18 +2930,22 @@ fn buf_apply_lines_raw(bi: i64, s: i64, e: i64, rep_lv: i64) {
                 ki += 1
             }
         }
-        g_ba_ev_buf.push(b_id)
-        g_ba_ev_tick.push(g_buf_tick[bi])
-        g_ba_ev_s.push(s)
-        g_ba_ev_e.push(e)
-        g_ba_ev_ne.push(s + eff_rep_n)
-        g_ba_ev_obytes.push(obytes)
-        g_ba_ev_ou32.push(ou32)
-        g_ba_ev_ou16.push(ou16)
-        g_ba_ev_sbyte.push(sbyte)
-        g_ba_ev_nbytes.push(nbytes)
-        g_ba_ev_kind.push(if g_ba_suppress_bytes == 1 { 3 } else { 0 })
-        g_ba_ev_sc.push(0); g_ba_ev_oec.push(0); g_ba_ev_nec.push(0)
+        let sup_b = if g_ba_suppress_bytes == 1 || g_ba_ext_suppress_bytes > 0 { 1 } else { 0 }
+        let sup_l = if g_ba_ext_suppress_lines > 0 { 1 } else { 0 }
+        if sup_l == 0 || sup_b == 0 {
+            g_ba_ev_buf.push(b_id)
+            g_ba_ev_tick.push(g_buf_tick[bi])
+            g_ba_ev_s.push(s)
+            g_ba_ev_e.push(e)
+            g_ba_ev_ne.push(s + eff_rep_n)
+            g_ba_ev_obytes.push(obytes)
+            g_ba_ev_ou32.push(ou32)
+            g_ba_ev_ou16.push(ou16)
+            g_ba_ev_sbyte.push(sbyte)
+            g_ba_ev_nbytes.push(nbytes)
+            g_ba_ev_kind.push(if sup_b == 1 { 3 } else if sup_l == 1 { 5 } else { 0 })
+            g_ba_ev_sc.push(0); g_ba_ev_oec.push(0); g_ba_ev_nec.push(0)
+        }
     }
     // Adjust extmarks on line splice (unless buf_set_text handles exact char+line splice)
     let delta = rep_n - (e - s)
@@ -2848,6 +2977,9 @@ fn buf_apply_lines_raw(bi: i64, s: i64, e: i64, rep_lv: i64) {
             if g_win_ccol[wi] > ll { g_win_ccol[wi] = if ll > 0 { ll - 1 } else { 0 } }
         }
         wi += 1
+    }
+    if has_lua_ba == 1 && g_ba_suppress_bytes == 0 && g_ba_suppress_all == 0 {
+        ba_flush_now()
     }
 }
 
@@ -3070,7 +3202,7 @@ pub fn buf_set_text(b_raw: i64, srow: i64, scol: i64, erow: i64, ecol: i64, rep_
         if g_ba_dead[obi] == 0 && g_ba_buf[obi] == b && V.kind(g_ba_on_bytes[obi]) == VK_FUNC { has_ob = 1; break }
         obi += 1
     }
-    if ok == 1 && has_ob == 1 {
+    if ok == 1 && has_ob == 1 && g_ba_ext_suppress_bytes == 0 && g_ba_suppress_all == 0 {
         g_ba_ev_buf.push(b); g_ba_ev_tick.push(g_buf_tick[b - 1])
         g_ba_ev_s.push(sr); g_ba_ev_e.push(old_er_rel); g_ba_ev_ne.push(new_er_rel)
         g_ba_ev_obytes.push(obytes_c); g_ba_ev_ou32.push(0); g_ba_ev_ou16.push(0)
@@ -3078,6 +3210,7 @@ pub fn buf_set_text(b_raw: i64, srow: i64, scol: i64, erow: i64, ecol: i64, rep_
         g_ba_ev_kind.push(2)
         g_ba_ev_sc.push(sc); g_ba_ev_oec.push(old_ec_rel); g_ba_ev_nec.push(new_ec_rel)
     }
+    if ok == 1 && g_ba_suppress_all == 0 { ba_flush_now() }
     ok
 }
 
@@ -3102,26 +3235,67 @@ pub fn buf_undo(b_raw: i64) -> i64 {
     var uid = g_buf_undo_cur[bi]
     if uid < 0 { set_status_msg("Already at oldest change"); return 0 }
     let grp = g_un_group[uid]
+    // Count entries in this undo group
+    var grp_cnt: i64 = 0
+    var scan_u = uid
+    while scan_u >= 0 && g_un_group[scan_u] == grp { grp_cnt += 1; scan_u = g_un_parent[scan_u] }
     var last_r = g_un_row[uid]
     var last_c = g_un_col[uid]
     var last_want = g_un_want[uid]
     var last_voff = g_un_voff[uid]
-    while uid >= 0 && g_un_group[uid] == grp {
-        let st = g_un_start[uid]
-        let old_lv = g_un_old[uid]
-        let new_lv = g_un_new[uid]
-        let new_n = V.tbl_len(new_lv)
+    if grp_cnt > 1 {
+        let pre_lv = g_buf_lines_vid[bi]
+        let pre_n = g_buf_lcnt[bi]
+        g_ba_suppress_all = 1
+        g_buf_hold_tick += 1
+        while uid >= 0 && g_un_group[uid] == grp {
+            let st = g_un_start[uid]
+            let old_lv = g_un_old[uid]
+            let new_lv = g_un_new[uid]
+            let new_n = V.tbl_len(new_lv)
+            g_em_suppress_row_adj = 1
+            g_em_last_uid = -1
+            buf_apply_lines_raw(bi, st, st + new_n, old_lv)
+            g_em_suppress_row_adj = 0
+            extmark_undo_uid(b, uid)
+            last_r = g_un_row[uid]; last_c = g_un_col[uid]
+            last_want = g_un_want[uid]; last_voff = g_un_voff[uid]
+            g_buf_undo_cur[bi] = g_un_parent[uid]
+            uid = g_buf_undo_cur[bi]
+        }
+        g_buf_hold_tick -= 1
+        g_ba_suppress_all = 0
+        let post_lv = g_buf_lines_vid[bi]
+        let post_n = g_buf_lcnt[bi]
+        var pfx: i64 = 0
+        while pfx < pre_n && pfx < post_n && str.eq(V.as_str(V.tbl_get_i(pre_lv, pfx + 1)), V.as_str(V.tbl_get_i(post_lv, pfx + 1))) == 1 { pfx += 1 }
+        var sfx: i64 = 0
+        while pfx + sfx < pre_n && pfx + sfx < post_n && str.eq(V.as_str(V.tbl_get_i(pre_lv, pre_n - sfx)), V.as_str(V.tbl_get_i(post_lv, post_n - sfx))) == 1 { sfx += 1 }
+        let diff_new = V.mk_list()
+        var di = pfx
+        while di < post_n - sfx { V.tbl_push(diff_new, V.tbl_get_i(post_lv, di + 1)); di += 1 }
+        g_buf_lines_vid[bi] = pre_lv; g_buf_lcnt[bi] = pre_n
         g_em_suppress_row_adj = 1
-        g_em_last_uid = -1
-        buf_apply_lines_raw(bi, st, st + new_n, old_lv)
+        buf_apply_lines_raw(bi, pfx, pre_n - sfx, diff_new)
         g_em_suppress_row_adj = 0
-        extmark_undo_uid(b, uid)
-        last_r = g_un_row[uid]
-        last_c = g_un_col[uid]
-        last_want = g_un_want[uid]
-        last_voff = g_un_voff[uid]
-        g_buf_undo_cur[bi] = g_un_parent[uid]
-        uid = g_buf_undo_cur[bi]
+    } else {
+        while uid >= 0 && g_un_group[uid] == grp {
+            let st = g_un_start[uid]
+            let old_lv = g_un_old[uid]
+            let new_lv = g_un_new[uid]
+            let new_n = V.tbl_len(new_lv)
+            g_em_suppress_row_adj = 1
+            g_em_last_uid = -1
+            buf_apply_lines_raw(bi, st, st + new_n, old_lv)
+            g_em_suppress_row_adj = 0
+            extmark_undo_uid(b, uid)
+            last_r = g_un_row[uid]
+            last_c = g_un_col[uid]
+            last_want = g_un_want[uid]
+            last_voff = g_un_voff[uid]
+            g_buf_undo_cur[bi] = g_un_parent[uid]
+            uid = g_buf_undo_cur[bi]
+        }
     }
     let cur_seq = if g_buf_undo_cur[bi] >= 0 { g_un_seq[g_buf_undo_cur[bi]] } else { 0 }
     let is_mod = if cur_seq == g_buf_save_seq[bi] { 0 } else { 1 }
@@ -3152,25 +3326,64 @@ pub fn buf_redo(b_raw: i64) -> i64 {
     }
     if nxt < 0 { set_status_msg("Already at newest change"); return 0 }
     let grp = g_un_group[nxt]
+    var grp_cnt: i64 = 0
+    var scan_n = nxt
+    while scan_n >= 0 && g_un_group[scan_n] == grp { grp_cnt += 1; scan_n = g_un_alt_next[scan_n] }
     var last_r = g_un_row[nxt]
     var last_c = g_un_col[nxt]
     var last_want = g_un_want[nxt]
     var last_voff = g_un_voff[nxt]
-    while nxt >= 0 && g_un_group[nxt] == grp {
-        let st = g_un_start[nxt]
-        let old_lv = g_un_old[nxt]
-        let new_lv = g_un_new[nxt]
+    if grp_cnt > 1 {
+        let pre_lv = g_buf_lines_vid[bi]
+        let pre_n = g_buf_lcnt[bi]
+        g_ba_suppress_all = 1
+        g_buf_hold_tick += 1
+        while nxt >= 0 && g_un_group[nxt] == grp {
+            let st = g_un_start[nxt]
+            let old_lv = g_un_old[nxt]
+            let new_lv = g_un_new[nxt]
+            g_em_suppress_row_adj = 1
+            g_em_last_uid = -1
+            buf_apply_lines_raw(bi, st, st + V.tbl_len(old_lv), new_lv)
+            g_em_suppress_row_adj = 0
+            extmark_redo_uid(b, nxt)
+            g_buf_undo_cur[bi] = nxt
+            last_r = g_un_row[nxt]; last_c = g_un_col[nxt]
+            last_want = g_un_want[nxt]; last_voff = g_un_voff[nxt]
+            nxt = g_un_alt_next[nxt]
+        }
+        g_buf_hold_tick -= 1
+        g_ba_suppress_all = 0
+        let post_lv = g_buf_lines_vid[bi]
+        let post_n = g_buf_lcnt[bi]
+        var pfx: i64 = 0
+        while pfx < pre_n && pfx < post_n && str.eq(V.as_str(V.tbl_get_i(pre_lv, pfx + 1)), V.as_str(V.tbl_get_i(post_lv, pfx + 1))) == 1 { pfx += 1 }
+        var sfx: i64 = 0
+        while pfx + sfx < pre_n && pfx + sfx < post_n && str.eq(V.as_str(V.tbl_get_i(pre_lv, pre_n - sfx)), V.as_str(V.tbl_get_i(post_lv, post_n - sfx))) == 1 { sfx += 1 }
+        let diff_new = V.mk_list()
+        var di = pfx
+        while di < post_n - sfx { V.tbl_push(diff_new, V.tbl_get_i(post_lv, di + 1)); di += 1 }
+        g_buf_lines_vid[bi] = pre_lv; g_buf_lcnt[bi] = pre_n
         g_em_suppress_row_adj = 1
-        g_em_last_uid = -1
-        buf_apply_lines_raw(bi, st, st + V.tbl_len(old_lv), new_lv)
+        buf_apply_lines_raw(bi, pfx, pre_n - sfx, diff_new)
         g_em_suppress_row_adj = 0
-        extmark_redo_uid(b, nxt)
-        g_buf_undo_cur[bi] = nxt
-        last_r = g_un_row[nxt]
-        last_c = g_un_col[nxt]
-        last_want = g_un_want[nxt]
-        last_voff = g_un_voff[nxt]
-        nxt = g_un_alt_next[nxt]
+    } else {
+        while nxt >= 0 && g_un_group[nxt] == grp {
+            let st = g_un_start[nxt]
+            let old_lv = g_un_old[nxt]
+            let new_lv = g_un_new[nxt]
+            g_em_suppress_row_adj = 1
+            g_em_last_uid = -1
+            buf_apply_lines_raw(bi, st, st + V.tbl_len(old_lv), new_lv)
+            g_em_suppress_row_adj = 0
+            extmark_redo_uid(b, nxt)
+            g_buf_undo_cur[bi] = nxt
+            last_r = g_un_row[nxt]
+            last_c = g_un_col[nxt]
+            last_want = g_un_want[nxt]
+            last_voff = g_un_voff[nxt]
+            nxt = g_un_alt_next[nxt]
+        }
     }
     let cur_seq = g_un_seq[g_buf_undo_cur[bi]]
     let is_mod = if cur_seq == g_buf_save_seq[bi] { 0 } else { 1 }
@@ -3285,12 +3498,31 @@ pub fn normalize_path(p_in: str) -> str {
     sb.finish()
 }
 
+pub fn is_uri_scheme(s: str) -> i64 {
+    let n = str.len(s)
+    if n < 4 { return 0 }
+    let c0 = str.byte_at(s, 0)
+    if !((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)) { return 0 }
+    var i: i64 = 1
+    while i + 2 < n {
+        let c = str.byte_at(s, i)
+        if c == 58 {
+            return if str.byte_at(s, i + 1) == 47 && str.byte_at(s, i + 2) == 47 { 1 } else { 0 }
+        }
+        if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46) {
+            return 0
+        }
+        i += 1
+    }
+    0
+}
+
 pub fn buf_set_name(b_raw: i64, nm: str) {
     let b = resolve_buf(b_raw)
     if buf_is_valid(b) == 0 { return }
-    var clean_nm = if str.len(nm) > 0 && str.byte_at(nm, 0) == 47 && str.starts_with(nm, "term://") == 0 { normalize_path(nm) } else { nm }
+    var clean_nm = if str.len(nm) > 0 && str.byte_at(nm, 0) == 47 && is_uri_scheme(nm) == 0 { normalize_path(nm) } else { nm }
     // Preserve trailing '/' on directory buffer names (e.g. nvim.dir ":file /path/to/dir/")
-    if str.len(clean_nm) > 1 && str.byte_at(clean_nm, str.len(clean_nm) - 1) != 47 {
+    if is_uri_scheme(clean_nm) == 0 && str.len(clean_nm) > 1 && str.byte_at(clean_nm, str.len(clean_nm) - 1) != 47 {
         if (str.len(nm) > 1 && str.byte_at(nm, str.len(nm) - 1) == 47) || pos.stat_kind(clean_nm) == 2 {
             clean_nm = str.concat(clean_nm, "/")
         }
@@ -3553,6 +3785,37 @@ pub fn ba_utf_sizes(i: i64) -> i64 { g_ba_utf_sizes[i] }
 pub fn ba_dead(i: i64) -> i64 { g_ba_dead[i] }
 pub fn ba_kill(i: i64) { g_ba_dead[i] = 1 }
 pub fn ba_ev_count() -> i64 { g_ba_ev_buf.len() }
+pub fn ba_ev_pop_detach(out: Vec[i64]) -> i64 {
+    let n = g_ba_ev_buf.len()
+    var idx: i64 = 0
+    while idx < n {
+        if g_ba_ev_kind[idx] == 4 {
+            out[0] = g_ba_ev_buf[idx]; out[1] = g_ba_ev_tick[idx]
+            out[2] = g_ba_ev_s[idx]; out[3] = g_ba_ev_e[idx]; out[4] = g_ba_ev_ne[idx]
+            if out.len() >= 14 {
+                out[5] = g_ba_ev_obytes[idx]; out[6] = g_ba_ev_ou32[idx]; out[7] = g_ba_ev_ou16[idx]
+                out[8] = g_ba_ev_sbyte[idx]; out[9] = g_ba_ev_nbytes[idx]; out[10] = 4
+                out[11] = g_ba_ev_sc[idx]; out[12] = g_ba_ev_oec[idx]; out[13] = g_ba_ev_nec[idx]
+            }
+            var k = idx + 1
+            while k < n {
+                g_ba_ev_buf[k - 1] = g_ba_ev_buf[k]; g_ba_ev_tick[k - 1] = g_ba_ev_tick[k]
+                g_ba_ev_s[k - 1] = g_ba_ev_s[k]; g_ba_ev_e[k - 1] = g_ba_ev_e[k]; g_ba_ev_ne[k - 1] = g_ba_ev_ne[k]
+                g_ba_ev_obytes[k - 1] = g_ba_ev_obytes[k]; g_ba_ev_ou32[k - 1] = g_ba_ev_ou32[k]; g_ba_ev_ou16[k - 1] = g_ba_ev_ou16[k]
+                g_ba_ev_sbyte[k - 1] = g_ba_ev_sbyte[k]; g_ba_ev_nbytes[k - 1] = g_ba_ev_nbytes[k]; g_ba_ev_kind[k - 1] = g_ba_ev_kind[k]
+                g_ba_ev_sc[k - 1] = g_ba_ev_sc[k]; g_ba_ev_oec[k - 1] = g_ba_ev_oec[k]; g_ba_ev_nec[k - 1] = g_ba_ev_nec[k]
+                k += 1
+            }
+            let _ = g_ba_ev_buf.pop(); let _ = g_ba_ev_tick.pop(); let _ = g_ba_ev_s.pop(); let _ = g_ba_ev_e.pop(); let _ = g_ba_ev_ne.pop()
+            let _ = g_ba_ev_obytes.pop(); let _ = g_ba_ev_ou32.pop(); let _ = g_ba_ev_ou16.pop()
+            let _ = g_ba_ev_sbyte.pop(); let _ = g_ba_ev_nbytes.pop(); let _ = g_ba_ev_kind.pop()
+            let _ = g_ba_ev_sc.pop(); let _ = g_ba_ev_oec.pop(); let _ = g_ba_ev_nec.pop()
+            return 1
+        }
+        idx += 1
+    }
+    0
+}
 pub fn ba_ev_pop(out: Vec[i64]) -> i64 {
     if g_ba_ev_buf.len() == 0 { return 0 }
     out[0] = g_ba_ev_buf[0]
@@ -3908,8 +4171,13 @@ fn win_apply_float_geom(wi: i64) {
     }
     var wy = base_y + fr
     var wx = base_x + fc
-    if str.contains(anc, "S") == 1 { wy = wy - g_win_h[wi] }
-    if str.contains(anc, "E") == 1 { wx = wx - g_win_w[wi] }
+    let bv = V.tbl_get_s(c, "border")
+    let bstr = if V.kind(bv) == VK_STR { V.raw_str(bv) } else { "" }
+    let has_b = if (str.len(bstr) > 0 && str.eq(bstr, "none") == 0) || V.kind(bv) == VK_TABLE { 1 } else { 0 }
+    let outer_h = g_win_h[wi] + has_b * 2
+    let outer_w = g_win_w[wi] + has_b * 2
+    if str.contains(anc, "S") == 1 { wy = wy - outer_h }
+    if str.contains(anc, "E") == 1 { wx = wx - outer_w }
     if wy < 0 { wy = 0 }
     if wx < 0 { wx = 0 }
     g_win_y[wi] = wy
@@ -4057,10 +4325,16 @@ pub fn set_cur_win(w_raw: i64) -> i64 {
     let w = resolve_win(w_raw)
     if win_is_valid(w) == 0 { return 0 }
     let old_w = g_cur_win
+    let old_b = if win_is_valid(old_w) == 1 { g_win_buf[old_w - 1000] } else { 0 }
+    let new_b = g_win_buf[w - 1000]
     let old_eff = if w != old_w { effective_cwd() } else { "" }
-    if w != old_w && g_noautocmd_depth == 0 && win_is_valid(old_w) == 1 && has_autocmd_for("WinLeave") == 1 {
-        let ob = g_win_buf[old_w - 1000]
-        au_ev_push("WinLeave", buf_get_name(ob), ob, 0)
+    if w != old_w && g_noautocmd_depth == 0 && win_is_valid(old_w) == 1 {
+        if old_b != new_b && old_b > 0 && has_autocmd_for("BufLeave") == 1 {
+            au_ev_push("BufLeave", buf_get_name(old_b), old_b, 0)
+        }
+        if has_autocmd_for("WinLeave") == 1 {
+            au_ev_push("WinLeave", buf_get_name(old_b), old_b, 0)
+        }
     }
     if w != g_cur_win { g_prev_win = g_cur_win; g_ui_rev += 1 }
     g_cur_win = w
@@ -4069,9 +4343,14 @@ pub fn set_cur_win(w_raw: i64) -> i64 {
     V.tbl_set_s(g_vars_g, "actual_curwin", V.mk_int(w))
     V.tbl_set_s(g_vars_g, "statusline_winid", V.mk_int(w))
     if w != old_w {
-        if g_noautocmd_depth == 0 && has_autocmd_for("WinEnter") == 1 {
-            let nb = g_win_buf[w - 1000]
-            au_ev_push("WinEnter", buf_get_name(nb), nb, 0)
+        if g_noautocmd_depth == 0 {
+            let nbn = buf_get_name(new_b)
+            if has_autocmd_for("WinEnter") == 1 {
+                au_ev_push("WinEnter", nbn, new_b, 0)
+            }
+            if old_b != new_b && has_autocmd_for("BufEnter") == 1 {
+                au_ev_push("BufEnter", nbn, new_b, 0)
+            }
         }
         check_dir_changed_transition(old_eff, 1)
     }
@@ -4221,8 +4500,7 @@ pub fn tab_open(b_raw: i64, enter: i64) -> i64 {
     t
 }
 
-pub fn tab_open_with_file(file_path: str) -> i64 {
-    let b = buf_create(1, 0)
+pub fn tab_open_pre(file_path: str) -> i64 {
     let old_tab = g_cur_tab
     let old_w = g_cur_win
     let old_b = cur_buf()
@@ -4235,7 +4513,8 @@ pub fn tab_open_with_file(file_path: str) -> i64 {
     if tab_is_valid(old_tab) == 1 && str.len(g_tab_dir.get(old_tab - 1)) > 0 {
         g_tab_dir.set(t - 1, g_tab_dir.get(old_tab - 1))
     }
-    let w = win_create_raw(t, b, 0)
+    // Neovim creates new tab initially holding old_b when TabNew fires, then switches to new buffer!
+    let w = win_create_raw(t, old_b, 0)
     if win_is_valid(old_w) == 1 && str.len(g_win_dir.get(old_w - 1000)) > 0 {
         g_win_dir.set(w - 1000, g_win_dir.get(old_w - 1000))
     }
@@ -4247,14 +4526,31 @@ pub fn tab_open_with_file(file_path: str) -> i64 {
     g_cur_tab = t
     g_cur_win = w
     win_layout_recompute()
-    if str.len(file_path) > 0 { let _ = buf_load_file(b, file_path) }
     check_dir_changed_transition(old_eff, 0)
+    if g_noautocmd_depth == 0 && has_autocmd_for("TabNew") == 1 {
+        au_ev_push("TabNew", file_path, old_b, 0)
+    }
+    t
+}
+
+pub fn tab_open_post(file_path: str) {
+    let b = buf_create(1, 0)
+    let w = g_cur_win
+    if win_is_valid(w) == 1 {
+        g_win_buf[w - 1000] = b
+        g_win_crow[w - 1000] = 1; g_win_ccol[w - 1000] = 0; g_win_top[w - 1000] = 1
+    }
+    if str.len(file_path) > 0 { let _ = buf_load_file(b, file_path) }
     if g_noautocmd_depth == 0 {
         let fnm = buf_get_name(b)
-        if has_autocmd_for("TabNew") == 1 { au_ev_push("TabNew", fnm, b, 0) }
         if has_autocmd_for("TabEnter") == 1 { au_ev_push("TabEnter", fnm, b, 0) }
         if has_autocmd_for("TabNewEntered") == 1 { au_ev_push("TabNewEntered", fnm, b, 0) }
     }
+}
+
+pub fn tab_open_with_file(file_path: str) -> i64 {
+    let t = tab_open_pre(file_path)
+    tab_open_post(file_path)
     t
 }
 
@@ -4685,7 +4981,27 @@ fn find_anchor_win(tab: i64, target_raw: i64) -> i64 {
 //   after_in: 0 = before (left/above), 1 = after (right/below), -1 = check splitright/splitbelow option
 //   req_sz: >0 requests explicit width (vert==1) or height (vert==0) for the new window
 pub fn win_split_tree_sized(vert: i64, scope: i64, after_in: i64, target_raw: i64, b_raw: i64, enter: i64, req_sz: i64) -> i64 {
+    if g_buf_closing > 0 {
+        set_err("E1159: Cannot split a window when closing the buffer")
+        return 0
+    }
     let tab = g_cur_tab
+    let anchor_chk = find_anchor_win(tab, target_raw)
+    if anchor_chk >= 1000 && g_win_is_float[anchor_chk - 1000] == 0 {
+        let awi = anchor_chk - 1000
+        if vert == 0 && g_win_h[awi] <= 1 {
+            // Check if total normal windows already exhaust available screen rows (E36: Not enough room)
+            let nw_c = tab_normal_win_count(tab)
+            let ls_c = V.as_int(get_option_val("laststatus", 0, 0))
+            let per_sl_c = if ls_c == 2 || ls_c == 1 { 1 } else { 0 }
+            let ch_c = V.as_int(get_option_val("cmdheight", 3, tab))
+            let avail_r = g_screen_rows - (if ch_c >= 0 { ch_c } else { 1 }) - (if ls_c == 3 { 1 } else { 0 })
+            if (nw_c + 1) * (1 + per_sl_c) > avail_r {
+                set_err("E36: Not enough room")
+                return 0
+            }
+        }
+    }
     let b = if b_raw > 0 && buf_is_valid(b_raw) == 1 { b_raw } else { cur_buf() }
     var after = after_in
     if after < 0 {
@@ -4707,8 +5023,15 @@ pub fn win_split_tree_sized(vert: i64, scope: i64, after_in: i64, target_raw: i6
     let wi = w - 1000
     // Neovim splits inherit window-local options (winbar, number, wrap, cursorline, winhighlight, etc.) and win_dir from anchor window
     if anchor >= 1000 && win_is_valid(anchor) == 1 {
-        g_win_opts[wi] = V.deepcopy(g_win_opts[anchor - 1000])
-        g_win_dir.set(wi, g_win_dir.get(anchor - 1000))
+        let ai = anchor - 1000
+        g_win_opts[wi] = V.deepcopy(g_win_opts[ai])
+        g_win_dir.set(wi, g_win_dir.get(ai))
+        if g_win_buf[ai] == b {
+            g_win_crow[wi] = g_win_crow[ai]
+            g_win_ccol[wi] = g_win_ccol[ai]
+            g_win_want[wi] = g_win_want[ai]
+            g_win_top[wi] = g_win_top[ai]
+        }
     }
     g_win_split_dir[wi] = vert
     let leaf = lt_alloc(LT_LEAF, w)
@@ -5093,6 +5416,15 @@ pub fn win_move_to_new_tab(w_raw: i64) -> i64 {
     g_cur_tab = t
     g_cur_win = w
     win_layout_recompute()
+    g_ui_rev += 1
+    if g_noautocmd_depth == 0 {
+        let b = g_win_buf[wi]
+        let bnm = buf_get_name(b)
+        if has_autocmd_for("TabLeave") == 1 { au_ev_push("TabLeave", bnm, b, 0) }
+        if has_autocmd_for("TabNew") == 1 { au_ev_push("TabNew", bnm, b, 0) }
+        if has_autocmd_for("TabEnter") == 1 { au_ev_push("TabEnter", bnm, b, 0) }
+        if has_autocmd_for("TabNewEntered") == 1 { au_ev_push("TabNewEntered", bnm, b, 0) }
+    }
     t
 }
 
@@ -5111,7 +5443,13 @@ pub fn win_close(w_raw: i64, force: i64) -> i64 {
     if g_win_is_float[wi] == 0 && g_win_node[wi] >= 0 {
         let leaf = g_win_node[wi]
         let sib = if g_lt_prev[leaf] >= 0 { g_lt_prev[leaf] } else { g_lt_next[leaf] }
-        if sib >= 0 { next_w = lt_first_leaf_win(sib) }
+        if sib >= 0 {
+            if g_lt_kind[sib] != LT_LEAF && g_prev_win != w && win_is_valid(g_prev_win) == 1 && g_win_tab[g_prev_win - 1000] == tab && g_win_is_float[g_prev_win - 1000] == 0 {
+                next_w = g_prev_win
+            } else {
+                next_w = lt_first_leaf_win(sib)
+            }
+        }
         lt_unlink(tab, leaf)
         g_lt_kind[leaf] = -1
         g_win_node[wi] = -1
@@ -8194,6 +8532,7 @@ pub fn autocmd_create(events_vid: i64, opts_vid: i64) -> i64 {
     g_au_next_id += 1
     var ei: i64 = 0
     while ei < evs.len() {
+        if g_cm_win == 0 && str.eq(evs.get(ei), "CursorMoved") == 1 { cm_sync() }
         var pi: i64 = 0
         while pi < pats.len() {
             g_au_id.push(id); g_au_group.push(grp); g_au_event.push(evs.get(ei))
@@ -8612,6 +8951,10 @@ fn el_sync_buf(owner: i64) {
             V.tbl_push(lines, V.mk_str(str.concat(fnm, str.concat("|", str.concat(loc, str.concat("| ", txt))))))
             i += 1
         }
+    }
+    if V.tbl_len(lines) == 0 && buf_line_count(b) == 1 && str.len(buf_get_line(b, 0)) == 0 {
+        buf_set_modified(b, 0)
+        return
     }
     if V.tbl_len(lines) == 0 { V.tbl_push(lines, V.mk_str("")) }
     let _ = buf_set_lines(b, 0, -1, lines, 0)
