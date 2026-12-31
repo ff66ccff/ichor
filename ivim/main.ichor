@@ -30,7 +30,7 @@ const VK_INT: i64 = 3
 const VK_STR: i64 = 5
 
 fn print_version() {
-    println("ivim 0.21.1 (Neovim v0.13.0 API Level 15 compatible)")
+    println("ivim 0.22.0 (Neovim v0.13.0 API Level 15 compatible)")
     println("Build type: Release")
     println("LuaJIT 2.1.1795877850 + Pure-Ichor FFI (require('ffi'))")
     println("Implementation: 100% Pure Ichor (0% C, 0% Go, 0% Rust, 0% Python, 0% Lua)")
@@ -313,6 +313,11 @@ pub fn main() -> i64 {
         if str.eq(a, "--remote-send") == 1 && ai + 1 < argc { remote_mode = "send"; remote_arg = sys.arg(ai + 1); ai += 2; continue }
         if str.eq(a, "--remote-expr") == 1 && ai + 1 < argc { remote_mode = "expr"; remote_arg = sys.arg(ai + 1); ai += 2; continue }
         if str.eq(a, "--startuptime") == 1 && ai + 1 < argc { startuptime_file = sys.arg(ai + 1); ai += 2; continue }
+        if str.eq(a, "--") == 1 {
+            ai += 1
+            while ai < argc { files.push(sys.arg(ai)); ai += 1 }
+            break
+        }
         if str.starts_with(a, "+") == 1 {
             let rest = str.slice(a, 1, str.len(a))
             post_cmds.push(if str.len(rest) == 0 { "$" } else { rest })
@@ -321,6 +326,14 @@ pub fn main() -> i64 {
         files.push(a)
         ai += 1
     }
+
+    // Set mode flags BEFORE ENG.init() so defaults.lua sees real headless/embed/TUI state!
+    ST.init()
+    ST.set_headless(headless)
+    ST.set_embed(embed)
+    ST.set_ex_script(ex_mode)
+    let early_raw_tty = if headless == 0 && embed == 0 && ex_mode == 0 && str.len(server_addr) == 0 && str.len(lua_script) == 0 && pos.isatty(0) == 1 && pos.isatty(1) == 1 { 1 } else { 0 }
+    if early_raw_tty == 1 { let _ = pos.term_enter_raw(0) }
 
     // Initialize full Neovim v0.13.0 engine
     ENG.init()
@@ -332,8 +345,9 @@ pub fn main() -> i64 {
     V.tbl_set_s(ST.vars_v(), "argv", v_argv)
     let v_argf = V.mk_list()
     var afi: i64 = 0
-    while afi < files.len() { V.tbl_push(v_argf, V.mk_str(files.get(afi))); afi += 1 }
+    while afi < files.len() { V.tbl_push(v_argf, V.mk_str(AC.fnamemodify(files.get(afi), ":p"))); afi += 1 }
     V.tbl_set_s(ST.vars_v(), "argf", v_argf)
+    V.tbl_set_s(ST.vars_v(), "startreason", V.mk_str("normal"))
     if verbose_cli >= 0 {
         let _ = ST.set_option_val("verbose", V.mk_int(verbose_cli), 0, 0, "set")
     }
@@ -348,9 +362,6 @@ pub fn main() -> i64 {
             let _ = ST.set_option_val("runtimepath", V.mk_str(vr), 0, 0, "set")
         }
     }
-    ST.set_headless(headless)
-    ST.set_embed(embed)
-    ST.set_ex_script(ex_mode)
     ST.set_cli_files(files)
     if headless == 0 && embed == 0 && ex_mode == 0 && pos.isatty(1) == 1 {
         UI.tui_refresh_size()
@@ -509,7 +520,10 @@ pub fn main() -> i64 {
     // 5. Execution Mode Dispatch
     if embed == 1 {
         if ST.is_running() == 1 { RPC.run_embed_loop() }
+        ST.set_running(1)
         ENG.exec_autocmds(V.mk_str("VimLeavePre"), V.mk_empty_dict())
+        ENG.exec_autocmds(V.mk_str("VimLeave"), V.mk_empty_dict())
+        ST.set_running(0)
         RPC.listen_cleanup()
         return ST.exit_code()
     }
@@ -522,7 +536,10 @@ pub fn main() -> i64 {
                 let _ = ENG.exec_ex_script(script)
             }
         }
+        ST.set_running(1)
         ENG.exec_autocmds(V.mk_str("VimLeavePre"), V.mk_empty_dict())
+        ENG.exec_autocmds(V.mk_str("VimLeave"), V.mk_empty_dict())
+        ST.set_running(0)
         RPC.listen_cleanup()
         return ST.exit_code()
     }
@@ -534,7 +551,10 @@ pub fn main() -> i64 {
                 let _ = RPC.poll_and_service(50, 0)
             }
         }
+        ST.set_running(1)
         ENG.exec_autocmds(V.mk_str("VimLeavePre"), V.mk_empty_dict())
+        ENG.exec_autocmds(V.mk_str("VimLeave"), V.mk_empty_dict())
+        ST.set_running(0)
         if auto_shada == 1 { let _ = ST.shada_write("", 0) }
         ST.term_cleanup_all()
         ENG.cleanup_async_procs()
@@ -575,8 +595,11 @@ pub fn main() -> i64 {
                 UI.tui_render(0)
             }
 
-            // Fire UIEnter and interleave scheduled/timer/terminal work with instant keystroke responsiveness!
-            ENG.exec_autocmds(V.mk_str("UIEnter"), V.mk_empty_dict())
+            // Fire UIEnter with chan=0 for the built-in TUI and interleave scheduled/timer/terminal work!
+            let uie_o = V.mk_empty_dict()
+            let uie_d = V.mk_empty_dict(); V.tbl_set_s(uie_d, "chan", V.mk_int(0))
+            V.tbl_set_s(uie_o, "data", uie_d)
+            ENG.exec_autocmds(V.mk_str("UIEnter"), uie_o)
             let init_work = ENG.flush_scheduled_budget(20)
             let init_term = ST.term_poll_all()
             if init_work > 0 || init_term > 0 {
@@ -596,6 +619,8 @@ pub fn main() -> i64 {
                     let raw = pos.read_fd(0, 4096)
                     if raw.len() <= 0 { break }
                     dispatch_sgr_mouse(raw)
+                    let tr_h = ENG.process_tui_raw_input(raw)
+                    if tr_h > 0 { UI.mark_dirty(); need_stl = 1 }
                     let keys = U.decode_term_input(raw)
                     if str.len(keys) > 0 {
                         ST.input_push(keys)
@@ -650,10 +675,14 @@ pub fn main() -> i64 {
         }
     }
 
+    ST.set_running(1)
     ENG.exec_autocmds(V.mk_str("VimLeavePre"), V.mk_empty_dict())
+    ENG.exec_autocmds(V.mk_str("VimLeave"), V.mk_empty_dict())
+    ST.set_running(0)
     if auto_shada == 1 { let _ = ST.shada_write("", 0) }
     ST.term_cleanup_all()
     ENG.cleanup_async_procs()
     RPC.listen_cleanup()
+    if early_raw_tty == 1 { let _ = pos.term_leave_raw(0) }
     ST.exit_code()
 }

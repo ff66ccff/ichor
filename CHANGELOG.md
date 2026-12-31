@@ -4,6 +4,39 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.22.0] - 2027-01-01
+
+### Summary — `ivim`: Neovim v0.13.0 Parity Milestone (**195 / 492 Specs 100% PASS**, `+39` Net New Passing Specs, `0` Regressions)
+
+Completed Waves 65a–65i of upstream Neovim v0.13.0 functional test parity across pure-Ichor `ivim` (`13` `.ichor` files, `0%` C / Go / Rust / Python / Lua), adding **`+39` newly 100%-passing upstream specs** (`156 -> 195 / 492`) with **zero regressions**:
+
+- **Live `vim.on_key` / `vim._on_key` Integration & LSP On-Type Formatting ([`ivim/engine.ichor`](ivim/engine.ichor), [`ivim/normal.ichor`](ivim/normal.ichor), [`ivim/state.ichor`](ivim/state.ichor))**:
+  - Wired `vim._core.editor`'s `vim.on_key` / `vim._on_key(key, typed)` directly into `ivim`'s key dispatch loop with an O(1) active-listener counter, non-reentrancy guard, empty-string key-discard support, and insert-mode coalescing bypass, plus `flush_scheduled()` in `post_feed_keys_flush()`. Unlocks `plugin/lsp/on_type_formatting_spec.lua` (`4/4`) and all `vim.on_key`-based runtime modules (`ui2`, LSP, plugins).
+- **TUI Startup, Terminal Emulation, Scrollback & RPC Redraw Parity ([`ivim/main.ichor`](ivim/main.ichor), [`ivim/state.ichor`](ivim/state.ichor), [`ivim/rpc.ichor`](ivim/rpc.ichor), [`ivim/ui.ichor`](ivim/ui.ichor), [`ivim/vimscript.ichor`](ivim/vimscript.ichor), [`ivim/api_core.ichor`](ivim/api_core.ichor))**:
+  - Entered raw terminal mode before `ENG.init()`/`defaults.lua`, wired `nvim_ui_send` to stdout, added DSR `5n` → `ESC[0n` reply, `HB_WAIT`/`HB_WAIT_POLL` TUI stdin `TermResponse`/`FocusGained`/`FocusLost` polling, and `checktime` status-message preservation (`autocmd/focus_spec.lua` `1/1`, `terminal/api_spec.lua` `1/1`).
+  - Added OSC `0`/`2`/`7`/`10`/`11` `b:term_title` + `TermRequest` (BEL/ST terminator matching and deleted-buffer safety, `terminal/parser_spec.lua` `6/6`), `:edit term://...` URI parsing with `TermOpen` firing before PTY drain, O(1) per-terminal scrollback ring respecting buffer-local `&scrollback`, `TermClose` `v:event.status` + `ev.data.pos`, and `[Process exited N]` rendering (`terminal/edit_spec.lua` `2/2`).
+  - Fixed `--embed` `run_embed_loop()` dropping terminal/timer redraws when `poll_timers_and_procs()` drained output right after an RPC request, and refined `tui_render` trailing-space clearing so both `~` EndOfBuffer lines and highlighted `ModeMsg` (`recording @a`) match upstream identically.
+- **Ichor `\xHH` Byte-Escape Audit & Visual-Block / Control-Char Fixes ([`ivim/api_core.ichor`](ivim/api_core.ichor), [`ivim/normal.ichor`](ivim/normal.ichor), [`ivim/state.ichor`](ivim/state.ichor), [`ivim/ui.ichor`](ivim/ui.ichor), [`ivim/engine.ichor`](ivim/engine.ichor), [`ivim/vimscript.ichor`](ivim/vimscript.ichor))**:
+  - Replaced literal `\x1b`, `\x7f`, `\x16`, `\x08`, `\x14` escapes (which Ichor treats literally) with `U.utf8_encode(...)` / byte checks across terminal sequences, Visual Block (`<C-v>`) mode recognition, and `".` register `<BS>`/`<C-t>` handling.
+- **Vimscript, Ex Commands, Autocmds, Regex, Diff & Syntax Parity ([`ivim/vimscript.ichor`](ivim/vimscript.ichor), [`ivim/regex.ichor`](ivim/regex.ichor), [`ivim/lua_vm.ichor`](ivim/lua_vm.ichor), [`ivim/options.ichor`](ivim/options.ichor))**:
+  - **Ex Commands & Autocmds**: Full `exists()` (`##Event`, `&g:`/`&l:`/`+opt`, `*func`, `:cmd` 1/2/3, `{curly}`, `<SNR>`, autoload vars), `fullcommand()` minimum-prefix rules, `:lsp`/`:log` via `vim._core.ex_cmd`, int32 overflow errors (`#5555`), `:bunload`/`:bdelete`/`:bwipeout` range buffer targets + window closing/reloading + `E203` on `BufWritePre`, `VimLeave`/`VimLeavePre` execution on all exit paths, `flush_pending_autocmds()` `g_au_no_nest` reentrancy guard (preserving queued `DirChanged` after `DirChangedPre`), `[range]windo`/`[count]close`/`noequalalways` `winfixwidth`/`winfixheight`, `:marks`, `:digraphs` + `-- More --`, `:syntax keyword`/`iskeyword` + `synID()`, `:highlight clear`/validation, `:retab`, `:trust`, `:mkview`, `:grep`, `:ls`, `:options` + `search(pat, flags)`.
+  - **Regex & Editing**: `&nomagic` default magic propagation (`RX.set_default_magic`), operator-pending `/` and `?` search motions (`dv?bar?`) with pre-motion undo cursor restoration, `<C-R>=` in cmdline mode, `cc`/`2cc` `&autoindent`, `:execute` multi-arg joining, `:yank [reg]` uppercase append, and `getchar([expr[, opts]])` `--embed` deferred input wakeup.
+  - **Lua VM & `vim.diff`**: Patience diff algorithm + `on_hunk` error propagation + bytecode dump/undump source/strip preservation (`lua/xdiff_spec.lua` `7/7`), plus `lua/ffi_spec.lua` and `lua/rpc_spec.lua`.
+- **Verification**:
+  - **12/12 internal conformance layers** (`mote`), **clean killpg-isolated 492-spec sweep** (`mote`, `-j 3`, `20s` timeout, `0` orphan processes) + targeted verification of all 4 previously-regressed/flaky specs (`dirchanged_spec` `11/11`, `recording_spec` `7/7`, `semantic_tokens_spec` `30/30`, `shada_spec` `21/21`): **`195 / 492` specs 100% PASS (`+39` net new, `0` regressions)**, including:
+    `autocmd/{focus,optionset}`, `editor/{ftplugin,xxd}`, `ex_cmds/{digraphs,excmd,grep,highlight,ls,marks,mkview,retab,syntax,trust,wincmd}`, `legacy/{002,005,008,018,023,026,043,056,060,065,067,search_mbyte}`, `lua/{ffi,rpc,xdiff}`, `options/num_options`, `plugin/{lsp/on_type_formatting,optwin}`, `terminal/{api,edit,parser}`, and `vimscript/{getchar,state,vvars}`.
+  - Bit-identical `PATH=/nonexistent` double-builds across `darwin-arm64`, `linux-x64`, and `linux-arm64` (`mote`), `codesign --verify --strict` on `darwin-arm64`, and live `~/.config/nvim` PTY smoke verification (`hq`).
+
+### Verified Cross-Arch Bit-Identical `ivim v0.22.0` Binaries
+
+```text
+dc06e277c212fb2f75c8422c828e7672c6d1eeb09408c834ddafda40c302b354  ivim-0.22.0-darwin-arm64  (3,601,047 B)
+353a1a183d65a88815a2a75b0c4b7d8dd4c772ba19da8205ec7c68f1bd0fc215  ivim-0.22.0-linux-x64     (3,840,144 B)
+38cc7b84f9bca6f237e92a6ff374030a38a523f64ab0ac9f6be4be153929b4dd  ivim-0.22.0-linux-arm64   (3,614,840 B)
+```
+
+---
+
 ## [0.21.1] - 2027-01-01
 
 ### Summary — `ivim`: Fix `nvim-tree` Split & Dashboard Hero GIF Overlap (`nvim_win_get_config`) + Fix `--embed` Orphan Stdin-EOF Spin / OOM Leak
