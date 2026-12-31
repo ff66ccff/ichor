@@ -10,46 +10,6 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 - **Compiler path-separator determinism** (`compiler/ichorc.ichor`, `tests/windows_native_test.ichor`): source locations and native output identifiers now use the basename for both `/` and `\\` separators. The Windows x64 suite compares every output byte for forward slashes, backslashes and both mixed orders across Windows x64, Linux x64, Linux ARM64 and macOS ARM64.
 
-## [0.24.0] - 2027-01-01
-
-### Summary — **IchorCast** Zero-Leak Native Heap Overhaul (`+2.41 MiB → +32 B` over 106 Search Pairs) & 1:1 Raycast `v2.18.0.0` macOS Tahoe Pixel-Level UI/UX Alignment
-
-Eliminated the remaining `~23.26 KiB/round` (`+2.41 MiB` / `+35,520` blocks over 106 search/clear pairs) native heap & transient string leak audited by `/usr/bin/leaks`, and executed a full pixel-level visual & UX alignment pass against official **Raycast `v2.18.0.0`** (macOS 26 Tahoe Smoked Glass & Alabaster) across macOS AppKit and Web Wasm32 Native DOM:
-
-- **Native Heap & String Leak Elimination (`+2,525,216 B → +32 B`, 99.9987% Reduction) ([`ui/layout.ichor`](ui/layout.ichor), [`ui/backend_macos.ichor`](ui/backend_macos.ichor), [`std/nui.ichor`](std/nui.ichor), [`std/nui.wasm32.ichor`](std/nui.wasm32.ichor), [`raycast/calc.ichor`](raycast/calc.ichor), [`raycast/app.ichor`](raycast/app.ichor))**:
-  - Rewrote `compact_items_if_needed()` in [`ui/layout.ichor`](ui/layout.ichor) to compact all 9 item vectors **100% in-place** via `.set()` + `.pop()` instead of allocating 9 new vectors every compaction (`-116,352 B` / 44.3% of per-10-pair leaks).
-  - Replaced dynamic string-concat cache keys in [`ui/backend_macos.ichor`](ui/backend_macos.ichor) (`g_sf_icon_map`, `g_tw_map`) with 4 direct per-bucket `StrMap`s each (`g_sf_115/130/140/110`, `g_tw_115/130/135/250`, `-104,048 B` / 39.6%); added zero-alloc `nsstr_slice`, `nsstr_is_empty`, `cstr_eq_str`, and per-widget reusable input readback buffers (`g_in_str`/`g_in_cap`) in `objc_text_did_change`, `get_text`, and `objc_do_command`.
-  - Added zero-alloc fast-paths for `str_slice`/`str_lower`/`str_upper`, explicit persistence helper `str_dup`, and 8 type-safe reusable native string slots (`str_lower_slot`, `slot_concat3`) in [`std/nui.ichor`](std/nui.ichor) & [`std/nui.wasm32.ichor`](std/nui.wasm32.ichor); pre-baked command accessory strings (`"~alias"` / `"Command"`) and app fallback badges once at startup in [`raycast/app.ichor`](raycast/app.ichor), and eliminated per-keystroke lowercase/trim allocations in [`raycast/calc.ichor`](raycast/calc.ichor).
-  - **Measured Before → After on Apple M4 Pro (`/usr/bin/leaks` + `/usr/bin/heap` + `vmmap`, 106 `s`/backspace pairs + 8s settle)**:
-    - Leaked heap growth: `+35,520 blocks / +2,525,216 B` (`+2.41 MiB`) → **`+1 block / +32 B`** (`21,120 B → 21,152 B`).
-    - Physical footprint: **`24.6 MiB → 24.6 MiB`** (`+0.0 MiB` flat).
-    - Live AppKit objects across `0 → 6 → 36 → 66 → 106 → settled`: flat **`87` `NSTextField` / `23` `NSButton` / `30` `NSImageView` / `79` `IchorNuiFlippedView` / `43` `CALayer` / `1` `NSShadow`**.
-    - 20× `⌘K` Action Panel open/close stress test: **`27.4 → 27.5 MiB`**, flat **`135 / 29 / 42 / 115 / 43 / 1`** AppKit views & `NSShadow`.
-    - 6× CoreAnimation Confetti bursts: flat **`85` `CALayer`**, **`27.2 → 27.3 MiB`**.
-- **1:1 Pixel-Level Raycast `v2.18.0.0` macOS Tahoe UI/UX Alignment ([`ui/backend_macos.ichor`](ui/backend_macos.ichor), [`ui/layout.ichor`](ui/layout.ichor), [`raycast/app.ichor`](raycast/app.ichor), [`ui/web_pack.ichor`](ui/web_pack.ichor))**:
-  - **Window Chrome & Typography**: Continuous Apple squircle corners (`kCACornerCurveContinuous`, `20pt` window radius), warm neutral smoked charcoal dark glass (`#242527 @ 0.82`) & alabaster light glass (`#F6F6F7 @ 0.88`) with `0.75pt` specular inner rim, and weight-aware SF Pro font cache (Regular / Medium `0.23` / Semibold `0.30` / Bold `0.40`).
-  - **Header & Footer**: `56pt` search bar with `17pt` input and Raycast's signature Root top-right **`Quick AI [⇥]`** trigger (hides category dropdown on Root until `⌘P` filter is active); `44pt` smoked glass footer with calm secondary context label, crisp circular toast indicator, and floating `30pt` bottom-right action capsule **`[ Open Command [↵]   Actions [⌘][K] ]`** that dynamically resizes (`Open Application`, `Copy Answer`, `Copy Conversion`, `Copy Emoji`, `Search Web`).
-  - **Lists, Badges, Hero Card & Emoji Grid**: `38pt` rows with borderless plush selection pill (`#FFFFFF @ 0.105` dark / `#000000 @ 0.068` light, `9pt` continuous corners, zero purple outline), `20×20pt` refined icons with dynamic sizing for 1/2/3-character currency badges (`USD`, `CNY`, `EUR`, `GBP`, `JPY`, `HKD`, `KRW`, `CAD`, `AUD` — zero truncation), prioritized Applications search ranking (`safari` → `Safari` row #1), `98pt` borderless-pill Calc/FX hero card, and transparent-tile 8-column Emoji grid (`27pt` glyphs).
-  - **Floating `⌘K` Action Panel Popover**: Opaque frosted glass (`#202124 @ 0.985` dark / `#FCFCFE @ 0.985` light), `13pt` continuous corners, real `NSShadow` elevation (`blur = 24`, `offset = (0, -8)`), dynamic context header title (`ST_POP_HDR`), flush-aligned `"Search for actions..."` input, zero-overflow dynamic height (no stray scrollbar), and pooled individual `20×20` rounded shortcut keycap pills (`[⌘][⇧][C]`, `[⌘][,]`, `[Esc]`, `[↵]`) rendered zero-alloc via byte scanning + `nsstr_slice`.
-  - **Web Wasm32 Parity ([`ui/web_pack.ichor`](ui/web_pack.ichor))**: Mirrored all design tokens, floating action capsule, opaque shadowed popover with individual `.rc-kcap` keycap pills, dynamic currency badge sizing, and transparent-tile emoji grid into the `158 KiB` pure-Ichor WebAssembly bundle.
-- **Verification**:
-  - **macOS ARM64 (`mote` + HQ)**: `codesign -v`, `PATH=/nonexistent` bit-identical double-build, headless + real AppKit `nui_test`, headless SQLite WAL double-run + real `raycast_test`, 8 Retina screenshots visually audited side-by-side against official Raycast `v2.18.0.0`, and full `/usr/bin/leaks` + `/usr/bin/heap` audit.
-  - **Windows 11 x64 (`xiaomi-gpu`)**: real Win32 + headless `nui_test.exe` & `raycast_test.exe` double-run + cross-host bit-identical `ichorcast-0.24.0-windows-x64.exe` & `ichorcast.wasm` SHA-256.
-  - **Web Wasm32 (`mote` + `xiaomi-gpu`)**: Node `WASM32_CHECKSUM=94821` + Chromium Playwright E2E (`7` popover keycaps, `$100` FX hero card, Light Mode toggle, `0` console/page errors, 4 Retina Web screenshots visually audited).
-  - **Linux x64 & ARM64**: Deterministic `PATH=/nonexistent` ELF64 cross-builds + GitHub Actions CI real Ubuntu GTK3 Xvfb suite.
-
-### Verified Cross-Host Bit-Identical `IchorCast v0.24.0` Binaries
-
-```text
-7b83058c152940dbac18503baf1e555cd717929b30ebb07d763f91340175caf6  ichorcast-0.24.0-darwin-arm64      (1,041,015 B)
-bc410773e1a2ed9da97c1a52b44e7f1dd237a9e8e40e71a1529a35ff7254f131  ichorcast-0.24.0-linux-x64         (1,073,312 B)
-6ab7bc39268ea86e127436c8570bb6d7048e11f97471df36810de3af9f324678  ichorcast-0.24.0-linux-arm64       (1,052,808 B)
-9a5ccea1cb8503c7e6171b26966ff3cd0108b3bb5f607ad88f52bc2ce0b27a82  ichorcast-0.24.0-windows-x64.exe   (1,254,400 B)
-9b3dd78c58154976306edff3042741148ff36e3e711eac1d1c7e6201d0cbf2bb  ichorcast.wasm                     (162,162 B)
-```
-
----
-
 ## [0.25.0] - 2027-01-01
 
 ### Summary — `ivim`: Neovim v0.13.0 Parity Milestone (**220 / 492 Specs 100% PASS**, `+25` Net New Passing Specs, `0` Regressions)
