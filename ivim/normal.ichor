@@ -58,6 +58,7 @@ static mut g_dot_last_opfunc_lines: i64 = 1
 static mut g_dot_last_opfunc_omap: str = ""
 static mut g_dot_omap_op: i64 = 0
 static mut g_dot_omap_lhs: str = ""
+static mut g_dot_gn_pending: i64 = 0 // 1=cgn, 2=cgN
 static mut g_ins_cv_pending: i64 = 0
 static mut g_ins_cx_pending: i64 = 0
 static mut g_sel_cr_pending: i64 = 0 // <C-r>{reg} in select mode
@@ -547,6 +548,7 @@ fn apply_operator(op: i64, sr0_in: i64, sc0_in: i64, er0_in: i64, ec0_in: i64, l
         return
     }
     if op == 117 || op == 85 || op == 126 { // gu, gU, g~
+        if linewise == 1 { sc = 0; ec = str.len(ST.buf_get_line(b, er)) }
         let txt_list = ST.buf_get_text(b, sr, sc, er, ec)
         let rep = V.mk_list()
         var i: i64 = 1
@@ -686,7 +688,7 @@ fn compute_motion(k: i64, cnt: i64, out: Vec[i64]) -> i64 {
         out[0] = nr; out[1] = ST.win_get_want(w); out[3] = 1; return 1
     }
     if k == 43 || k == 13 { // + / <CR>: cnt lines downward, first non-blank
-        if r0 + 1 >= n && g_op == 0 { ST.ring_bell("cursor"); return 0 }
+        if r0 + 1 >= n { ST.ring_bell("cursor"); return 0 }
         var nr = r0 + cnt; if nr >= n { nr = n - 1 }
         let tln = ST.buf_get_line(b, nr); let tll = str.len(tln)
         var fc: i64 = 0
@@ -834,7 +836,7 @@ fn compute_motion(k: i64, cnt: i64, out: Vec[i64]) -> i64 {
     0
 }
 
-fn find_char_in_line(op: i64, ch: i64, cnt: i64, out: Vec[i64]) -> i64 {
+fn find_char_in_line(op: i64, ch: i64, cnt: i64, is_rep: i64, out: Vec[i64]) -> i64 {
     let b = ST.cur_buf(); let w = ST.cur_win()
     let r0 = ST.win_get_crow(w) - 1; let c0 = ST.win_get_ccol(w)
     let ln = ST.buf_get_line(b, r0); let ll = str.len(ln)
@@ -842,6 +844,7 @@ fn find_char_in_line(op: i64, ch: i64, cnt: i64, out: Vec[i64]) -> i64 {
     var rem = cnt
     if op == 102 || op == 116 { // f / t forward
         var i = c0 + 1
+        if op == 116 && is_rep == 1 && i < ll && str.byte_at(ln, i) == ch { i += 1 }
         while i < ll {
             if str.byte_at(ln, i) == ch {
                 rem -= 1
@@ -851,6 +854,7 @@ fn find_char_in_line(op: i64, ch: i64, cnt: i64, out: Vec[i64]) -> i64 {
         }
     } else { // F / T backward
         var i = c0 - 1
+        if op == 84 && is_rep == 1 && i >= 0 && str.byte_at(ln, i) == ch { i -= 1 }
         while i >= 0 {
             if str.byte_at(ln, i) == ch {
                 rem -= 1
@@ -888,6 +892,23 @@ fn apply_search_match(b: i64, w: i64, r0: i64, c0: i64, r: i64, ms: i64, me: i64
     let _ = ST.win_set_cursor(w, tr + 1, tc)
 }
 
+fn setup_rx_vis_ctx_for_row(b: i64, r: i64) {
+    let vm = ST.last_vis_mode()
+    var vmc: i64 = 0
+    if str.eq(vm, "v") == 1 { vmc = 1 }
+    else if str.eq(vm, "V") == 1 { vmc = 2 }
+    else if str.eq(vm, U.utf8_encode(22)) == 1 { vmc = 3 }
+    if vmc == 0 { RX.set_vis_ctx(0, 0, 0, 0, 0, 0, 0); return }
+    let m1 = ST.buf_get_mark(b, "<")
+    let m2 = ST.buf_get_mark(b, ">")
+    let r1 = V.as_int(V.tbl_get_i(m1, 1)) - 1
+    let c1 = V.as_int(V.tbl_get_i(m1, 2))
+    let r2 = V.as_int(V.tbl_get_i(m2, 1)) - 1
+    let c2 = V.as_int(V.tbl_get_i(m2, 2))
+    if r1 < 0 || r2 < 0 { RX.set_vis_ctx(0, 0, 0, 0, 0, 0, 0); return }
+    RX.set_vis_ctx(1, vmc, r1, c1, r2, c2, r)
+}
+
 fn search_in_buf(pat: str, dir: i64, ic: i64, ex_fn: fn(str) -> i64) -> i64 {
     if str.len(pat) == 0 { ST.set_err("E35: No previous regular expression"); return 0 }
     let b = ST.cur_buf(); let w = ST.cur_win()
@@ -906,10 +927,16 @@ fn search_in_buf(pat: str, dir: i64, ic: i64, ex_fn: fn(str) -> i64) -> i64 {
             r = ((r % n) + n) % n
         }
         let ln = ST.buf_get_line(b, r)
+        setup_rx_vis_ctx_for_row(b, r)
         if dir > 0 {
             let st = if step == 0 { c0 + 1 } else { 0 }
-            if st <= str.len(ln) && RX.vim_search(pat, ln, st, ic) == 1 {
-                RX.set_default_magic(1)
+            let m_ok = if st <= str.len(ln) { RX.vim_search(pat, ln, st, ic) } else { 0 }
+            if str.len(RX.last_err()) > 0 {
+                RX.set_vis_ctx(0, 0, 0, 0, 0, 0, 0); RX.set_default_magic(1)
+                ST.set_err(RX.last_err()); return 0
+            }
+            if m_ok == 1 {
+                RX.set_vis_ctx(0, 0, 0, 0, 0, 0, 0); RX.set_default_magic(1)
                 apply_search_match(b, w, r0, c0, r, RX.last_match_start(0), RX.last_match_end(0))
                 if wrapped == 1 { let _ = ex_fn("doautocmd <nomodeline> SearchWrapped") }
                 return 1
@@ -920,7 +947,12 @@ fn search_in_buf(pat: str, dir: i64, ic: i64, ex_fn: fn(str) -> i64) -> i64 {
             var best_e = -1
             var p: i64 = 0
             while p < lim {
-                if RX.vim_search(pat, ln, p, ic) == 0 { break }
+                let m_ok = RX.vim_search(pat, ln, p, ic)
+                if str.len(RX.last_err()) > 0 {
+                    RX.set_vis_ctx(0, 0, 0, 0, 0, 0, 0); RX.set_default_magic(1)
+                    ST.set_err(RX.last_err()); return 0
+                }
+                if m_ok == 0 { break }
                 let ms = RX.last_match_start(0)
                 if ms >= lim { break }
                 best_s = ms
@@ -1421,6 +1453,12 @@ fn handle_insert_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn: fn(i64, 
         g_ins_buf = ""
         g_ins_count = 1
         g_ins_cmd = 0
+        if g_dot_gn_pending != 0 {
+            let gn_s = if g_dot_gn_pending == 1 { "cgn" } else { "cgN" }
+            g_dot_gn_pending = 0
+            g_dot_omap_op = 0; g_dot_last_opfunc = ""; g_dot_last_opfunc_lua = 0
+            ST.set_dot_keys(str.concat(gn_s, str.concat(typed, U.utf8_encode(27))))
+        }
         // Repeat inserted text when count > 1 (e.g. 15Ofoo<Esc>, 5ifoo<Esc>)
         var cur_r = r
         var cur_c = c
@@ -2007,6 +2045,7 @@ fn handle_cmdline_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn: fn(i64,
                 }
                 di += 1
             }
+            if str.len(pat_s) == 0 { pat_s = ST.last_search() }
             ST.set_last_search_ex(pat_s, dir, has_off, off_end, off_line, off_num, 1, buf, pref)
             let ic = V.as_bool_i64(ST.get_option_val("ignorecase", 0, 0))
             let sw = ST.cur_win()
@@ -2737,7 +2776,12 @@ fn handle_normal_or_visual_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn
             }
             g_reg = k_str; ST.set_state_reg_pending(1); return
         } // "{reg}
-        if pf == 109 { let _ = ST.buf_set_mark(b, k_str, r0 + 1, c0); reset_pending(); return } // m{mark}
+        if pf == 109 {
+            if ST.buf_set_mark(b, k_str, r0 + 1, c0) == 1 {
+                ST.queue_mark_set(b, k_str, r0 + 1, c0)
+            }
+            reset_pending(); return
+        } // m{mark}
         if pf == 39 || pf == 96 || pf == 139 || pf == 196 { // '{mark} / `{mark} / g'{mark} / g`{mark}
             let keep_ctx = if pf >= 139 { 1 } else { 0 }
             let is_line_mk = if pf == 39 || pf == 139 { 1 } else { 0 }
@@ -2869,8 +2913,9 @@ fn handle_normal_or_visual_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn
         }
         if pf == 102 || pf == 70 || pf == 116 || pf == 84 { // f/F/t/T
             g_last_f_op = pf; g_last_f_ch = k
+            ST.charsearch_set_op(pf, k_str)
             var mo = Vec.with_capacity(4); mo.push(0); mo.push(0); mo.push(0); mo.push(0)
-            if find_char_in_line(pf, k, cnt, mo) == 1 {
+            if find_char_in_line(pf, k, cnt, 0, mo) == 1 {
                 apply_motion_target(mo, is_vis)
             } else { reset_pending() }
             return
@@ -2892,7 +2937,18 @@ fn handle_normal_or_visual_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn
             else if k == 76 { ST.win_move_side(w, 1, 2) } // L: far right
             else if k == 75 { ST.win_move_side(w, 0, 3) } // K: top
             else if k == 74 { ST.win_move_side(w, 0, 4) } // J: bottom
-            else if k == 99 || k == 113 { let _ = ST.win_close(0, 0) } // c / q
+            else if k == 99 || k == 113 { // c / q (supports [count]<C-w>c!)
+                var target_cw = 0
+                if g_count > 0 {
+                    var ord_cw = Vec.with_capacity(16)
+                    ST.tab_win_order(ST.cur_tab(), ord_cw)
+                    if ord_cw.len() > 0 {
+                        let cwi = if g_count <= ord_cw.len() { g_count - 1 } else { ord_cw.len() - 1 }
+                        target_cw = ord_cw[cwi]
+                    }
+                }
+                let _ = ST.win_close(target_cw, 0)
+            }
             else if k == 111 { let _ = ex_fn("only") } // o
             else if k == 112 { let _ = ST.set_cur_win(ST.prev_win()) } // p
             else if k == 61 { ST.win_equalize() } // =
@@ -2946,6 +3002,72 @@ fn handle_normal_or_visual_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn
                 while c > 0 && (str.byte_at(ln, c) == 32 || str.byte_at(ln, c) == 9) { c -= 1 }
                 var mo = Vec.with_capacity(4); mo.push(r0); mo.push(if c < 0 { 0 } else { c }); mo.push(1); mo.push(0)
                 apply_motion_target(mo, is_vis); return
+            }
+            if k == 110 || k == 78 { // gn / gN search match textobject (preserves Visual marks!)
+                let pat = ST.last_search()
+                if str.len(pat) == 0 {
+                    ST.set_err("E35: No previous regular expression")
+                    reset_pending(); return
+                }
+                let ic = V.as_bool_i64(ST.get_option_val("ignorecase", 0, 0))
+                let ws = V.as_bool_i64(ST.get_option_val("wrapscan", 0, 0))
+                let fwd = if k == 110 { 1 } else { 0 }
+                let nl_gn = ST.buf_line_count(b)
+                RX.set_default_magic(V.as_bool_i64(ST.get_option_val("magic", 0, 0)))
+                var mr: i64 = -1; var ms: i64 = -1; var me: i64 = -1
+                var step: i64 = 0
+                while step <= nl_gn {
+                    var r = if fwd == 1 { r0 + step } else { r0 - step }
+                    if r < 0 || r >= nl_gn {
+                        if ws == 0 { break }
+                        r = ((r % nl_gn) + nl_gn) % nl_gn
+                    }
+                    let ln_g = ST.buf_get_line(b, r)
+                    let ll_g = str.len(ln_g)
+                    setup_rx_vis_ctx_for_row(b, r)
+                    if fwd == 1 {
+                        var p: i64 = 0
+                        while p <= ll_g {
+                            if RX.vim_search(pat, ln_g, p, ic) == 0 { break }
+                            let s0 = RX.last_match_start(0)
+                            let e0 = RX.last_match_end(0)
+                            if step > 0 || e0 > c0 || (e0 == s0 && s0 >= c0) {
+                                mr = r; ms = s0; me = e0; break
+                            }
+                            p = if e0 > s0 { s0 + 1 } else { s0 + 1 }
+                        }
+                    } else {
+                        var p: i64 = 0
+                        while p <= ll_g {
+                            if RX.vim_search(pat, ln_g, p, ic) == 0 { break }
+                            let s0 = RX.last_match_start(0)
+                            let e0 = RX.last_match_end(0)
+                            if step == 0 && s0 > c0 { break }
+                            mr = r; ms = s0; me = e0
+                            p = s0 + 1
+                        }
+                    }
+                    if mr >= 0 { break }
+                    step += 1
+                }
+                RX.set_vis_ctx(0, 0, 0, 0, 0, 0, 0)
+                RX.set_default_magic(1)
+                if mr >= 0 {
+                    if g_op != 0 {
+                        let op_gn = g_op
+                        if op_gn == 99 { g_dot_gn_pending = if fwd == 1 { 1 } else { 2 } }
+                        else if op_gn == 100 {
+                            g_dot_omap_op = 0; g_dot_last_opfunc = ""; g_dot_last_opfunc_lua = 0
+                            ST.set_dot_keys(if fwd == 1 { "dgn" } else { "dgN" })
+                        }
+                        apply_operator(op_gn, mr, ms, mr, me, 0)
+                    } else {
+                        ST.set_mode("v")
+                        ST.set_vis_anchor(mr + 1, ms)
+                        let _ = ST.win_set_cursor(w, mr + 1, if me > ms { me - 1 } else { ms })
+                    }
+                }
+                reset_pending(); return
             }
             if k == 117 || k == 85 || k == 126 { // gu, gU, g~
                 if is_vis == 1 { finish_visual_op(k); return }
@@ -3001,8 +3123,16 @@ fn handle_normal_or_visual_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn
                 reset_pending(); return
             }
             if k == 114 { g_prefix = 114; ST.set_replace_pending(1); return } // gr virtual replace
-            if k == 116 { let _ = ex_fn("tabnext"); reset_pending(); return }
-            if k == 84 { let _ = ex_fn("tabprev"); reset_pending(); return }
+            if k == 116 {
+                if g_count > 0 { let _ = ex_fn(str.concat("tabnext ", str.from_i64(g_count))) }
+                else { let _ = ex_fn("tabnext") }
+                reset_pending(); return
+            }
+            if k == 84 {
+                if g_count > 0 { let _ = ex_fn(str.concat("tabprev ", str.from_i64(g_count))) }
+                else { let _ = ex_fn("tabprev") }
+                reset_pending(); return
+            }
             if k == 9 { // g<Tab>: go to last accessed tabpage (not during op-pending!)
                 if g_op != 0 { return }
                 let pt = ST.tab_prev()
@@ -3221,6 +3351,14 @@ fn handle_normal_or_visual_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn
             ST.set_mode(if str.eq(m, "V") == 1 { "S" } else { "s" })
             reset_pending(); return
         }
+        if k == 100 || k == 120 || k == 99 || k == 115 || k == 121 || k == 62 || k == 60 || k == 117 || k == 85 || k == 126 {
+            if V.as_int(ST.get_option_val("laststatus", 0, 0)) >= 2 {
+                let stl_f = V.as_str(ST.get_option_val("statusline", 2, w))
+                if str.starts_with(stl_f, "%{") == 1 && str.len(stl_f) > 3 && str.byte_at(stl_f, str.len(stl_f) - 1) == 125 {
+                    let _ = expr_fn(str.slice(stl_f, 2, str.len(stl_f) - 1))
+                }
+            }
+        }
         if k == 100 || k == 120 { finish_visual_op(100); return }
         if k == 99 || k == 115 { finish_visual_op(99); return }
         if k == 121 { finish_visual_op(121); return }
@@ -3294,13 +3432,15 @@ fn handle_normal_or_visual_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn
         return
     }
     if k == 59 || k == 44 { // ; / , repeat f/F/t/T
-        if g_last_f_op != 0 {
-            var rop = g_last_f_op
+        let cs_op = ST.charsearch_op()
+        let cs_ch = ST.charsearch_ch_byte()
+        if cs_op != 0 && cs_ch != 0 {
+            var rop = cs_op
             if k == 44 {
                 if rop == 102 { rop = 70 } else if rop == 70 { rop = 102 }
                 else if rop == 116 { rop = 84 } else if rop == 84 { rop = 116 }
             }
-            if find_char_in_line(rop, g_last_f_ch, cnt, mo) == 1 { apply_motion_target(mo, is_vis) }
+            if find_char_in_line(rop, cs_ch, cnt, 1, mo) == 1 { apply_motion_target(mo, is_vis) }
             else { reset_pending() }
         }
         return
@@ -3470,6 +3610,9 @@ fn handle_normal_or_visual_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn
     if k == 110 || k == 78 { // n / N next/prev search match
         let dir = if k == 110 { ST.last_search_dir() } else { 0 - ST.last_search_dir() }
         let ic = V.as_bool_i64(ST.get_option_val("ignorecase", 0, 0))
+        if V.as_bool_i64(ST.get_option_val("hlsearch", 0, 0)) == 1 && str.len(ST.last_search()) > 0 {
+            ST.set_hlsearch_active(1)
+        }
         let _ = search_in_buf(ST.last_search(), dir, ic, ex_fn)
         reset_pending(); return
     }
@@ -4147,19 +4290,186 @@ fn join_lines(b: i64, w: i64, r0: i64, cnt: i64, add_space: i64) {
     let _ = ST.win_set_cursor(w, r0 + 1, last_col)
 }
 
+fn is_hex_d(c: i64) -> i64 {
+    if (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102) { 1 } else { 0 }
+}
+fn is_oct_d(c: i64) -> i64 { if c >= 48 && c <= 55 { 1 } else { 0 } }
+fn is_bin_d(c: i64) -> i64 { if c == 48 || c == 49 { 1 } else { 0 } }
+fn hex_val(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { c - 48 }
+    else if c >= 65 && c <= 70 { c - 55 }
+    else if c >= 97 && c <= 102 { c - 87 }
+    else { 0 }
+}
+
+fn fmt_u64_base(v_in: i64, base: i64, min_w: i64, upper: i64) -> str {
+    let digs = if upper == 1 { "0123456789ABCDEF" } else { "0123456789abcdef" }
+    var rev = Vec.with_capacity(68)
+    var v = v_in
+    if v == 0 {
+        rev.push(48)
+    } else {
+        // Unsigned division for full 64-bit wraparound (handles negative i64 bit patterns as u64!)
+        while v != 0 {
+            var q: i64 = 0
+            var r: i64 = 0
+            if base == 2 {
+                r = v & 1
+                q = (v >> 1) & 9223372036854775807
+            } else if base == 8 {
+                r = v & 7
+                q = (v >> 3) & 2305843009213693951
+            } else if base == 16 {
+                r = v & 15
+                q = (v >> 4) & 1152921504606846975
+            } else {
+                r = v % 10; q = v / 10
+            }
+            rev.push(str.byte_at(digs, r))
+            v = q
+        }
+    }
+    while rev.len() < min_w { rev.push(48) }
+    var sb = StringBuilder.with_capacity(rev.len() + 2)
+    var i = rev.len() - 1
+    while i >= 0 { sb.push_byte(rev[i]); i -= 1 }
+    sb.finish()
+}
+
 fn inc_dec_number(b: i64, w: i64, r0: i64, c0: i64, delta: i64) {
     let ln = ST.buf_get_line(b, r0); let ll = str.len(ln)
+    let nrf = V.as_str(ST.get_option_val("nrformats", 1, b))
+    let do_bin = str.contains(nrf, "bin")
+    let do_oct = str.contains(nrf, "octal")
+    let do_hex = str.contains(nrf, "hex")
+    let do_uns = str.contains(nrf, "unsigned")
+
+    // Scan from c0 forward (or back into current token) to find a number
+    var p = c0
+    var tok_s: i64 = -1; var tok_e: i64 = -1; var base: i64 = 10; var pref_len: i64 = 0; var is_neg: i64 = 0
+    // First check if cursor is already inside a number (backing up to its start)
     var i = c0
-    while i < ll && !(str.byte_at(ln, i) >= 48 && str.byte_at(ln, i) <= 57) { i += 1 }
+    while i < ll {
+        let ch = str.byte_at(ln, i)
+        if ch >= 48 && ch <= 57 { break }
+        if do_hex == 1 && is_hex_d(ch) == 1 && i >= 2 {
+            // Check if preceded by 0x/0X hex digits
+            var hb = i
+            while hb > 0 && is_hex_d(str.byte_at(ln, hb - 1)) == 1 { hb -= 1 }
+            if hb >= 2 && str.byte_at(ln, hb - 2) == 48 && (str.byte_at(ln, hb - 1) == 120 || str.byte_at(ln, hb - 1) == 88) {
+                i = hb - 2; break
+            }
+        }
+        if (ch == 120 || ch == 88) && do_hex == 1 && i > 0 && str.byte_at(ln, i - 1) == 48 && i + 1 < ll && is_hex_d(str.byte_at(ln, i + 1)) == 1 {
+            i = i - 1; break
+        }
+        if (ch == 98 || ch == 66) && do_bin == 1 && i > 0 && str.byte_at(ln, i - 1) == 48 && i + 1 < ll && is_bin_d(str.byte_at(ln, i + 1)) == 1 {
+            i = i - 1; break
+        }
+        i += 1
+    }
     if i >= ll { return }
+    // Back up across digits (and possible 0x / 0b prefix)
     var s = i
-    while s > 0 && str.byte_at(ln, s - 1) >= 48 && str.byte_at(ln, s - 1) <= 57 { s -= 1 }
-    if s > 0 && str.byte_at(ln, s - 1) == 45 { s -= 1 }
-    var e = i
-    while e < ll && str.byte_at(ln, e) >= 48 && str.byte_at(ln, e) <= 57 { e += 1 }
-    let num = str.to_i64(str.slice(ln, s, e)) + delta
-    let ns = str.from_i64(num)
+    if do_hex == 1 {
+        var hs = i
+        while hs > 0 && is_hex_d(str.byte_at(ln, hs - 1)) == 1 { hs -= 1 }
+        if hs >= 2 && str.byte_at(ln, hs - 2) == 48 && (str.byte_at(ln, hs - 1) == 120 || str.byte_at(ln, hs - 1) == 88) && !(hs >= 3 && str.byte_at(ln, hs - 3) >= 48 && str.byte_at(ln, hs - 3) <= 57) {
+            s = hs - 2
+        } else {
+            while s > 0 && str.byte_at(ln, s - 1) >= 48 && str.byte_at(ln, s - 1) <= 57 { s -= 1 }
+        }
+    } else {
+        while s > 0 && str.byte_at(ln, s - 1) >= 48 && str.byte_at(ln, s - 1) <= 57 { s -= 1 }
+    }
+    if do_bin == 1 && s >= 2 && str.byte_at(ln, s - 2) == 48 && (str.byte_at(ln, s - 1) == 98 || str.byte_at(ln, s - 1) == 66) && !(s >= 3 && str.byte_at(ln, s - 3) >= 48 && str.byte_at(ln, s - 3) <= 57) {
+        s = s - 2
+    }
+    // Determine base at s
+    if do_hex == 1 && s + 2 < ll && str.byte_at(ln, s) == 48 && (str.byte_at(ln, s + 1) == 120 || str.byte_at(ln, s + 1) == 88) && is_hex_d(str.byte_at(ln, s + 2)) == 1 {
+        base = 16; pref_len = 2
+        var e = s + 2; while e < ll && is_hex_d(str.byte_at(ln, e)) == 1 { e += 1 }
+        tok_s = s; tok_e = e
+    } else if do_bin == 1 && s + 2 < ll && str.byte_at(ln, s) == 48 && (str.byte_at(ln, s + 1) == 98 || str.byte_at(ln, s + 1) == 66) && is_bin_d(str.byte_at(ln, s + 2)) == 1 {
+        base = 2; pref_len = 2
+        var e = s + 2; while e < ll && is_bin_d(str.byte_at(ln, e)) == 1 { e += 1 }
+        tok_s = s; tok_e = e
+    } else {
+        var e = s; while e < ll && str.byte_at(ln, e) >= 48 && str.byte_at(ln, e) <= 57 { e += 1 }
+        // Check octal: starts with 0, len >= 2, all digits 0-7
+        var all_oct: i64 = 1
+        if do_oct == 1 && e - s >= 2 && str.byte_at(ln, s) == 48 {
+            var oi = s
+            while oi < e { if is_oct_d(str.byte_at(ln, oi)) == 0 { all_oct = 0; break }; oi += 1 }
+            if all_oct == 1 { base = 8; pref_len = 1 }
+        }
+        if base == 10 && do_uns == 0 && s > 0 && str.byte_at(ln, s - 1) == 45 {
+            is_neg = 1; s -= 1
+        }
+        tok_s = s; tok_e = e
+    }
+
+    let d_start = tok_s + (if base == 10 { is_neg } else { pref_len })
+    let dig_len = tok_e - d_start
+    let had_lz = if base == 10 { (if dig_len >= 2 && str.byte_at(ln, d_start) == 48 { 1 } else { 0 }) }
+                 else if base == 8 { 1 }
+                 else { (if dig_len >= 2 && str.byte_at(ln, d_start) == 48 { 1 } else { 0 }) }
+    var hex_upper: i64 = 0
+    if base == 16 {
+        var hi = tok_e - 1
+        while hi >= d_start {
+            let hc = str.byte_at(ln, hi)
+            if hc >= 65 && hc <= 70 { hex_upper = 1; break }
+            if hc >= 97 && hc <= 102 { hex_upper = 0; break }
+            hi -= 1
+        }
+    }
+    var val: i64 = 0
+    var vi = d_start
+    while vi < tok_e {
+        val = val * base + hex_val(str.byte_at(ln, vi))
+        vi += 1
+    }
+    if base == 10 && is_neg == 1 { val = 0 - val }
+    let nval = val + delta
+
+    var ns = ""
+    let tot_len = tok_e - tok_s
+    if base == 10 {
+        if nval < 0 {
+            let abs_s = str.from_i64(0 - nval)
+            if had_lz == 1 && 1 + str.len(abs_s) < tot_len {
+                var psb = StringBuilder.with_capacity(tot_len + 1)
+                psb.push_byte(45)
+                var pz = tot_len - 1 - str.len(abs_s)
+                while pz > 0 { psb.push_byte(48); pz -= 1 }
+                psb.push_str(abs_s)
+                ns = psb.finish()
+            } else {
+                ns = str.from_i64(nval)
+            }
+        } else {
+            let raw_d = str.from_i64(nval)
+            if had_lz == 1 && str.len(raw_d) < tot_len {
+                var psb = StringBuilder.with_capacity(tot_len + 1)
+                var pz = tot_len - str.len(raw_d)
+                while pz > 0 { psb.push_byte(48); pz -= 1 }
+                psb.push_str(raw_d)
+                ns = psb.finish()
+            } else { ns = raw_d }
+        }
+    } else {
+        let pref = str.slice(ln, tok_s, d_start)
+        let min_w = if base == 8 {
+            if nval == 0 || had_lz == 1 { dig_len } else { 1 }
+        } else {
+            // Preserve width when leading 0 existed, or when decrementing/wrapping to 0 shrinks width!
+            if had_lz == 1 || (val >= 0 && nval >= 0 && nval < val) || (val < 0 && nval == 0) { dig_len } else { 1 }
+        }
+        let body = fmt_u64_base(nval, base, min_w, hex_upper)
+        ns = str.concat(pref, body)
+    }
     let lv = V.mk_list(); V.tbl_set_i(lv, 1, V.mk_str(ns))
-    let _ = ST.buf_set_text(b, r0, s, r0, e, lv)
-    let _ = ST.win_set_cursor(w, r0 + 1, s + str.len(ns) - 1)
+    let _ = ST.buf_set_text(b, r0, tok_s, r0, tok_e, lv)
+    let _ = ST.win_set_cursor(w, r0 + 1, tok_s + str.len(ns) - 1)
 }

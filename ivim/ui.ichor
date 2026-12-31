@@ -696,6 +696,7 @@ fn render_window(w: i64, is_cur: i64, is_float: i64) {
     hl_resolve_win(ns, winhl, "LineNrBelow", h_tmp); let lnrb_fg = if h_tmp[0] >= 0 { h_tmp[0] } else { lnr_fg }; let lnrb_bg = if h_tmp[1] >= 0 { h_tmp[1] } else { lnr_bg }; let lnrb_at = if h_tmp[0] >= 0 || h_tmp[1] >= 0 || h_tmp[2] != 0 { h_tmp[2] } else { lnr_at }
     hl_resolve_win(ns, winhl, "CursorLineNr", h_tmp); let clnr_fg = if h_tmp[0] >= 0 { h_tmp[0] } else { 0xe0e2ea }; let clnr_bg = h_tmp[1]; let clnr_at = h_tmp[2]
     hl_resolve_win(ns, winhl, "CursorLine", h_tmp); let cl_bg = if h_tmp[1] >= 0 { h_tmp[1] } else { 0x2c2e33 }
+    hl_resolve_win(ns, winhl, "CursorColumn", h_tmp); let cc_bg = if h_tmp[1] >= 0 { h_tmp[1] } else { cl_bg }
     hl_resolve_win(ns, winhl, "Visual", h_tmp); let vis_fg = h_tmp[0]; let vis_bg = if h_tmp[1] >= 0 { h_tmp[1] } else { 0x4f5258 }; let vis_at = h_tmp[2]
     hl_resolve_win(ns, winhl, "Search", h_tmp); let srch_fg = if h_tmp[0] >= 0 { h_tmp[0] } else { 0x07080d }; let srch_bg = if h_tmp[1] >= 0 { h_tmp[1] } else { 0xfce094 }
     hl_resolve_win(ns, winhl, "EndOfBuffer", h_tmp); let eob_fg = if h_tmp[0] >= 0 { h_tmp[0] } else { 0x4f5258 }; let eob_bg = if h_tmp[1] >= 0 { h_tmp[1] } else { d_bg }; let eob_at = h_tmp[2]
@@ -838,6 +839,7 @@ fn render_window(w: i64, is_cur: i64, is_float: i64) {
     let show_num = V.as_bool_i64(ST.get_option_val("number", 2, w))
     let show_rnu = V.as_bool_i64(ST.get_option_val("relativenumber", 2, w))
     let show_cl = V.as_bool_i64(ST.get_option_val("cursorline", 2, w))
+    let show_cc = V.as_bool_i64(ST.get_option_val("cursorcolumn", 2, w))
     let do_wrap = V.as_bool_i64(ST.get_option_val("wrap", 2, w))
     let sc_opt = V.as_str(ST.get_option_val("signcolumn", 2, w))
     var sign_w: i64 = if str.starts_with(sc_opt, "yes") == 1 { 2 } else { 0 }
@@ -854,6 +856,50 @@ fn render_window(w: i64, is_cur: i64, is_float: i64) {
     }
     let gutter_w = sign_w + num_w
     let text_w = if tw > gutter_w { tw - gutter_w } else { 1 }
+    // Compute cursor display vcol & horizontal leftcol scrolling (exact Neovim move.c sidescroll semantics!)
+    var cur_vcol: i64 = 0
+    if crow >= 1 && crow <= lcnt {
+        let cln = ST.buf_get_line(b, crow - 1)
+        let cll = str.len(cln)
+        var cbi: i64 = 0
+        while cbi < ccol && cbi < cll {
+            let cb0 = str.byte_at(cln, cbi)
+            if cb0 == 9 {
+                cur_vcol += 4 - (cur_vcol % 4)
+                cbi += 1
+            } else {
+                let csl = U.utf8_seq_len(cb0)
+                let ccp = U.utf8_decode_at(cln, cbi)
+                let cw0 = U.cp_width(ccp)
+                if cw0 > 0 { cur_vcol += cw0 }
+                cbi += if csl > 0 && cbi + csl <= cll { csl } else { 1 }
+            }
+        }
+    }
+    var win_leftcol: i64 = 0
+    if do_wrap == 0 {
+        win_leftcol = ST.win_get_left(w)
+        let p_ss = V.as_int(ST.get_option_val("sidescroll", 0, 0))
+        let siso_raw = V.as_int(ST.get_option_val("sidescrolloff", 2, w))
+        let siso = if siso_raw * 2 >= text_w { if text_w > 1 { (text_w - 1) / 2 } else { 0 } } else if siso_raw > 0 { siso_raw } else { 0 }
+        let off_left = cur_vcol - win_leftcol - siso
+        let off_right = cur_vcol - win_leftcol - (text_w - siso) + 1
+        if off_left < 0 || off_right > 0 {
+            var diff = if off_left < 0 { 0 - off_left } else { off_right }
+            var new_lc: i64 = 0
+            if p_ss == 0 || diff >= text_w / 2 || off_right >= off_left {
+                new_lc = cur_vcol - text_w / 2
+            } else {
+                if diff < p_ss { diff = p_ss }
+                if off_left < 0 { new_lc = win_leftcol - diff }
+                else { new_lc = win_leftcol + diff }
+            }
+            if new_lc < 0 { new_lc = 0 }
+            win_leftcol = new_lc
+            ST.win_set_left(w, win_leftcol)
+        }
+    }
+    let win_cur_sx = if do_wrap == 0 { cur_vcol - win_leftcol } else if text_w > 0 { cur_vcol % text_w } else { 0 }
     let ft = V.as_str(ST.get_option_val("filetype", 1, b))
     let fcs = V.as_str(ST.get_option_val("fillchars", 2, w))
     var eob_ch = parse_eob_char(fcs)
@@ -962,7 +1008,8 @@ fn render_window(w: i64, is_cur: i64, is_float: i64) {
             srow = ty + dy
         }
 
-        var row_bg = if show_cl == 1 && is_crow == 1 { cl_bg } else { d_bg }
+        let is_win_crow = if lnum1 == crow { 1 } else { 0 }
+        var row_bg = if show_cl == 1 && is_win_crow == 1 { cl_bg } else { d_bg }
 
         // Clear full window row first
         fill_rect(srow, tx, 1, tw, " ", d_fg, row_bg, 0)
@@ -1182,7 +1229,7 @@ fn render_window(w: i64, is_cur: i64, is_float: i64) {
             }
         }
 
-        let leftcol = if do_wrap == 1 { 0 } else { ST.win_get_left(w) }
+        let leftcol = win_leftcol
         var bi: i64 = 0
         var vcol: i64 = 0
         var screen_x: i64 = 0
@@ -1485,6 +1532,16 @@ fn render_window(w: i64, is_cur: i64, is_float: i64) {
             g_cursor_row = cur_srow
             let cx = tx + gutter_w + screen_x
             g_cursor_col = if cx < tx + tw { cx } else { tx + tw - 1 }
+        }
+        if show_cc == 1 && is_win_crow == 0 && win_cur_sx >= 0 && win_cur_sx < text_w {
+            let cc_col = tx + gutter_w + win_cur_sx
+            var cc_r = srow
+            while cc_r <= cur_srow && cc_r < g_rows {
+                if cc_col >= 0 && cc_col < g_cols {
+                    g_cur_bg[cc_r * g_cols + cc_col] = cc_bg
+                }
+                cc_r += 1
+            }
         }
 
         // Extmark virt_text overlays (overlay / eol / right_align) on this row (inline already emitted above)
@@ -2127,6 +2184,7 @@ pub fn compose_screen() {
     }
 
     // 2. Normal non-floating windows on current tab (in 2D split tree order)
+    ST.sync_cursorbind()
     g_dec_active = if g_dec_cb_set == 1 && ST.dp_count() > 0 { g_dec_cb(0, 0, 0, 0, 0) } else { 0 }
     let cw = ST.cur_win()
     let ct = ST.cur_tab()
@@ -2678,6 +2736,16 @@ pub fn tui_render(force: i64) {
 
     let _ = pos.write_fd_str(1, sb.finish())
     g_dirty = 0
+}
+
+pub fn screen_attr_at(r: i64, c: i64) -> i64 {
+    if r < 0 || r >= g_rows || c < 0 || c >= g_cols { return 0 }
+    let idx = r * g_cols + c
+    if idx < 0 || idx >= g_cur_fg.len() { return 0 }
+    let fg = g_cur_fg[idx] + 2
+    let bg = g_cur_bg[idx] + 2
+    let at = g_cur_at[idx]
+    return ((at & 1023) << 48) | ((fg & 16777215) << 24) | (bg & 16777215)
 }
 
 // ===========================================================================

@@ -45,6 +45,7 @@ const HB_FLUSH_AU: i64   = 1124
 const HB_HAS_AU: i64     = 1126
 const HB_DRAIN_FK: i64   = 1128
 const HB_BREAKCHECK: i64 = 1131
+const HB_SCREENATTR: i64 = 1139
 
 // User-defined Vimscript functions
 static mut g_vs_init: i64 = 0
@@ -58,6 +59,15 @@ static mut g_uf_body: Vec[i64] = 0   // V.mk_list of body line strings
 static mut g_uf_abort: Vec[i64] = 0  // 1 if `abort` attribute present
 static mut g_uf_last_file: StrVec = 0
 static mut g_uf_last_line: Vec[i64] = 0
+static mut g_prof_active: i64 = 0
+static mut g_prof_paused: i64 = 0
+static mut g_prof_file: str = ""
+static mut g_prof_fn_pats: StrVec = 0
+static mut g_prof_fn_names: StrVec = 0
+static mut g_prof_fn_counts: Vec[i64] = 0
+static mut g_in_blk_exec: i64 = 0
+static mut g_ex_blk_depth: i64 = 0
+static mut g_ex_blk_lines: i64 = 0
 static mut g_cur_locals: Vec[i64] = 0 // stack of local scope dicts
 static mut g_cur_args: Vec[i64] = 0   // stack of a: scope dicts
 static mut g_script_vars: i64 = 0     // s: dict
@@ -94,6 +104,15 @@ pub fn init() {
     g_uf_abort = Vec.with_capacity(32)
     g_uf_last_file = StrVec.with_capacity(32)
     g_uf_last_line = Vec.with_capacity(32)
+    g_prof_active = 0
+    g_prof_paused = 0
+    g_prof_file = ""
+    g_prof_fn_pats = StrVec.with_capacity(8)
+    g_prof_fn_names = StrVec.with_capacity(16)
+    g_prof_fn_counts = Vec.with_capacity(16)
+    g_in_blk_exec = 0
+    g_ex_blk_depth = 0
+    g_ex_blk_lines = V.mk_list()
     g_cur_locals = Vec.with_capacity(16)
     g_cur_args = Vec.with_capacity(16)
     g_script_vars = V.mk_empty_dict()
@@ -214,7 +233,20 @@ fn set_scope_var(name: str, val: i64) {
     if str.starts_with(name, "b:") == 1 { V.tbl_set_s(ST.buf_vars(0), str.slice(name, 2, str.len(name)), val); return }
     if str.starts_with(name, "w:") == 1 { V.tbl_set_s(ST.win_vars(0), str.slice(name, 2, str.len(name)), val); return }
     if str.starts_with(name, "t:") == 1 { V.tbl_set_s(ST.tab_vars(0), str.slice(name, 2, str.len(name)), val); return }
-    if str.starts_with(name, "v:") == 1 { V.tbl_set_s(ST.vars_v(), str.slice(name, 2, str.len(name)), val); return }
+    if str.starts_with(name, "v:") == 1 {
+        let vk = str.slice(name, 2, str.len(name))
+        if str.eq(vk, "hlsearch") == 1 {
+            if V.kind(val) == VK_TABLE {
+                ST.set_err("Vim(let):E745: Using a List as a Number")
+                return
+            }
+            let h_on = if V.as_int(val) != 0 && V.as_bool_i64(ST.get_option_val("hlsearch", 0, 0)) == 1 { 1 } else { 0 }
+            ST.set_hlsearch_active(h_on)
+            return
+        }
+        V.tbl_set_s(ST.vars_v(), vk, val)
+        return
+    }
     if str.starts_with(name, "s:") == 1 { V.tbl_set_s(g_script_vars, str.slice(name, 2, str.len(name)), val); return }
     if str.starts_with(name, "l:") == 1 && g_cur_locals.len() > 0 {
         V.tbl_set_s(g_cur_locals[g_cur_locals.len() - 1], str.slice(name, 2, str.len(name)), val); return
@@ -898,6 +930,57 @@ fn ve_atom(s: str, pv: Vec[i64], host: fn(i64, i64) -> i64) -> i64 {
             g_uf_last_line.push(0)
             return V.mk_func(900000, lname)
         }
+        // Curly-brace variable/function name starting with `{expr}` (e.g. `call {fn}()`, `{a}_bar`)
+        if close_pos > p + 1 && close_pos + 1 < n {
+            let nxt_c = str.byte_at(s, close_pos + 1)
+            if nxt_c == 40 || is_vid_c(nxt_c) == 1 || nxt_c == 123 {
+                var has_colon: i64 = 0
+                var ci_k = p + 1
+                var cd_k: i64 = 0
+                while ci_k < close_pos {
+                    let cc = str.byte_at(s, ci_k)
+                    if cc == 123 || cc == 40 || cc == 91 { cd_k += 1 }
+                    else if cc == 125 || cc == 41 || cc == 93 { if cd_k > 0 { cd_k -= 1 } }
+                    else if cc == 58 && cd_k == 0 { has_colon = 1; break }
+                    ci_k += 1
+                }
+                if has_colon == 0 {
+                    var nm_sb = StringBuilder.with_capacity(24)
+                    var cp_q = p
+                    while cp_q < n {
+                        let bc = str.byte_at(s, cp_q)
+                        if is_vid_c(bc) == 1 {
+                            nm_sb.push_byte(bc); cp_q += 1
+                        } else if bc == 123 {
+                            pv[0] = cp_q + 1
+                            let iv = ve_ternary(s, pv, host)
+                            let pe = vs_skip_ws(s, pv[0])
+                            cp_q = if pe < n && str.byte_at(s, pe) == 125 { pe + 1 } else { pe }
+                            if g_vs_eval_skip == 0 { nm_sb.push_str(V.as_str(iv)) }
+                        } else { break }
+                    }
+                    let nm = nm_sb.finish()
+                    pv[0] = cp_q
+                    let p_lp = vs_skip_ws(s, cp_q)
+                    if p_lp < n && str.byte_at(s, p_lp) == 40 {
+                        pv[0] = p_lp + 1
+                        let args = V.mk_list()
+                        var aj = vs_skip_ws(s, pv[0])
+                        while aj < n && str.byte_at(s, aj) != 41 {
+                            pv[0] = aj
+                            V.tbl_push(args, ve_ternary(s, pv, host))
+                            aj = vs_skip_ws(s, pv[0])
+                            if aj < n && str.byte_at(s, aj) == 44 { aj = vs_skip_ws(s, aj + 1) } else { break }
+                        }
+                        if aj < n && str.byte_at(s, aj) == 41 { pv[0] = aj + 1 }
+                        if g_vs_eval_skip != 0 { return V.mk_int(0) }
+                        return invoke_vim_fn(nm, args, host)
+                    }
+                    if g_vs_eval_skip != 0 { return V.mk_int(0) }
+                    return get_scope_var_strict(nm)
+                }
+            }
+        }
         pv[0] = p + 1
         let d = V.mk_empty_dict()
         var j = vs_skip_ws(s, pv[0])
@@ -927,9 +1010,14 @@ fn ve_atom(s: str, pv: Vec[i64], host: fn(i64, i64) -> i64) -> i64 {
         if V.kind(ov) == VK_BOOL { return V.mk_int(V.as_bool_i64(ov)) }
         return ov
     }
-    if c == 36 { // $ENV
+    if c == 36 { // $ENV (reads multibyte UTF-8 env var names irrespective of 'isident')
         var j = p + 1
-        while j < n && (is_vid_s(str.byte_at(s, j)) == 1 || (str.byte_at(s, j) >= 48 && str.byte_at(s, j) <= 57)) { j += 1 }
+        while j < n {
+            let ec = str.byte_at(s, j)
+            if (ec >= 65 && ec <= 90) || (ec >= 97 && ec <= 122) || (ec >= 48 && ec <= 57) || ec == 95 || ec >= 128 {
+                j += 1
+            } else { break }
+        }
         pv[0] = j
         return V.mk_str(pos.getenv(str.slice(s, p + 1, j)))
     }
@@ -1601,6 +1689,9 @@ pub fn invoke_vim_fn(name: str, args: i64, host: fn(i64, i64) -> i64) -> i64 {
     if str.eq(name, "getcharstr") == 1 {
         return host(HB_GETCHARSTR, args)
     }
+    if str.eq(name, "screenattr") == 1 {
+        return host(HB_SCREENATTR, args)
+    }
     if str.starts_with(name, "v:lua.") == 1 {
         let expr = str.slice(name, 6, str.len(name))
         let fn_v = LUA.eval_expr_code(expr, V.mk_list(), host)
@@ -2052,8 +2143,12 @@ pub fn invoke_vim_fn(name: str, args: i64, host: fn(i64, i64) -> i64) -> i64 {
     if str.eq(name, "getcompletion") == 1 && V.tbl_len(args) >= 2 && str.eq(V.as_str(V.tbl_get_i(args, 2)), "cmdline") == 1 {
         let pat = V.as_str(V.tbl_get_i(args, 1))
         if str.starts_with(pat, "packupdate ") == 1 || str.starts_with(pat, "packupdate! ") == 1 ||
-           str.starts_with(pat, "packdel ") == 1 || str.starts_with(pat, "packdel! ") == 1 {
-            let fn_nm = if str.starts_with(pat, "packupdate") == 1 { "complete_packupdate" } else { "complete_packdel" }
+           str.starts_with(pat, "packdel ") == 1 || str.starts_with(pat, "packdel! ") == 1 ||
+           str.starts_with(pat, "log ") == 1 || str.starts_with(pat, "lsp ") == 1 {
+            let fn_nm = if str.starts_with(pat, "packupdate") == 1 { "complete_packupdate" }
+                        else if str.starts_with(pat, "packdel") == 1 { "complete_packdel" }
+                        else if str.starts_with(pat, "log ") == 1 { "complete_log" }
+                        else { "complete_lsp" }
             // Extract trailing partial token after last space
             var sp = str.len(pat) - 1
             while sp >= 0 && str.byte_at(pat, sp) != 32 && str.byte_at(pat, sp) != 9 { sp -= 1 }
@@ -2097,7 +2192,59 @@ fn run_user_vim_fn(ufid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
     run_user_vim_fn_self(ufid, args, VID_NIL, host)
 }
 
+fn prof_record_fn_call(fnm: str) {
+    if g_prof_active == 0 || g_prof_paused == 1 { return }
+    var matched: i64 = 0
+    var pi: i64 = 0
+    while pi < g_prof_fn_pats.len() {
+        let pat = g_prof_fn_pats.get(pi)
+        if str.eq(pat, "*") == 1 || str.eq(pat, fnm) == 1 || RX.glob_match(pat, fnm) == 1 || RX.vim_search(pat, fnm, 0, 0) == 1 {
+            matched = 1; break
+        }
+        pi += 1
+    }
+    if matched == 0 { return }
+    var i: i64 = 0
+    while i < g_prof_fn_names.len() {
+        if str.eq(g_prof_fn_names.get(i), fnm) == 1 {
+            g_prof_fn_counts[i] = g_prof_fn_counts[i] + 1
+            return
+        }
+        i += 1
+    }
+    g_prof_fn_names.push(fnm)
+    g_prof_fn_counts.push(1)
+}
+
+fn prof_dump_report() {
+    if str.len(g_prof_file) == 0 { return }
+    var sb = StringBuilder.with_capacity(256)
+    var i: i64 = 0
+    while i < g_prof_fn_names.len() {
+        let fnm = g_prof_fn_names.get(i)
+        let cnt = g_prof_fn_counts[i]
+        sb.push_str("FUNCTION  "); sb.push_str(fnm); sb.push_str("()\n")
+        if cnt == 1 { sb.push_str("Called 1 time\n") }
+        else { sb.push_str("Called "); sb.push_i64(cnt); sb.push_str(" times\n") }
+        sb.push_str("Total time:   0.000000\n")
+        sb.push_str(" Self time:   0.000000\n\n")
+        i += 1
+    }
+    if g_prof_fn_names.len() > 0 {
+        sb.push_str("FUNCTIONS SORTED ON TOTAL TIME\n")
+        sb.push_str("count  total (s)   self (s)  function\n")
+        i = 0
+        while i < g_prof_fn_names.len() {
+            sb.push_i64(g_prof_fn_counts[i]); sb.push_str("   0.000000   0.000000  ")
+            sb.push_str(g_prof_fn_names.get(i)); sb.push_str("()\n")
+            i += 1
+        }
+    }
+    fs.write_text(g_prof_file, sb.finish())
+}
+
 fn run_user_vim_fn_self(ufid: i64, args: i64, self_dict: i64, host: fn(i64, i64) -> i64) -> i64 {
+    prof_record_fn_call(g_uf_names.get(ufid))
     let lscope = V.mk_empty_dict()
     let is_lambda = str.starts_with(g_uf_names.get(ufid), "<lambda>")
     if is_lambda == 1 && g_cur_locals.len() > 0 {
@@ -2243,6 +2390,9 @@ pub fn exec_cmdline_command(cmd: str, host: fn(i64, i64) -> i64) -> i64 {
     init()
     let clean = strip_leading_colon(AC.trim_ws(cmd))
     let w0 = first_word(clean)
+    if g_in_blk_exec == 0 && (g_ex_blk_depth > 0 || (is_ex_blk_open(w0) == 1 && str.contains(clean, "|") == 0 && str.contains(clean, "\n") == 0 && str.contains(clean, "\r") == 0)) {
+        return exec_ex_line_impl(clean, host)
+    }
     if str.eq(w0, "normal") == 1 || str.eq(w0, "normal!") == 1 || str.eq(w0, "norm") == 1 || str.eq(w0, "norm!") == 1 ||
        str.eq(w0, "lua") == 1 || str.eq(w0, "lu") == 1 {
         return exec_ex_line(cmd, host)
@@ -2333,6 +2483,17 @@ pub fn exec_ex_script(script: str, host: fn(i64, i64) -> i64) -> i64 {
     let prev_fin = g_vs_finish_flag
     g_vs_finish_flag = 0
     let lines = expand_bar_lines(join_vim_continuations(ST.split_str_lines(script)))
+    if V.tbl_len(lines) == 1 && g_in_blk_exec == 0 {
+        let single_l = strip_leading_colon(trim_left_ws_and_crlf(V.as_str(V.tbl_get_i(lines, 1))))
+        if g_ex_blk_depth > 0 || is_ex_blk_open(first_word(single_l)) == 1 {
+            let _ = exec_ex_line_impl(single_l, host)
+            ST.set_defer_input(prev_di)
+            g_vs_finish_flag = prev_fin
+            g_vs_script_depth -= 1
+            if str.len(ST.last_err()) > 0 { return 1 }
+            return 0
+        }
+    }
     exec_lines_block(lines, 1, V.tbl_len(lines), host)
     ST.set_defer_input(prev_di)
     g_vs_finish_flag = prev_fin
@@ -2368,9 +2529,10 @@ fn find_matching_end(lines: i64, start_i: i64, end_i: i64, open_kw: str, close_k
 }
 
 fn exec_lines_block(lines: i64, start_i: i64, end_i: i64, host: fn(i64, i64) -> i64) {
+    g_in_blk_exec += 1
     var i = start_i
     while i <= end_i && ST.is_running() == 1 {
-        if g_vs_ret_flag == 1 || g_vs_brk_flag == 1 || g_vs_cnt_flag == 1 || g_vs_throw_flag == 1 || g_vs_finish_flag == 1 { return }
+        if g_vs_ret_flag == 1 || g_vs_brk_flag == 1 || g_vs_cnt_flag == 1 || g_vs_throw_flag == 1 || g_vs_finish_flag == 1 { g_in_blk_exec -= 1; return }
         if ST.fn_loc_depth() > 0 { ST.set_fn_loc_line(i) }
         if str.len(ST.script_file()) > 0 && (str.len(ST.lua_loc_file()) == 0 || str.starts_with(ST.script_file(), "anonymous :source ") == 1 || str.eq(ST.script_file(), "nvim_exec2()") == 1) { ST.set_script_line(i) }
         let raw_ln = V.as_str(V.tbl_get_i(lines, i))
@@ -2539,7 +2701,7 @@ fn exec_lines_block(lines: i64, start_i: i64, end_i: i64, host: fn(i64, i64) -> 
             let lp = find_ch(rest, 40)
             let rp = find_ch(rest, 41)
             if lp > 0 && rp > lp {
-                let fname = AC.trim_ws(str.slice(rest, 0, lp))
+                let fname = expand_curly_name(AC.trim_ws(str.slice(rest, 0, lp)), host)
                 let pstr = AC.trim_ws(str.slice(rest, lp + 1, rp))
                 let params = V.mk_list()
                 if str.len(pstr) > 0 {
@@ -2596,6 +2758,7 @@ fn exec_lines_block(lines: i64, start_i: i64, end_i: i64, host: fn(i64, i64) -> 
         }
         i += 1
     }
+    g_in_blk_exec -= 1
 }
 
 fn extract_cmdarg(raw_in: str, out_ca: StrVec) -> str {
@@ -2681,12 +2844,24 @@ fn parse_ex_addr(s: str, pv: Vec[i64], cur_l: i64, max_l: i64) -> i64 {
     } else if c == 47 || c == 63 {
         p += 1; let st = p
         while p < n && str.byte_at(s, p) != c { p += 1 }
-        let pat = str.slice(s, st, p)
+        var pat = str.slice(s, st, p)
         if p < n { p += 1 }
-        if str.len(pat) > 0 { ST.set_last_search(pat, if c == 47 { 1 } else { -1 }) }
+        if str.len(pat) > 0 {
+            ST.set_last_search(pat, if c == 47 { 1 } else { -1 })
+            if V.as_bool_i64(ST.get_option_val("hlsearch", 0, 0)) == 0 { ST.set_hlsearch_active(0) }
+        } else {
+            pat = ST.last_search()
+            if V.as_bool_i64(ST.get_option_val("hlsearch", 0, 0)) == 1 && str.len(pat) > 0 { ST.set_hlsearch_active(1) }
+            else { ST.set_hlsearch_active(0) }
+        }
         var r = cur_l; var step: i64 = 0
         while step < max_l {
-            if RX.vim_search(pat, ST.buf_get_line(ST.cur_buf(), r - 1), 0, 0) == 1 { val = r; break }
+            let m_ok = RX.vim_search(pat, ST.buf_get_line(ST.cur_buf(), r - 1), 0, 0)
+            if str.len(RX.last_err()) > 0 {
+                ST.set_err(RX.last_err())
+                return -2
+            }
+            if m_ok == 1 { val = r; break }
             r = if c == 47 { if r >= max_l { 1 } else { r + 1 } } else { if r <= 1 { max_l } else { r - 1 } }
             step += 1
         }
@@ -2796,7 +2971,7 @@ fn parse_efm_lines(lines_v: i64, efm: str) -> i64 {
                 if c2 > 0 {
                     let l_s = str.slice(rest1, 0, c2)
                     if parse_efm_is_uint(l_s) == 1 {
-                        let fnm = str.slice(ln, 0, c1)
+                        let fnm = OPT.expand_env_tilde(str.slice(ln, 0, c1))
                         let lnum = str.to_i64(l_s)
                         var rest2 = str.slice(rest1, c2 + 1, str.len(rest1))
                         var col: i64 = 0
@@ -2853,10 +3028,118 @@ pub fn exec_ex_line(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
     rc
 }
 
+fn is_ex_blk_open(w: str) -> i64 {
+    if str.eq(w, "try") == 1 || str.eq(w, "if") == 1 || str.eq(w, "while") == 1 || str.eq(w, "wh") == 1 ||
+       str.eq(w, "for") == 1 || str.eq(w, "function") == 1 || str.eq(w, "function!") == 1 ||
+       str.eq(w, "func") == 1 || str.eq(w, "func!") == 1 || str.eq(w, "fun") == 1 ||
+       str.eq(w, "fun!") == 1 || str.eq(w, "fu") == 1 || str.eq(w, "fu!") == 1 { return 1 }
+    0
+}
+
+fn is_ex_blk_close(w: str) -> i64 {
+    if str.eq(w, "endtry") == 1 || str.eq(w, "endt") == 1 || str.eq(w, "endtr") == 1 ||
+       str.eq(w, "endif") == 1 || str.eq(w, "en") == 1 || str.eq(w, "end") == 1 || str.eq(w, "endi") == 1 ||
+       str.eq(w, "endwhile") == 1 || str.eq(w, "endw") == 1 || str.eq(w, "endwh") == 1 ||
+       str.eq(w, "endfor") == 1 || str.eq(w, "endfo") == 1 ||
+       str.eq(w, "endfunction") == 1 || str.eq(w, "endf") == 1 || str.eq(w, "endfu") == 1 ||
+       str.eq(w, "endfun") == 1 || str.eq(w, "endfunc") == 1 { return 1 }
+    0
+}
+
+fn is_nowrite_buftype(b: i64) -> i64 {
+    let bt = V.as_str(ST.get_option_val("buftype", 1, b))
+    if str.eq(bt, "nofile") == 1 || str.eq(bt, "nowrite") == 1 || str.eq(bt, "terminal") == 1 ||
+       str.eq(bt, "prompt") == 1 || str.eq(bt, "quickfix") == 1 || str.eq(bt, "help") == 1 { return 1 }
+    0
+}
+
+fn can_abandon_buf(b: i64, bang: i64) -> i64 {
+    if bang == 1 { return 1 }
+    if ST.buf_is_valid(b) == 0 || ST.buf_is_modified(b) == 0 { return 1 }
+    if is_nowrite_buftype(b) == 1 { return 1 }
+    if ST.buf_win_count(b) > 1 { return 1 }
+    if V.as_bool_i64(ST.get_option_val("hidden", 0, 0)) == 1 { return 1 }
+    if ST.mod_hide() > 0 { return 1 }
+    let bh = V.as_str(ST.get_option_val("bufhidden", 1, b))
+    if str.eq(bh, "hide") == 1 || str.eq(bh, "unload") == 1 || str.eq(bh, "delete") == 1 || str.eq(bh, "wipe") == 1 { return 1 }
+    0
+}
+
+fn find_other_modified_buf(skip_b: i64) -> i64 {
+    var bi: i64 = 1
+    while bi <= ST.buf_count_slots() {
+        if bi != skip_b && ST.buf_is_valid(bi) == 1 && ST.buf_is_loaded(bi) == 1 && ST.buf_is_modified(bi) == 1 && is_nowrite_buftype(bi) == 0 {
+            return bi
+        }
+        bi += 1
+    }
+    0
+}
+
+fn abandon_buf_if_unshown(b: i64) {
+    if ST.buf_is_valid(b) == 1 && ST.win_find_by_buf(b) <= 0 {
+        ST.buf_set_modified(b, 0)
+        ST.buf_set_loaded_val(b, 0)
+    }
+}
+
+fn open_arg_file(w: i64, old_b: i64, path: str, bang: i64) -> i64 {
+    let ex = ST.buf_find_exact(path)
+    var nb = ex
+    if ex > 0 {
+        if ex == old_b {
+            if bang == 1 { let _ = ST.buf_load_file(ex, path) }
+            return ex
+        }
+        ST.jump_push(old_b, ST.win_get_crow(w), ST.win_get_ccol(w))
+        if ST.buf_is_loaded(ex) == 0 {
+            let _ = ST.buf_load_file(ex, path)
+        }
+        let _ = ST.win_set_buf(w, ex)
+    } else {
+        ST.jump_push(old_b, ST.win_get_crow(w), ST.win_get_ccol(w))
+        nb = ST.buf_create(1, 0)
+        let _ = ST.buf_load_file(nb, path)
+        let _ = ST.win_set_buf(w, nb)
+        let _ = ST.win_set_cursor(w, 1, 0)
+    }
+    if bang == 1 {
+        abandon_buf_if_unshown(old_b)
+    } else if ST.buf_is_valid(old_b) == 1 && V.as_bool_i64(ST.get_option_val("hidden", 0, 0)) == 0 && ST.buf_is_modified(old_b) == 0 && ST.win_find_by_buf(old_b) <= 0 {
+        ST.buf_set_loaded_val(old_b, 0)
+    }
+    nb
+}
+
 fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
     init()
     var s = strip_leading_colon(trim_left_ws_and_crlf(raw_cmd))
     if str.len(AC.trim_ws(s)) == 0 || str.byte_at(s, 0) == 34 { return 0 }
+    // Interactive multi-line Ex block accumulation (e.g. feed_command('try', ..., 'catch', ..., 'endtry'))
+    if g_in_blk_exec == 0 {
+        let fw_blk = first_word(s)
+        if g_ex_blk_depth > 0 {
+            V.tbl_push(g_ex_blk_lines, V.mk_str(s))
+            if is_ex_blk_open(fw_blk) == 1 { g_ex_blk_depth += 1 }
+            else if is_ex_blk_close(fw_blk) == 1 { g_ex_blk_depth -= 1 }
+            if g_ex_blk_depth <= 0 {
+                let blk_l = g_ex_blk_lines
+                g_ex_blk_lines = V.mk_list()
+                g_ex_blk_depth = 0
+                exec_lines_block(blk_l, 1, V.tbl_len(blk_l), host)
+            }
+            return 0
+        } else if is_ex_blk_open(fw_blk) == 1 {
+            if str.contains(s, "|") == 1 || str.contains(s, "\n") == 1 || str.contains(s, "\r") == 1 {
+                let _ = exec_ex_script(s, host)
+                return 0
+            }
+            g_ex_blk_lines = V.mk_list()
+            V.tbl_push(g_ex_blk_lines, V.mk_str(s))
+            g_ex_blk_depth = 1
+            return 0
+        }
+    }
     let b = ST.cur_buf(); let w = ST.cur_win()
     let cur_l = ST.win_get_crow(w)
     let max_l = ST.buf_line_count(b)
@@ -2913,7 +3196,7 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
             mod_unsil = 1; s = trim_left_ws_and_crlf(after_word(s))
         } else if str.eq(mw, "sandbox") == 1 || str.eq(mw, "san") == 1 {
             mod_sand = 1; s = trim_left_ws_and_crlf(after_word(s))
-        } else if str.eq(mw, "hide") == 1 || str.eq(mw, "hid") == 1 {
+        } else if (str.eq(mw, "hide") == 1 || str.eq(mw, "hid") == 1) && str.len(trim_left_ws_and_crlf(after_word(s))) > 0 {
             mod_hide_c = 1; s = trim_left_ws_and_crlf(after_word(s))
         } else if str.eq(mw, "keepjumps") == 1 || str.eq(mw, "keepj") == 1 {
             mod_kj = 1; s = trim_left_ws_and_crlf(after_word(s))
@@ -3039,20 +3322,39 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
         return 0
     }
 
-    // Parse optional range (%, a,b, a) — also capture unclamped numeric count raw_r1/raw_r2 for :24split / :99mark!
+    // Parse optional range (%, a,b, a) — use window numbers for :[count]close and :[count]hide!
     g_addr_mark_buf = 0; g_addr_mark_row = 0
-    var r1 = cur_l; var r2 = cur_l; var raw_r1: i64 = 0; var raw_r2: i64 = 0; var has_range: i64 = 0; var range_cnt: i64 = 0
+    var addr_cur = cur_l; var addr_max = max_l
+    var pk: i64 = 0
+    while pk < str.len(s) {
+        let pc = str.byte_at(s, pk)
+        if (pc >= 48 && pc <= 57) || pc == 46 || pc == 36 || pc == 43 || pc == 45 || pc == 44 || pc == 59 || pc == 32 || pc == 9 { pk += 1 }
+        else { break }
+    }
+    var pk_w = first_word(str.slice(s, pk, str.len(s)))
+    if str.len(pk_w) > 0 && str.byte_at(pk_w, str.len(pk_w) - 1) == 33 { pk_w = str.slice(pk_w, 0, str.len(pk_w) - 1) }
+    if str.eq(pk_w, "close") == 1 || str.eq(pk_w, "clo") == 1 || str.eq(pk_w, "hide") == 1 || str.eq(pk_w, "hid") == 1 {
+        var ord_a = Vec.with_capacity(16)
+        ST.tab_win_order(ST.cur_tab(), ord_a)
+        addr_max = ord_a.len()
+        addr_cur = 1
+        var oi_a: i64 = 0
+        while oi_a < ord_a.len() { if ord_a[oi_a] == w { addr_cur = oi_a + 1; break }; oi_a += 1 }
+    }
+    var r1 = addr_cur; var r2 = addr_cur; var raw_r1: i64 = 0; var raw_r2: i64 = 0; var has_range: i64 = 0; var range_cnt: i64 = 0
     var pv = Vec.with_capacity(2); pv.push(0); pv.push(0)
     if str.len(s) > 0 && str.byte_at(s, 0) == 37 { // %
-        r1 = 1; r2 = max_l; raw_r1 = 1; raw_r2 = max_l; has_range = 1; range_cnt = 2; pv[0] = 1
+        r1 = 1; r2 = addr_max; raw_r1 = 1; raw_r2 = addr_max; has_range = 1; range_cnt = 2; pv[0] = 1
     } else {
-        let a1 = parse_ex_addr(s, pv, cur_l, max_l)
+        let a1 = parse_ex_addr(s, pv, addr_cur, addr_max)
+        if a1 == -2 { return 1 }
         if a1 >= 0 {
             r1 = a1; r2 = a1; raw_r1 = pv[1]; raw_r2 = pv[1]; has_range = 1; range_cnt = 1
             let p2 = vs_skip_ws(s, pv[0])
             if p2 < str.len(s) && (str.byte_at(s, p2) == 44 || str.byte_at(s, p2) == 59) {
                 pv[0] = p2 + 1
-                let a2 = parse_ex_addr(s, pv, r1, max_l)
+                let a2 = parse_ex_addr(s, pv, r1, addr_max)
+                if a2 == -2 { return 1 }
                 if a2 >= 0 { r2 = a2; raw_r2 = pv[1]; range_cnt = 2 }
             }
         }
@@ -4165,8 +4467,27 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
                         return 1
                     }
                 }
-                let ea = V.mk_list(); V.tbl_set_i(ea, 1, V.mk_str(edit_tgt))
-                let _ = host(HB_EDIT_FILE, ea)
+                let cur_nm_e = ST.buf_get_name(b)
+                let same_t = if str.len(cur_nm_e) > 0 && ST.buf_find_exact(edit_tgt) == b { 1 } else { 0 }
+                if same_t == 0 && can_abandon_buf(b, bang) == 0 {
+                    let em = "E37: No write since last change (add ! to override)"
+                    ST.set_err(em); ST.emit_msg(em, 1)
+                    V.tbl_set_s(ST.vars_v(), "cmdarg", prev_ca)
+                    return 1
+                }
+                if same_t == 1 && bang == 0 && ST.buf_is_modified(b) == 1 && is_nowrite_buftype(b) == 0 {
+                    let em = "E37: No write since last change (add ! to override)"
+                    ST.set_err(em); ST.emit_msg(em, 1)
+                    V.tbl_set_s(ST.vars_v(), "cmdarg", prev_ca)
+                    return 1
+                }
+                if same_t == 1 && bang == 1 {
+                    let _ = ST.buf_load_file(b, edit_tgt)
+                } else {
+                    let ea = V.mk_list(); V.tbl_set_i(ea, 1, V.mk_str(edit_tgt))
+                    let _ = host(HB_EDIT_FILE, ea)
+                    if bang == 1 && ST.cur_buf() != b { abandon_buf_if_unshown(b) }
+                }
             }
             if str.len(plus_cmd) > 0 && str.len(ST.last_err()) == 0 {
                 let ln_n = str.to_i64(plus_cmd)
@@ -4180,6 +4501,12 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
                 }
             }
         } else if str.len(ST.buf_get_name(b)) > 0 && str.eq(V.as_str(ST.get_option_val("buftype", 1, b)), "terminal") == 0 {
+            if bang == 0 && ST.buf_is_modified(b) == 1 && is_nowrite_buftype(b) == 0 {
+                let em = "E37: No write since last change (add ! to override)"
+                ST.set_err(em); ST.emit_msg(em, 1)
+                V.tbl_set_s(ST.vars_v(), "cmdarg", prev_ca)
+                return 1
+            }
             let _ = ST.buf_load_file(b, ST.buf_get_name(b))
         }
         if is_view == 1 {
@@ -4196,6 +4523,9 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
             let em = "E37: No write since last change (add ! to override)"
             ST.set_err(em); ST.emit_msg(em, 1); return 1
         }
+        if str.len(ST.buf_get_name(b)) == 0 && ST.buf_is_modified(b) == 0 && ST.buf_line_count(b) == 1 && str.len(ST.buf_get_line(b, 0)) == 0 && str.len(bt_enew) == 0 && ST.buf_win_count(b) <= 1 {
+            return 0
+        }
         let nb = ST.buf_create(1, 0); let _ = ST.win_set_buf(w, nb)
         if ST.au_ev_count() > 0 { let _ = host(HB_FLUSH_AU, V.mk_list()) }
         return 0
@@ -4210,7 +4540,7 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
         }
         let target_p = OPT.expand_env_tilde(unescape_set_val(w_arg))
         let lcnt = ST.buf_line_count(b)
-        let is_partial = if has_range == 1 && (r1 > 1 || r2 < lcnt) { 1 } else { 0 }
+        let is_partial = if has_range == 1 && (r1 > 1 || r2 < lcnt || (str.len(target_p) > 0 && str.len(ST.buf_get_name(b)) == 0)) { 1 } else { 0 }
         if (str.eq(cname, "saveas") == 1 || str.eq(cname, "sav") == 1) && str.len(target_p) > 0 {
             ST.buf_set_name(b, AC.fnamemodify(target_p, ":p"))
         } else if str.len(ST.buf_get_name(b)) == 0 && str.len(target_p) > 0 && is_partial == 0 && is_append == 0 {
@@ -4242,11 +4572,12 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
             if str.len(eff_p) == 0 { ST.set_err("E32: No file name"); return 1 }
             let sr1 = if has_range == 1 { r1 } else { 1 }
             let sr2 = if has_range == 1 { r2 } else { lcnt }
+            let add_eol_w = if V.as_bool_i64(ST.get_option_val("eol", 1, b)) == 1 || V.as_bool_i64(ST.get_option_val("fixeol", 1, b)) == 1 { 1 } else { 0 }
             var sb = StringBuilder.with_capacity(256)
             var li = sr1
             while li <= sr2 && li <= lcnt {
                 sb.push_str(ST.buf_get_line(b, li - 1))
-                sb.push_byte(10)
+                if li < sr2 || add_eol_w == 1 { sb.push_byte(10) }
                 li += 1
             }
             var content = sb.finish()
@@ -4298,16 +4629,56 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
         ST.set_running(0); return 0
     }
     if str.eq(cname, "q") == 1 || str.eq(cname, "quit") == 1 {
-        let bt_q = V.as_str(ST.get_option_val("buftype", 1, b))
-        let no_wr_q = if str.eq(bt_q, "nofile") == 1 || str.eq(bt_q, "nowrite") == 1 || str.eq(bt_q, "terminal") == 1 || str.eq(bt_q, "prompt") == 1 || str.eq(bt_q, "quickfix") == 1 || str.eq(bt_q, "help") == 1 { 1 } else { 0 }
-        if bang == 0 && ST.buf_is_modified(b) == 1 && no_wr_q == 0 {
-            ST.emit_msg("E37: No write since last change (add ! to override)", 1); return 1
+        let is_last_win = if ST.win_is_float(w) == 0 && ST.tab_normal_win_count(ST.cur_tab()) <= 1 && ST.tab_order_len() <= 1 { 1 } else { 0 }
+        if is_last_win == 0 {
+            if can_abandon_buf(b, bang) == 0 {
+                let em = "E37: No write since last change (add ! to override)"
+                ST.set_err(em); ST.emit_msg(em, 1); return 1
+            }
+            if ST.is_noautocmd() == 0 && mod_noa == 0 {
+                let haq = V.mk_list(); V.tbl_set_i(haq, 1, V.mk_str("QuitPre"))
+                let _ = host(HB_DOAUTOCMD, haq)
+            }
+            if ST.win_is_valid(w) == 0 { return 0 }
+            if V.as_bool_i64(ST.get_option_val("hidden", 0, 0)) == 0 && ST.buf_is_loaded(b) == 1 && ST.buf_win_count(b) <= 1 {
+                if ST.is_noautocmd() == 0 && mod_noa == 0 {
+                    let hau = V.mk_list(); V.tbl_set_i(hau, 1, V.mk_str("BufUnload")); V.tbl_set_i(hau, 2, V.mk_int(b))
+                    let _ = host(HB_DOAUTOCMD, hau)
+                }
+            }
+            if ST.win_is_valid(w) == 0 { return 0 }
+            if ST.win_close(w, bang) == 0 {
+                if bang == 0 { let _ = ST.shada_write("", 0) }
+                ST.set_running(0)
+            } else {
+                if bang == 1 { abandon_buf_if_unshown(b) }
+                if ST.au_ev_count() > 0 { let _ = host(HB_FLUSH_AU, V.mk_list()) }
+            }
+            return 0
+        }
+        if bang == 0 && ST.buf_is_modified(b) == 1 && is_nowrite_buftype(b) == 0 {
+            let em = "E37: No write since last change (add ! to override)"
+            ST.set_err(em); ST.emit_msg(em, 1); return 1
         }
         if ST.is_noautocmd() == 0 && mod_noa == 0 {
             let haq = V.mk_list(); V.tbl_set_i(haq, 1, V.mk_str("QuitPre"))
             let _ = host(HB_DOAUTOCMD, haq)
         }
         if ST.win_is_valid(w) == 0 { return 0 }
+        let other_mod = find_other_modified_buf(b)
+        if other_mod > 0 {
+            let _ = ST.win_set_buf(w, other_mod)
+            if bang == 1 {
+                abandon_buf_if_unshown(b)
+            } else if V.as_bool_i64(ST.get_option_val("hidden", 0, 0)) == 0 && ST.buf_is_modified(b) == 0 && ST.win_find_by_buf(b) <= 0 {
+                ST.buf_set_loaded_val(b, 0)
+            }
+            let om_nm = ST.buf_get_name(other_mod)
+            let e162 = str.concat("E162: No write since last change for buffer \"", str.concat(if str.len(om_nm) > 0 { om_nm } else { "[No Name]" }, "\""))
+            ST.set_err(e162); ST.emit_msg(e162, 1)
+            if ST.au_ev_count() > 0 { let _ = host(HB_FLUSH_AU, V.mk_list()) }
+            return 1
+        }
         if V.as_bool_i64(ST.get_option_val("hidden", 0, 0)) == 0 && ST.buf_is_loaded(b) == 1 && ST.buf_win_count(b) <= 1 {
             if ST.is_noautocmd() == 0 && mod_noa == 0 {
                 let hau = V.mk_list(); V.tbl_set_i(hau, 1, V.mk_str("BufUnload")); V.tbl_set_i(hau, 2, V.mk_int(b))
@@ -4315,12 +4686,8 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
             }
         }
         if ST.win_is_valid(w) == 0 { return 0 }
-        if ST.win_close(w, bang) == 0 {
-            if bang == 0 { let _ = ST.shada_write("", 0) }
-            ST.set_running(0)
-        } else {
-            if ST.au_ev_count() > 0 { let _ = host(HB_FLUSH_AU, V.mk_list()) }
-        }
+        if bang == 0 { let _ = ST.shada_write("", 0) }
+        ST.set_running(0)
         return 0
     }
     if str.eq(cname, "qa") == 1 || str.eq(cname, "qall") == 1 {
@@ -4595,6 +4962,22 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
     }
     if str.eq(cname, "bd") == 1 || str.eq(cname, "bdelete") == 1 || str.eq(cname, "bdel") == 1 ||
        str.eq(cname, "bw") == 1 || str.eq(cname, "bwi") == 1 || str.eq(cname, "bwip") == 1 || str.eq(cname, "bwipe") == 1 || str.eq(cname, "bwipeout") == 1 {
+        // Multi-argument :bd/:bw/:bunload (e.g. `:bwipe! XXEol XXNoEol`)
+        if str.len(arg) > 0 && str.contains(arg, " ") == 1 {
+            let parts = AC.split_str_by_byte(arg, 32)
+            var pi_b: i64 = 1
+            var last_rc: i64 = 0
+            while pi_b <= V.tbl_len(parts) {
+                let tok = AC.trim_ws(V.as_str(V.tbl_get_i(parts, pi_b)))
+                if str.len(tok) > 0 {
+                    let sub_c = str.concat(cname, str.concat(if bang == 1 { "! " } else { " " }, tok))
+                    let r_sub = exec_ex_line(sub_c, host)
+                    if r_sub != 0 { last_rc = r_sub }
+                }
+                pi_b += 1
+            }
+            return last_rc
+        }
         var tb = b
         if str.len(arg) > 0 {
             if str.eq(arg, "#") == 1 { tb = ST.alt_buf() }
@@ -4707,15 +5090,44 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
             return 0
         }
         let vert = if mod_vert == 1 || str.eq(cname, "vs") == 1 || str.eq(cname, "vsp") == 1 || str.eq(cname, "vspl") == 1 || str.eq(cname, "vspli") == 1 || str.eq(cname, "vsplit") == 1 || str.eq(cname, "vnew") == 1 { 1 } else { 0 }
+        var sp_ca = StrVec.with_capacity(2)
+        let sp_arg = extract_cmdarg(arg, sp_ca)
         var nb = b
         var need_load_sp: i64 = 0
         var created_new_b: i64 = 0
-        if str.len(arg) > 0 {
-            let ex_p = OPT.expand_env_tilde(arg)
+        if str.len(sp_arg) > 0 {
+            let ex_p = OPT.expand_env_tilde(sp_arg)
             let ex_b = ST.buf_find_exact(ex_p)
-            if ex_b > 0 { nb = ex_b } else { nb = ST.buf_create(1, 0); need_load_sp = 1; created_new_b = 1 }
+            if ex_b > 0 {
+                nb = ex_b
+                if ST.buf_is_loaded(ex_b) == 0 { need_load_sp = 1 }
+            } else {
+                nb = ST.buf_create(1, 0); need_load_sp = 1; created_new_b = 1
+            }
         } else if str.eq(cname, "new") == 1 || str.eq(cname, "vnew") == 1 {
             nb = ST.buf_create(1, 0); created_new_b = 1
+        }
+        // Apply ++ff= / ++bin / ++nobin / ++enc= cmdargs on new/split buffer
+        if str.len(sp_ca.get(0)) > 0 {
+            let ca_parts = AC.split_str_by_byte(sp_ca.get(0), 32)
+            var cai: i64 = 1
+            while cai <= V.tbl_len(ca_parts) {
+                let tok = V.as_str(V.tbl_get_i(ca_parts, cai))
+                if str.starts_with(tok, "++ff=") == 1 {
+                    let _ = ST.set_option_val("fileformat", V.mk_str(str.slice(tok, 5, str.len(tok))), 1, nb, "setlocal")
+                } else if str.starts_with(tok, "++fileformat=") == 1 {
+                    let _ = ST.set_option_val("fileformat", V.mk_str(str.slice(tok, 13, str.len(tok))), 1, nb, "setlocal")
+                } else if str.eq(tok, "++bin") == 1 || str.eq(tok, "++binary") == 1 {
+                    let _ = ST.set_option_val("binary", VID_TRUE, 1, nb, "setlocal")
+                } else if str.eq(tok, "++nobin") == 1 || str.eq(tok, "++nobinary") == 1 {
+                    let _ = ST.set_option_val("binary", VID_FALSE, 1, nb, "setlocal")
+                } else if str.starts_with(tok, "++enc=") == 1 {
+                    let _ = ST.set_option_val("fileencoding", V.mk_str(str.slice(tok, 6, str.len(tok))), 1, nb, "setlocal")
+                } else if str.starts_with(tok, "++encoding=") == 1 {
+                    let _ = ST.set_option_val("fileencoding", V.mk_str(str.slice(tok, 11, str.len(tok))), 1, nb, "setlocal")
+                }
+                cai += 1
+            }
         }
         let req_sz = if has_range == 1 && raw_r1 > 0 { raw_r1 } else { 0 }
         if mod_noa == 1 { ST.noautocmd_inc() }
@@ -4728,7 +5140,7 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
         ST.noautocmd_inc()
         let nw = ST.win_split_tree_sized(vert, mod_scope, mod_after, 0, nb, 1, req_sz)
         ST.noautocmd_dec()
-        if need_load_sp == 1 { let _ = ST.buf_load_file(nb, OPT.expand_env_tilde(arg)) }
+        if need_load_sp == 1 { let _ = ST.buf_load_file(nb, OPT.expand_env_tilde(sp_arg)) }
         if ST.noautocmd_active() == 0 && nw > 0 {
             let new_nm = ST.buf_get_name(nb)
             if created_new_b == 1 {
@@ -4819,16 +5231,141 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
         maybe_autochdir(host)
         return 0
     }
-    if str.eq(cname, "close") == 1 || str.eq(cname, "clo") == 1 {
+    if str.eq(cname, "close") == 1 || str.eq(cname, "clo") == 1 || str.eq(cname, "hide") == 1 || str.eq(cname, "hid") == 1 {
         var target_w = w
-        if has_range == 1 && raw_r1 > 0 {
+        if has_range == 1 {
             var ord = Vec.with_capacity(16)
             ST.tab_win_order(ST.cur_tab(), ord)
-            if raw_r1 <= ord.len() { target_w = ord[raw_r1 - 1] }
+            var wn = r2
+            if wn < 1 { wn = 1 }
+            if wn > ord.len() { wn = ord.len() }
+            if wn >= 1 && wn <= ord.len() { target_w = ord[wn - 1] }
         }
-        let _ = ST.win_close(target_w, bang)
+        let is_hide_cmd = if str.eq(cname, "hide") == 1 || str.eq(cname, "hid") == 1 { 1 } else { 0 }
+        let tb_c = ST.win_get_buf(target_w)
+        if is_hide_cmd == 0 && can_abandon_buf(tb_c, bang) == 0 {
+            let em = "E37: No write since last change (add ! to override)"
+            ST.set_err(em); ST.emit_msg(em, 1); return 1
+        }
+        let force_c = if is_hide_cmd == 1 { 1 } else { bang }
+        let _ = ST.win_close(target_w, force_c)
         ST.sync_cur_cwd_from_os()
         if ST.au_ev_count() > 0 { let _ = host(HB_FLUSH_AU, V.mk_list()) }
+        return 0
+    }
+    if str.eq(cname, "all") == 1 || str.eq(cname, "al") == 1 || str.eq(cname, "sall") == 1 || str.eq(cname, "sal") == 1 {
+        if g_arglist.len() == 0 { return 0 }
+        let cur_t = ST.cur_tab()
+        var ord_a = Vec.with_capacity(16)
+        ST.tab_win_order(cur_t, ord_a)
+        let hid_opt = V.as_bool_i64(ST.get_option_val("hidden", 0, 0))
+        var reuse_w: i64 = 0
+        var wi_a: i64 = 0
+        while wi_a < ord_a.len() {
+            let ww = ord_a[wi_a]
+            if ST.win_is_valid(ww) == 1 && ST.win_is_float(ww) == 0 {
+                let wb = ST.win_get_buf(ww)
+                var in_args: i64 = 0
+                var ai_chk: i64 = 0
+                while ai_chk < g_arglist.len() {
+                    if ST.buf_find_exact(g_arglist.get(ai_chk)) == wb { in_args = 1; break }
+                    ai_chk += 1
+                }
+                let prot = if in_args == 0 && bang == 0 && hid_opt == 0 && ST.buf_is_modified(wb) == 1 && is_nowrite_buftype(wb) == 0 && ST.buf_win_count(wb) <= 1 { 1 } else { 0 }
+                if prot == 0 {
+                    if ST.tab_normal_win_count(cur_t) > 1 {
+                        let _ = ST.win_close(ww, if in_args == 1 || bang == 1 || hid_opt == 1 { 1 } else { 0 })
+                    } else {
+                        reuse_w = ww
+                    }
+                }
+            }
+            wi_a += 1
+        }
+        var first_arg_w: i64 = 0
+        var ai_o: i64 = 0
+        while ai_o < g_arglist.len() {
+            let ap = g_arglist.get(ai_o)
+            var ab = ST.buf_find_exact(ap)
+            if ab <= 0 {
+                ab = ST.buf_create(1, 0)
+                let _ = ST.buf_load_file(ab, ap)
+            } else if ST.buf_is_loaded(ab) == 0 {
+                let _ = ST.buf_load_file(ab, ap)
+            }
+            if reuse_w > 0 && ST.win_is_valid(reuse_w) == 1 {
+                let old_rb = ST.win_get_buf(reuse_w)
+                let _ = ST.win_set_buf(reuse_w, ab)
+                if old_rb != ab && hid_opt == 0 && ST.buf_is_modified(old_rb) == 0 && ST.win_find_by_buf(old_rb) <= 0 {
+                    ST.buf_set_loaded_val(old_rb, 0)
+                }
+                if first_arg_w == 0 { first_arg_w = reuse_w }
+                reuse_w = 0
+            } else {
+                let nw_a = ST.win_split_tree_sized(0, 2, 1, 0, ab, 1, 0)
+                if first_arg_w == 0 { first_arg_w = nw_a }
+            }
+            ai_o += 1
+        }
+        if first_arg_w > 0 && ST.win_is_valid(first_arg_w) == 1 {
+            let _ = ST.set_cur_win(first_arg_w)
+        }
+        if ST.au_ev_count() > 0 { let _ = host(HB_FLUSH_AU, V.mk_list()) }
+        return 0
+    }
+    if str.eq(cname, "unhide") == 1 || str.eq(cname, "unh") == 1 || str.eq(cname, "sunhide") == 1 || str.eq(cname, "sun") == 1 {
+        let cur_t = ST.cur_tab()
+        var bi_u: i64 = 1
+        while bi_u <= ST.buf_count_slots() {
+            if ST.buf_is_valid(bi_u) == 1 && ST.buf_is_listed(bi_u) == 1 && ST.buf_is_loaded(bi_u) == 1 {
+                if ST.win_find_by_buf_in_tab(bi_u, cur_t) <= 0 {
+                    let _ = ST.win_split_tree_sized(0, 2, 1, 0, bi_u, 1, 0)
+                }
+            }
+            bi_u += 1
+        }
+        var ord_u = Vec.with_capacity(16)
+        ST.tab_win_order(cur_t, ord_u)
+        if ord_u.len() > 0 { let _ = ST.set_cur_win(ord_u[0]) }
+        if ST.au_ev_count() > 0 { let _ = host(HB_FLUSH_AU, V.mk_list()) }
+        return 0
+    }
+    if str.eq(cname, "ball") == 1 || str.eq(cname, "ba") == 1 || str.eq(cname, "sball") == 1 || str.eq(cname, "sba") == 1 {
+        let _ = exec_ex_line("only!", host)
+        var bufs = Vec.with_capacity(16)
+        var bi_b: i64 = 1
+        while bi_b <= ST.buf_count_slots() {
+            if ST.buf_is_valid(bi_b) == 1 && ST.buf_is_listed(bi_b) == 1 { bufs.push(bi_b) }
+            bi_b += 1
+        }
+        var opened: i64 = 0
+        var i_b: i64 = 0
+        while i_b < bufs.len() {
+            let tb = bufs[i_b]
+            if ST.buf_is_valid(tb) == 1 && ST.buf_is_listed(tb) == 1 {
+                let was_loaded = ST.buf_is_loaded(tb)
+                if opened == 0 {
+                    let _ = ST.win_set_buf(ST.cur_win(), tb)
+                } else {
+                    let _ = ST.win_split_tree_sized(0, 2, 1, 0, tb, 1, 0)
+                }
+                opened += 1
+                if was_loaded == 0 && str.len(ST.buf_get_name(tb)) > 0 {
+                    let _ = ST.buf_load_file(tb, ST.buf_get_name(tb))
+                    if ST.is_noautocmd() == 0 && mod_noa == 0 {
+                        let ha = V.mk_list()
+                        V.tbl_set_i(ha, 1, V.mk_str(str.concat("BufReadPost ", ST.buf_get_name(tb))))
+                        V.tbl_set_i(ha, 2, V.mk_int(tb))
+                        let _ = host(HB_DOAUTOCMD, ha)
+                        if ST.buf_is_valid(tb) == 0 { break }
+                    }
+                }
+            }
+            i_b += 1
+        }
+        var ord_ba = Vec.with_capacity(16)
+        ST.tab_win_order(ST.cur_tab(), ord_ba)
+        if ord_ba.len() > 0 { let _ = ST.set_cur_win(ord_ba[0]) }
         return 0
     }
     if str.eq(cname, "only") == 1 || str.eq(cname, "on") == 1 {
@@ -4842,8 +5379,9 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
     }
     if str.eq(cname, "tabnew") == 1 || str.eq(cname, "tabe") == 1 || str.eq(cname, "tabedit") == 1 {
         let fp_t = if str.len(arg) > 0 { OPT.expand_env_tilde(arg) } else { "" }
+        let after_p = if has_range == 1 && raw_r2 >= 0 { raw_r2 } else { -1 }
         if mod_noa == 1 { ST.noautocmd_inc() }
-        let _ = ST.tab_open_pre(fp_t)
+        let _ = ST.tab_open_pre_at(fp_t, after_p)
         if mod_noa == 0 && ST.au_ev_count() > 0 { let _ = host(HB_FLUSH_AU, V.mk_list()) }
         ST.tab_open_post(fp_t)
         if mod_noa == 1 { ST.noautocmd_dec() }
@@ -4851,18 +5389,31 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
         return 0
     }
     if str.eq(cname, "tabclose") == 1 || str.eq(cname, "tabc") == 1 {
-        let _ = ST.tab_close(0)
+        var target_t: i64 = 0
+        let tn_in = if str.len(arg) > 0 { str.to_i64(arg) } else if has_range == 1 && raw_r2 > 0 { raw_r2 } else { 0 }
+        if tn_in > 0 && tn_in <= ST.tab_order_len() {
+            target_t = ST.tab_order_at(tn_in - 1)
+        }
+        let _ = ST.tab_close(target_t)
         if ST.au_ev_count() > 0 { let _ = host(HB_FLUSH_AU, V.mk_list()) }
         return 0
     }
     if str.eq(cname, "tabonly") == 1 || str.eq(cname, "tabo") == 1 {
         let ct = ST.cur_tab()
-        var ti: i64 = 1
-        while ti <= ST.tab_count_slots() {
-            if ST.tab_is_valid(ti) == 1 && ti != ct { let _ = ST.tab_close(ti) }
-            ti += 1
+        var guard_to: i64 = 0
+        while guard_to < 256 {
+            var victim: i64 = 0
+            var ti: i64 = 0
+            while ti < ST.tab_order_len() {
+                let th = ST.tab_order_at(ti)
+                if ST.tab_is_valid(th) == 1 && th != ct { victim = th; break }
+                ti += 1
+            }
+            if victim == 0 { break }
+            let _ = ST.tab_close(victim)
+            if ST.au_ev_count() > 0 { let _ = host(HB_FLUSH_AU, V.mk_list()) }
+            guard_to += 1
         }
-        if ST.au_ev_count() > 0 { let _ = host(HB_FLUSH_AU, V.mk_list()) }
         return 0
     }
     if str.eq(cname, "tabnext") == 1 || str.eq(cname, "tabn") == 1 ||
@@ -4889,6 +5440,9 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
         let target_n = if str.len(arg) > 0 { str.to_i64(arg) } else if has_range == 1 && raw_r1 > 0 { raw_r1 } else { 0 }
         if fwd == 1 && target_n >= 1 && target_n <= tlen {
             let _ = ST.set_cur_tab(ST.tab_order_at(target_n - 1))
+        } else if fwd == -1 && target_n >= 1 && tlen > 1 {
+            let step = target_n % tlen
+            let _ = ST.set_cur_tab(ST.tab_order_at((ct_i - step + tlen) % tlen))
         } else if tlen > 1 {
             let _ = ST.set_cur_tab(ST.tab_order_at((ct_i + fwd + tlen) % tlen))
         }
@@ -5048,6 +5602,19 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
         }
         return 0
     }
+    if str.eq(cname, "rewind") == 1 || str.eq(cname, "rew") == 1 || str.eq(cname, "first") == 1 || str.eq(cname, "fir") == 1 || str.eq(cname, "last") == 1 || str.eq(cname, "la") == 1 {
+        if can_abandon_buf(b, bang) == 0 {
+            let em = "E37: No write since last change (add ! to override)"
+            ST.set_err(em); ST.emit_msg(em, 1); return 1
+        }
+        if g_arglist.len() > 0 {
+            let ni = if str.eq(cname, "last") == 1 || str.eq(cname, "la") == 1 { g_arglist.len() - 1 } else { 0 }
+            g_arg_idx = ni
+            let _ = open_arg_file(w, b, g_arglist.get(ni), bang)
+            if ST.au_ev_count() > 0 { let _ = host(HB_FLUSH_AU, V.mk_list()) }
+        }
+        return 0
+    }
     if str.eq(cname, "next") == 1 || str.eq(cname, "n") == 1 || str.eq(cname, "previous") == 1 || str.eq(cname, "prev") == 1 || str.eq(cname, "Next") == 1 || str.eq(cname, "N") == 1 {
         let dir = if str.eq(cname, "next") == 1 || str.eq(cname, "n") == 1 { 1 } else { -1 }
         if dir == -1 {
@@ -5057,22 +5624,30 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
                 return 1
             }
         }
+        if can_abandon_buf(b, bang) == 0 {
+            let em = "E37: No write since last change (add ! to override)"
+            ST.set_err(em); ST.emit_msg(em, 1); return 1
+        }
         if dir == 1 && str.len(arg) > 0 {
-            let p = OPT.expand_env_tilde(first_word(arg))
-            ST.jump_push(b, cur_l, ST.win_get_ccol(w))
-            let ex = ST.buf_find_by_name(p)
-            let nb = if ex > 0 { ex } else { let t = ST.buf_create(1, 0); let _ = ST.buf_load_file(t, p); t }
-            let _ = ST.win_set_buf(w, nb)
+            g_arglist = StrVec.with_capacity(8)
+            g_arg_idx = 0
+            let toks = AC.split_str_by_byte(AC.trim_ws(arg), 32)
+            var ti_n: i64 = 1
+            while ti_n <= V.tbl_len(toks) {
+                let fp = AC.trim_ws(V.as_str(V.tbl_get_i(toks, ti_n)))
+                if str.len(fp) > 0 { g_arglist.push(OPT.expand_env_tilde(fp)) }
+                ti_n += 1
+            }
+            if g_arglist.len() > 0 {
+                let _ = open_arg_file(w, b, g_arglist.get(0), bang)
+                if ST.au_ev_count() > 0 { let _ = host(HB_FLUSH_AU, V.mk_list()) }
+            }
         } else if g_arglist.len() > 0 {
             let ni = g_arg_idx + dir
             if ni >= 0 && ni < g_arglist.len() {
                 g_arg_idx = ni
-                let p = g_arglist.get(ni)
-                ST.jump_push(b, cur_l, ST.win_get_ccol(w))
-                let ex = ST.buf_find_by_name(p)
-                let nb = if ex > 0 { ex } else { let t = ST.buf_create(1, 0); let _ = ST.buf_load_file(t, p); t }
-                let _ = ST.win_set_buf(w, nb)
-                let _ = ST.win_set_cursor(w, 1, 0)
+                let _ = open_arg_file(w, b, g_arglist.get(ni), bang)
+                if ST.au_ev_count() > 0 { let _ = host(HB_FLUSH_AU, V.mk_list()) }
             } else {
                 ST.set_err(if dir > 0 { "E165: Cannot go beyond last file" } else { "E164: Cannot go before first file" })
                 return 1
@@ -6178,7 +6753,6 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
     if str.eq(cname, "finish") == 1 || str.eq(cname, "fini") == 1 { g_vs_finish_flag = 1; return 0 }
     if str.eq(cname, "windo") == 1 {
         if str.len(arg) > 0 {
-            let saved_w = ST.cur_win()
             var ord = Vec.with_capacity(16)
             ST.tab_win_order(ST.cur_tab(), ord)
             var wi: i64 = 0
@@ -6190,7 +6764,6 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
                 }
                 wi += 1
             }
-            if ST.win_is_valid(saved_w) == 1 { let _ = ST.set_cur_win(saved_w) }
         }
         return 0
     }
@@ -6392,6 +6965,27 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
             if fi > fs_i { V.tbl_push(fargs, V.mk_str(str.slice(arg, fs_i, fi))) }
         }
         V.tbl_set_s(eap, "fargs", fargs)
+        let smods = V.mk_empty_dict()
+        V.tbl_set_s(smods, "tab", V.mk_int(mod_tab))
+        V.tbl_set_s(smods, "vertical", V.mk_bool(mod_vert))
+        V.tbl_set_s(smods, "horizontal", V.mk_bool(mod_horiz))
+        V.tbl_set_s(smods, "split", V.mk_str(mod_split_s))
+        V.tbl_set_s(smods, "silent", V.mk_bool(mod_sil))
+        V.tbl_set_s(smods, "emsg_silent", V.mk_bool(mod_sil_err))
+        V.tbl_set_s(smods, "unsilent", V.mk_bool(mod_unsil))
+        V.tbl_set_s(smods, "noautocmd", V.mk_bool(mod_noa))
+        V.tbl_set_s(smods, "sandbox", V.mk_bool(mod_sand))
+        V.tbl_set_s(smods, "browse", V.mk_bool(mod_browse))
+        V.tbl_set_s(smods, "confirm", V.mk_bool(mod_confirm))
+        V.tbl_set_s(smods, "hide", V.mk_bool(mod_hide_c))
+        V.tbl_set_s(smods, "keepalt", V.mk_bool(mod_ka))
+        V.tbl_set_s(smods, "keepjumps", V.mk_bool(mod_kj))
+        V.tbl_set_s(smods, "keepmarks", V.mk_bool(mod_km))
+        V.tbl_set_s(smods, "keeppatterns", V.mk_bool(mod_kp))
+        V.tbl_set_s(smods, "lockmarks", V.mk_bool(mod_lm))
+        V.tbl_set_s(smods, "noswapfile", V.mk_bool(mod_noswap))
+        V.tbl_set_s(smods, "verbose", V.mk_int(mod_verb))
+        V.tbl_set_s(eap, "smods", smods)
         let fn_nm = str.concat("ex_", cname)
         let ca = V.mk_list()
         V.tbl_set_i(ca, 1, V.mk_str(fn_nm))
@@ -6399,7 +6993,7 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
         V.tbl_set_argn(ca, 2)
         ST.clear_err()
         ST.set_in_ex_lua_cmd(1)
-        let code = "local fn_nm, eap = ...\nif fn_nm == 'ex_packupdate' or fn_nm == 'ex_packdel' then require('vim.pack') end\nreturn require('vim._core.ex_cmd')[fn_nm](eap)"
+        let code = "local fn_nm, eap = ...\nif fn_nm == 'ex_packupdate' or fn_nm == 'ex_packdel' then require('vim.pack') end\nlocal ok_m, mod = pcall(require, 'vim._core.ex_cmd')\nif not ok_m and fn_nm == 'ex_log' then\n  local ld = vim.fn.stdpath('log')\n  local a = eap.args or ''\n  if a == '' then vim.cmd('edit ' .. vim.fn.fnameescape(ld))\n  else\n    local nlf = vim.env.NVIM_LOG_FILE\n    local p = (a == 'nvim' and nlf and nlf ~= '') and nlf or (ld .. '/' .. a .. '.log')\n    vim.cmd('edit ' .. vim.fn.fnameescape(p))\n  end\n  return\nend\nif not ok_m then error(mod) end\nreturn mod[fn_nm](eap)"
         let _ = LUA.run_code(code, ca, host)
         ST.set_in_ex_lua_cmd(0)
         if LUA.has_err() == 1 {
@@ -6663,15 +7257,80 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
         if str.eq(sw, "on") == 1 || str.eq(sw, "enable") == 1 {
             let _ = ST.augroup_create("syntaxset", 0)
             V.tbl_set_s(ST.vars_g(), "syntax_on", V.mk_int(1))
-            let cur_ft = V.as_str(ST.get_option_val("filetype", 1, b))
-            let cur_syn = V.as_str(ST.get_option_val("syntax", 1, b))
-            if str.len(cur_ft) > 0 && str.len(cur_syn) == 0 {
-                let _ = ST.set_option_val("syntax", V.mk_str(cur_ft), 1, b, "set")
+            var sbi: i64 = 1
+            while sbi <= ST.buf_count_slots() {
+                if ST.buf_is_valid(sbi) == 1 {
+                    let b_ft = V.as_str(ST.get_option_val("filetype", 1, sbi))
+                    let b_syn = V.as_str(ST.get_option_val("syntax", 1, sbi))
+                    if str.len(b_ft) > 0 && str.len(b_syn) == 0 {
+                        let _ = ST.set_option_val("syntax", V.mk_str(b_ft), 1, sbi, "set")
+                        if ST.au_ev_count() > 0 { let _ = host(HB_FLUSH_AU, V.mk_list()) }
+                    }
+                }
+                sbi += 1
             }
         } else if str.eq(sw, "off") == 1 || str.eq(sw, "clear") == 1 {
-            if str.eq(sw, "off") == 1 { V.tbl_set_s(ST.vars_g(), "syntax_on", VID_NIL) }
             ST.syn_clear_buf(b)
-            let _ = ST.set_option_val("syntax", V.mk_str(""), 1, b, "set")
+            if str.eq(sw, "off") == 1 {
+                V.tbl_set_s(ST.vars_g(), "syntax_on", VID_NIL)
+                let _ = ST.set_option_val("syntax", V.mk_str(""), 1, b, "set")
+            }
+        } else if str.eq(sw, "match") == 1 || str.eq(sw, "mat") == 1 {
+            let grp = first_word(srest)
+            var mrem = AC.trim_ws(after_word(srest))
+            // Skip optional keyword modifiers like `contained` before pattern delimiter
+            while str.len(mrem) > 0 {
+                let fc = str.byte_at(mrem, 0)
+                if (fc >= 65 && fc <= 90) || (fc >= 97 && fc <= 122) {
+                    mrem = AC.trim_ws(after_word(mrem))
+                } else { break }
+            }
+            if str.len(grp) > 0 && str.len(mrem) >= 2 {
+                let delim = str.byte_at(mrem, 0)
+                var pi_s: i64 = 1
+                while pi_s < str.len(mrem) {
+                    let ch_s = str.byte_at(mrem, pi_s)
+                    if ch_s == 92 && pi_s + 1 < str.len(mrem) { pi_s += 2; continue }
+                    if ch_s == delim { break }
+                    pi_s += 1
+                }
+                if pi_s > 1 { ST.syn_add_match(b, grp, str.slice(mrem, 1, pi_s)) }
+            }
+        } else if str.eq(sw, "region") == 1 || str.eq(sw, "reg") == 1 {
+            let grp = first_word(srest)
+            var rrem = AC.trim_ws(after_word(srest))
+            var sp_s = ""; var ep_s = ""
+            var ri_s: i64 = 0
+            let rln = str.len(rrem)
+            while ri_s < rln {
+                while ri_s < rln && (str.byte_at(rrem, ri_s) == 32 || str.byte_at(rrem, ri_s) == 9) { ri_s += 1 }
+                if ri_s + 6 < rln && str.eq(str.slice(rrem, ri_s, ri_s + 6), "start=") == 1 {
+                    ri_s += 6
+                    let d = str.byte_at(rrem, ri_s); ri_s += 1; let st = ri_s
+                    while ri_s < rln {
+                        if str.byte_at(rrem, ri_s) == 92 && ri_s + 1 < rln { ri_s += 2; continue }
+                        if str.byte_at(rrem, ri_s) == d { break }
+                        ri_s += 1
+                    }
+                    sp_s = str.slice(rrem, st, ri_s)
+                    if ri_s < rln { ri_s += 1 }
+                } else if ri_s + 4 < rln && str.eq(str.slice(rrem, ri_s, ri_s + 4), "end=") == 1 {
+                    ri_s += 4
+                    let d = str.byte_at(rrem, ri_s); ri_s += 1; let st = ri_s
+                    while ri_s < rln {
+                        if str.byte_at(rrem, ri_s) == 92 && ri_s + 1 < rln { ri_s += 2; continue }
+                        if str.byte_at(rrem, ri_s) == d { break }
+                        ri_s += 1
+                    }
+                    ep_s = str.slice(rrem, st, ri_s)
+                    if ri_s < rln { ri_s += 1 }
+                } else {
+                    while ri_s < rln && str.byte_at(rrem, ri_s) != 32 && str.byte_at(rrem, ri_s) != 9 { ri_s += 1 }
+                }
+            }
+            if str.len(grp) > 0 && str.len(sp_s) > 0 && str.len(ep_s) > 0 {
+                ST.syn_add_region(b, grp, sp_s, ep_s)
+            }
         } else if str.eq(sw, "keyword") == 1 || str.eq(sw, "key") == 1 {
             let grp = first_word(srest)
             var gi: i64 = 0
@@ -6701,6 +7360,43 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
         }
         return 0
     }
+    if str.eq(cname, "profile") == 1 || str.eq(cname, "prof") == 1 {
+        let pa = AC.trim_ws(arg)
+        let sub = first_word(pa)
+        let prest = AC.trim_ws(after_word(pa))
+        if str.eq(sub, "start") == 1 {
+            g_prof_active = 1
+            g_prof_paused = 0
+            g_prof_file = OPT.expand_env_tilde(prest)
+            g_prof_fn_pats.clear()
+            g_prof_fn_names.clear()
+            g_prof_fn_counts.clear()
+            V.tbl_set_s(ST.vars_v(), "profiling", V.mk_int(1))
+        } else if str.eq(sub, "func") == 1 {
+            if g_prof_active == 1 && str.len(prest) > 0 {
+                g_prof_fn_pats.push(prest)
+            }
+        } else if str.eq(sub, "file") == 1 {
+            // Accepted cleanly
+        } else if str.eq(sub, "pause") == 1 {
+            g_prof_paused = 1
+        } else if str.eq(sub, "continue") == 1 {
+            g_prof_paused = 0
+        } else if str.eq(sub, "dump") == 1 {
+            prof_dump_report()
+        } else if str.eq(sub, "stop") == 1 {
+            prof_dump_report()
+            g_prof_active = 0
+            g_prof_paused = 0
+            g_prof_file = ""
+            g_prof_fn_pats.clear()
+            g_prof_fn_names.clear()
+            g_prof_fn_counts.clear()
+            V.tbl_set_s(ST.vars_v(), "profiling", V.mk_int(0))
+        }
+        return 0
+    }
+    if str.eq(cname, "profdel") == 1 { return 0 }
     if str.eq(cname, "options") == 1 || str.eq(cname, "opt") == 1 {
         return exec_ex_line("runtime scripts/optwin.lua", host)
     }
@@ -6806,7 +7502,10 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
             ST.set_err(str.concat("Vim(", str.concat(cfull, "):E191: Argument must be a letter or forward/backward quote")))
             return 1
         }
-        let _ = ST.buf_set_mark(b, mch, if has_range == 1 { r2 } else { cur_l }, 0)
+        let mr_t = if has_range == 1 { r2 } else { cur_l }
+        if ST.buf_set_mark(b, mch, mr_t, 0) == 1 {
+            ST.queue_mark_set(b, mch, mr_t, 0)
+        }
         return 0
     }
     if str.eq(cname, "runtime") == 1 || str.eq(cname, "ru") == 1 {
