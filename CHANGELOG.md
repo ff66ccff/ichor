@@ -9,7 +9,7 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 ### Summary — `std.nui`: One Layout Pass per Event, and Compact Mode No Longer Crashes IchorCast on macOS
 
 - **One layout pass per event ([`ui/layout.ichor`](ui/layout.ichor), [`std/nui.ichor`](std/nui.ichor))**: while an event handler runs, `relayout()` only queues the window; the pass runs once when the handler returns. Outside a handler it still runs at once. `rect_*` stay current in the middle of a handler, and list selection, scrolling and focus that depend on the new layout are carried out right after it. Window resize, tab changes and list clicks on AppKit, GTK3 and Win32 go through the same path. New `ui.layout_passes()` counts the passes (`0` on Wasm32, where the browser lays the page out).
-- **IchorCast, layout passes per key press**: opening Preferences `15` → `1`, opening any other page `7`–`8` → `1`, going back `7` → `1`.
+- **IchorCast, layout passes per key press**: opening Preferences `15` → `1`, opening any other page `7`–`9` → `1`, going back `7` → `1`.
 - **Time per key press on macOS** (`mote`, 18 cores under heavy load, old and new alternating, median of 40): opening Preferences `342 ms` → `21 ms`, going back `467 ms` → `276 ms`. What is left of going back is rebuilding the list rows, not layout.
 - **Fixed: switching "Compact HUD Height" crashed IchorCast on macOS** — `set_window_height` sent `setFrame:`, which `NSWindow` does not have. The window now resizes and keeps its top edge.
 - **Fixed: `set_window_height` on Windows** laid the window out taller than its client area when the size did not change, because the menu bar was not taken off.
