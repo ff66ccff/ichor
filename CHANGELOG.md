@@ -4,6 +4,29 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.21.1] - 2027-01-01
+
+### Summary — `ivim`: Fix `nvim-tree` Split & Dashboard Hero GIF Overlap (`nvim_win_get_config`) + Fix `--embed` Orphan Stdin-EOF Spin / OOM Leak
+
+- **`nvim_win_get_config` Normal & Floating Window Parity ([`ivim/state.ichor`](ivim/state.ichor), [`ivim/api_core.ichor`](ivim/api_core.ichor))**:
+  - Added `ST.win_get_config_api()` returning Neovim v0.13-compatible window configuration metadata for non-floating windows (`{ relative = "", external = false, focusable = true, hide = false, width, height, split }`) and complete default/live fields for floating windows (`anchor`, `zindex`, `focusable`, `external`, `hide`, `row`, `col`, `width`, `height`, `relative`), plus `check_valid_win` validation in `nvim_win_get_config`.
+  - Fixes `nvim-tree`'s `usable_win_ids()` rejecting the main Dashboard window (because `win_config.focusable` was `nil` on `{}`), which previously caused opening a file from `nvim-tree` to `:vsplit` inside the 30-column `NvimTree` pane (creating a cramped ~14-column editor split) while leaving both the `dashboard` window and its floating `dashboardpreview` Hero GIF alive on top of `nvim-tree` and the opened file. Opening a file from `nvim-tree` now replaces the Dashboard window cleanly at full width (`89×38` in a `40×120` terminal), triggers `bufhidden=wipe` → `BufWipeout`, and closes the Hero GIF float immediately (`WINS=2`).
+- **`--embed` Stdin EOF / Stdout `EPIPE` Clean Shutdown Guard ([`ivim/rpc.ichor`](ivim/rpc.ichor), [`ivim/engine.ichor`](ivim/engine.ichor))**:
+  - Fixed `embed_poll_nonblock()` ignoring stdin EOF (`chunk.len() <= 0` / `last_read_rc() <= 0`), added `EPIPE` shutdown checks on `send_ui_redraw` / `flush_rpc_notifications` for stdio RPC channels, and wired `ST.is_running() == 0` abort checks into `HB_WAIT`, `HB_WAIT_POLL`, and `uv.run()`.
+  - Prevents orphaned `--embed` child processes (e.g. when a test runner terminates while the child is inside `vim.wait()` / `wait()` / `uv.run()`) from spinning at 100% CPU and leaking unbounded memory; verified an `--embed` child inside `vim.wait(60000)` now exits cleanly in `0.14s` on stdin EOF.
+- **Verification**:
+  - **12/12 internal conformance layers** (`mote`), **9/9 `killpg`-isolated regression specs (`502/502` tests, `0` fail)** (`mote`: `keymap 326/326`, `autocmd 94/94`, `tabpage 21/21`, `shada 21/21`, `mode 9/9`, `tabline 8/8`, `wait 8/8`, `inspect_tree 8/8`, `difftool 7/7`), bit-identical `PATH=/nonexistent` cross-arch double-builds (`mote`), `codesign --verify --strict` on `darwin-arm64`, `--embed` `vim.wait(60000)` stdin-EOF `0.14s` exit test (`hq`), and live `40×120` PTY verification against `~/.config/nvim` (`hq`: `NvimTree` → `compiler/arm64_enc.ichor` opens at `89×38` with `dashboardpreview` closed, plus Dashboard `<CR>` → `List Projects` & `Find File`).
+
+### Verified Cross-Arch Bit-Identical `ivim v0.21.1` Binaries
+
+```text
+33ee6ea97d1546bcd20252d22a8ccd59d52cfa5d7e713b1f53b2e3edb8e4572e  ivim-0.21.1-darwin-arm64  (3,468,951 B)
+40a29e6b560d0834dc5da95c401a5068fdf1c3fc94226cd28d7fcd1e187d2a0a  ivim-0.21.1-linux-x64     (3,688,416 B)
+43d68c5bd79907e4b13c943994e23d6e545b155bf0ffcfe02f117b10575bfe27  ivim-0.21.1-linux-arm64   (3,483,592 B)
+```
+
+---
+
 ## [0.21.0] - 2027-01-01
 
 ### Summary — `ivim`: Dashboard `<CR>` / Telescope End-to-End Fix & Neovim v0.13.0 Parity Milestone (**156 / 492 Specs 100% PASS**, `+29` New 100%-Passing Specs, `api/keymap_spec` `326/326`, `api/autocmd_spec` `94/94`, `plugin/lsp/semantic_tokens_spec` `30/30`, ABI-15 Tree-sitter Parsers)
