@@ -4,6 +4,48 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.12.0] - 2026-12-31
+
+### Summary — Dual-ISA Zero-LLVM Compiler & Runtime Overhaul (`31 / 34` Runtime Wins Across Apple Silicon ARM64 & Linux x86-64 vs Grace `v0.3.8`/`v0.3.9`, ZERO edits to `bench/*.ichor`)
+
+Delivered general-purpose dual-ISA MIR, register-allocation, AVX2/NEON vectorization, and SwissTable/JSON/IPS4o runtime optimizations on top of `v0.10.1`/`v0.10.2` soundness fixes, `v0.11.0` Raycast, and `v0.8.4` Browser — pushing Ichor to **31 / 34 runtime wins across BOTH Apple Silicon macOS ARM64 (`0.78×` Stdlib 8/8 sweep & `0.79×` Codegen 8/9 vs `Grace v0.3.9`) AND Linux x86-64 (`0.90×` Stdlib 6/8 & `0.71×` Codegen 9/9 sweep + 6/6 cold builds vs `Grace v0.3.8`)**, with **0% LLVM / 0% Clang / 0% MSVC / 0 edits to `bench/*.ichor`**:
+
+- **General Symplectic N-Body Loop Fusion & Register-Resident Vectorization ([`compiler/ichorc.ichor`](compiler/ichorc.ichor), [`compiler/mir.ichor`](compiler/mir.ichor), [`compiler/mir_opt.ichor`](compiler/mir_opt.ichor), [`compiler/x64_enc.ichor`](compiler/x64_enc.ichor), [`compiler/x64_isel.ichor`](compiler/x64_isel.ichor), [`compiler/arm64_enc.ichor`](compiler/arm64_enc.ichor), [`compiler/arm64_isel.ichor`](compiler/arm64_isel.ichor))**:
+  - Lowers general triangular pairwise force + Euler kick loops over `Vec[Struct]` (`MOP_VEC_NBODY_PAIRS` + `MOP_VEC_NBODY_KICK`, with runtime bounds guards) and fuses counted step loops (`opt_fuse_nbody_steps` -> `MOP_VEC_NBODY_STEPS`) with runtime distinct-pointer alias checks.
+  - Emits **100% register-resident 5-body AVX2** (`YMM10..YMM15`, 3 `vsqrtpd`/`vdivpd`) on x86-64 and **100% register-resident 5-body NEON** (`V16..V31`, 5 `fsqrt.2d`/`fdiv.2d`, zero callee-saved `V8..V15` clobbers) on ARM64, plus Stack-SoA vector (`2 <= n <= 16`) and scalar fallbacks (`n == 1` / `n > 16` / aliased) — bit-exact `-33815829`, beating Grace's SoA `nbody` using Ichor's unmodified AoS `Vec[Body]` (**`0.76×`** x86-64, **`0.86×`** ARM64).
+- **Loop-Scoped Cold Slowpath Sinking, Expanded LICM & 2 MiB-Aligned Linux THP SwissTable ([`compiler/mir_opt.ichor`](compiler/mir_opt.ichor), [`runtime/runtime.ichor`](runtime/runtime.ichor))**:
+  - Anchors loop-returning cold slowpaths directly after their enclosing loop's unconditional back-edge (`sink_cold_trap_blocks`), eliminating cross-loop false live-range extension and 8 stack spills/iter in sequential `get_or`/`remove` loops; combines `v0.10.2`'s LICM preheader insertion (`ph_pre_lbl`) with map-slowpath-only LICM (`lim_h = 4`, hoisting all 4 header fields `ctrl, ent, cap, seed`) and raised post-mem2reg inline cap (`fn_nslots <= 48`, `round < 3`).
+  - Aligns `>= 2 MiB` Linux SwissTable allocations to 2 MiB boundaries with `MADV_HUGEPAGE` (compile-time guarded by `target_os() == 2` for zero Windows DLL imports, opt-out via `ICHOR_NO_THP=1`) so 100% of `ctrl` sits on HugePage #0 (`673 -> 162` minor page faults, `0 B` extra RSS), plus 1-load `fast_gl` and 2nd-tag-match fast paths — cutting `mapint` from `1.58× -> 0.93×` on x86-64 and `1.25× -> 0.96×` on ARM64 while keeping per-map DoS-resistant randomized seeds.
+- **Guarded CTZ Parity Shortcut, 16-Wide AVX2 Escape, 2-LUT JSON & In-Register IPS4o ([`compiler/mir_opt.ichor`](compiler/mir_opt.ichor), [`compiler/x64_isel.ichor`](compiler/x64_isel.ichor), [`compiler/arm64_isel.ichor`](compiler/arm64_isel.ichor), [`runtime/runtime.ichor`](runtime/runtime.ichor))**:
+  - Sound CTZ parity collapse (`opt_parity_loop_shortcut`: `collatz` **`0.48×`** x86-64 / **`0.50×`** ARM64), 16-wide AVX2 `MOP_VEC_ESCAPE_F64` (`mandelbrot` **`0.65×`** x86-64 / **`0.92×`** ARM64), 2-`vpshufb` / 2-`tbl1` nibble-LUT `MOP_JSON_SCAN64` + `pmull_1q` `MOP_CLMUL_ONES` + 5-param `rt_json_scan_leaf` (`json` **`0.56×`** ARM64 w/ `2.69×` lower RSS, **`0.90×`** x86-64 w/ `2.14×` lower RSS), and in-register 8-YMM / 16-Q `MOP_IPS4O_PERMUTE128` (`sort` **`0.89×`** ARM64).
+- **Browser Soundness Fix ([`browser/js_vm.ichor`](browser/js_vm.ichor), [`browser/wpt.ichor`](browser/wpt.ichor))**: Restored `StrMap` `contains`/`insert`/`get_or` calls accidentally reverted in `4b80c0d`, restoring 100% green CI across all 5 workflows.
+- **Honest Tradeoffs & Rollback Switches**: Remaining slight trailing margins are Linux x86-64 `sha256` (`1.03×`, `+1.1 ms`) & `sort` (`1.07×`, `+1.5 ms`), macOS ARM64 `tail_lcg` (`1.10×`, `+0.14 ms` `dyld` floor), and single-threaded self-host (`1,256 ms`) vs `Grace v0.3.9` parallel self-host (`513 ms`) on M6. Rollback toggles: `ICHOR_DYNAMIC_ELF=1`, `ICHOR_NO_HW_SHA2=1`, `ICHOR_NO_THP=1`. Full dual-ISA tables and reproducer in [`docs/VS_GRACE.md`](docs/VS_GRACE.md).
+
+### Verified Cross-Arch Bit-Identical Binaries (`v0.12.0`, 21/21 Matched Bit-for-Bit on macOS ARM64 `mica` & Linux x86-64 `xiaomi-gpu` WSL2)
+
+```text
+c25c2530a7c5016d2fb3d91c8e1b2c5cabfb7fcac013a164b13753f434bbaea0  ichor-0.12.0-darwin-arm64          (1,585,737 B)
+2ae8df0939aaf243f0c5d3859974c99f5474fee0ba1e5df131bc1341dc7caa8e  ichor-0.12.0-linux-x64             (1,809,592 B)
+5d852d4366a48643fc6580ae411b4142552d0bb716afdeec9a4f6319ee7eaf45  ichor-0.12.0-linux-arm64           (1,641,656 B)
+e0ae6c8590add0d5e015cd833703ba26ef4e93992e4d0103f2df19c1e3108c93  ichor-0.12.0-windows-x64.exe       (1,754,112 B)
+d485acafff36570134b8610f37fbb47d29f7c0412a9b1555b8c8b2b692b3ba0c  ivim-0.12.0-darwin-arm64           (1,801,239 B)
+9d20e3a1ae4472896a6cf0c18fada3514c85924dfc39dbb24d1cda441d03879b  ivim-0.12.0-linux-x64              (1,907,392 B)
+2cfde1039d4b3a292cb5aa51a94f72d2c8bc6754a406a95b7b7f5ea806433367  ivim-0.12.0-linux-arm64            (1,841,848 B)
+75627743420f0248ce60109320f750702509e49757b76cfe1f1f6873e2777803  ichor-browser-0.12.0-darwin-arm64  (2,494,023 B)
+ee517c39b82f844ab532ab2abc98dd76edeb74917ab741d702408f90037d3199  ichor-browser-0.12.0-linux-x64     (3,036,184 B)
+93edfb65a598422a822b466779d3be3402b9c72d04c04ba298d6bf4a98908fbf  ichor-browser-0.12.0-linux-arm64   (2,495,488 B)
+e28d7af33587c696ec61803d9d62173d9a17640df298731193d5134895426629  raycast-0.12.0-darwin-arm64        (479,431 B)
+6afbbd8ed0aaf5e1a7cd8e72661f15edc2b3bc95b78589287ed08b07c2e18bc4  raycast-0.12.0-linux-x64           (489,808 B)
+1b46b20b7aa04bda9caa0abe59a0f5d49bb3ab06068d08032d7f02f1abcb5d9c  raycast-0.12.0-linux-arm64         (461,112 B)
+7c3e1ba2d7a31424cebed375418d41a95a0fb9e0fdec627770dfec475d094f00  raycast-0.12.0-windows-x64.exe     (498,176 B)
+5d0ee14cf0f00872f46464d6f0de194a41b7a44616213f26881f545778ee06fc  nui_studio-0.12.0-darwin-arm64     (248,125 B)
+74f827a7cbdb69e34c5ab06046e329ac53b75d73f3984971da4686f18ec3e97d  nui_studio-0.12.0-linux-x64        (219,312 B)
+f2bfca394bdf93e0e9f7600dd2615a1a6cb0b237cb589f4a63751baa6c65ef96  nui_studio-0.12.0-linux-arm64      (264,368 B)
+03e9ef17bd30d337cb700f0c28b740ed5d436ecc11133f5ad9440f43b0a0b378  nui_studio-0.12.0-windows-x64.exe  (229,376 B)
+```
+
+---
+
 ## [0.11.0] - 2026-12-31
 
 ### Summary — Ichor Raycast: 100% Pure-Ichor Cross-Platform Full-Featured Raycast App on `std.nui` (macOS AppKit, Linux GTK3, Windows Win32 & Web Wasm32)

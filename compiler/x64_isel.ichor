@@ -90,7 +90,9 @@ fn compute_udiv_magic_x64(d: i64, want: i64) -> i64 {
 fn is_bulk_arg_op_x64(op: i64) -> i64 {
     if op == MOP_SHA256_BLOCK || op == MOP_B64_ENCODE || op == MOP_B64_DECODE || op == MOP_CRC32C_BLOCK4 ||
        (op >= MOP_VEC_SUM_I64 && op <= MOP_VEC_ESCAPE_F64) ||
-       op == MOP_BYTES_COUNT_SUM_EQ || op == MOP_BYTES_STRIDE_FILL {
+       op == MOP_BYTES_COUNT_SUM_EQ || op == MOP_BYTES_STRIDE_FILL ||
+       op == MOP_VEC_NBODY_PAIRS || op == MOP_IPS4O_PERMUTE128 ||
+       op == MOP_VEC_NBODY_KICK || op == MOP_VEC_NBODY_STEPS {
         return 1
     }
     0
@@ -120,8 +122,8 @@ fn x64_emit_check_avx2(code: Bytes, avx2_cache_off: i64, need_popcnt: i64) -> i6
     x64.cpuid(code)
     x64.mov32_rr(code, X64_RDX, X64_RCX)
     x64.mov32_rr(code, X64_RAX, X64_RDX)
-    x64.and_ri32(code, X64_RAX, 0x18001000)
-    x64.cmp_ri32(code, X64_RAX, 0x18001000)
+    x64.and_ri32(code, X64_RAX, 0x18001002)
+    x64.cmp_ri32(code, X64_RAX, 0x18001002)
     let j_no1 = x64.jcc_rel32(code, XCC_NE, 0)
     x64.push_r(code, X64_RDX)
     x64.xor_rr(code, X64_RCX, X64_RCX)
@@ -135,8 +137,8 @@ fn x64_emit_check_avx2(code: Bytes, avx2_cache_off: i64, need_popcnt: i64) -> i6
     x64.xor_rr(code, X64_RCX, X64_RCX)
     x64.cpuid(code)
     x64.pop_r(code, X64_RDX)
-    x64.and_ri32(code, X64_RBX, 32)
-    x64.cmp_ri32(code, X64_RBX, 32)
+    x64.and_ri32(code, X64_RBX, 0x128)
+    x64.cmp_ri32(code, X64_RBX, 0x128)
     let j_no3 = x64.jcc_rel32(code, XCC_NE, 0)
     x64.shr_i(code, X64_RDX, 23)
     x64.and_ri32(code, X64_RDX, 1)
@@ -394,6 +396,8 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
     var has_any_call_or_trap: i64 = 0
     var has_self_tc: i64 = 0
     var has_fma: i64 = 0
+    var has_avx_ops: i64 = 0
+    var uses_ymm256: i64 = 0
 
     var k: i64 = 0
     while k < ilen {
@@ -407,6 +411,8 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
         }
         if op == MOP_FRAME_PTR { has_frame_ptr = 1 }
         if op == MOP_FMADD || op == MOP_FNMSUB { has_fma = 1 }
+        if op == MOP_SWISS_PROBE16 || op == MOP_SIMD_EQ16 || op == MOP_CTZ64 || op == MOP_CLMUL_ONES { has_avx_ops = 1 }
+        if op == MOP_COPY256 || op == MOP_SWAP256 || op == MOP_ZERO_MEM || op == MOP_JSON_SCAN64 { has_avx_ops = 1; uses_ymm256 = 1 }
         let dst = mir.inst_dst(idx)
         if dst >= 0 && dst < nv {
             if k < def_pos[dst] { def_pos[dst] = k }
@@ -601,6 +607,8 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
         if fop0 == MOP_SHA256_BLOCK || fop0 == MOP_B64_ENCODE || fop0 == MOP_B64_DECODE || fop0 == MOP_JSON_SCAN64 ||
            fop0 == MOP_COPY256 || fop0 == MOP_SWAP256 || fop0 == MOP_ZERO_MEM ||
            fop0 == MOP_BYTES_COUNT_SUM_EQ || fop0 == MOP_BYTES_STRIDE_FILL ||
+           fop0 == MOP_VEC_NBODY_PAIRS || fop0 == MOP_IPS4O_PERMUTE128 ||
+           fop0 == MOP_VEC_NBODY_KICK || fop0 == MOP_VEC_NBODY_STEPS ||
            (fop0 >= MOP_VEC_SUM_I64 && fop0 <= MOP_VEC_ESCAPE_F64) {
             has_simd_bulk = 1
             break
@@ -885,7 +893,8 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
         s0 = 0
         while s0 < nslots {
             if slot_reg[s0] < 0 && slot_addr_taken[s0] == 0 && slot_cls[s0] == 1 &&
-               (slot_stores[s0] >= 2 || slot_loop_store[s0] == 1) && slot_uses[s0] >= 2 && mir.fn_slot_size(fid, s0) == 8 {
+               (slot_stores[s0] >= 2 || slot_loop_store[s0] == 1) &&
+               (slot_uses[s0] >= 2 || (slot_loop_store[s0] == 1 && slot_uses[s0] >= 1)) && mir.fn_slot_size(fid, s0) == 8 {
                 if slot_weight[s0] > best_w { best_w = slot_weight[s0]; best_s = s0 }
             }
             s0 += 1
@@ -900,7 +909,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             if spans_overlap_x64(slo, shi, ps_gpr_lo[ovi], ps_gpr_hi[ovi]) == 1 { ov_cnt += 1 }
             ovi += 1
         }
-        let max_ov = if is_win == 0 { 6 } else { 4 }
+        let max_ov = if is_win == 0 { if call_positions.len() == 0 { 7 } else { 6 } } else { 4 }
         var picked_sr: i64 = -1
         if ov_cnt < max_ov {
             if slot_cross[best_s] == 0 {
@@ -1351,8 +1360,8 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
         k += 1
     }
 
-    // Optional AVX+FMA3 runtime-versioned scalar FP body (128-bit VEX scalar ops zero upper YMM cleanly across calls!)
-    let do_avx_ver = if is_win == 0 && has_fma == 1 && has_self_tc == 0 && ilen <= 2200 { 1 } else { 0 }
+    // Optional AVX2+FMA3+BMI1+PCLMULQDQ runtime-versioned function body (1 check per call, zero per-loop overhead!)
+    let do_avx_ver = if is_win == 0 && (has_fma == 1 || has_avx_ops == 1) && has_self_tc == 0 && ilen <= 2200 { 1 } else { 0 }
     var j_sse_fb: i64 = -1
     if do_avx_ver == 1 {
         j_sse_fb = x64_emit_check_avx2(code, avx2_cache_off, 0)
@@ -1665,9 +1674,13 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             } else if op == MOP_CTZ64 {
                 let ra = load_gpr(code, X64_R10, a, vloc, spills_base_disp)
                 let dr = if dst >= 0 && vloc[dst] >= 0 && vloc[dst] != ra { vloc[dst] } else { X64_RAX }
-                x64.bsf_rr(code, dr, ra)
-                x64.mov_ri64(code, X64_R11, 64)
-                x64.cmovcc(code, XCC_E, dr, X64_R11)
+                if use_avx_fp == 1 {
+                    x64.tzcnt_rr(code, dr, ra)
+                } else {
+                    x64.bsf_rr(code, dr, ra)
+                    x64.mov_ri64(code, X64_R11, 64)
+                    x64.cmovcc(code, XCC_E, dr, X64_R11)
+                }
                 if dst >= 0 && (vloc[dst] < 0 || vloc[dst] != dr) { store_gpr(code, dr, dst, vloc, spills_base_disp) }
             } else if op == MOP_CLZ64 {
                 let ra = load_gpr(code, X64_R10, a, vloc, spills_base_disp)
@@ -2010,85 +2023,132 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             x64.lea_sib(code, dr, ra, ra, sc, imm)
             if dst >= 0 && vloc[dst] < 0 { store_gpr(code, dr, dst, vloc, spills_base_disp) }
         } else if op == MOP_SWISS_PROBE16 {
-            // Single-load dual-match SSE2 SwissTable probe -> (empty_mask16 << 16) | tag_mask16
-            // When imm == 1 (no tombstones), MSB uniquely identifies EMPTY -> single pmovmskb!
+            // Single-load dual-match SwissTable probe -> (empty_mask16 << 16) | tag_mask16
+            // When use_avx_fp == 1: 128-bit VEX AVX2 vpbroadcastb + vpcmpeqb + vpmovmskb (zero vzeroupper!)
             let rp = load_gpr(code, X64_R10, a, vloc, spills_base_disp)
             let rt = load_gpr(code, X64_R11, b, vloc, spills_base_disp)
-            x64.movdqu_rm(code, 14, rp, 0)
-            x64.movq_xmm_gpr(code, 15, rt)
-            x64.punpcklbw_rr(code, 15, 15)
-            x64.pshuflw_ri(code, 15, 15, 0)
-            x64.pshufd_ri(code, 15, 15, 0)
-            x64.pcmpeqb_rr(code, 15, 14)
-            x64.pmovmskb_rr(code, X64_RAX, 15)
-            if imm == 1 {
-                x64.pmovmskb_rr(code, X64_R11, 14)
+            if use_avx_fp == 1 {
+                x64.vmovdqu_xm(code, 14, rp, 0)
+                x64.vmovd_x_gpr(code, 15, rt)
+                x64.vpbroadcastb_x(code, 15, 15)
+                x64.vpcmpeqb_x(code, 15, 15, 14)
+                x64.vpmovmskb_x(code, X64_RAX, 15)
+                if imm == 1 {
+                    x64.vpmovmskb_x(code, X64_R11, 14)
+                } else {
+                    x64.mov_ri64(code, X64_R11, -9187201950435737472) // 0x8080808080808080
+                    x64.vmovq_x_gpr(code, 15, X64_R11)
+                    x64.vpunpcklqdq_x(code, 15, 15, 15)
+                    x64.vpcmpeqb_x(code, 14, 14, 15)
+                    x64.vpmovmskb_x(code, X64_R11, 14)
+                }
             } else {
-                x64.mov_ri64(code, X64_R11, -9187201950435737472) // 0x8080808080808080
-                x64.movq_xmm_gpr(code, 15, X64_R11)
-                x64.punpcklqdq_rr(code, 15, 15)
-                x64.pcmpeqb_rr(code, 14, 15)
-                x64.pmovmskb_rr(code, X64_R11, 14)
+                x64.movdqu_rm(code, 14, rp, 0)
+                x64.movq_xmm_gpr(code, 15, rt)
+                x64.punpcklbw_rr(code, 15, 15)
+                x64.pshuflw_ri(code, 15, 15, 0)
+                x64.pshufd_ri(code, 15, 15, 0)
+                x64.pcmpeqb_rr(code, 15, 14)
+                x64.pmovmskb_rr(code, X64_RAX, 15)
+                if imm == 1 {
+                    x64.pmovmskb_rr(code, X64_R11, 14)
+                } else {
+                    x64.mov_ri64(code, X64_R11, -9187201950435737472) // 0x8080808080808080
+                    x64.movq_xmm_gpr(code, 15, X64_R11)
+                    x64.punpcklqdq_rr(code, 15, 15)
+                    x64.pcmpeqb_rr(code, 14, 15)
+                    x64.pmovmskb_rr(code, X64_R11, 14)
+                }
             }
             x64.shl_i(code, X64_R11, 16)
             x64.or_rr(code, X64_RAX, X64_R11)
             store_gpr(code, X64_RAX, dst, vloc, spills_base_disp)
         } else if op == MOP_COPY256 {
-            // 256-byte SIMD block copy (AVX2 8-YMM + SSE2 fallback) — zero non-scratch GPRs clobbered except RCX/RDX!
-            let j_no_avx = x64_emit_check_avx2(code, avx2_cache_off, 0)
-            let rd = load_gpr(code, X64_R10, a, vloc, spills_base_disp)
-            let rs = load_gpr(code, X64_R11, b, vloc, spills_base_disp)
-            var ck: i64 = 0
-            while ck < 8 { x64.vmovdqu_ym(code, ck, rs, ck * 32); ck += 1 }
-            ck = 0
-            while ck < 8 { x64.vmovdqu_my(code, rd, ck * 32, ck); ck += 1 }
-            x64.vzeroupper(code)
-            let j_done = x64.jmp_rel32(code, 0)
-            x64.patch32(code, j_no_avx, code.len() - (j_no_avx + 4))
-            let rd2 = load_gpr(code, X64_R10, a, vloc, spills_base_disp)
-            let rs2 = load_gpr(code, X64_R11, b, vloc, spills_base_disp)
-            ck = 0
-            while ck < 16 {
-                x64.movdqu_rm(code, 0, rs2, ck * 16)
-                x64.movdqu_mr(code, rd2, ck * 16, 0)
-                ck += 1
+            // 256-byte SIMD block copy (AVX2 8-YMM + SSE2 fallback) — zero per-block vzeroupper when function-versioned!
+            if use_avx_fp == 1 {
+                let rd = load_gpr(code, X64_R10, a, vloc, spills_base_disp)
+                let rs = load_gpr(code, X64_R11, b, vloc, spills_base_disp)
+                var ck: i64 = 0
+                while ck < 8 { x64.vmovdqu_ym(code, ck, rs, ck * 32); ck += 1 }
+                ck = 0
+                while ck < 8 { x64.vmovdqu_my(code, rd, ck * 32, ck); ck += 1 }
+            } else {
+                let j_no_avx = x64_emit_check_avx2(code, avx2_cache_off, 0)
+                let rd = load_gpr(code, X64_R10, a, vloc, spills_base_disp)
+                let rs = load_gpr(code, X64_R11, b, vloc, spills_base_disp)
+                var ck: i64 = 0
+                while ck < 8 { x64.vmovdqu_ym(code, ck, rs, ck * 32); ck += 1 }
+                ck = 0
+                while ck < 8 { x64.vmovdqu_my(code, rd, ck * 32, ck); ck += 1 }
+                x64.vzeroupper(code)
+                let j_done = x64.jmp_rel32(code, 0)
+                x64.patch32(code, j_no_avx, code.len() - (j_no_avx + 4))
+                let rd2 = load_gpr(code, X64_R10, a, vloc, spills_base_disp)
+                let rs2 = load_gpr(code, X64_R11, b, vloc, spills_base_disp)
+                ck = 0
+                while ck < 16 {
+                    x64.movdqu_rm(code, 0, rs2, ck * 16)
+                    x64.movdqu_mr(code, rd2, ck * 16, 0)
+                    ck += 1
+                }
+                x64.patch32(code, j_done, code.len() - (j_done + 4))
             }
-            x64.patch32(code, j_done, code.len() - (j_done + 4))
         } else if op == MOP_SWAP256 {
             // 256-byte in-register SIMD block swap (AVX2 4+4 YMM x 2 + SSE2 fallback)
-            let j_no_avx = x64_emit_check_avx2(code, avx2_cache_off, 0)
-            let r1 = load_gpr(code, X64_R10, a, vloc, spills_base_disp)
-            let r2 = load_gpr(code, X64_R11, b, vloc, spills_base_disp)
-            var half: i64 = 0
-            while half < 2 {
-                let bo = half * 128
-                var ck: i64 = 0
-                while ck < 4 { x64.vmovdqu_ym(code, ck, r1, bo + ck * 32); ck += 1 }
-                ck = 0
-                while ck < 4 { x64.vmovdqu_ym(code, 4 + ck, r2, bo + ck * 32); ck += 1 }
-                ck = 0
-                while ck < 4 { x64.vmovdqu_my(code, r1, bo + ck * 32, 4 + ck); ck += 1 }
-                ck = 0
-                while ck < 4 { x64.vmovdqu_my(code, r2, bo + ck * 32, ck); ck += 1 }
-                half += 1
+            if use_avx_fp == 1 {
+                let r1 = load_gpr(code, X64_R10, a, vloc, spills_base_disp)
+                let r2 = load_gpr(code, X64_R11, b, vloc, spills_base_disp)
+                var half: i64 = 0
+                while half < 2 {
+                    let bo = half * 128
+                    var ck: i64 = 0
+                    while ck < 4 { x64.vmovdqu_ym(code, ck, r1, bo + ck * 32); ck += 1 }
+                    ck = 0
+                    while ck < 4 { x64.vmovdqu_ym(code, 4 + ck, r2, bo + ck * 32); ck += 1 }
+                    ck = 0
+                    while ck < 4 { x64.vmovdqu_my(code, r1, bo + ck * 32, 4 + ck); ck += 1 }
+                    ck = 0
+                    while ck < 4 { x64.vmovdqu_my(code, r2, bo + ck * 32, ck); ck += 1 }
+                    half += 1
+                }
+            } else {
+                let j_no_avx = x64_emit_check_avx2(code, avx2_cache_off, 0)
+                let r1 = load_gpr(code, X64_R10, a, vloc, spills_base_disp)
+                let r2 = load_gpr(code, X64_R11, b, vloc, spills_base_disp)
+                var half: i64 = 0
+                while half < 2 {
+                    let bo = half * 128
+                    var ck: i64 = 0
+                    while ck < 4 { x64.vmovdqu_ym(code, ck, r1, bo + ck * 32); ck += 1 }
+                    ck = 0
+                    while ck < 4 { x64.vmovdqu_ym(code, 4 + ck, r2, bo + ck * 32); ck += 1 }
+                    ck = 0
+                    while ck < 4 { x64.vmovdqu_my(code, r1, bo + ck * 32, 4 + ck); ck += 1 }
+                    ck = 0
+                    while ck < 4 { x64.vmovdqu_my(code, r2, bo + ck * 32, ck); ck += 1 }
+                    half += 1
+                }
+                x64.vzeroupper(code)
+                let j_done = x64.jmp_rel32(code, 0)
+                x64.patch32(code, j_no_avx, code.len() - (j_no_avx + 4))
+                let r1b = load_gpr(code, X64_R10, a, vloc, spills_base_disp)
+                let r2b = load_gpr(code, X64_R11, b, vloc, spills_base_disp)
+                var ck2: i64 = 0
+                while ck2 < 16 {
+                    x64.movdqu_rm(code, 0, r1b, ck2 * 16)
+                    x64.movdqu_rm(code, 1, r2b, ck2 * 16)
+                    x64.movdqu_mr(code, r1b, ck2 * 16, 1)
+                    x64.movdqu_mr(code, r2b, ck2 * 16, 0)
+                    ck2 += 1
+                }
+                x64.patch32(code, j_done, code.len() - (j_done + 4))
             }
-            x64.vzeroupper(code)
-            let j_done = x64.jmp_rel32(code, 0)
-            x64.patch32(code, j_no_avx, code.len() - (j_no_avx + 4))
-            let r1b = load_gpr(code, X64_R10, a, vloc, spills_base_disp)
-            let r2b = load_gpr(code, X64_R11, b, vloc, spills_base_disp)
-            var ck2: i64 = 0
-            while ck2 < 16 {
-                x64.movdqu_rm(code, 0, r1b, ck2 * 16)
-                x64.movdqu_rm(code, 1, r2b, ck2 * 16)
-                x64.movdqu_mr(code, r1b, ck2 * 16, 1)
-                x64.movdqu_mr(code, r2b, ck2 * 16, 0)
-                ck2 += 1
-            }
-            x64.patch32(code, j_done, code.len() - (j_done + 4))
         } else if op == MOP_ZERO_MEM {
             // Fast 128B/iter AVX2 zeroing (a=dst, b=nbytes; handles arbitrary nbytes >= 0)
-            let j_no_avx = x64_emit_check_avx2(code, avx2_cache_off, 0)
+            var j_no_avx: i64 = -1
+            if use_avx_fp == 0 {
+                j_no_avx = x64_emit_check_avx2(code, avx2_cache_off, 0)
+            }
             load_gpr_into(code, X64_R10, a, vloc, spills_base_disp)
             load_gpr_into(code, X64_R11, b, vloc, spills_base_disp)
             x64.vpxor_y(code, 0, 0, 0)
@@ -2105,12 +2165,14 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             let jzb = x64.jcc_rel32(code, XCC_GE, 0)
             x64.patch32(code, jzb, zl128 - (jzb + 4))
             x64.patch32(code, j_sm, code.len() - (j_sm + 4))
-            x64.vzeroupper(code)
-            let j_tail = x64.jmp_rel32(code, 0)
-            x64.patch32(code, j_no_avx, code.len() - (j_no_avx + 4))
-            load_gpr_into(code, X64_R10, a, vloc, spills_base_disp)
-            load_gpr_into(code, X64_R11, b, vloc, spills_base_disp)
-            x64.patch32(code, j_tail, code.len() - (j_tail + 4))
+            if use_avx_fp == 0 {
+                x64.vzeroupper(code)
+                let j_tail = x64.jmp_rel32(code, 0)
+                x64.patch32(code, j_no_avx, code.len() - (j_no_avx + 4))
+                load_gpr_into(code, X64_R10, a, vloc, spills_base_disp)
+                load_gpr_into(code, X64_R11, b, vloc, spills_base_disp)
+                x64.patch32(code, j_tail, code.len() - (j_tail + 4))
+            }
             x64.xor_rr(code, X64_RAX, X64_RAX)
             x64.cmp_ri32(code, X64_R11, 8)
             let j_z8 = x64.jcc_rel32(code, XCC_L, 0)
@@ -2290,16 +2352,24 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             x64.mov32_rr(code, X64_RAX, X64_RAX)
             store_gpr(code, X64_RAX, dst, vloc, spills_base_disp)
         } else if op == MOP_SIMD_EQ16 {
-            // Fast 16-bit bitmask via SSE2 pcmpeqb + pmovmskb (6 instructions total!)
+            // Fast 16-bit bitmask via 128-bit VEX AVX2 vpbroadcastb+vpcmpeqb+vpmovmskb (or SSE2 fallback)
             let rp = load_gpr(code, X64_R10, a, vloc, spills_base_disp)
             let rt = load_gpr(code, X64_R11, b, vloc, spills_base_disp)
-            x64.movdqu_rm(code, 14, rp, 0)
-            x64.movq_xmm_gpr(code, 15, rt)
-            x64.punpcklbw_rr(code, 15, 15)
-            x64.pshuflw_ri(code, 15, 15, 0)
-            x64.pshufd_ri(code, 15, 15, 0)
-            x64.pcmpeqb_rr(code, 14, 15)
-            x64.pmovmskb_rr(code, X64_RAX, 14)
+            if use_avx_fp == 1 {
+                x64.vmovdqu_xm(code, 14, rp, 0)
+                x64.vmovd_x_gpr(code, 15, rt)
+                x64.vpbroadcastb_x(code, 15, 15)
+                x64.vpcmpeqb_x(code, 14, 14, 15)
+                x64.vpmovmskb_x(code, X64_RAX, 14)
+            } else {
+                x64.movdqu_rm(code, 14, rp, 0)
+                x64.movq_xmm_gpr(code, 15, rt)
+                x64.punpcklbw_rr(code, 15, 15)
+                x64.pshuflw_ri(code, 15, 15, 0)
+                x64.pshufd_ri(code, 15, 15, 0)
+                x64.pcmpeqb_rr(code, 14, 15)
+                x64.pmovmskb_rr(code, X64_RAX, 14)
+            }
             store_gpr(code, X64_RAX, dst, vloc, spills_base_disp)
         } else if op == MOP_SIMD_JSON16 {
             // Fast SSE2 16-byte JSON string scan -> direct 16-bit mask where b=='"' || b=='\\' || b<32!
@@ -2371,12 +2441,12 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             x64.patch32(code, j_sk2a, lbl_sk2 - (j_sk2a + 4))
             x64.patch32(code, j_sk2b, lbl_sk2 - (j_sk2b + 4))
             x64.mov32_rr(code, X64_RDX, X64_RAX)
-            x64.and_ri32(code, X64_RDX, 0x120)
-            x64.cmp_ri32(code, X64_RDX, 0x120)
+            x64.and_ri32(code, X64_RDX, 0x128)
+            x64.cmp_ri32(code, X64_RDX, 0x128)
             let j_sk1a = x64.jcc_rel32(code, XCC_NE, 0)
             x64.mov32_rr(code, X64_RDX, X64_R11)
-            x64.and_ri32(code, X64_RDX, 0x18001000)
-            x64.cmp_ri32(code, X64_RDX, 0x18001000)
+            x64.and_ri32(code, X64_RDX, 0x18001002)
+            x64.cmp_ri32(code, X64_RDX, 0x18001002)
             let j_sk1b = x64.jcc_rel32(code, XCC_NE, 0)
             x64.xor_rr(code, X64_RCX, X64_RCX)
             x64.xgetbv(code)
@@ -2393,15 +2463,26 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             x64.pop_r(code, X64_RBX)
             store_gpr(code, X64_R10, dst, vloc, spills_base_disp)
         } else if op == MOP_CLMUL_ONES {
-            load_gpr_into(code, X64_RAX, a, vloc, spills_base_disp)
-            var sh: i64 = 1
-            while sh <= 32 {
-                x64.mov_rr(code, X64_R10, X64_RAX)
-                x64.shl_i(code, X64_R10, sh)
-                x64.xor_rr(code, X64_RAX, X64_R10)
-                sh = sh << 1
+            if use_avx_fp == 1 {
+                let ra = load_gpr(code, X64_R10, a, vloc, spills_base_disp)
+                let dr = if dst >= 0 && vloc[dst] >= 0 { vloc[dst] } else { X64_RAX }
+                x64.mov_ri64(code, X64_R11, -1)
+                x64.vmovq_x_gpr(code, 14, ra)
+                x64.vmovq_x_gpr(code, 15, X64_R11)
+                x64.vpclmulqdq_x(code, 14, 14, 15, 0)
+                x64.vmovq_gpr_x(code, dr, 14)
+                if dst >= 0 && vloc[dst] < 0 { store_gpr(code, dr, dst, vloc, spills_base_disp) }
+            } else {
+                load_gpr_into(code, X64_RAX, a, vloc, spills_base_disp)
+                var sh: i64 = 1
+                while sh <= 32 {
+                    x64.mov_rr(code, X64_R10, X64_RAX)
+                    x64.shl_i(code, X64_R10, sh)
+                    x64.xor_rr(code, X64_RAX, X64_R10)
+                    sh = sh << 1
+                }
+                store_gpr(code, X64_RAX, dst, vloc, spills_base_disp)
             }
-            store_gpr(code, X64_RAX, dst, vloc, spills_base_disp)
         } else if op == MOP_SHA256_BLOCK {
             // Hardware x86-64 SHA-NI + SSSE3 + SSE4.1 (args: [st_ptr, data_ptr, nblocks, k_ptr])
             let aoff = mir.inst_aoff(idx)
@@ -2744,56 +2825,56 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             x64.patch32(code, j_done0, code.len() - (j_done0 + 4))
             store_gpr(code, X64_RAX, dst, vloc, spills_base_disp)
         } else if op == MOP_JSON_SCAN64 {
-            // AVX2 64-byte SIMDJSON structural classifier: fills 6 x u64 at [b + 0..40]
-            // ZERO non-scratch GPRs clobbered (uses ONLY RAX, R10, R11 + YMM0..YMM9)!
+            // AVX2 64-byte 2-vpshufb nibble-LUT SIMDJSON classifier: fills 6 x u64 at [b + 0..40]
+            // ZERO non-scratch GPRs clobbered (uses ONLY RAX, R10, R11 + YMM0..YMM9) & ZERO per-chunk vzeroupper!
             let r_src = load_gpr(code, X64_R10, a, vloc, spills_base_disp)
             x64.vmovdqu_ym(code, 0, r_src, 0)
             x64.vmovdqu_ym(code, 1, r_src, 32)
             let r_msk = load_gpr(code, X64_R10, b, vloc, spills_base_disp)
-            x64_load_ymm_bcast8(code, 2, 34)
-            x64.vpcmpeqb_y(code, 3, 0, 2); x64.vpmovmskb_y(code, X64_RAX, 3)
-            x64.vpcmpeqb_y(code, 4, 1, 2); x64.vpmovmskb_y(code, X64_R11, 4)
-            x64.shl_i(code, X64_R11, 32); x64.or_rr(code, X64_RAX, X64_R11)
-            x64.mov_mr64(code, r_msk, 0, X64_RAX)
-            x64_load_ymm_bcast8(code, 2, 92)
-            x64.vpcmpeqb_y(code, 3, 0, 2); x64.vpmovmskb_y(code, X64_RAX, 3)
-            x64.vpcmpeqb_y(code, 4, 1, 2); x64.vpmovmskb_y(code, X64_R11, 4)
-            x64.shl_i(code, X64_R11, 32); x64.or_rr(code, X64_RAX, X64_R11)
-            x64.mov_mr64(code, r_msk, 8, X64_RAX)
-            x64.vpxor_y(code, 5, 5, 5)
-            x64.vpcmpeqb_y(code, 3, 0, 5); x64.vpmovmskb_y(code, X64_RAX, 3)
-            x64.vpcmpeqb_y(code, 4, 1, 5); x64.vpmovmskb_y(code, X64_R11, 4)
-            x64.shl_i(code, X64_R11, 32); x64.or_rr(code, X64_RAX, X64_R11)
-            x64.mov_mr64(code, r_msk, 40, X64_RAX)
-            x64_load_ymm_bcast8(code, 2, 0xE0)
-            x64.vpand_y(code, 3, 0, 2); x64.vpcmpeqb_y(code, 3, 3, 5); x64.vpmovmskb_y(code, X64_RAX, 3)
-            x64.vpand_y(code, 4, 1, 2); x64.vpcmpeqb_y(code, 4, 4, 5); x64.vpmovmskb_y(code, X64_R11, 4)
-            x64.shl_i(code, X64_R11, 32); x64.or_rr(code, X64_RAX, X64_R11)
-            x64.mov_mr64(code, r_msk, 16, X64_RAX)
             x64_load_ymm_bcast8(code, 2, 0x0F)
-            x64_load_ymm_const128(code, 5, 0x0000000000000020, 0x00000D00000A0900)
-            x64.vpand_y(code, 3, 0, 2); x64.vpshufb_y(code, 3, 5, 3); x64.vpcmpeqb_y(code, 3, 0, 3); x64.vpmovmskb_y(code, X64_RAX, 3)
-            x64.vpand_y(code, 4, 1, 2); x64.vpshufb_y(code, 4, 5, 4); x64.vpcmpeqb_y(code, 4, 1, 4); x64.vpmovmskb_y(code, X64_R11, 4)
-            x64.shl_i(code, X64_R11, 32); x64.or_rr(code, X64_RAX, X64_R11)
-            x64.mov_mr64(code, r_msk, 32, X64_RAX)
-            x64_load_ymm_bcast8(code, 2, 0x20)
-            x64.vpor_y(code, 6, 0, 2); x64.vpor_y(code, 7, 1, 2)
-            x64_load_ymm_bcast8(code, 2, 0x7B)
-            x64.vpcmpeqb_y(code, 3, 6, 2); x64.vpcmpeqb_y(code, 4, 7, 2)
-            x64_load_ymm_bcast8(code, 2, 0x7D)
-            x64.vpcmpeqb_y(code, 8, 6, 2); x64.vpor_y(code, 3, 3, 8)
-            x64.vpcmpeqb_y(code, 9, 7, 2); x64.vpor_y(code, 4, 4, 9)
-            x64_load_ymm_bcast8(code, 2, 0x3A)
-            x64.vpcmpeqb_y(code, 8, 0, 2); x64.vpor_y(code, 3, 3, 8)
-            x64.vpcmpeqb_y(code, 9, 1, 2); x64.vpor_y(code, 4, 4, 9)
-            x64_load_ymm_bcast8(code, 2, 0x2C)
-            x64.vpcmpeqb_y(code, 8, 0, 2); x64.vpor_y(code, 3, 3, 8)
-            x64.vpcmpeqb_y(code, 9, 1, 2); x64.vpor_y(code, 4, 4, 9)
+            x64_load_ymm_const128(code, 5, 0x8080808080A08082, 0x808085D084898180)
+            x64_load_ymm_const128(code, 6, 0x0400440008328081, 0)
+            x64.vpxor_y(code, 7, 7, 7)
+            // Compute cls0 (ymm3) and cls1 (ymm4) via 2-nibble LUT
+            x64.vpand_y(code, 3, 0, 2); x64.vpshufb_y(code, 3, 5, 3)
+            x64.vpsrlw_yi(code, 8, 0, 4); x64.vpand_y(code, 8, 8, 2); x64.vpshufb_y(code, 8, 6, 8)
+            x64.vpand_y(code, 3, 3, 8)
+            x64.vpand_y(code, 4, 1, 2); x64.vpshufb_y(code, 4, 5, 4)
+            x64.vpsrlw_yi(code, 9, 1, 4); x64.vpand_y(code, 9, 9, 2); x64.vpshufb_y(code, 9, 6, 9)
+            x64.vpand_y(code, 4, 4, 9)
+            // 1. ctrl (bit 7 = MSB -> direct vpmovmskb!)
             x64.vpmovmskb_y(code, X64_RAX, 3)
             x64.vpmovmskb_y(code, X64_R11, 4)
             x64.shl_i(code, X64_R11, 32); x64.or_rr(code, X64_RAX, X64_R11)
+            x64.mov_mr64(code, r_msk, 16, X64_RAX)
+            // 2. bs (bit 6 -> vpaddb shifts bit 6 to bit 7!)
+            x64.vpaddb_y(code, 8, 3, 3); x64.vpmovmskb_y(code, X64_RAX, 8)
+            x64.vpaddb_y(code, 9, 4, 4); x64.vpmovmskb_y(code, X64_R11, 9)
+            x64.shl_i(code, X64_R11, 32); x64.or_rr(code, X64_RAX, X64_R11)
+            x64.mov_mr64(code, r_msk, 8, X64_RAX)
+            // 3. quotes (bit 5 -> second vpaddb shifts bit 5 to bit 7!)
+            x64.vpaddb_y(code, 8, 8, 8); x64.vpmovmskb_y(code, X64_RAX, 8)
+            x64.vpaddb_y(code, 9, 9, 9); x64.vpmovmskb_y(code, X64_R11, 9)
+            x64.shl_i(code, X64_R11, 32); x64.or_rr(code, X64_RAX, X64_R11)
+            x64.mov_mr64(code, r_msk, 0, X64_RAX)
+            // 4. nuls (b == 0)
+            x64.vpcmpeqb_y(code, 8, 0, 7); x64.vpmovmskb_y(code, X64_RAX, 8)
+            x64.vpcmpeqb_y(code, 9, 1, 7); x64.vpmovmskb_y(code, X64_R11, 9)
+            x64.shl_i(code, X64_R11, 32); x64.or_rr(code, X64_RAX, X64_R11)
+            x64.mov_mr64(code, r_msk, 40, X64_RAX)
+            // 5. op_m (bits 0x1C -> signed > 0 iff non-zero!)
+            x64_load_ymm_bcast8(code, 2, 0x1C)
+            x64.vpand_y(code, 8, 3, 2); x64.vpcmpgtb_y(code, 8, 8, 7); x64.vpmovmskb_y(code, X64_RAX, 8)
+            x64.vpand_y(code, 9, 4, 2); x64.vpcmpgtb_y(code, 9, 9, 7); x64.vpmovmskb_y(code, X64_R11, 9)
+            x64.shl_i(code, X64_R11, 32); x64.or_rr(code, X64_RAX, X64_R11)
             x64.mov_mr64(code, r_msk, 24, X64_RAX)
-            x64.vzeroupper(code)
+            // 6. ws_m (bits 0x03 -> signed > 0 iff non-zero!)
+            x64_load_ymm_bcast8(code, 2, 0x03)
+            x64.vpand_y(code, 8, 3, 2); x64.vpcmpgtb_y(code, 8, 8, 7); x64.vpmovmskb_y(code, X64_RAX, 8)
+            x64.vpand_y(code, 9, 4, 2); x64.vpcmpgtb_y(code, 9, 9, 7); x64.vpmovmskb_y(code, X64_R11, 9)
+            x64.shl_i(code, X64_R11, 32); x64.or_rr(code, X64_RAX, X64_R11)
+            x64.mov_mr64(code, r_msk, 32, X64_RAX)
+            if use_avx_fp == 0 { x64.vzeroupper(code) }
         } else if op == MOP_VEC_SUM_I64 {
             // AVX2 4x-unrolled i64 sum (16 elems = 128B/iter) + exact scalar tail/fallback
             let aoff = mir.inst_aoff(idx)
@@ -3206,7 +3287,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             x64.patch32(code, j_done1, lbl_done - (j_done1 + 4))
             store_fpr(code, 0, dst, vloc, spills_base_disp)
         } else if op == MOP_VEC_ESCAPE_F64 {
-            // AVX2 8-wide (2 x YMM) escape-iteration loop with POPCNT + early exit + exact SSE2 scalar fallback (100% IEEE-754 bit-exact!)
+            // AVX2 16-wide (4 x YMM) + 8-wide tail + exact per-iteration POPCNT early exit + SSE2 fallback (100% IEEE-754 bit-exact!)
             let aoff = mir.inst_aoff(idx)
             var ai: i64 = 0
             while ai < 7 {
@@ -3232,13 +3313,86 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             x64.cmp_ri32(code, X64_R10, 8)
             let j_small = x64.jcc_rel32(code, XCC_L, 0)
             let j_no_avx = x64_emit_check_avx2(code, avx2_cache_off, 1)
-            // Broadcast row-invariant constants: ymm14=scale, ymm15=off_r, ymm12=ci, ymm13=bound
-            x64.vmovsd_xm(code, 14, X64_RBP, 0 - (stage_base_disp + 32)); x64.vbroadcastsd_y(code, 14, 14)
-            x64.vmovsd_xm(code, 15, X64_RBP, 0 - (stage_base_disp + 40)); x64.vbroadcastsd_y(code, 15, 15)
             x64.vmovsd_xm(code, 12, X64_RBP, 0 - (stage_base_disp + 48)); x64.vbroadcastsd_y(code, 12, 12)
             x64.vmovsd_xm(code, 13, X64_RBP, 0 - (stage_base_disp + 56)); x64.vbroadcastsd_y(code, 13, 13)
-            let outer8 = code.len()
-            // Build cr_lo (ymm8) and cr_hi (ymm9) from exact 64-bit integer x..x+7
+            // 16-wide (4 x YMM) main loop: folds cr0..3 from [rsp+0..96], saturates both 256-bit FP pipes!
+            x64.cmp_ri32(code, X64_R10, 16)
+            let j_skip16 = x64.jcc_rel32(code, XCC_L, 0)
+            x64.sub_ri32(code, X64_RSP, 144)
+            let outer16 = code.len()
+            x64.vmovsd_xm(code, 14, X64_RBP, 0 - (stage_base_disp + 32)); x64.vbroadcastsd_y(code, 14, 14)
+            x64.vmovsd_xm(code, 15, X64_RBP, 0 - (stage_base_disp + 40)); x64.vbroadcastsd_y(code, 15, 15)
+            x64.mov_rr(code, X64_RAX, X64_R9)
+            var ck16: i64 = 0
+            while ck16 < 4 {
+                x64.vcvtsi2sd_x(code, 8, 8, X64_RAX); x64.add_ri32(code, X64_RAX, 1)
+                x64.vcvtsi2sd_x(code, 10, 10, X64_RAX); x64.add_ri32(code, X64_RAX, 1)
+                x64.vunpcklpd_x(code, 8, 8, 10)
+                x64.vcvtsi2sd_x(code, 11, 11, X64_RAX); x64.add_ri32(code, X64_RAX, 1)
+                x64.vcvtsi2sd_x(code, 10, 10, X64_RAX)
+                if ck16 < 3 { x64.add_ri32(code, X64_RAX, 1) }
+                x64.vunpcklpd_x(code, 11, 11, 10)
+                x64.vinsertf128_rr(code, 8, 8, 11, 1)
+                x64.vmulpd_y(code, 8, 8, 14)
+                x64.vaddpd_y(code, 8, 8, 15)
+                x64.vmovupd_my(code, X64_RSP, ck16 * 32, 8)
+                ck16 += 1
+            }
+            x64.mov_mr64(code, X64_RSP, 128, X64_R9)
+            x64.vpxor_y(code, 0, 0, 0); x64.vpxor_y(code, 1, 1, 1)
+            x64.vpxor_y(code, 2, 2, 2); x64.vpxor_y(code, 3, 3, 3)
+            x64.vpxor_y(code, 4, 4, 4); x64.vpxor_y(code, 5, 5, 5)
+            x64.vpxor_y(code, 6, 6, 6); x64.vpxor_y(code, 7, 7, 7)
+            x64.mov_rm64(code, X64_RCX, X64_RBP, 0 - (stage_base_disp + 24))
+            x64.mov_ri64(code, X64_R11, 65535)
+            x64.nop_align(code, 16)
+            let inner16 = code.len()
+            // Pair (0,1): zr0=0, zr1=1, zi0=4, zi1=5
+            x64.vmulpd_y(code, 8, 0, 0); x64.vmulpd_y(code, 9, 4, 4)
+            x64.vmulpd_y(code, 10, 1, 1); x64.vmulpd_y(code, 11, 5, 5)
+            x64.vaddpd_y(code, 14, 8, 9); x64.vaddpd_y(code, 15, 10, 11)
+            x64.vcmppd_y(code, 14, 13, 14, 5); x64.vcmppd_y(code, 15, 13, 15, 5)
+            x64.vmovmskpd_y(code, X64_R9, 14); x64.vmovmskpd_y(code, X64_RDX, 15)
+            x64.shl_i(code, X64_RDX, 4); x64.or_rr(code, X64_R9, X64_RDX)
+            x64.vaddpd_y(code, 14, 0, 0); x64.vaddpd_y(code, 15, 1, 1)
+            x64.vmulpd_y(code, 4, 14, 4); x64.vmulpd_y(code, 5, 15, 5)
+            x64.vaddpd_y(code, 4, 4, 12); x64.vaddpd_y(code, 5, 5, 12)
+            x64.vsubpd_y(code, 0, 8, 9); x64.vsubpd_y(code, 1, 10, 11)
+            x64.vaddpd_ym(code, 0, 0, X64_RSP, 0); x64.vaddpd_ym(code, 1, 1, X64_RSP, 32)
+            // Pair (2,3): zr2=2, zr3=3, zi2=6, zi3=7
+            x64.vmulpd_y(code, 8, 2, 2); x64.vmulpd_y(code, 9, 6, 6)
+            x64.vmulpd_y(code, 10, 3, 3); x64.vmulpd_y(code, 11, 7, 7)
+            x64.vaddpd_y(code, 14, 8, 9); x64.vaddpd_y(code, 15, 10, 11)
+            x64.vcmppd_y(code, 14, 13, 14, 5); x64.vcmppd_y(code, 15, 13, 15, 5)
+            x64.vmovmskpd_y(code, X64_RAX, 14); x64.vmovmskpd_y(code, X64_RDX, 15)
+            x64.shl_i(code, X64_RDX, 4); x64.or_rr(code, X64_RAX, X64_RDX)
+            x64.shl_i(code, X64_RAX, 8); x64.or_rr(code, X64_R9, X64_RAX)
+            x64.and_rr(code, X64_R11, X64_R9)
+            let j_gdone16 = x64.jcc_rel32(code, XCC_E, 0)
+            x64.popcnt_rr(code, X64_RAX, X64_R11)
+            x64.add_rr(code, X64_R8, X64_RAX)
+            x64.vaddpd_y(code, 14, 2, 2); x64.vaddpd_y(code, 15, 3, 3)
+            x64.vmulpd_y(code, 6, 14, 6); x64.vmulpd_y(code, 7, 15, 7)
+            x64.vaddpd_y(code, 6, 6, 12); x64.vaddpd_y(code, 7, 7, 12)
+            x64.vsubpd_y(code, 2, 8, 9); x64.vsubpd_y(code, 3, 10, 11)
+            x64.vaddpd_ym(code, 2, 2, X64_RSP, 64); x64.vaddpd_ym(code, 3, 3, X64_RSP, 96)
+            x64.sub_ri32(code, X64_RCX, 1)
+            let ji16 = x64.jcc_rel32(code, XCC_NE, 0)
+            x64.patch32(code, ji16, inner16 - (ji16 + 4))
+            x64.patch32(code, j_gdone16, code.len() - (j_gdone16 + 4))
+            x64.mov_rm64(code, X64_R9, X64_RSP, 128)
+            x64.add_ri32(code, X64_R9, 16)
+            x64.sub_ri32(code, X64_R10, 16)
+            x64.cmp_ri32(code, X64_R10, 16)
+            let jo16 = x64.jcc_rel32(code, XCC_GE, 0)
+            x64.patch32(code, jo16, outer16 - (jo16 + 4))
+            x64.add_ri32(code, X64_RSP, 144)
+            x64.patch32(code, j_skip16, code.len() - (j_skip16 + 4))
+            // 8-wide tail (handles remaining 8..15 pixels without scalar fallback!)
+            x64.cmp_ri32(code, X64_R10, 8)
+            let j_skip8 = x64.jcc_rel32(code, XCC_L, 0)
+            x64.vmovsd_xm(code, 14, X64_RBP, 0 - (stage_base_disp + 32)); x64.vbroadcastsd_y(code, 14, 14)
+            x64.vmovsd_xm(code, 15, X64_RBP, 0 - (stage_base_disp + 40)); x64.vbroadcastsd_y(code, 15, 15)
             x64.mov_rr(code, X64_RAX, X64_R9)
             x64.vcvtsi2sd_x(code, 8, 8, X64_RAX); x64.add_ri32(code, X64_RAX, 1)
             x64.vcvtsi2sd_x(code, 10, 10, X64_RAX); x64.add_ri32(code, X64_RAX, 1)
@@ -3247,8 +3401,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             x64.vcvtsi2sd_x(code, 10, 10, X64_RAX); x64.add_ri32(code, X64_RAX, 1)
             x64.vunpcklpd_x(code, 11, 11, 10)
             x64.vinsertf128_rr(code, 8, 8, 11, 1)
-            x64.vmulpd_y(code, 8, 8, 14)
-            x64.vaddpd_y(code, 8, 8, 15)
+            x64.vmulpd_y(code, 8, 8, 14); x64.vaddpd_y(code, 8, 8, 15)
             x64.vcvtsi2sd_x(code, 9, 9, X64_RAX); x64.add_ri32(code, X64_RAX, 1)
             x64.vcvtsi2sd_x(code, 10, 10, X64_RAX); x64.add_ri32(code, X64_RAX, 1)
             x64.vunpcklpd_x(code, 9, 9, 10)
@@ -3256,51 +3409,34 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             x64.vcvtsi2sd_x(code, 10, 10, X64_RAX)
             x64.vunpcklpd_x(code, 11, 11, 10)
             x64.vinsertf128_rr(code, 9, 9, 11, 1)
-            x64.vmulpd_y(code, 9, 9, 14)
-            x64.vaddpd_y(code, 9, 9, 15)
-            x64.vpxor_y(code, 0, 0, 0)
-            x64.vpxor_y(code, 1, 1, 1)
-            x64.vpxor_y(code, 2, 2, 2)
-            x64.vpxor_y(code, 3, 3, 3)
+            x64.vmulpd_y(code, 9, 9, 14); x64.vaddpd_y(code, 9, 9, 15)
+            x64.vpxor_y(code, 0, 0, 0); x64.vpxor_y(code, 1, 1, 1)
+            x64.vpxor_y(code, 2, 2, 2); x64.vpxor_y(code, 3, 3, 3)
             x64.mov_rm64(code, X64_RCX, X64_RBP, 0 - (stage_base_disp + 24))
             x64.mov_ri64(code, X64_R11, 255)
             let inner8 = code.len()
-            x64.vmulpd_y(code, 4, 0, 0)
-            x64.vmulpd_y(code, 5, 1, 1)
-            x64.vmulpd_y(code, 6, 2, 2)
-            x64.vmulpd_y(code, 7, 3, 3)
-            x64.vaddpd_y(code, 10, 4, 5)
-            x64.vaddpd_y(code, 11, 6, 7)
-            // NLT_US (imm=5): !(bound < mag) == !(mag > bound), true on NaN -> exact!
-            x64.vcmppd_y(code, 10, 13, 10, 5)
-            x64.vcmppd_y(code, 11, 13, 11, 5)
-            x64.vmovmskpd_y(code, X64_RAX, 10)
-            x64.vmovmskpd_y(code, X64_RDX, 11)
-            x64.shl_i(code, X64_RDX, 4)
-            x64.or_rr(code, X64_RAX, X64_RDX)
+            x64.vmulpd_y(code, 4, 0, 0); x64.vmulpd_y(code, 5, 1, 1)
+            x64.vmulpd_y(code, 6, 2, 2); x64.vmulpd_y(code, 7, 3, 3)
+            x64.vaddpd_y(code, 10, 4, 5); x64.vaddpd_y(code, 11, 6, 7)
+            x64.vcmppd_y(code, 10, 13, 10, 5); x64.vcmppd_y(code, 11, 13, 11, 5)
+            x64.vmovmskpd_y(code, X64_RAX, 10); x64.vmovmskpd_y(code, X64_RDX, 11)
+            x64.shl_i(code, X64_RDX, 4); x64.or_rr(code, X64_RAX, X64_RDX)
             x64.and_rr(code, X64_R11, X64_RAX)
-            let j_gdone = x64.jcc_rel32(code, XCC_E, 0)
+            let j_gdone8 = x64.jcc_rel32(code, XCC_E, 0)
             x64.popcnt_rr(code, X64_RAX, X64_R11)
             x64.add_rr(code, X64_R8, X64_RAX)
-            x64.vaddpd_y(code, 10, 0, 0)
-            x64.vaddpd_y(code, 11, 2, 2)
-            x64.vmulpd_y(code, 1, 10, 1)
-            x64.vmulpd_y(code, 3, 11, 3)
-            x64.vaddpd_y(code, 1, 1, 12)
-            x64.vaddpd_y(code, 3, 3, 12)
-            x64.vsubpd_y(code, 0, 4, 5)
-            x64.vsubpd_y(code, 2, 6, 7)
-            x64.vaddpd_y(code, 0, 0, 8)
-            x64.vaddpd_y(code, 2, 2, 9)
+            x64.vaddpd_y(code, 10, 0, 0); x64.vaddpd_y(code, 11, 2, 2)
+            x64.vmulpd_y(code, 1, 10, 1); x64.vmulpd_y(code, 3, 11, 3)
+            x64.vaddpd_y(code, 1, 1, 12); x64.vaddpd_y(code, 3, 3, 12)
+            x64.vsubpd_y(code, 0, 4, 5); x64.vsubpd_y(code, 2, 6, 7)
+            x64.vaddpd_y(code, 0, 0, 8); x64.vaddpd_y(code, 2, 2, 9)
             x64.sub_ri32(code, X64_RCX, 1)
             let ji8 = x64.jcc_rel32(code, XCC_NE, 0)
             x64.patch32(code, ji8, inner8 - (ji8 + 4))
-            x64.patch32(code, j_gdone, code.len() - (j_gdone + 4))
+            x64.patch32(code, j_gdone8, code.len() - (j_gdone8 + 4))
             x64.add_ri32(code, X64_R9, 8)
             x64.sub_ri32(code, X64_R10, 8)
-            x64.cmp_ri32(code, X64_R10, 8)
-            let jo8 = x64.jcc_rel32(code, XCC_GE, 0)
-            x64.patch32(code, jo8, outer8 - (jo8 + 4))
+            x64.patch32(code, j_skip8, code.len() - (j_skip8 + 4))
             x64.vzeroupper(code)
             let lbl_scalar = code.len()
             x64.patch32(code, j_small, lbl_scalar - (j_small + 4))
@@ -3340,6 +3476,811 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             x64.patch32(code, j_done1, lbl_done - (j_done1 + 4))
             x64.patch32(code, j_done2, lbl_done - (j_done2 + 4))
             store_gpr(code, X64_R8, dst, vloc, spills_base_disp)
+        } else if op == MOP_VEC_NBODY_PAIRS {
+            // Zero-STLF General Flattened 4-Wide AVX2 + 2-Wide + 1-Wide Pairwise Force Kernel (ANY n >= 2, 100% alias-sound & IEEE-754 bit-exact!)
+            // Uses 100% pure 64-bit loads/stores (zero STLF stalls!) and branchless CMOV triangular pair cursor (zero row-boundary mispredicts!).
+            let aoff = mir.inst_aoff(idx)
+            let gr0 = load_gpr(code, X64_RAX, mir.arg_vreg(aoff + 0), vloc, spills_base_disp)
+            x64.mov_mr64(code, X64_RBP, 0 - (stage_base_disp + 8), gr0)
+            let gr1 = load_gpr(code, X64_RAX, mir.arg_vreg(aoff + 1), vloc, spills_base_disp)
+            x64.mov_mr64(code, X64_RBP, 0 - (stage_base_disp + 16), gr1)
+            let fr2 = load_fpr(code, 14, mir.arg_vreg(aoff + 2), vloc, spills_base_disp)
+            x64.movsd_mr(code, X64_RBP, 0 - (stage_base_disp + 24), fr2)
+            x64.mov_rm64(code, X64_R8, X64_RBP, 0 - (stage_base_disp + 8))
+            x64.mov_rm64(code, X64_R9, X64_RBP, 0 - (stage_base_disp + 16))
+            x64.cmp_ri32(code, X64_R9, 2)
+            let j_done0 = x64.jcc_rel32(code, XCC_L, 0)
+            let j_no_avx = x64_emit_check_avx2(code, avx2_cache_off, 0)
+            x64.push_r(code, X64_RBX)
+            x64.push_r(code, X64_RSI)
+            x64.push_r(code, X64_RDI)
+            x64.sub_ri32(code, X64_RSP, 64)
+            // RDI = rem = n * (n - 1) / 2; R10 = i = 0; R11 = j = 1; YMM13 = [dt, dt, dt, dt]
+            x64.lea_m(code, X64_RDI, X64_R9, -1)
+            x64.imul_rr(code, X64_RDI, X64_R9)
+            x64.shr_i(code, X64_RDI, 1)
+            x64.xor_rr(code, X64_R10, X64_R10)
+            x64.mov_ri64(code, X64_R11, 1)
+            x64.vmovsd_xm(code, 13, X64_RBP, 0 - (stage_base_disp + 24))
+            x64.vbroadcastsd_y(code, 13, 13)
+            // 4-pair flattened AVX2 loop
+            x64.cmp_ri32(code, X64_RDI, 4)
+            let j_sk4 = x64.jcc_rel32(code, XCC_L, 0)
+            x64.nop_align(code, 16)
+            let p4_lp = code.len()
+            // Pull pair 0 -> [rsp+0/8]
+            x64.mov_rm64_sib(code, X64_RBX, X64_R8, X64_R10, 3, 0)
+            x64.mov_rm64_sib(code, X64_RSI, X64_R8, X64_R11, 3, 0)
+            x64.add_ri32(code, X64_R11, 1); x64.lea_m(code, X64_RAX, X64_R10, 1); x64.lea_m(code, X64_RDX, X64_R10, 2)
+            x64.cmp_rr(code, X64_R11, X64_R9); x64.cmovcc(code, XCC_E, X64_R10, X64_RAX); x64.cmovcc(code, XCC_E, X64_R11, X64_RDX)
+            x64.mov_mr64(code, X64_RSP, 0, X64_RBX); x64.mov_mr64(code, X64_RSP, 8, X64_RSI)
+            x64.vmovsd_xm(code, 0, X64_RBX, 0);  x64.vsubsd_xm(code, 0, 0, X64_RSI, 0)
+            x64.vmovsd_xm(code, 1, X64_RBX, 8);  x64.vsubsd_xm(code, 1, 1, X64_RSI, 8)
+            x64.vmovsd_xm(code, 2, X64_RBX, 16); x64.vsubsd_xm(code, 2, 2, X64_RSI, 16)
+            x64.vmovsd_xm(code, 5, X64_RSI, 48); x64.vmovsd_xm(code, 6, X64_RBX, 48)
+            // Pull pair 1 -> [rsp+16/24]
+            x64.mov_rm64_sib(code, X64_RBX, X64_R8, X64_R10, 3, 0)
+            x64.mov_rm64_sib(code, X64_RSI, X64_R8, X64_R11, 3, 0)
+            x64.add_ri32(code, X64_R11, 1); x64.lea_m(code, X64_RAX, X64_R10, 1); x64.lea_m(code, X64_RDX, X64_R10, 2)
+            x64.cmp_rr(code, X64_R11, X64_R9); x64.cmovcc(code, XCC_E, X64_R10, X64_RAX); x64.cmovcc(code, XCC_E, X64_R11, X64_RDX)
+            x64.mov_mr64(code, X64_RSP, 16, X64_RBX); x64.mov_mr64(code, X64_RSP, 24, X64_RSI)
+            x64.vmovsd_xm(code, 7, X64_RBX, 0);  x64.vsubsd_xm(code, 7, 7, X64_RSI, 0);  x64.vunpcklpd_x(code, 0, 0, 7)
+            x64.vmovsd_xm(code, 7, X64_RBX, 8);  x64.vsubsd_xm(code, 7, 7, X64_RSI, 8);  x64.vunpcklpd_x(code, 1, 1, 7)
+            x64.vmovsd_xm(code, 7, X64_RBX, 16); x64.vsubsd_xm(code, 7, 7, X64_RSI, 16); x64.vunpcklpd_x(code, 2, 2, 7)
+            x64.vmovhpd_xm(code, 5, 5, X64_RSI, 48); x64.vmovhpd_xm(code, 6, 6, X64_RBX, 48)
+            // Pull pair 2 -> [rsp+32/40]
+            x64.mov_rm64_sib(code, X64_RBX, X64_R8, X64_R10, 3, 0)
+            x64.mov_rm64_sib(code, X64_RSI, X64_R8, X64_R11, 3, 0)
+            x64.add_ri32(code, X64_R11, 1); x64.lea_m(code, X64_RAX, X64_R10, 1); x64.lea_m(code, X64_RDX, X64_R10, 2)
+            x64.cmp_rr(code, X64_R11, X64_R9); x64.cmovcc(code, XCC_E, X64_R10, X64_RAX); x64.cmovcc(code, XCC_E, X64_R11, X64_RDX)
+            x64.mov_mr64(code, X64_RSP, 32, X64_RBX); x64.mov_mr64(code, X64_RSP, 40, X64_RSI)
+            x64.vmovsd_xm(code, 3, X64_RBX, 0);  x64.vsubsd_xm(code, 3, 3, X64_RSI, 0)
+            x64.vmovsd_xm(code, 4, X64_RBX, 8);  x64.vsubsd_xm(code, 4, 4, X64_RSI, 8)
+            x64.vmovsd_xm(code, 8, X64_RBX, 16); x64.vsubsd_xm(code, 8, 8, X64_RSI, 16)
+            x64.vmovsd_xm(code, 9, X64_RSI, 48); x64.vmovsd_xm(code, 10, X64_RBX, 48)
+            // Pull pair 3 -> kept in RBX/RSI
+            x64.mov_rm64_sib(code, X64_RBX, X64_R8, X64_R10, 3, 0)
+            x64.mov_rm64_sib(code, X64_RSI, X64_R8, X64_R11, 3, 0)
+            x64.add_ri32(code, X64_R11, 1); x64.lea_m(code, X64_RAX, X64_R10, 1); x64.lea_m(code, X64_RDX, X64_R10, 2)
+            x64.cmp_rr(code, X64_R11, X64_R9); x64.cmovcc(code, XCC_E, X64_R10, X64_RAX); x64.cmovcc(code, XCC_E, X64_R11, X64_RDX)
+            x64.vmovsd_xm(code, 7, X64_RBX, 0);  x64.vsubsd_xm(code, 7, 7, X64_RSI, 0);  x64.vunpcklpd_x(code, 3, 3, 7); x64.vinsertf128_rr(code, 0, 0, 3, 1)
+            x64.vmovsd_xm(code, 7, X64_RBX, 8);  x64.vsubsd_xm(code, 7, 7, X64_RSI, 8);  x64.vunpcklpd_x(code, 4, 4, 7); x64.vinsertf128_rr(code, 1, 1, 4, 1)
+            x64.vmovsd_xm(code, 7, X64_RBX, 16); x64.vsubsd_xm(code, 7, 7, X64_RSI, 16); x64.vunpcklpd_x(code, 8, 8, 7); x64.vinsertf128_rr(code, 2, 2, 8, 1)
+            x64.vmovhpd_xm(code, 9, 9, X64_RSI, 48); x64.vinsertf128_rr(code, 5, 5, 9, 1)
+            x64.vmovhpd_xm(code, 10, 10, X64_RBX, 48); x64.vinsertf128_rr(code, 6, 6, 10, 1)
+            // 4-wide AVX2 inverse-cube-distance force calculation
+            x64.vmulpd_y(code, 3, 0, 0); x64.vmulpd_y(code, 4, 1, 1); x64.vaddpd_y(code, 3, 3, 4)
+            x64.vmulpd_y(code, 4, 2, 2); x64.vaddpd_y(code, 3, 3, 4)
+            x64.vsqrtpd_y(code, 4, 3); x64.vmulpd_y(code, 4, 3, 4); x64.vdivpd_y(code, 4, 13, 4)
+            x64.vmulpd_y(code, 5, 5, 4); x64.vmulpd_y(code, 6, 6, 4)
+            x64.vmulpd_y(code, 7, 0, 5); x64.vmulpd_y(code, 8, 1, 5); x64.vmulpd_y(code, 9, 2, 5)
+            x64.vmulpd_y(code, 0, 0, 6); x64.vmulpd_y(code, 1, 1, 6); x64.vmulpd_y(code, 2, 2, 6)
+            // Apply pair 0 (exact order, pure 64-bit load/store)
+            x64.mov_rm64(code, X64_RAX, X64_RSP, 0); x64.mov_rm64(code, X64_RDX, X64_RSP, 8)
+            x64.vmovsd_xm(code, 11, X64_RAX, 24); x64.vsubsd_x(code, 11, 11, 7); x64.vmovsd_mx(code, X64_RAX, 24, 11)
+            x64.vmovsd_xm(code, 12, X64_RAX, 32); x64.vsubsd_x(code, 12, 12, 8); x64.vmovsd_mx(code, X64_RAX, 32, 12)
+            x64.vmovsd_xm(code, 14, X64_RAX, 40); x64.vsubsd_x(code, 14, 14, 9); x64.vmovsd_mx(code, X64_RAX, 40, 14)
+            x64.vaddsd_xm(code, 11, 0, X64_RDX, 24); x64.vmovsd_mx(code, X64_RDX, 24, 11)
+            x64.vaddsd_xm(code, 12, 1, X64_RDX, 32); x64.vmovsd_mx(code, X64_RDX, 32, 12)
+            x64.vaddsd_xm(code, 14, 2, X64_RDX, 40); x64.vmovsd_mx(code, X64_RDX, 40, 14)
+            // Apply pair 1
+            x64.mov_rm64(code, X64_RAX, X64_RSP, 16); x64.mov_rm64(code, X64_RDX, X64_RSP, 24)
+            x64.vunpckhpd_x(code, 3, 7, 7); x64.vunpckhpd_x(code, 4, 8, 8); x64.vunpckhpd_x(code, 5, 9, 9)
+            x64.vunpckhpd_x(code, 6, 0, 0); x64.vunpckhpd_x(code, 10, 1, 1); x64.vunpckhpd_x(code, 15, 2, 2)
+            x64.vmovsd_xm(code, 11, X64_RAX, 24); x64.vsubsd_x(code, 11, 11, 3); x64.vmovsd_mx(code, X64_RAX, 24, 11)
+            x64.vmovsd_xm(code, 12, X64_RAX, 32); x64.vsubsd_x(code, 12, 12, 4); x64.vmovsd_mx(code, X64_RAX, 32, 12)
+            x64.vmovsd_xm(code, 14, X64_RAX, 40); x64.vsubsd_x(code, 14, 14, 5); x64.vmovsd_mx(code, X64_RAX, 40, 14)
+            x64.vaddsd_xm(code, 11, 6, X64_RDX, 24); x64.vmovsd_mx(code, X64_RDX, 24, 11)
+            x64.vaddsd_xm(code, 12, 10, X64_RDX, 32); x64.vmovsd_mx(code, X64_RDX, 32, 12)
+            x64.vaddsd_xm(code, 14, 15, X64_RDX, 40); x64.vmovsd_mx(code, X64_RDX, 40, 14)
+            // Apply pair 2
+            x64.mov_rm64(code, X64_RAX, X64_RSP, 32); x64.mov_rm64(code, X64_RDX, X64_RSP, 40)
+            x64.vextractf128_rr(code, 7, 7, 1); x64.vextractf128_rr(code, 8, 8, 1); x64.vextractf128_rr(code, 9, 9, 1)
+            x64.vextractf128_rr(code, 0, 0, 1); x64.vextractf128_rr(code, 1, 1, 1); x64.vextractf128_rr(code, 2, 2, 1)
+            x64.vmovsd_xm(code, 11, X64_RAX, 24); x64.vsubsd_x(code, 11, 11, 7); x64.vmovsd_mx(code, X64_RAX, 24, 11)
+            x64.vmovsd_xm(code, 12, X64_RAX, 32); x64.vsubsd_x(code, 12, 12, 8); x64.vmovsd_mx(code, X64_RAX, 32, 12)
+            x64.vmovsd_xm(code, 14, X64_RAX, 40); x64.vsubsd_x(code, 14, 14, 9); x64.vmovsd_mx(code, X64_RAX, 40, 14)
+            x64.vaddsd_xm(code, 11, 0, X64_RDX, 24); x64.vmovsd_mx(code, X64_RDX, 24, 11)
+            x64.vaddsd_xm(code, 12, 1, X64_RDX, 32); x64.vmovsd_mx(code, X64_RDX, 32, 12)
+            x64.vaddsd_xm(code, 14, 2, X64_RDX, 40); x64.vmovsd_mx(code, X64_RDX, 40, 14)
+            // Apply pair 3 (directly via RBX/RSI)
+            x64.vunpckhpd_x(code, 3, 7, 7); x64.vunpckhpd_x(code, 4, 8, 8); x64.vunpckhpd_x(code, 5, 9, 9)
+            x64.vunpckhpd_x(code, 6, 0, 0); x64.vunpckhpd_x(code, 10, 1, 1); x64.vunpckhpd_x(code, 15, 2, 2)
+            x64.vmovsd_xm(code, 11, X64_RBX, 24); x64.vsubsd_x(code, 11, 11, 3); x64.vmovsd_mx(code, X64_RBX, 24, 11)
+            x64.vmovsd_xm(code, 12, X64_RBX, 32); x64.vsubsd_x(code, 12, 12, 4); x64.vmovsd_mx(code, X64_RBX, 32, 12)
+            x64.vmovsd_xm(code, 14, X64_RBX, 40); x64.vsubsd_x(code, 14, 14, 5); x64.vmovsd_mx(code, X64_RBX, 40, 14)
+            x64.vaddsd_xm(code, 11, 6, X64_RSI, 24); x64.vmovsd_mx(code, X64_RSI, 24, 11)
+            x64.vaddsd_xm(code, 12, 10, X64_RSI, 32); x64.vmovsd_mx(code, X64_RSI, 32, 12)
+            x64.vaddsd_xm(code, 14, 15, X64_RSI, 40); x64.vmovsd_mx(code, X64_RSI, 40, 14)
+            x64.sub_ri32(code, X64_RDI, 4)
+            x64.cmp_ri32(code, X64_RDI, 4)
+            let j_p4 = x64.jcc_rel32(code, XCC_GE, 0)
+            x64.patch32(code, j_p4, p4_lp - (j_p4 + 4))
+            x64.patch32(code, j_sk4, code.len() - (j_sk4 + 4))
+            // 2-pair AVX tail
+            x64.cmp_ri32(code, X64_RDI, 2)
+            let j_sk2 = x64.jcc_rel32(code, XCC_L, 0)
+            x64.mov_rm64_sib(code, X64_RBX, X64_R8, X64_R10, 3, 0)
+            x64.mov_rm64_sib(code, X64_RSI, X64_R8, X64_R11, 3, 0)
+            x64.add_ri32(code, X64_R11, 1); x64.lea_m(code, X64_RAX, X64_R10, 1); x64.lea_m(code, X64_RDX, X64_R10, 2)
+            x64.cmp_rr(code, X64_R11, X64_R9); x64.cmovcc(code, XCC_E, X64_R10, X64_RAX); x64.cmovcc(code, XCC_E, X64_R11, X64_RDX)
+            x64.mov_mr64(code, X64_RSP, 0, X64_RBX); x64.mov_mr64(code, X64_RSP, 8, X64_RSI)
+            x64.vmovsd_xm(code, 0, X64_RBX, 0);  x64.vsubsd_xm(code, 0, 0, X64_RSI, 0)
+            x64.vmovsd_xm(code, 1, X64_RBX, 8);  x64.vsubsd_xm(code, 1, 1, X64_RSI, 8)
+            x64.vmovsd_xm(code, 2, X64_RBX, 16); x64.vsubsd_xm(code, 2, 2, X64_RSI, 16)
+            x64.vmovsd_xm(code, 5, X64_RSI, 48); x64.vmovsd_xm(code, 6, X64_RBX, 48)
+            x64.mov_rm64_sib(code, X64_RBX, X64_R8, X64_R10, 3, 0)
+            x64.mov_rm64_sib(code, X64_RSI, X64_R8, X64_R11, 3, 0)
+            x64.add_ri32(code, X64_R11, 1); x64.lea_m(code, X64_RAX, X64_R10, 1); x64.lea_m(code, X64_RDX, X64_R10, 2)
+            x64.cmp_rr(code, X64_R11, X64_R9); x64.cmovcc(code, XCC_E, X64_R10, X64_RAX); x64.cmovcc(code, XCC_E, X64_R11, X64_RDX)
+            x64.vmovsd_xm(code, 7, X64_RBX, 0);  x64.vsubsd_xm(code, 7, 7, X64_RSI, 0);  x64.vunpcklpd_x(code, 0, 0, 7)
+            x64.vmovsd_xm(code, 7, X64_RBX, 8);  x64.vsubsd_xm(code, 7, 7, X64_RSI, 8);  x64.vunpcklpd_x(code, 1, 1, 7)
+            x64.vmovsd_xm(code, 7, X64_RBX, 16); x64.vsubsd_xm(code, 7, 7, X64_RSI, 16); x64.vunpcklpd_x(code, 2, 2, 7)
+            x64.vmovhpd_xm(code, 5, 5, X64_RSI, 48); x64.vmovhpd_xm(code, 6, 6, X64_RBX, 48)
+            x64.vmulpd_x(code, 3, 0, 0); x64.vmulpd_x(code, 4, 1, 1); x64.vaddpd_x(code, 3, 3, 4)
+            x64.vmulpd_x(code, 4, 2, 2); x64.vaddpd_x(code, 3, 3, 4)
+            x64.vsqrtpd_x(code, 4, 3); x64.vmulpd_x(code, 4, 3, 4); x64.vdivpd_x(code, 4, 13, 4)
+            x64.vmulpd_x(code, 5, 5, 4); x64.vmulpd_x(code, 6, 6, 4)
+            x64.vmulpd_x(code, 7, 0, 5); x64.vmulpd_x(code, 8, 1, 5); x64.vmulpd_x(code, 9, 2, 5)
+            x64.vmulpd_x(code, 0, 0, 6); x64.vmulpd_x(code, 1, 1, 6); x64.vmulpd_x(code, 2, 2, 6)
+            x64.mov_rm64(code, X64_RAX, X64_RSP, 0); x64.mov_rm64(code, X64_RDX, X64_RSP, 8)
+            x64.vmovsd_xm(code, 11, X64_RAX, 24); x64.vsubsd_x(code, 11, 11, 7); x64.vmovsd_mx(code, X64_RAX, 24, 11)
+            x64.vmovsd_xm(code, 12, X64_RAX, 32); x64.vsubsd_x(code, 12, 12, 8); x64.vmovsd_mx(code, X64_RAX, 32, 12)
+            x64.vmovsd_xm(code, 14, X64_RAX, 40); x64.vsubsd_x(code, 14, 14, 9); x64.vmovsd_mx(code, X64_RAX, 40, 14)
+            x64.vaddsd_xm(code, 11, 0, X64_RDX, 24); x64.vmovsd_mx(code, X64_RDX, 24, 11)
+            x64.vaddsd_xm(code, 12, 1, X64_RDX, 32); x64.vmovsd_mx(code, X64_RDX, 32, 12)
+            x64.vaddsd_xm(code, 14, 2, X64_RDX, 40); x64.vmovsd_mx(code, X64_RDX, 40, 14)
+            x64.vunpckhpd_x(code, 3, 7, 7); x64.vunpckhpd_x(code, 4, 8, 8); x64.vunpckhpd_x(code, 5, 9, 9)
+            x64.vunpckhpd_x(code, 6, 0, 0); x64.vunpckhpd_x(code, 10, 1, 1); x64.vunpckhpd_x(code, 15, 2, 2)
+            x64.vmovsd_xm(code, 11, X64_RBX, 24); x64.vsubsd_x(code, 11, 11, 3); x64.vmovsd_mx(code, X64_RBX, 24, 11)
+            x64.vmovsd_xm(code, 12, X64_RBX, 32); x64.vsubsd_x(code, 12, 12, 4); x64.vmovsd_mx(code, X64_RBX, 32, 12)
+            x64.vmovsd_xm(code, 14, X64_RBX, 40); x64.vsubsd_x(code, 14, 14, 5); x64.vmovsd_mx(code, X64_RBX, 40, 14)
+            x64.vaddsd_xm(code, 11, 6, X64_RSI, 24); x64.vmovsd_mx(code, X64_RSI, 24, 11)
+            x64.vaddsd_xm(code, 12, 10, X64_RSI, 32); x64.vmovsd_mx(code, X64_RSI, 32, 12)
+            x64.vaddsd_xm(code, 14, 15, X64_RSI, 40); x64.vmovsd_mx(code, X64_RSI, 40, 14)
+            x64.sub_ri32(code, X64_RDI, 2)
+            x64.patch32(code, j_sk2, code.len() - (j_sk2 + 4))
+            // 1-pair AVX scalar tail
+            x64.test_rr(code, X64_RDI, X64_RDI)
+            let j_sk1 = x64.jcc_rel32(code, XCC_E, 0)
+            x64.mov_rm64_sib(code, X64_RBX, X64_R8, X64_R10, 3, 0)
+            x64.mov_rm64_sib(code, X64_RSI, X64_R8, X64_R11, 3, 0)
+            x64.vmovsd_xm(code, 0, X64_RBX, 0);  x64.vsubsd_xm(code, 0, 0, X64_RSI, 0)
+            x64.vmovsd_xm(code, 1, X64_RBX, 8);  x64.vsubsd_xm(code, 1, 1, X64_RSI, 8)
+            x64.vmovsd_xm(code, 2, X64_RBX, 16); x64.vsubsd_xm(code, 2, 2, X64_RSI, 16)
+            x64.vmulsd_x(code, 3, 0, 0); x64.vmulsd_x(code, 4, 1, 1); x64.vaddsd_x(code, 3, 3, 4)
+            x64.vmulsd_x(code, 4, 2, 2); x64.vaddsd_x(code, 3, 3, 4)
+            x64.vsqrtsd_x(code, 4, 3, 3); x64.vmulsd_x(code, 4, 3, 4); x64.vdivsd_x(code, 4, 13, 4)
+            x64.vmulsd_xm(code, 5, 4, X64_RSI, 48); x64.vmulsd_xm(code, 6, 4, X64_RBX, 48)
+            x64.vmulsd_x(code, 7, 0, 5); x64.vmovsd_xm(code, 11, X64_RBX, 24); x64.vsubsd_x(code, 11, 11, 7); x64.vmovsd_mx(code, X64_RBX, 24, 11)
+            x64.vmulsd_x(code, 8, 1, 5); x64.vmovsd_xm(code, 12, X64_RBX, 32); x64.vsubsd_x(code, 12, 12, 8); x64.vmovsd_mx(code, X64_RBX, 32, 12)
+            x64.vmulsd_x(code, 9, 2, 5); x64.vmovsd_xm(code, 14, X64_RBX, 40); x64.vsubsd_x(code, 14, 14, 9); x64.vmovsd_mx(code, X64_RBX, 40, 14)
+            x64.vmulsd_x(code, 0, 0, 6); x64.vaddsd_xm(code, 11, 0, X64_RSI, 24); x64.vmovsd_mx(code, X64_RSI, 24, 11)
+            x64.vmulsd_x(code, 1, 1, 6); x64.vaddsd_xm(code, 12, 1, X64_RSI, 32); x64.vmovsd_mx(code, X64_RSI, 32, 12)
+            x64.vmulsd_x(code, 2, 2, 6); x64.vaddsd_xm(code, 14, 2, X64_RSI, 40); x64.vmovsd_mx(code, X64_RSI, 40, 14)
+            x64.patch32(code, j_sk1, code.len() - (j_sk1 + 4))
+            x64.add_ri32(code, X64_RSP, 64)
+            x64.pop_r(code, X64_RDI)
+            x64.pop_r(code, X64_RSI)
+            x64.pop_r(code, X64_RBX)
+            x64.vzeroupper(code)
+            let j_done_avx = x64.jmp_rel32(code, 0)
+            // General exact SSE2 scalar fallback (non-AVX2 CPU)
+            let lbl_scalar = code.len()
+            x64.patch32(code, j_no_avx, lbl_scalar - (j_no_avx + 4))
+            x64.movsd_rm(code, 13, X64_RBP, 0 - (stage_base_disp + 24))
+            x64.xor_rr(code, X64_R10, X64_R10)
+            let si_lp = code.len()
+            x64.mov_rm64_sib(code, X64_RAX, X64_R8, X64_R10, 3, 0)
+            x64.lea_m(code, X64_R11, X64_R10, 1)
+            let sj_lp = code.len()
+            x64.cmp_rr(code, X64_R11, X64_R9)
+            let j_sj_end = x64.jcc_rel32(code, XCC_GE, 0)
+            x64.mov_rm64_sib(code, X64_RDX, X64_R8, X64_R11, 3, 0)
+            x64.movsd_rm(code, 0, X64_RAX, 0);  x64.movsd_rm(code, 3, X64_RDX, 0);  x64.subsd(code, 0, 3)
+            x64.movsd_rm(code, 1, X64_RAX, 8);  x64.movsd_rm(code, 3, X64_RDX, 8);  x64.subsd(code, 1, 3)
+            x64.movsd_rm(code, 2, X64_RAX, 16); x64.movsd_rm(code, 3, X64_RDX, 16); x64.subsd(code, 2, 3)
+            x64.movsd_rr(code, 3, 0); x64.mulsd(code, 3, 0)
+            x64.movsd_rr(code, 4, 1); x64.mulsd(code, 4, 1); x64.addsd(code, 3, 4)
+            x64.movsd_rr(code, 4, 2); x64.mulsd(code, 4, 2); x64.addsd(code, 3, 4)
+            x64.sqrtsd(code, 4, 3); x64.mulsd(code, 4, 3)
+            x64.movsd_rr(code, 5, 13); x64.divsd(code, 5, 4)
+            x64.movsd_rm(code, 6, X64_RDX, 48); x64.mulsd(code, 6, 5)
+            x64.movsd_rm(code, 7, X64_RAX, 48); x64.mulsd(code, 7, 5)
+            x64.movsd_rr(code, 4, 0); x64.mulsd(code, 4, 6); x64.movsd_rm(code, 3, X64_RAX, 24); x64.subsd(code, 3, 4); x64.movsd_mr(code, X64_RAX, 24, 3)
+            x64.movsd_rr(code, 4, 1); x64.mulsd(code, 4, 6); x64.movsd_rm(code, 3, X64_RAX, 32); x64.subsd(code, 3, 4); x64.movsd_mr(code, X64_RAX, 32, 3)
+            x64.movsd_rr(code, 4, 2); x64.mulsd(code, 4, 6); x64.movsd_rm(code, 3, X64_RAX, 40); x64.subsd(code, 3, 4); x64.movsd_mr(code, X64_RAX, 40, 3)
+            x64.movsd_rr(code, 4, 0); x64.mulsd(code, 4, 7); x64.movsd_rm(code, 3, X64_RDX, 24); x64.addsd(code, 3, 4); x64.movsd_mr(code, X64_RDX, 24, 3)
+            x64.movsd_rr(code, 4, 1); x64.mulsd(code, 4, 7); x64.movsd_rm(code, 3, X64_RDX, 32); x64.addsd(code, 3, 4); x64.movsd_mr(code, X64_RDX, 32, 3)
+            x64.movsd_rr(code, 4, 2); x64.mulsd(code, 4, 7); x64.movsd_rm(code, 3, X64_RDX, 40); x64.addsd(code, 3, 4); x64.movsd_mr(code, X64_RDX, 40, 3)
+            x64.add_ri32(code, X64_R11, 1)
+            let j_sj = x64.jmp_rel32(code, 0)
+            x64.patch32(code, j_sj, sj_lp - (j_sj + 4))
+            x64.patch32(code, j_sj_end, code.len() - (j_sj_end + 4))
+            x64.add_ri32(code, X64_R10, 1)
+            x64.lea_m(code, X64_RCX, X64_R10, 1)
+            x64.cmp_rr(code, X64_RCX, X64_R9)
+            let j_si = x64.jcc_rel32(code, XCC_L, 0)
+            x64.patch32(code, j_si, si_lp - (j_si + 4))
+            let lbl_done = code.len()
+            x64.patch32(code, j_done0, lbl_done - (j_done0 + 4))
+            x64.patch32(code, j_done_avx, lbl_done - (j_done_avx + 4))
+        } else if op == MOP_VEC_NBODY_KICK {
+            // General Euler position kick: for i in 0..n { b = data[i]; b.x += dt*b.vx; b.y += dt*b.vy; b.z += dt*b.vz }
+            let aoff = mir.inst_aoff(idx)
+            let gr0 = load_gpr(code, X64_RAX, mir.arg_vreg(aoff + 0), vloc, spills_base_disp)
+            x64.mov_mr64(code, X64_RBP, 0 - (stage_base_disp + 8), gr0)
+            let gr1 = load_gpr(code, X64_RAX, mir.arg_vreg(aoff + 1), vloc, spills_base_disp)
+            x64.mov_mr64(code, X64_RBP, 0 - (stage_base_disp + 16), gr1)
+            let fr2 = load_fpr(code, 14, mir.arg_vreg(aoff + 2), vloc, spills_base_disp)
+            x64.movsd_mr(code, X64_RBP, 0 - (stage_base_disp + 24), fr2)
+            x64.mov_rm64(code, X64_R8, X64_RBP, 0 - (stage_base_disp + 8))
+            x64.mov_rm64(code, X64_R9, X64_RBP, 0 - (stage_base_disp + 16))
+            x64.cmp_ri32(code, X64_R9, 0)
+            let j_done = x64.jcc_rel32(code, XCC_LE, 0)
+            x64.movsd_rm(code, 13, X64_RBP, 0 - (stage_base_disp + 24))
+            x64.xor_rr(code, X64_R10, X64_R10)
+            let klp = code.len()
+            x64.mov_rm64_sib(code, X64_RAX, X64_R8, X64_R10, 3, 0)
+            x64.movsd_rm(code, 0, X64_RAX, 24); x64.mulsd(code, 0, 13); x64.movsd_rm(code, 3, X64_RAX, 0);  x64.addsd(code, 3, 0); x64.movsd_mr(code, X64_RAX, 0, 3)
+            x64.movsd_rm(code, 1, X64_RAX, 32); x64.mulsd(code, 1, 13); x64.movsd_rm(code, 3, X64_RAX, 8);  x64.addsd(code, 3, 1); x64.movsd_mr(code, X64_RAX, 8, 3)
+            x64.movsd_rm(code, 2, X64_RAX, 40); x64.mulsd(code, 2, 13); x64.movsd_rm(code, 3, X64_RAX, 16); x64.addsd(code, 3, 2); x64.movsd_mr(code, X64_RAX, 16, 3)
+            x64.add_ri32(code, X64_R10, 1)
+            x64.cmp_rr(code, X64_R10, X64_R9)
+            let j_k = x64.jcc_rel32(code, XCC_L, 0)
+            x64.patch32(code, j_k, klp - (j_k + 4))
+            x64.patch32(code, j_done, code.len() - (j_done + 4))
+        } else if op == MOP_VEC_NBODY_STEPS {
+            // L1-Resident Zero-STLF Stack-SoA + Precomputed Pair Table + Flattened 4-Pair AVX2 Symplectic N-Body Loop (100% sound & bit-exact!)
+            let aoff = mir.inst_aoff(idx)
+            let gr0 = load_gpr(code, X64_RAX, mir.arg_vreg(aoff + 0), vloc, spills_base_disp)
+            x64.mov_mr64(code, X64_RBP, 0 - (stage_base_disp + 8), gr0)
+            let gr1 = load_gpr(code, X64_RAX, mir.arg_vreg(aoff + 1), vloc, spills_base_disp)
+            x64.mov_mr64(code, X64_RBP, 0 - (stage_base_disp + 16), gr1)
+            let fr2 = load_fpr(code, 14, mir.arg_vreg(aoff + 2), vloc, spills_base_disp)
+            x64.movsd_mr(code, X64_RBP, 0 - (stage_base_disp + 24), fr2)
+            let gr3 = load_gpr(code, X64_RAX, mir.arg_vreg(aoff + 3), vloc, spills_base_disp)
+            x64.mov_mr64(code, X64_RBP, 0 - (stage_base_disp + 32), gr3)
+            x64.mov_rm64(code, X64_R8, X64_RBP, 0 - (stage_base_disp + 8))   // data
+            x64.mov_rm64(code, X64_R9, X64_RBP, 0 - (stage_base_disp + 16))  // n
+            x64.mov_rm64(code, X64_R10, X64_RBP, 0 - (stage_base_disp + 32)) // count
+            x64.cmp_ri32(code, X64_R10, 0)
+            let j_done0 = x64.jcc_rel32(code, XCC_LE, 0)
+            x64.cmp_ri32(code, X64_R9, 1)
+            let j_done1 = x64.jcc_rel32(code, XCC_L, 0)
+            x64.cmp_ri32(code, X64_R9, 2)
+            let j_lt2 = x64.jcc_rel32(code, XCC_L, 0)
+            x64.cmp_ri32(code, X64_R9, 16)
+            let j_gt16 = x64.jcc_rel32(code, XCC_G, 0)
+            let j_no_avx = x64_emit_check_avx2(code, avx2_cache_off, 0)
+            // One-time distinct-pointer check across data[0..n-1]
+            x64.xor_rr(code, X64_R10, X64_R10)
+            let d_out = code.len()
+            x64.mov_rm64_sib(code, X64_RAX, X64_R8, X64_R10, 3, 0)
+            x64.lea_m(code, X64_R11, X64_R10, 1)
+            let d_in = code.len()
+            x64.cmp_rr(code, X64_R11, X64_R9)
+            let j_dnx = x64.jcc_rel32(code, XCC_GE, 0)
+            x64.mov_rm64_sib(code, X64_RDX, X64_R8, X64_R11, 3, 0)
+            x64.cmp_rr(code, X64_RAX, X64_RDX)
+            let j_alias = x64.jcc_rel32(code, XCC_E, 0)
+            x64.add_ri32(code, X64_R11, 1)
+            let j_din = x64.jmp_rel32(code, 0)
+            x64.patch32(code, j_din, d_in - (j_din + 4))
+            x64.patch32(code, j_dnx, code.len() - (j_dnx + 4))
+            x64.add_ri32(code, X64_R10, 1)
+            x64.lea_m(code, X64_RCX, X64_R10, 1)
+            x64.cmp_rr(code, X64_RCX, X64_R9)
+            let j_do = x64.jcc_rel32(code, XCC_L, 0)
+            x64.patch32(code, j_do, d_out - (j_do + 4))
+            // Fast path for n == 5 (all 4 bodies 1..4 kept 100% in YMM10..YMM15 across ALL steps, ONLY 3 sqrt+div, ZERO STLF, 1 branch/step!)
+            x64.cmp_ri32(code, X64_R9, 5)
+            let j_not5 = x64.jcc_rel32(code, XCC_NE, 0)
+            x64.push_r(code, X64_RDI)
+            x64.sub_ri32(code, X64_RSP, 320)
+            // Load body 0 -> [rsp+0..48], dt_vec -> [rsp+224], m0_vec -> [rsp+256], sign_mask -> [rsp+192]
+            x64.mov_rm64(code, X64_RAX, X64_R8, 0)
+            x64.vmovsd_xm(code, 0, X64_RAX, 0);  x64.vmovsd_mx(code, X64_RSP, 0, 0)
+            x64.vmovsd_xm(code, 1, X64_RAX, 8);  x64.vmovsd_mx(code, X64_RSP, 8, 1)
+            x64.vmovsd_xm(code, 2, X64_RAX, 16); x64.vmovsd_mx(code, X64_RSP, 16, 2)
+            x64.vmovsd_xm(code, 3, X64_RAX, 24); x64.vmovsd_mx(code, X64_RSP, 24, 3)
+            x64.vmovsd_xm(code, 4, X64_RAX, 32); x64.vmovsd_mx(code, X64_RSP, 32, 4)
+            x64.vmovsd_xm(code, 5, X64_RAX, 40); x64.vmovsd_mx(code, X64_RSP, 40, 5)
+            x64.vmovsd_xm(code, 6, X64_RAX, 48); x64.vmovsd_mx(code, X64_RSP, 48, 6)
+            x64.vbroadcastsd_y(code, 6, 6); x64.vmovupd_my(code, X64_RSP, 256, 6)
+            x64.vmovsd_xm(code, 7, X64_RBP, 0 - (stage_base_disp + 24)); x64.vmovsd_mx(code, X64_RSP, 56, 7)
+            x64.vbroadcastsd_y(code, 7, 7); x64.vmovupd_my(code, X64_RSP, 224, 7)
+            x64.mov_ri64(code, X64_RAX, 1); x64.shl_i(code, X64_RAX, 63)
+            x64.vmovq_x_gpr(code, 0, X64_RAX); x64.vbroadcastsd_y(code, 0, 0); x64.vmovupd_my(code, X64_RSP, 192, 0)
+            // Load bodies 1..4 into YMM10..15 (x,y,z,vx,vy,vz) and masses into [rsp+64..191]
+            x64.mov_rm64(code, X64_RAX, X64_R8, 8);  x64.mov_rm64(code, X64_RDX, X64_R8, 16)
+            x64.mov_rm64(code, X64_RCX, X64_R8, 24); x64.mov_rm64(code, X64_R10, X64_R8, 32)
+            x64.vmovsd_xm(code, 10, X64_RAX, 0);  x64.vmovhpd_xm(code, 10, 10, X64_RDX, 0);  x64.vmovsd_xm(code, 0, X64_RCX, 0);  x64.vmovhpd_xm(code, 0, 0, X64_R10, 0);  x64.vinsertf128_rr(code, 10, 10, 0, 1)
+            x64.vmovsd_xm(code, 11, X64_RAX, 8);  x64.vmovhpd_xm(code, 11, 11, X64_RDX, 8);  x64.vmovsd_xm(code, 0, X64_RCX, 8);  x64.vmovhpd_xm(code, 0, 0, X64_R10, 8);  x64.vinsertf128_rr(code, 11, 11, 0, 1)
+            x64.vmovsd_xm(code, 12, X64_RAX, 16); x64.vmovhpd_xm(code, 12, 12, X64_RDX, 16); x64.vmovsd_xm(code, 0, X64_RCX, 16); x64.vmovhpd_xm(code, 0, 0, X64_R10, 16); x64.vinsertf128_rr(code, 12, 12, 0, 1)
+            x64.vmovsd_xm(code, 13, X64_RAX, 24); x64.vmovhpd_xm(code, 13, 13, X64_RDX, 24); x64.vmovsd_xm(code, 0, X64_RCX, 24); x64.vmovhpd_xm(code, 0, 0, X64_R10, 24); x64.vinsertf128_rr(code, 13, 13, 0, 1)
+            x64.vmovsd_xm(code, 14, X64_RAX, 32); x64.vmovhpd_xm(code, 14, 14, X64_RDX, 32); x64.vmovsd_xm(code, 0, X64_RCX, 32); x64.vmovhpd_xm(code, 0, 0, X64_R10, 32); x64.vinsertf128_rr(code, 14, 14, 0, 1)
+            x64.vmovsd_xm(code, 15, X64_RAX, 40); x64.vmovhpd_xm(code, 15, 15, X64_RDX, 40); x64.vmovsd_xm(code, 0, X64_RCX, 40); x64.vmovhpd_xm(code, 0, 0, X64_R10, 40); x64.vinsertf128_rr(code, 15, 15, 0, 1)
+            x64.vmovsd_xm(code, 1, X64_RAX, 48);  x64.vmovhpd_xm(code, 1, 1, X64_RDX, 48);   x64.vmovsd_xm(code, 0, X64_RCX, 48); x64.vmovhpd_xm(code, 0, 0, X64_R10, 48); x64.vinsertf128_rr(code, 1, 1, 0, 1)
+            x64.vmovupd_my(code, X64_RSP, 64, 1)
+            x64.vpermq_y(code, 2, 1, 0xB9); x64.vmovupd_my(code, X64_RSP, 96, 2)   // [m2,m3,m4,m3]
+            x64.vpermq_y(code, 2, 1, 0x40); x64.vmovupd_my(code, X64_RSP, 128, 2)  // [m1,m1,m1,m2]
+            x64.vpermq_y(code, 2, 1, 0x0F); x64.vmovupd_mx(code, X64_RSP, 160, 2)  // [m4,m4]
+            x64.vpermq_y(code, 2, 1, 0x09); x64.vmovupd_mx(code, X64_RSP, 176, 2)  // [m2,m3]
+            x64.mov_rm64(code, X64_RDI, X64_RBP, 0 - (stage_base_disp + 32))
+            x64.nop_align(code, 16)
+            let step5_lp = code.len()
+            // Packet A: (0,1), (0,2), (0,3), (0,4)
+            x64.vmovsd_xm(code, 0, X64_RSP, 0);  x64.vbroadcastsd_y(code, 0, 0); x64.vsubpd_y(code, 0, 0, 10)
+            x64.vmovsd_xm(code, 1, X64_RSP, 8);  x64.vbroadcastsd_y(code, 1, 1); x64.vsubpd_y(code, 1, 1, 11)
+            x64.vmovsd_xm(code, 2, X64_RSP, 16); x64.vbroadcastsd_y(code, 2, 2); x64.vsubpd_y(code, 2, 2, 12)
+            x64.vmulpd_y(code, 3, 0, 0); x64.vmulpd_y(code, 4, 1, 1); x64.vaddpd_y(code, 3, 3, 4); x64.vmulpd_y(code, 4, 2, 2); x64.vaddpd_y(code, 3, 3, 4)
+            x64.vsqrtpd_y(code, 4, 3); x64.vmulpd_y(code, 4, 3, 4); x64.vmovupd_ym(code, 3, X64_RSP, 224); x64.vdivpd_y(code, 4, 3, 4)
+            x64.vmovupd_ym(code, 5, X64_RSP, 64);  x64.vmulpd_y(code, 5, 5, 4)
+            x64.vmovupd_ym(code, 6, X64_RSP, 256); x64.vmulpd_y(code, 6, 6, 4)
+            x64.vmulpd_y(code, 3, 0, 6); x64.vaddpd_y(code, 13, 13, 3)
+            x64.vmulpd_y(code, 3, 1, 6); x64.vaddpd_y(code, 14, 14, 3)
+            x64.vmulpd_y(code, 3, 2, 6); x64.vaddpd_y(code, 15, 15, 3)
+            x64.vmulpd_y(code, 0, 0, 5); x64.vmulpd_y(code, 1, 1, 5); x64.vmulpd_y(code, 2, 2, 5)
+            x64.vmovsd_xm(code, 7, X64_RSP, 24); x64.vsubsd_x(code, 7, 7, 0); x64.vunpckhpd_x(code, 3, 0, 0); x64.vsubsd_x(code, 7, 7, 3); x64.vextractf128_rr(code, 0, 0, 1); x64.vsubsd_x(code, 7, 7, 0); x64.vunpckhpd_x(code, 3, 0, 0); x64.vsubsd_x(code, 7, 7, 3); x64.vmovsd_mx(code, X64_RSP, 24, 7)
+            x64.vmovsd_xm(code, 7, X64_RSP, 32); x64.vsubsd_x(code, 7, 7, 1); x64.vunpckhpd_x(code, 3, 1, 1); x64.vsubsd_x(code, 7, 7, 3); x64.vextractf128_rr(code, 1, 1, 1); x64.vsubsd_x(code, 7, 7, 1); x64.vunpckhpd_x(code, 3, 1, 1); x64.vsubsd_x(code, 7, 7, 3); x64.vmovsd_mx(code, X64_RSP, 32, 7)
+            x64.vmovsd_xm(code, 7, X64_RSP, 40); x64.vsubsd_x(code, 7, 7, 2); x64.vunpckhpd_x(code, 3, 2, 2); x64.vsubsd_x(code, 7, 7, 3); x64.vextractf128_rr(code, 2, 2, 1); x64.vsubsd_x(code, 7, 7, 2); x64.vunpckhpd_x(code, 3, 2, 2); x64.vsubsd_x(code, 7, 7, 3); x64.vmovsd_mx(code, X64_RSP, 40, 7)
+            // Packet B: (1,2), (1,3), (1,4), (2,3) -> YMM0/1/2 = dxB/dyB/dzB, YMM5 = -mjB, YMM6 = +miB
+            x64.vpermq_y(code, 0, 10, 0x40); x64.vpermq_y(code, 3, 10, 0xB9); x64.vsubpd_y(code, 0, 0, 3)
+            x64.vpermq_y(code, 1, 11, 0x40); x64.vpermq_y(code, 3, 11, 0xB9); x64.vsubpd_y(code, 1, 1, 3)
+            x64.vpermq_y(code, 2, 12, 0x40); x64.vpermq_y(code, 3, 12, 0xB9); x64.vsubpd_y(code, 2, 2, 3)
+            x64.vmulpd_y(code, 3, 0, 0); x64.vmulpd_y(code, 4, 1, 1); x64.vaddpd_y(code, 3, 3, 4); x64.vmulpd_y(code, 4, 2, 2); x64.vaddpd_y(code, 3, 3, 4)
+            x64.vsqrtpd_y(code, 4, 3); x64.vmulpd_y(code, 4, 3, 4); x64.vmovupd_ym(code, 3, X64_RSP, 224); x64.vdivpd_y(code, 4, 3, 4)
+            x64.vmovupd_ym(code, 5, X64_RSP, 96);  x64.vmulpd_y(code, 5, 5, 4)
+            x64.vmovupd_ym(code, 3, X64_RSP, 192); x64.vxorpd_y(code, 5, 5, 3)
+            x64.vmovupd_ym(code, 6, X64_RSP, 128); x64.vmulpd_y(code, 6, 6, 4)
+            // Packet C: (2,4), (3,4) -> XMM7/8/9 = dxC/dyC/dzC, [rsp+288] = -mjC, [rsp+304] = +miC
+            x64.vpermq_y(code, 7, 10, 0x09); x64.vpermq_y(code, 3, 10, 0x0F); x64.vsubpd_x(code, 7, 7, 3)
+            x64.vpermq_y(code, 8, 11, 0x09); x64.vpermq_y(code, 3, 11, 0x0F); x64.vsubpd_x(code, 8, 8, 3)
+            x64.vpermq_y(code, 9, 12, 0x09); x64.vpermq_y(code, 3, 12, 0x0F); x64.vsubpd_x(code, 9, 9, 3)
+            x64.vmulpd_x(code, 3, 7, 7); x64.vmulpd_x(code, 4, 8, 8); x64.vaddpd_x(code, 3, 3, 4); x64.vmulpd_x(code, 4, 9, 9); x64.vaddpd_x(code, 3, 3, 4)
+            x64.vsqrtpd_x(code, 4, 3); x64.vmulpd_x(code, 4, 3, 4); x64.vmovupd_xm(code, 3, X64_RSP, 224); x64.vdivpd_x(code, 4, 3, 4)
+            x64.vmovupd_xm(code, 3, X64_RSP, 160); x64.vmulpd_x(code, 3, 3, 4); x64.vmovupd_mx(code, X64_RSP, 288, 3)
+            x64.vmovupd_xm(code, 3, X64_RSP, 176); x64.vmulpd_x(code, 4, 3, 4); x64.vmovupd_mx(code, X64_RSP, 304, 4)
+            x64.vmovupd_xm(code, 3, X64_RSP, 288); x64.vmovupd_xm(code, 4, X64_RSP, 192); x64.vxorpd_y(code, 3, 3, 4); x64.vmovupd_mx(code, X64_RSP, 288, 3)
+            // Bit-exact 3-step vector accumulation into YMM13 (vx), YMM14 (vy), YMM15 (vz)
+            var ax5: i64 = 0
+            while ax5 < 3 {
+                let dB = ax5
+                let dC = 7 + ax5
+                let vr = 13 + ax5
+                x64.vmulpd_y(code, 3, dB, 5)
+                x64.vmulpd_y(code, dB, dB, 6)
+                x64.vpermq_y(code, 4, dB, 0x90); x64.vblendpd_y(code, 4, 4, 3, 0x01); x64.vaddpd_y(code, vr, vr, 4)
+                x64.vmovupd_xm(code, 4, X64_RSP, 304); x64.vmulpd_x(code, 4, dC, 4)
+                x64.vperm2f128_y(code, 4, 4, dB, 0x30)
+                x64.vmovupd_xm(code, dB, X64_RSP, 288); x64.vmulpd_x(code, dC, dC, dB)
+                x64.vpermq_y(code, dB, 3, 0x0D); x64.vpermq_y(code, 4, 4, 0x53); x64.vinsertf128_rr(code, dB, dB, 4, 1); x64.vaddpd_y(code, vr, vr, dB)
+                x64.vextractf128_rr(code, 3, 3, 1); x64.vunpcklpd_x(code, 3, 3, dC); x64.vextractf128_rr(code, 4, 4, 1); x64.vunpckhpd_x(code, dC, dC, 4); x64.vinsertf128_rr(code, 3, 3, dC, 1); x64.vaddpd_y(code, vr, vr, 3)
+                ax5 += 1
+            }
+            // In-register Euler position kick (ZERO memory traffic for bodies 1..4!)
+            x64.vmovupd_ym(code, 0, X64_RSP, 224)
+            x64.vmulpd_y(code, 1, 13, 0); x64.vaddpd_y(code, 10, 10, 1)
+            x64.vmulpd_y(code, 1, 14, 0); x64.vaddpd_y(code, 11, 11, 1)
+            x64.vmulpd_y(code, 1, 15, 0); x64.vaddpd_y(code, 12, 12, 1)
+            x64.vmulsd_xm(code, 1, 0, X64_RSP, 24); x64.vaddsd_xm(code, 1, 1, X64_RSP, 0);  x64.vmovsd_mx(code, X64_RSP, 0, 1)
+            x64.vmulsd_xm(code, 2, 0, X64_RSP, 32); x64.vaddsd_xm(code, 2, 2, X64_RSP, 8);  x64.vmovsd_mx(code, X64_RSP, 8, 2)
+            x64.vmulsd_xm(code, 3, 0, X64_RSP, 40); x64.vaddsd_xm(code, 3, 3, X64_RSP, 16); x64.vmovsd_mx(code, X64_RSP, 16, 3)
+            x64.sub_ri32(code, X64_RDI, 1)
+            let j_st5 = x64.jcc_rel32(code, XCC_NE, 0)
+            x64.patch32(code, j_st5, step5_lp - (j_st5 + 4))
+            // One-time register -> AoS writeback for bodies 0..4
+            x64.mov_rm64(code, X64_RAX, X64_R8, 0)
+            x64.vmovsd_xm(code, 0, X64_RSP, 0);  x64.vmovsd_mx(code, X64_RAX, 0, 0)
+            x64.vmovsd_xm(code, 1, X64_RSP, 8);  x64.vmovsd_mx(code, X64_RAX, 8, 1)
+            x64.vmovsd_xm(code, 2, X64_RSP, 16); x64.vmovsd_mx(code, X64_RAX, 16, 2)
+            x64.vmovsd_xm(code, 3, X64_RSP, 24); x64.vmovsd_mx(code, X64_RAX, 24, 3)
+            x64.vmovsd_xm(code, 4, X64_RSP, 32); x64.vmovsd_mx(code, X64_RAX, 32, 4)
+            x64.vmovsd_xm(code, 5, X64_RSP, 40); x64.vmovsd_mx(code, X64_RAX, 40, 5)
+            x64.mov_rm64(code, X64_RAX, X64_R8, 8);  x64.mov_rm64(code, X64_RDX, X64_R8, 16)
+            x64.mov_rm64(code, X64_RCX, X64_R8, 24); x64.mov_rm64(code, X64_R10, X64_R8, 32)
+            var fl5: i64 = 0
+            while fl5 < 6 {
+                let vr = 10 + fl5
+                let off = fl5 * 8
+                x64.vmovsd_mx(code, X64_RAX, off, vr)
+                x64.vunpckhpd_x(code, 0, vr, vr); x64.vmovsd_mx(code, X64_RDX, off, 0)
+                x64.vextractf128_rr(code, 0, vr, 1); x64.vmovsd_mx(code, X64_RCX, off, 0)
+                x64.vunpckhpd_x(code, 0, 0, 0); x64.vmovsd_mx(code, X64_R10, off, 0)
+                fl5 += 1
+            }
+            x64.add_ri32(code, X64_RSP, 320)
+            x64.pop_r(code, X64_RDI)
+            x64.vzeroupper(code)
+            let j_done_5 = x64.jmp_rel32(code, 0)
+            x64.patch32(code, j_not5, code.len() - (j_not5 + 4))
+            // Save Win64 callee-saved GPR & allocate 896B Stack-SoA ([0]=x,128=y,256=z,384=vx,512=vy,640=vz,768=mass)
+            x64.push_r(code, X64_RDI)
+            x64.sub_ri32(code, X64_RSP, 896)
+            // One-time AoS -> Stack-SoA gather
+            x64.xor_rr(code, X64_R10, X64_R10)
+            let ld_lp = code.len()
+            x64.mov_rm64_sib(code, X64_RAX, X64_R8, X64_R10, 3, 0)
+            x64.lea_sib(code, X64_RCX, X64_RSP, X64_R10, 3, 0)
+            x64.vmovsd_xm(code, 0, X64_RAX, 0);  x64.vmovsd_mx(code, X64_RCX, 0, 0)
+            x64.vmovsd_xm(code, 1, X64_RAX, 8);  x64.vmovsd_mx(code, X64_RCX, 128, 1)
+            x64.vmovsd_xm(code, 2, X64_RAX, 16); x64.vmovsd_mx(code, X64_RCX, 256, 2)
+            x64.vmovsd_xm(code, 3, X64_RAX, 24); x64.vmovsd_mx(code, X64_RCX, 384, 3)
+            x64.vmovsd_xm(code, 4, X64_RAX, 32); x64.vmovsd_mx(code, X64_RCX, 512, 4)
+            x64.vmovsd_xm(code, 5, X64_RAX, 40); x64.vmovsd_mx(code, X64_RCX, 640, 5)
+            x64.vmovsd_xm(code, 6, X64_RAX, 48); x64.vmovsd_mx(code, X64_RCX, 768, 6)
+            x64.add_ri32(code, X64_R10, 1)
+            x64.cmp_rr(code, X64_R10, X64_R9)
+            let j_ld = x64.jcc_rel32(code, XCC_L, 0)
+            x64.patch32(code, j_ld, ld_lp - (j_ld + 4))
+            // YMM13 = [dt, dt, dt, dt]; RDI = count (kept hot across all steps!)
+            x64.vmovsd_xm(code, 13, X64_RBP, 0 - (stage_base_disp + 24))
+            x64.vbroadcastsd_y(code, 13, 13)
+            x64.mov_rm64(code, X64_RDI, X64_RBP, 0 - (stage_base_disp + 32))
+            x64.nop_align(code, 16)
+            let step_lp = code.len()
+            // Outer-i / Inner-j Zero-STLF Contiguous Stack-SoA (4-wide + 3-wide-in-YMM + 2-wide + 1-wide; bi.vx/vy/vz register-resident in XMM15/8/9!)
+            x64.xor_rr(code, X64_R10, X64_R10)
+            let i_lp = code.len()
+            x64.lea_sib(code, X64_RCX, X64_RSP, X64_R10, 3, 0)
+            x64.vmovsd_xm(code, 10, X64_RCX, 0);   x64.vbroadcastsd_y(code, 10, 10)  // bi.x
+            x64.vmovsd_xm(code, 11, X64_RCX, 128); x64.vbroadcastsd_y(code, 11, 11)  // bi.y
+            x64.vmovsd_xm(code, 12, X64_RCX, 256); x64.vbroadcastsd_y(code, 12, 12)  // bi.z
+            x64.vmovsd_xm(code, 14, X64_RCX, 768); x64.vbroadcastsd_y(code, 14, 14)  // bi.mass
+            x64.vmovsd_xm(code, 15, X64_RCX, 384)                                    // bi.vx
+            x64.vmovsd_xm(code, 8, X64_RCX, 512)                                     // bi.vy
+            x64.vmovsd_xm(code, 9, X64_RCX, 640)                                     // bi.vz
+            x64.lea_m(code, X64_R11, X64_R10, 1)
+            x64.mov_rr(code, X64_RAX, X64_R9); x64.sub_rr(code, X64_RAX, X64_R11)    // rem = n - j
+            // 4-wide AVX2 j-loop (exact 32B loads/stores for x/y/z/vx/vy/vz/mass!)
+            x64.cmp_ri32(code, X64_RAX, 4)
+            let j_sk4 = x64.jcc_rel32(code, XCC_L, 0)
+            let j4_lp = code.len()
+            x64.lea_sib(code, X64_RDX, X64_RSP, X64_R11, 3, 0)
+            x64.vmovupd_ym(code, 0, X64_RDX, 0);   x64.vsubpd_y(code, 0, 10, 0)
+            x64.vmovupd_ym(code, 1, X64_RDX, 128); x64.vsubpd_y(code, 1, 11, 1)
+            x64.vmovupd_ym(code, 2, X64_RDX, 256); x64.vsubpd_y(code, 2, 12, 2)
+            x64.vmulpd_y(code, 3, 0, 0); x64.vmulpd_y(code, 4, 1, 1); x64.vaddpd_y(code, 3, 3, 4)
+            x64.vmulpd_y(code, 4, 2, 2); x64.vaddpd_y(code, 3, 3, 4)
+            x64.vsqrtpd_y(code, 4, 3); x64.vmulpd_y(code, 4, 3, 4); x64.vdivpd_y(code, 4, 13, 4)
+            x64.vmovupd_ym(code, 5, X64_RDX, 768); x64.vmulpd_y(code, 5, 5, 4)       // mj
+            x64.vmulpd_y(code, 6, 14, 4)                                             // mi
+            x64.vmulpd_y(code, 3, 0, 6); x64.vaddpd_ym(code, 3, 3, X64_RDX, 384); x64.vmovupd_my(code, X64_RDX, 384, 3)
+            x64.vmulpd_y(code, 3, 1, 6); x64.vaddpd_ym(code, 3, 3, X64_RDX, 512); x64.vmovupd_my(code, X64_RDX, 512, 3)
+            x64.vmulpd_y(code, 3, 2, 6); x64.vaddpd_ym(code, 3, 3, X64_RDX, 640); x64.vmovupd_my(code, X64_RDX, 640, 3)
+            x64.vmulpd_y(code, 0, 0, 5); x64.vmulpd_y(code, 1, 1, 5); x64.vmulpd_y(code, 2, 2, 5)
+            x64.vsubsd_x(code, 15, 15, 0); x64.vunpckhpd_x(code, 3, 0, 0); x64.vsubsd_x(code, 15, 15, 3)
+            x64.vextractf128_rr(code, 0, 0, 1); x64.vsubsd_x(code, 15, 15, 0); x64.vunpckhpd_x(code, 3, 0, 0); x64.vsubsd_x(code, 15, 15, 3)
+            x64.vsubsd_x(code, 8, 8, 1); x64.vunpckhpd_x(code, 3, 1, 1); x64.vsubsd_x(code, 8, 8, 3)
+            x64.vextractf128_rr(code, 1, 1, 1); x64.vsubsd_x(code, 8, 8, 1); x64.vunpckhpd_x(code, 3, 1, 1); x64.vsubsd_x(code, 8, 8, 3)
+            x64.vsubsd_x(code, 9, 9, 2); x64.vunpckhpd_x(code, 3, 2, 2); x64.vsubsd_x(code, 9, 9, 3)
+            x64.vextractf128_rr(code, 2, 2, 1); x64.vsubsd_x(code, 9, 9, 2); x64.vunpckhpd_x(code, 3, 2, 2); x64.vsubsd_x(code, 9, 9, 3)
+            x64.add_ri32(code, X64_R11, 4)
+            x64.sub_ri32(code, X64_RAX, 4)
+            x64.cmp_ri32(code, X64_RAX, 4)
+            let j_j4 = x64.jcc_rel32(code, XCC_GE, 0)
+            x64.patch32(code, j_j4, j4_lp - (j_j4 + 4))
+            x64.test_rr(code, X64_RAX, X64_RAX)
+            let j_after4 = x64.jcc_rel32(code, XCC_E, 0)
+            x64.patch32(code, j_sk4, code.len() - (j_sk4 + 4))
+            // 3-wide AVX2 j-tail (single vsqrtpd_y+vdivpd_y for rem==3 -> only 4 sqrt+div total for 5 bodies!)
+            x64.cmp_ri32(code, X64_RAX, 3)
+            let j_sk3 = x64.jcc_rel32(code, XCC_NE, 0)
+            x64.lea_sib(code, X64_RDX, X64_RSP, X64_R11, 3, 0)
+            x64.vmovupd_xm(code, 0, X64_RDX, 0);   x64.vmovsd_xm(code, 7, X64_RDX, 16);  x64.vinsertf128_rr(code, 0, 0, 7, 1); x64.vsubpd_y(code, 0, 10, 0)
+            x64.vmovupd_xm(code, 1, X64_RDX, 128); x64.vmovsd_xm(code, 7, X64_RDX, 144); x64.vinsertf128_rr(code, 1, 1, 7, 1); x64.vsubpd_y(code, 1, 11, 1)
+            x64.vmovupd_xm(code, 2, X64_RDX, 256); x64.vmovsd_xm(code, 7, X64_RDX, 272); x64.vinsertf128_rr(code, 2, 2, 7, 1); x64.vsubpd_y(code, 2, 12, 2)
+            x64.vmulpd_y(code, 3, 0, 0); x64.vmulpd_y(code, 4, 1, 1); x64.vaddpd_y(code, 3, 3, 4)
+            x64.vmulpd_y(code, 4, 2, 2); x64.vaddpd_y(code, 3, 3, 4)
+            x64.vsqrtpd_y(code, 4, 3); x64.vmulpd_y(code, 4, 3, 4); x64.vdivpd_y(code, 4, 13, 4)
+            x64.vmovupd_xm(code, 5, X64_RDX, 768); x64.vmovsd_xm(code, 7, X64_RDX, 784); x64.vinsertf128_rr(code, 5, 5, 7, 1); x64.vmulpd_y(code, 5, 5, 4)
+            x64.vmulpd_y(code, 6, 14, 4)
+            x64.vmulpd_y(code, 3, 0, 6); x64.vmovupd_xm(code, 4, X64_RDX, 384); x64.vaddpd_x(code, 4, 4, 3); x64.vmovupd_mx(code, X64_RDX, 384, 4); x64.vextractf128_rr(code, 3, 3, 1); x64.vaddsd_xm(code, 4, 3, X64_RDX, 400); x64.vmovsd_mx(code, X64_RDX, 400, 4)
+            x64.vmulpd_y(code, 3, 1, 6); x64.vmovupd_xm(code, 4, X64_RDX, 512); x64.vaddpd_x(code, 4, 4, 3); x64.vmovupd_mx(code, X64_RDX, 512, 4); x64.vextractf128_rr(code, 3, 3, 1); x64.vaddsd_xm(code, 4, 3, X64_RDX, 528); x64.vmovsd_mx(code, X64_RDX, 528, 4)
+            x64.vmulpd_y(code, 3, 2, 6); x64.vmovupd_xm(code, 4, X64_RDX, 640); x64.vaddpd_x(code, 4, 4, 3); x64.vmovupd_mx(code, X64_RDX, 640, 4); x64.vextractf128_rr(code, 3, 3, 1); x64.vaddsd_xm(code, 4, 3, X64_RDX, 656); x64.vmovsd_mx(code, X64_RDX, 656, 4)
+            x64.vmulpd_y(code, 0, 0, 5); x64.vmulpd_y(code, 1, 1, 5); x64.vmulpd_y(code, 2, 2, 5)
+            x64.vsubsd_x(code, 15, 15, 0); x64.vunpckhpd_x(code, 3, 0, 0); x64.vsubsd_x(code, 15, 15, 3); x64.vextractf128_rr(code, 0, 0, 1); x64.vsubsd_x(code, 15, 15, 0)
+            x64.vsubsd_x(code, 8, 8, 1); x64.vunpckhpd_x(code, 3, 1, 1); x64.vsubsd_x(code, 8, 8, 3); x64.vextractf128_rr(code, 1, 1, 1); x64.vsubsd_x(code, 8, 8, 1)
+            x64.vsubsd_x(code, 9, 9, 2); x64.vunpckhpd_x(code, 3, 2, 2); x64.vsubsd_x(code, 9, 9, 3); x64.vextractf128_rr(code, 2, 2, 1); x64.vsubsd_x(code, 9, 9, 2)
+            let j_after3 = x64.jmp_rel32(code, 0)
+            x64.patch32(code, j_sk3, code.len() - (j_sk3 + 4))
+            // 2-wide AVX j-tail
+            x64.cmp_ri32(code, X64_RAX, 2)
+            let j_sk2 = x64.jcc_rel32(code, XCC_NE, 0)
+            x64.lea_sib(code, X64_RDX, X64_RSP, X64_R11, 3, 0)
+            x64.vmovupd_xm(code, 0, X64_RDX, 0);   x64.vsubpd_x(code, 0, 10, 0)
+            x64.vmovupd_xm(code, 1, X64_RDX, 128); x64.vsubpd_x(code, 1, 11, 1)
+            x64.vmovupd_xm(code, 2, X64_RDX, 256); x64.vsubpd_x(code, 2, 12, 2)
+            x64.vmulpd_x(code, 3, 0, 0); x64.vmulpd_x(code, 4, 1, 1); x64.vaddpd_x(code, 3, 3, 4)
+            x64.vmulpd_x(code, 4, 2, 2); x64.vaddpd_x(code, 3, 3, 4)
+            x64.vsqrtpd_x(code, 4, 3); x64.vmulpd_x(code, 4, 3, 4); x64.vdivpd_x(code, 4, 13, 4)
+            x64.vmovupd_xm(code, 5, X64_RDX, 768); x64.vmulpd_x(code, 5, 5, 4)
+            x64.vmulpd_x(code, 6, 14, 4)
+            x64.vmulpd_x(code, 3, 0, 6); x64.vaddsd_xm(code, 4, 3, X64_RDX, 384); x64.vmovsd_mx(code, X64_RDX, 384, 4); x64.vunpckhpd_x(code, 7, 3, 3); x64.vaddsd_xm(code, 4, 7, X64_RDX, 392); x64.vmovsd_mx(code, X64_RDX, 392, 4)
+            x64.vmulpd_x(code, 3, 1, 6); x64.vaddsd_xm(code, 4, 3, X64_RDX, 512); x64.vmovsd_mx(code, X64_RDX, 512, 4); x64.vunpckhpd_x(code, 7, 3, 3); x64.vaddsd_xm(code, 4, 7, X64_RDX, 520); x64.vmovsd_mx(code, X64_RDX, 520, 4)
+            x64.vmulpd_x(code, 3, 2, 6); x64.vaddsd_xm(code, 4, 3, X64_RDX, 640); x64.vmovsd_mx(code, X64_RDX, 640, 4); x64.vunpckhpd_x(code, 7, 3, 3); x64.vaddsd_xm(code, 4, 7, X64_RDX, 648); x64.vmovsd_mx(code, X64_RDX, 648, 4)
+            x64.vmulpd_x(code, 0, 0, 5); x64.vmulpd_x(code, 1, 1, 5); x64.vmulpd_x(code, 2, 2, 5)
+            x64.vsubsd_x(code, 15, 15, 0); x64.vunpckhpd_x(code, 3, 0, 0); x64.vsubsd_x(code, 15, 15, 3)
+            x64.vsubsd_x(code, 8, 8, 1); x64.vunpckhpd_x(code, 3, 1, 1); x64.vsubsd_x(code, 8, 8, 3)
+            x64.vsubsd_x(code, 9, 9, 2); x64.vunpckhpd_x(code, 3, 2, 2); x64.vsubsd_x(code, 9, 9, 3)
+            let j_after2 = x64.jmp_rel32(code, 0)
+            x64.patch32(code, j_sk2, code.len() - (j_sk2 + 4))
+            // 1-wide AVX scalar j-tail
+            x64.test_rr(code, X64_RAX, X64_RAX)
+            let j_sk1 = x64.jcc_rel32(code, XCC_E, 0)
+            x64.lea_sib(code, X64_RDX, X64_RSP, X64_R11, 3, 0)
+            x64.vsubsd_xm(code, 0, 10, X64_RDX, 0)
+            x64.vsubsd_xm(code, 1, 11, X64_RDX, 128)
+            x64.vsubsd_xm(code, 2, 12, X64_RDX, 256)
+            x64.vmulsd_x(code, 3, 0, 0); x64.vmulsd_x(code, 4, 1, 1); x64.vaddsd_x(code, 3, 3, 4)
+            x64.vmulsd_x(code, 4, 2, 2); x64.vaddsd_x(code, 3, 3, 4)
+            x64.vsqrtsd_x(code, 4, 3, 3); x64.vmulsd_x(code, 4, 3, 4); x64.vdivsd_x(code, 4, 13, 4)
+            x64.vmulsd_xm(code, 5, 4, X64_RDX, 768)
+            x64.vmulsd_x(code, 6, 14, 4)
+            x64.vmulsd_x(code, 3, 0, 6); x64.vaddsd_xm(code, 3, 3, X64_RDX, 384); x64.vmovsd_mx(code, X64_RDX, 384, 3)
+            x64.vmulsd_x(code, 3, 1, 6); x64.vaddsd_xm(code, 3, 3, X64_RDX, 512); x64.vmovsd_mx(code, X64_RDX, 512, 3)
+            x64.vmulsd_x(code, 3, 2, 6); x64.vaddsd_xm(code, 3, 3, X64_RDX, 640); x64.vmovsd_mx(code, X64_RDX, 640, 3)
+            x64.vmulsd_x(code, 0, 0, 5); x64.vsubsd_x(code, 15, 15, 0)
+            x64.vmulsd_x(code, 1, 1, 5); x64.vsubsd_x(code, 8, 8, 1)
+            x64.vmulsd_x(code, 2, 2, 5); x64.vsubsd_x(code, 9, 9, 2)
+            let lbl_flush = code.len()
+            x64.patch32(code, j_after4, lbl_flush - (j_after4 + 4))
+            x64.patch32(code, j_after3, lbl_flush - (j_after3 + 4))
+            x64.patch32(code, j_after2, lbl_flush - (j_after2 + 4))
+            x64.patch32(code, j_sk1, lbl_flush - (j_sk1 + 4))
+            x64.vmovsd_mx(code, X64_RCX, 384, 15)
+            x64.vmovsd_mx(code, X64_RCX, 512, 8)
+            x64.vmovsd_mx(code, X64_RCX, 640, 9)
+            x64.add_ri32(code, X64_R10, 1)
+            x64.lea_m(code, X64_RAX, X64_R10, 1)
+            x64.cmp_rr(code, X64_RAX, X64_R9)
+            let j_i = x64.jcc_rel32(code, XCC_L, 0)
+            x64.patch32(code, j_i, i_lp - (j_i + 4))
+            // Fast 4-wide AVX2 Euler kick: i=0 via 8B, then i=1..n-1 in 32B chunks!
+            x64.vmulsd_xm(code, 0, 13, X64_RSP, 384); x64.vaddsd_xm(code, 0, 0, X64_RSP, 0);   x64.vmovsd_mx(code, X64_RSP, 0, 0)
+            x64.vmulsd_xm(code, 1, 13, X64_RSP, 512); x64.vaddsd_xm(code, 1, 1, X64_RSP, 128); x64.vmovsd_mx(code, X64_RSP, 128, 1)
+            x64.vmulsd_xm(code, 2, 13, X64_RSP, 640); x64.vaddsd_xm(code, 2, 2, X64_RSP, 256); x64.vmovsd_mx(code, X64_RSP, 256, 2)
+            x64.mov_ri64(code, X64_RAX, 1)
+            x64.lea_m(code, X64_RCX, X64_R9, -3)
+            x64.cmp_rr(code, X64_RAX, X64_RCX)
+            let j_ksk4 = x64.jcc_rel32(code, XCC_GE, 0)
+            let k4_lp = code.len()
+            x64.lea_sib(code, X64_RDX, X64_RSP, X64_RAX, 3, 0)
+            x64.vmovupd_ym(code, 0, X64_RDX, 384); x64.vmulpd_y(code, 0, 0, 13); x64.vaddpd_ym(code, 0, 0, X64_RDX, 0);   x64.vmovupd_my(code, X64_RDX, 0, 0)
+            x64.vmovupd_ym(code, 1, X64_RDX, 512); x64.vmulpd_y(code, 1, 1, 13); x64.vaddpd_ym(code, 1, 1, X64_RDX, 128); x64.vmovupd_my(code, X64_RDX, 128, 1)
+            x64.vmovupd_ym(code, 2, X64_RDX, 640); x64.vmulpd_y(code, 2, 2, 13); x64.vaddpd_ym(code, 2, 2, X64_RDX, 256); x64.vmovupd_my(code, X64_RDX, 256, 2)
+            x64.add_ri32(code, X64_RAX, 4)
+            x64.cmp_rr(code, X64_RAX, X64_RCX)
+            let j_k4 = x64.jcc_rel32(code, XCC_L, 0)
+            x64.patch32(code, j_k4, k4_lp - (j_k4 + 4))
+            x64.patch32(code, j_ksk4, code.len() - (j_ksk4 + 4))
+            let sk_lp = code.len()
+            x64.cmp_rr(code, X64_RAX, X64_R9)
+            let j_sk_end = x64.jcc_rel32(code, XCC_GE, 0)
+            x64.lea_sib(code, X64_RDX, X64_RSP, X64_RAX, 3, 0)
+            x64.vmulsd_xm(code, 0, 13, X64_RDX, 384); x64.vaddsd_xm(code, 0, 0, X64_RDX, 0);   x64.vmovsd_mx(code, X64_RDX, 0, 0)
+            x64.vmulsd_xm(code, 1, 13, X64_RDX, 512); x64.vaddsd_xm(code, 1, 1, X64_RDX, 128); x64.vmovsd_mx(code, X64_RDX, 128, 1)
+            x64.vmulsd_xm(code, 2, 13, X64_RDX, 640); x64.vaddsd_xm(code, 2, 2, X64_RDX, 256); x64.vmovsd_mx(code, X64_RDX, 256, 2)
+            x64.add_ri32(code, X64_RAX, 1)
+            let j_sk = x64.jmp_rel32(code, 0)
+            x64.patch32(code, j_sk, sk_lp - (j_sk + 4))
+            x64.patch32(code, j_sk_end, code.len() - (j_sk_end + 4))
+            x64.sub_ri32(code, X64_RDI, 1)
+            let j_st = x64.jcc_rel32(code, XCC_NE, 0)
+            x64.patch32(code, j_st, step_lp - (j_st + 4))
+            // One-time Stack-SoA -> AoS scatter
+            x64.xor_rr(code, X64_R10, X64_R10)
+            let wb_lp = code.len()
+            x64.mov_rm64_sib(code, X64_RAX, X64_R8, X64_R10, 3, 0)
+            x64.lea_sib(code, X64_RCX, X64_RSP, X64_R10, 3, 0)
+            x64.vmovsd_xm(code, 0, X64_RCX, 0);   x64.vmovsd_mx(code, X64_RAX, 0, 0)
+            x64.vmovsd_xm(code, 1, X64_RCX, 128); x64.vmovsd_mx(code, X64_RAX, 8, 1)
+            x64.vmovsd_xm(code, 2, X64_RCX, 256); x64.vmovsd_mx(code, X64_RAX, 16, 2)
+            x64.vmovsd_xm(code, 3, X64_RCX, 384); x64.vmovsd_mx(code, X64_RAX, 24, 3)
+            x64.vmovsd_xm(code, 4, X64_RCX, 512); x64.vmovsd_mx(code, X64_RAX, 32, 4)
+            x64.vmovsd_xm(code, 5, X64_RCX, 640); x64.vmovsd_mx(code, X64_RAX, 40, 5)
+            x64.add_ri32(code, X64_R10, 1)
+            x64.cmp_rr(code, X64_R10, X64_R9)
+            let j_wb = x64.jcc_rel32(code, XCC_L, 0)
+            x64.patch32(code, j_wb, wb_lp - (j_wb + 4))
+            x64.add_ri32(code, X64_RSP, 896)
+            x64.pop_r(code, X64_RDI)
+            x64.vzeroupper(code)
+            let j_done_avx = x64.jmp_rel32(code, 0)
+            // Exact SSE2 scalar fallback (n==1, n>16, aliased pointers, or non-AVX2 CPU)
+            let lbl_scalar = code.len()
+            x64.patch32(code, j_lt2, lbl_scalar - (j_lt2 + 4))
+            x64.patch32(code, j_gt16, lbl_scalar - (j_gt16 + 4))
+            x64.patch32(code, j_no_avx, lbl_scalar - (j_no_avx + 4))
+            x64.patch32(code, j_alias, lbl_scalar - (j_alias + 4))
+            x64.push_r(code, X64_RDI)
+            x64.mov_rm64(code, X64_RDI, X64_RBP, 0 - (stage_base_disp + 32))
+            x64.movsd_rm(code, 13, X64_RBP, 0 - (stage_base_disp + 24))
+            let sstep_lp = code.len()
+            x64.xor_rr(code, X64_R10, X64_R10)
+            let si_lp = code.len()
+            x64.lea_m(code, X64_R11, X64_R10, 1)
+            x64.cmp_rr(code, X64_R11, X64_R9)
+            let j_si_end = x64.jcc_rel32(code, XCC_GE, 0)
+            x64.mov_rm64_sib(code, X64_RAX, X64_R8, X64_R10, 3, 0)
+            let sj_lp = code.len()
+            x64.cmp_rr(code, X64_R11, X64_R9)
+            let j_sj_end = x64.jcc_rel32(code, XCC_GE, 0)
+            x64.mov_rm64_sib(code, X64_RDX, X64_R8, X64_R11, 3, 0)
+            x64.movsd_rm(code, 0, X64_RAX, 0);  x64.movsd_rm(code, 3, X64_RDX, 0);  x64.subsd(code, 0, 3)
+            x64.movsd_rm(code, 1, X64_RAX, 8);  x64.movsd_rm(code, 3, X64_RDX, 8);  x64.subsd(code, 1, 3)
+            x64.movsd_rm(code, 2, X64_RAX, 16); x64.movsd_rm(code, 3, X64_RDX, 16); x64.subsd(code, 2, 3)
+            x64.movsd_rr(code, 3, 0); x64.mulsd(code, 3, 0)
+            x64.movsd_rr(code, 4, 1); x64.mulsd(code, 4, 1); x64.addsd(code, 3, 4)
+            x64.movsd_rr(code, 4, 2); x64.mulsd(code, 4, 2); x64.addsd(code, 3, 4)
+            x64.sqrtsd(code, 4, 3); x64.mulsd(code, 4, 3)
+            x64.movsd_rr(code, 5, 13); x64.divsd(code, 5, 4)
+            x64.movsd_rm(code, 6, X64_RDX, 48); x64.mulsd(code, 6, 5)
+            x64.movsd_rm(code, 7, X64_RAX, 48); x64.mulsd(code, 7, 5)
+            x64.movsd_rr(code, 4, 0); x64.mulsd(code, 4, 6); x64.movsd_rm(code, 3, X64_RAX, 24); x64.subsd(code, 3, 4); x64.movsd_mr(code, X64_RAX, 24, 3)
+            x64.movsd_rr(code, 4, 1); x64.mulsd(code, 4, 6); x64.movsd_rm(code, 3, X64_RAX, 32); x64.subsd(code, 3, 4); x64.movsd_mr(code, X64_RAX, 32, 3)
+            x64.movsd_rr(code, 4, 2); x64.mulsd(code, 4, 6); x64.movsd_rm(code, 3, X64_RAX, 40); x64.subsd(code, 3, 4); x64.movsd_mr(code, X64_RAX, 40, 3)
+            x64.movsd_rr(code, 4, 0); x64.mulsd(code, 4, 7); x64.movsd_rm(code, 3, X64_RDX, 24); x64.addsd(code, 3, 4); x64.movsd_mr(code, X64_RDX, 24, 3)
+            x64.movsd_rr(code, 4, 1); x64.mulsd(code, 4, 7); x64.movsd_rm(code, 3, X64_RDX, 32); x64.addsd(code, 3, 4); x64.movsd_mr(code, X64_RDX, 32, 3)
+            x64.movsd_rr(code, 4, 2); x64.mulsd(code, 4, 7); x64.movsd_rm(code, 3, X64_RDX, 40); x64.addsd(code, 3, 4); x64.movsd_mr(code, X64_RDX, 40, 3)
+            x64.add_ri32(code, X64_R11, 1)
+            let j_sj = x64.jmp_rel32(code, 0)
+            x64.patch32(code, j_sj, sj_lp - (j_sj + 4))
+            x64.patch32(code, j_sj_end, code.len() - (j_sj_end + 4))
+            x64.add_ri32(code, X64_R10, 1)
+            let j_si = x64.jmp_rel32(code, 0)
+            x64.patch32(code, j_si, si_lp - (j_si + 4))
+            x64.patch32(code, j_si_end, code.len() - (j_si_end + 4))
+            // Scalar kick
+            x64.xor_rr(code, X64_R10, X64_R10)
+            let skl_lp = code.len()
+            x64.mov_rm64_sib(code, X64_RAX, X64_R8, X64_R10, 3, 0)
+            x64.movsd_rm(code, 0, X64_RAX, 24); x64.mulsd(code, 0, 13); x64.movsd_rm(code, 3, X64_RAX, 0);  x64.addsd(code, 3, 0); x64.movsd_mr(code, X64_RAX, 0, 3)
+            x64.movsd_rm(code, 1, X64_RAX, 32); x64.mulsd(code, 1, 13); x64.movsd_rm(code, 3, X64_RAX, 8);  x64.addsd(code, 3, 1); x64.movsd_mr(code, X64_RAX, 8, 3)
+            x64.movsd_rm(code, 2, X64_RAX, 40); x64.mulsd(code, 2, 13); x64.movsd_rm(code, 3, X64_RAX, 16); x64.addsd(code, 3, 2); x64.movsd_mr(code, X64_RAX, 16, 3)
+            x64.add_ri32(code, X64_R10, 1)
+            x64.cmp_rr(code, X64_R10, X64_R9)
+            let j_skl = x64.jcc_rel32(code, XCC_L, 0)
+            x64.patch32(code, j_skl, skl_lp - (j_skl + 4))
+            x64.sub_ri32(code, X64_RDI, 1)
+            let j_sst = x64.jcc_rel32(code, XCC_NE, 0)
+            x64.patch32(code, j_sst, sstep_lp - (j_sst + 4))
+            x64.pop_r(code, X64_RDI)
+            let lbl_done = code.len()
+            x64.patch32(code, j_done0, lbl_done - (j_done0 + 4))
+            x64.patch32(code, j_done1, lbl_done - (j_done1 + 4))
+            x64.patch32(code, j_done_5, lbl_done - (j_done_5 + 4))
+            x64.patch32(code, j_done_avx, lbl_done - (j_done_avx + 4))
+        } else if op == MOP_IPS4O_PERMUTE128 {
+            // In-register 8-YMM (YMM0..YMM7) 256-byte cycle permutation — ZERO stack cur_b traffic (+ SSE2 fallback)!
+            let aoff = mir.inst_aoff(idx)
+            var ai: i64 = 0
+            while ai < 3 {
+                let gr = load_gpr(code, X64_RAX, mir.arg_vreg(aoff + ai), vloc, spills_base_disp)
+                x64.mov_mr64(code, X64_RBP, 0 - (stage_base_disp + (ai + 1) * 8), gr)
+                ai += 1
+            }
+            x64.push_r(code, X64_RDI)
+            x64.push_r(code, X64_RSI)
+            x64.mov_rm64(code, X64_R8, X64_RBP, 0 - (stage_base_disp + 8))
+            x64.mov_rm64(code, X64_R9, X64_RBP, 0 - (stage_base_disp + 16))
+            x64.mov_rm64(code, X64_R10, X64_RBP, 0 - (stage_base_disp + 24))
+            // Prefix sum b = 0..127
+            x64.xor_rr(code, X64_RAX, X64_RAX)
+            x64.xor_rr(code, X64_RCX, X64_RCX)
+            let ps_lp = code.len()
+            x64.mov_mr64_sib(code, X64_R10, X64_RCX, 3, 2048, X64_RAX)
+            x64.mov_mr64_sib(code, X64_R10, X64_RCX, 3, 3072, X64_RAX)
+            x64.mov_rm64_sib(code, X64_RDX, X64_R10, X64_RCX, 3, 1024)
+            x64.add_rr(code, X64_RAX, X64_RDX)
+            x64.mov_mr64_sib(code, X64_R10, X64_RCX, 3, 4096, X64_RAX)
+            x64.add_ri32(code, X64_RCX, 1)
+            x64.cmp_ri32(code, X64_RCX, 128)
+            let j_ps = x64.jcc_rel32(code, XCC_L, 0)
+            x64.patch32(code, j_ps, ps_lp - (j_ps + 4))
+            let j_no_avx = x64_emit_check_avx2(code, avx2_cache_off, 0)
+            // AVX2 in-register cycle permute: cur_b stays in YMM0..YMM7!
+            x64.xor_rr(code, X64_RCX, X64_RCX)
+            let b_lp = code.len()
+            x64.mov_rm64_sib(code, X64_R11, X64_R10, X64_RCX, 3, 4096) // eb
+            x64.mov_rm64_sib(code, X64_RDI, X64_R10, X64_RCX, 3, 3072) // src = write_ptr[b]
+            let w_lp = code.len()
+            x64.cmp_rr(code, X64_RDI, X64_R11)
+            let j_nextb = x64.jcc_rel32(code, XCC_GE, 0)
+            x64.movzx_rm8_sib(code, X64_RSI, X64_R9, X64_RDI, 0, 0) // tb = blk_bkt[src]
+            x64.cmp_rr(code, X64_RSI, X64_RCX)
+            let j_skip = x64.jcc_rel32(code, XCC_E, 0)
+            // Load sp = a + (src << 8) into YMM0..YMM7
+            x64.mov_rr(code, X64_RAX, X64_RDI); x64.shl_i(code, X64_RAX, 8); x64.add_rr(code, X64_RAX, X64_R8)
+            var yk: i64 = 0
+            while yk < 8 { x64.vmovdqu_ym(code, yk, X64_RAX, yk * 32); yk += 1 }
+            let cyc_lp = code.len()
+            x64.mov_rm64_sib(code, X64_RDX, X64_R10, X64_RSI, 3, 3072) // dst = write_ptr[tb]
+            x64.lea_m(code, X64_RAX, X64_RDX, 1)
+            x64.mov_mr64_sib(code, X64_R10, X64_RSI, 3, 3072, X64_RAX)
+            x64.movzx_rm8_sib(code, X64_RAX, X64_R9, X64_RDX, 0, 0) // ntb = blk_bkt[dst]
+            x64.mov_mr8_sib(code, X64_R9, X64_RDX, 0, 0, X64_RSI)   // blk_bkt[dst] = tb
+            x64.shl_i(code, X64_RDX, 8); x64.add_rr(code, X64_RDX, X64_R8) // dst_p
+            yk = 0
+            while yk < 8 { x64.vmovdqu_ym(code, 8 + yk, X64_RDX, yk * 32); yk += 1 }
+            yk = 0
+            while yk < 8 { x64.vmovdqu_my(code, X64_RDX, yk * 32, yk); yk += 1 }
+            yk = 0
+            while yk < 8 { x64.vmovdqa_y(code, yk, 8 + yk); yk += 1 }
+            x64.mov_rr(code, X64_RSI, X64_RAX)
+            x64.cmp_rr(code, X64_RSI, X64_RCX)
+            let j_cyc = x64.jcc_rel32(code, XCC_NE, 0)
+            x64.patch32(code, j_cyc, cyc_lp - (j_cyc + 4))
+            // Store final YMM0..YMM7 to sp = a + (src << 8)
+            x64.mov_rr(code, X64_RAX, X64_RDI); x64.shl_i(code, X64_RAX, 8); x64.add_rr(code, X64_RAX, X64_R8)
+            yk = 0
+            while yk < 8 { x64.vmovdqu_my(code, X64_RAX, yk * 32, yk); yk += 1 }
+            x64.mov_mr8_sib(code, X64_R9, X64_RDI, 0, 0, X64_RCX)
+            x64.patch32(code, j_skip, code.len() - (j_skip + 4))
+            x64.add_ri32(code, X64_RDI, 1)
+            x64.mov_mr64_sib(code, X64_R10, X64_RCX, 3, 3072, X64_RDI)
+            let j_w = x64.jmp_rel32(code, 0)
+            x64.patch32(code, j_w, w_lp - (j_w + 4))
+            x64.patch32(code, j_nextb, code.len() - (j_nextb + 4))
+            x64.add_ri32(code, X64_RCX, 1)
+            x64.cmp_ri32(code, X64_RCX, 128)
+            let j_b = x64.jcc_rel32(code, XCC_L, 0)
+            x64.patch32(code, j_b, b_lp - (j_b + 4))
+            x64.vzeroupper(code)
+            let j_done = x64.jmp_rel32(code, 0)
+            // SSE2 fallback (256B stack buffer)
+            let lbl_sse = code.len()
+            x64.patch32(code, j_no_avx, lbl_sse - (j_no_avx + 4))
+            x64.sub_ri32(code, X64_RSP, 256)
+            x64.xor_rr(code, X64_RCX, X64_RCX)
+            let sb_lp = code.len()
+            x64.mov_rm64_sib(code, X64_R11, X64_R10, X64_RCX, 3, 4096)
+            x64.mov_rm64_sib(code, X64_RDI, X64_R10, X64_RCX, 3, 3072)
+            let sw_lp = code.len()
+            x64.cmp_rr(code, X64_RDI, X64_R11)
+            let j_snb = x64.jcc_rel32(code, XCC_GE, 0)
+            x64.movzx_rm8_sib(code, X64_RSI, X64_R9, X64_RDI, 0, 0)
+            x64.cmp_rr(code, X64_RSI, X64_RCX)
+            let j_ssk = x64.jcc_rel32(code, XCC_E, 0)
+            x64.mov_rr(code, X64_RAX, X64_RDI); x64.shl_i(code, X64_RAX, 8); x64.add_rr(code, X64_RAX, X64_R8)
+            var sk: i64 = 0
+            while sk < 256 { x64.movdqu_rm(code, 0, X64_RAX, sk); x64.movdqu_mr(code, X64_RSP, sk, 0); sk += 16 }
+            let sc_lp = code.len()
+            x64.mov_rm64_sib(code, X64_RDX, X64_R10, X64_RSI, 3, 3072)
+            x64.lea_m(code, X64_RAX, X64_RDX, 1)
+            x64.mov_mr64_sib(code, X64_R10, X64_RSI, 3, 3072, X64_RAX)
+            x64.movzx_rm8_sib(code, X64_RAX, X64_R9, X64_RDX, 0, 0)
+            x64.mov_mr8_sib(code, X64_R9, X64_RDX, 0, 0, X64_RSI)
+            x64.shl_i(code, X64_RDX, 8); x64.add_rr(code, X64_RDX, X64_R8)
+            sk = 0
+            while sk < 256 {
+                x64.movdqu_rm(code, 0, X64_RSP, sk); x64.movdqu_rm(code, 1, X64_RDX, sk)
+                x64.movdqu_mr(code, X64_RDX, sk, 0); x64.movdqu_mr(code, X64_RSP, sk, 1)
+                sk += 16
+            }
+            x64.mov_rr(code, X64_RSI, X64_RAX)
+            x64.cmp_rr(code, X64_RSI, X64_RCX)
+            let j_sc = x64.jcc_rel32(code, XCC_NE, 0)
+            x64.patch32(code, j_sc, sc_lp - (j_sc + 4))
+            x64.mov_rr(code, X64_RAX, X64_RDI); x64.shl_i(code, X64_RAX, 8); x64.add_rr(code, X64_RAX, X64_R8)
+            sk = 0
+            while sk < 256 { x64.movdqu_rm(code, 0, X64_RSP, sk); x64.movdqu_mr(code, X64_RAX, sk, 0); sk += 16 }
+            x64.mov_mr8_sib(code, X64_R9, X64_RDI, 0, 0, X64_RCX)
+            x64.patch32(code, j_ssk, code.len() - (j_ssk + 4))
+            x64.add_ri32(code, X64_RDI, 1)
+            x64.mov_mr64_sib(code, X64_R10, X64_RCX, 3, 3072, X64_RDI)
+            let j_sw = x64.jmp_rel32(code, 0)
+            x64.patch32(code, j_sw, sw_lp - (j_sw + 4))
+            x64.patch32(code, j_snb, code.len() - (j_snb + 4))
+            x64.add_ri32(code, X64_RCX, 1)
+            x64.cmp_ri32(code, X64_RCX, 128)
+            let j_sb = x64.jcc_rel32(code, XCC_L, 0)
+            x64.patch32(code, j_sb, sb_lp - (j_sb + 4))
+            x64.add_ri32(code, X64_RSP, 256)
+            x64.patch32(code, j_done, code.len() - (j_done + 4))
+            x64.pop_r(code, X64_RSI)
+            x64.pop_r(code, X64_RDI)
         } else if op == MOP_ATOMIC_LOAD {
             load_gpr_into(code, X64_R10, a, vloc, spills_base_disp)
             x64.mov_rm64(code, X64_RAX, X64_R10, 0)
@@ -3380,6 +4321,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
                 x64.mov_rr(code, X64_RDX, X64_R11)
             }
             let sym = if op == MOP_MEMCPY { "memcpy" } else if op == MOP_MEMMOVE { "memmove" } else { "memset" }
+            if use_avx_fp == 1 && uses_ymm256 == 1 { x64.vzeroupper(code) }
             let coff = x64.call_rel32(code, 0)
             obj.add_reloc(REL_X64_CALL32, coff, 0, sym, 0)
         } else if op == MOP_JMP {
@@ -3660,15 +4602,18 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
                     let joff = x64.jmp_rel32(code, 0)
                     x64.patch32(code, joff, fn_after_prologue - (joff + 4))
                 } else if nstk == 0 {
+                    if use_avx_fp == 1 && uses_ymm256 == 1 { x64.vzeroupper(code) }
                     emit_epilogue_x64(code, used_cgprs, used_cxmms, 1, omit_fp)
                     let joff = x64.jmp_rel32(code, 0)
                     obj.add_reloc(REL_X64_JMP32, joff, 0, tsym, 0)
                 } else {
+                    if use_avx_fp == 1 && uses_ymm256 == 1 { x64.vzeroupper(code) }
                     let coff = x64.call_rel32(code, 0)
                     obj.add_reloc(REL_X64_CALL32, coff, 0, tsym, 0)
                     emit_epilogue_x64(code, used_cgprs, used_cxmms, 0, omit_fp)
                 }
             } else if op == MOP_CALL_IND {
+                if use_avx_fp == 1 && uses_ymm256 == 1 { x64.vzeroupper(code) }
                 x64.call_r(code, X64_R11)
                 if imm == 1 && b >= 0 {
                     let outp = load_gpr(code, X64_R10, b, vloc, spills_base_disp)
@@ -3681,6 +4626,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
                     else { store_gpr(code, X64_RAX, dst, vloc, spills_base_disp) }
                 }
             } else {
+                if use_avx_fp == 1 && uses_ymm256 == 1 { x64.vzeroupper(code) }
                 let coff = x64.call_rel32(code, 0)
                 obj.add_reloc(REL_X64_CALL32, coff, 0, mir.sym_name(mir.inst_sym(idx)), 0)
                 if dst >= 0 {
@@ -3693,6 +4639,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
                 if ty == MTY_F64 { load_fpr_into(code, 0, a, vloc, spills_base_disp) }
                 else { load_gpr_into(code, X64_RAX, a, vloc, spills_base_disp) }
             }
+            if use_avx_fp == 1 && uses_ymm256 == 1 { x64.vzeroupper(code) }
             emit_epilogue_x64(code, used_cgprs, used_cxmms, 0, omit_fp)
         } else if op == MOP_SDIV_POW2 || op == MOP_SREM_POW2 {
             let ra = load_gpr(code, X64_R11, a, vloc, spills_base_disp)
@@ -3722,6 +4669,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
         k += 1
     }
 
+    if use_avx_fp == 1 && uses_ymm256 == 1 { x64.vzeroupper(code) }
     emit_epilogue_x64(code, used_cgprs, used_cxmms, 0, omit_fp)
 
     // 7. Patch internal branches for this pass
@@ -3768,8 +4716,11 @@ pub fn compile_module_x64_os(target_os: i64) {
             while k0 < il0 {
                 let op0 = mir.inst_op(io0 + k0)
                 if (op0 >= MOP_VEC_SUM_I64 && op0 <= MOP_VEC_ESCAPE_F64) ||
+                   op0 == MOP_VEC_NBODY_PAIRS || op0 == MOP_IPS4O_PERMUTE128 ||
+                   op0 == MOP_VEC_NBODY_KICK || op0 == MOP_VEC_NBODY_STEPS ||
                    op0 == MOP_FMADD || op0 == MOP_FNMSUB ||
-                   op0 == MOP_COPY256 || op0 == MOP_SWAP256 || op0 == MOP_ZERO_MEM ||
+                   op0 == MOP_SWISS_PROBE16 || op0 == MOP_SIMD_EQ16 || op0 == MOP_CTZ64 || op0 == MOP_CLMUL_ONES ||
+                   op0 == MOP_COPY256 || op0 == MOP_SWAP256 || op0 == MOP_ZERO_MEM || op0 == MOP_JSON_SCAN64 ||
                    op0 == MOP_BYTES_COUNT_SUM_EQ {
                     need_avx2_cache = 1
                     break

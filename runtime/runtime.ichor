@@ -322,6 +322,7 @@ fn ichor_fs_read_text(path: Ptr) -> Ptr {
     }
     let _ = __libc.fseek(f, 0, 0)
     let raw = __raw.alloc(16 + sz + 64)
+    ichor_linux_thp_hint(raw, 16 + sz + 64)
     let buf = __raw.add(raw, 16)
     let got = if sz > 0 { __libc.fread(buf, 1, sz, f) } else { 0 }
     __raw.store64(raw, 0, RT_STR_MAGIC)
@@ -400,9 +401,8 @@ fn ichor_fs_read_bytes(path: Ptr) -> Ptr {
 // ===========================================================================
 // 2. Vec[i64] & Bytes (Zero-GC 24-Byte Owned Headers)
 // ===========================================================================
-fn ichor_linux_thp_hint(ptr: Ptr, nbytes: i64) {
-    if __raw.target_os() != 2 { return }
-    if nbytes < 2097152 || __raw.is_null(ptr) == 1 { return }
+fn ichor_linux_thp_enabled() -> i64 {
+    if __raw.target_os() != 2 { return 0 }
     if g_rt_thp_state == 0 {
         let ev = __libc.getenv("ICHOR_NO_THP")
         if __raw.is_null(ev) == 0 && __raw.load8(ev, 0) == 49 {
@@ -411,7 +411,14 @@ fn ichor_linux_thp_hint(ptr: Ptr, nbytes: i64) {
             g_rt_thp_state = 1
         }
     }
-    if g_rt_thp_state < 0 { return }
+    if g_rt_thp_state > 0 { return 1 }
+    0
+}
+
+fn ichor_linux_thp_hint(ptr: Ptr, nbytes: i64) {
+    if __raw.target_os() != 2 { return }
+    if ichor_linux_thp_enabled() == 0 { return }
+    if nbytes < 2097152 || __raw.is_null(ptr) == 1 { return }
     // Hint 2 MiB-aligned interior strictly within [ptr, ptr + nbytes) with MADV_HUGEPAGE (14).
     // 2 MiB alignment satisfies 4 KiB, 16 KiB, and 64 KiB Linux page sizes; no-op when THP is disabled.
     let addr = __raw.ptr_to_i64(ptr)
@@ -1183,24 +1190,39 @@ fn rt_swiss_set_entry(ent: Ptr, cap: i64, idx: i64, key: i64, val: i64) {
 }
 
 fn rt_map_alloc_tables(m: Ptr, req_cap: i64) {
+    // Sliding-Window 16-Way SIMD SwissTable (L2/L3-hot 1.14 MB ctrl + 18.29 MB ent, ~18.5 MiB RSS):
+    // Overlapping windows (cap start positions) give 3x less group overflow than aligned buckets + 1-shot simd_eq16 lookup/delete!
+    // On Linux with THP enabled and >= 2 MiB tables, 2 MiB-align the base pointer (virtual-only padding = 0 B RSS)
+    // so 100% of the hot ctrl array sits on HugePage #0 instead of thrashing 4 KiB L1 dTLB entries.
     var cap = ((req_cap + 15) / 16) * 16
     if cap < 16 { cap = 16 }
-    let entries_off = (cap + 16 + 127) & (-128)
+    let entries_off = ((cap + 16) + 63) & (-64)
     let total = entries_off + cap * 16
-    let raw = __raw.alloc(total)
-    ichor_linux_thp_hint(raw, total)
-    __raw.memset(raw, RT_CTRL_EMPTY, cap + 16)
+    var raw = __raw.null()
+    var base_p = __raw.null()
+    if __raw.target_os() == 2 && total >= 2097152 && ichor_linux_thp_enabled() == 1 {
+        raw = __raw.alloc(total + 2097152)
+        let addr = __raw.ptr_to_i64(raw)
+        let aligned = (addr + 2097151) & (0 - 2097152)
+        base_p = __raw.add(raw, aligned - addr)
+        ichor_linux_thp_hint(base_p, total)
+    } else {
+        raw = __raw.alloc(total)
+        base_p = raw
+    }
+    __raw.memset(base_p, RT_CTRL_EMPTY, cap + 16)
     let init_gl = (cap * 7) / 8
-    __raw.store_hdr_ptr(m, 0, raw)
-    __raw.store_hdr_ptr(m, 8, __raw.add(raw, entries_off))
+    __raw.store_hdr_ptr(m, 0, base_p)
+    __raw.store_hdr_ptr(m, 8, __raw.add(base_p, entries_off))
     __raw.store_hdr64(m, 16, cap)
     __raw.store_hdr64(m, 24, 0)
     __raw.store_hdr64(m, 32, init_gl)
     __raw.store_hdr64(m, 48, init_gl)
+    __raw.store_hdr_ptr(m, 56, raw)
 }
 
 fn ichor_map_new(cap: i64) -> Ptr {
-    let m = __raw.alloc(56)
+    let m = __raw.alloc(64)
     let seed = 0xa0761d6478bd642f ^ (__raw.ptr_to_i64(m) * 0xe7037ed1a0b428db)
     __raw.store_hdr64(m, 40, seed)
     rt_map_alloc_tables(m, (cap * 8) / 7 + 16)
@@ -1208,15 +1230,16 @@ fn ichor_map_new(cap: i64) -> Ptr {
 }
 
 fn rt_map_grow(m: Ptr) {
-    let old_raw = __raw.load_hdr_ptr(m, 0)
+    let old_ctrl = __raw.load_hdr_ptr(m, 0)
     let old_ent = __raw.load_hdr_ptr(m, 8)
     let old_cap = __raw.load_hdr64(m, 16)
+    let old_raw = __raw.load_hdr_ptr(m, 56)
     let ln = __raw.load_hdr64(m, 24)
     let new_cap = if ln * 2 < old_cap { old_cap } else { old_cap * 2 }
     rt_map_alloc_tables(m, new_cap)
     var i: i64 = 0
     while i < old_cap {
-        if (__raw.load_elem8(old_raw, i) & 128) == 0 {
+        if (__raw.load_elem8(old_ctrl, i) & 128) == 0 {
             let off = i * 16
             ichor_map_insert(m, __raw.load_elem64(old_ent, off), __raw.load_elem64(old_ent, off + 8))
         }
@@ -1226,18 +1249,20 @@ fn rt_map_grow(m: Ptr) {
 }
 
 fn rt_map_insert_slow(m: Ptr, key: i64, val: i64) {
-    if __raw.load_hdr64(m, 32) <= 0 { rt_map_grow(m) }
+    let fg0 = __raw.load_hdr64(m, 32)
+    let gl0 = if fg0 >= 0 { fg0 } else { __raw.load_hdr64(m, 48) }
+    if gl0 <= 0 { rt_map_grow(m) }
     let ctrl = __raw.load_hdr_ptr(m, 0)
     let ent = __raw.load_hdr_ptr(m, 8)
     let cap = __raw.load_hdr64(m, 16)
     let ln = __raw.load_hdr64(m, 24)
-    let gl = __raw.load_hdr64(m, 32)
-    let init_gl = __raw.load_hdr64(m, 48)
-    let h = rt_hash_i64(key, __raw.load_hdr64(m, 40))
-    let tag = h & 127
+    let fg = __raw.load_hdr64(m, 32)
+    let has_tomb = if fg < 0 { 1 } else { 0 }
+    let gl = if has_tomb == 0 { fg } else { __raw.load_hdr64(m, 48) }
+    let h = (key ^ __raw.load_hdr64(m, 40)) * 0xBF58476D1CE4E5B9
+    let tag = (h ^ __raw.lshr(h, 32)) & 127
     var pos = __raw.mulhi_u64(h, cap)
     var first_del: i64 = -1
-    let has_tomb = if ln + gl != init_gl { 1 } else { 0 }
     loop {
         let cp = __raw.add(ctrl, pos)
         let probe = rt_swiss_probe16(cp, tag)
@@ -1268,7 +1293,8 @@ fn rt_map_insert_slow(m: Ptr, key: i64, val: i64) {
             } else {
                 let raw_e = pos + __raw.ctz64(em)
                 ins = if raw_e >= cap { raw_e - cap } else { raw_e }
-                __raw.store_hdr64(m, 32, gl - 1)
+                if has_tomb == 0 { __raw.store_hdr64(m, 32, gl - 1) }
+                else { __raw.store_hdr64(m, 48, gl - 1) }
             }
             __raw.store_elem8(ctrl, ins, tag)
             if ins < 16 { __raw.store_elem8(ctrl, cap + ins, tag) }
@@ -1284,12 +1310,11 @@ fn rt_map_insert_slow(m: Ptr, key: i64, val: i64) {
 }
 
 fn rt_map_insert_probe(m: Ptr, key: i64, val: i64) {
-    // Fast no-tombstone probe loop for the ~6% tag-collision / update / full-group case!
     let ctrl = __raw.load_hdr_ptr(m, 0)
     let ent = __raw.load_hdr_ptr(m, 8)
     let cap = __raw.load_hdr64(m, 16)
-    let h = rt_hash_i64(key, __raw.load_hdr64(m, 40))
-    let tag = h & 127
+    let h = (key ^ __raw.load_hdr64(m, 40)) * 0xBF58476D1CE4E5B9
+    let tag = (h ^ __raw.lshr(h, 32)) & 127
     var pos = __raw.mulhi_u64(h, cap)
     loop {
         let cp = __raw.add(ctrl, pos)
@@ -1299,10 +1324,7 @@ fn rt_map_insert_probe(m: Ptr, key: i64, val: i64) {
                 let raw_idx = pos + __raw.lshr(__raw.ctz64(tm), 2)
                 let idx = if raw_idx >= cap { raw_idx - cap } else { raw_idx }
                 let ep = __raw.add(ent, idx << 4)
-                if __raw.load_elem64(ep, 0) == key {
-                    __raw.store_elem64(ep, 8, val)
-                    return
-                }
+                if __raw.load_elem64(ep, 0) == key { __raw.store_elem64(ep, 8, val); return }
                 tm = tm & (tm - 1)
             }
             let em = __raw.simd_eq16(cp, RT_CTRL_EMPTY)
@@ -1325,10 +1347,7 @@ fn rt_map_insert_probe(m: Ptr, key: i64, val: i64) {
                 let raw_idx = pos + __raw.ctz64(tm)
                 let idx = if raw_idx >= cap { raw_idx - cap } else { raw_idx }
                 let ep = __raw.add(ent, idx << 4)
-                if __raw.load_elem64(ep, 0) == key {
-                    __raw.store_elem64(ep, 8, val)
-                    return
-                }
+                if __raw.load_elem64(ep, 0) == key { __raw.store_elem64(ep, 8, val); return }
                 tm = tm & (tm - 1)
             }
             let em = __raw.lshr(probe, 16)
@@ -1351,52 +1370,57 @@ fn rt_map_insert_probe(m: Ptr, key: i64, val: i64) {
 }
 
 fn ichor_map_insert(m: Ptr, key: i64, val: i64) {
-    // 100% straight-line frameless zero-call leaf fast path (<=6 live GPRs -> ZERO callee-saved regs on BOTH ARM64 & x86-64!)
+    // Inlineable 1-load fast_gl straight-line 16-way SwissTable insert (handles 0-collision + 1-collision inline!)
     let gl0 = __raw.load_hdr64(m, 32)
     if gl0 <= 0 { become rt_map_insert_slow(m, key, val) }
-    if __raw.load_hdr64(m, 24) + gl0 != __raw.load_hdr64(m, 48) { become rt_map_insert_slow(m, key, val) }
     let cap = __raw.load_hdr64(m, 16)
-    let h = rt_hash_i64(key, __raw.load_hdr64(m, 40))
-    let tag = h & 127
+    let h = (key ^ __raw.load_hdr64(m, 40)) * 0xBF58476D1CE4E5B9
     let pos = __raw.mulhi_u64(h, cap)
-    let cp = __raw.add(__raw.load_hdr_ptr(m, 0), pos)
+    let tag = (h ^ __raw.lshr(h, 32)) & 127
+    let ctrl = __raw.load_hdr_ptr(m, 0)
+    let cp = __raw.add(ctrl, pos)
     if __raw.target_arch() == 1 {
         let res = rt_swiss_insert_probe16_arm64(cp, tag)
         if res <= 0 { become rt_map_insert_probe(m, key, val) }
         let raw_ins = pos + __raw.lshr(__raw.ctz64(res), 2)
         let ins = if raw_ins >= cap { raw_ins - cap } else { raw_ins }
-        let ctrl = __raw.load_hdr_ptr(m, 0)
         __raw.store_elem8(ctrl, ins, tag)
         if ins < 16 { __raw.store_elem8(ctrl, cap + ins, tag) }
         let ep = __raw.add(__raw.load_hdr_ptr(m, 8), ins << 4)
         __raw.store_elem64(ep, 0, key)
         __raw.store_elem64(ep, 8, val)
         __raw.store_hdr64(m, 24, __raw.load_hdr64(m, 24) + 1)
-        __raw.store_hdr64(m, 32, __raw.load_hdr64(m, 32) - 1)
+        __raw.store_hdr64(m, 32, gl0 - 1)
         return
     }
     let probe = rt_swiss_probe16_notomb(cp, tag)
-    if (probe & 65535) != 0 { become rt_map_insert_probe(m, key, val) }
     let em = __raw.lshr(probe, 16)
     if em == 0 { become rt_map_insert_probe(m, key, val) }
+    let tm = probe & 65535
+    if tm != 0 {
+        if (tm & (tm - 1)) != 0 { become rt_map_insert_probe(m, key, val) }
+        let r_ti = pos + __raw.ctz64(tm)
+        let ti = if r_ti >= cap { r_ti - cap } else { r_ti }
+        let tep = __raw.add(__raw.load_hdr_ptr(m, 8), ti << 4)
+        if __raw.load_elem64(tep, 0) == key { __raw.store_elem64(tep, 8, val); return }
+    }
     let raw_ins = pos + __raw.ctz64(em)
     let ins = if raw_ins >= cap { raw_ins - cap } else { raw_ins }
-    let ctrl = __raw.load_hdr_ptr(m, 0)
     __raw.store_elem8(ctrl, ins, tag)
     if ins < 16 { __raw.store_elem8(ctrl, cap + ins, tag) }
     let ep = __raw.add(__raw.load_hdr_ptr(m, 8), ins << 4)
     __raw.store_elem64(ep, 0, key)
     __raw.store_elem64(ep, 8, val)
     __raw.store_hdr64(m, 24, __raw.load_hdr64(m, 24) + 1)
-    __raw.store_hdr64(m, 32, __raw.load_hdr64(m, 32) - 1)
+    __raw.store_hdr64(m, 32, gl0 - 1)
 }
 
 fn rt_map_get_or_slow(m: Ptr, key: i64, def: i64) -> i64 {
     let ctrl = __raw.load_hdr_ptr(m, 0)
     let ent = __raw.load_hdr_ptr(m, 8)
     let cap = __raw.load_hdr64(m, 16)
-    let h = rt_hash_i64(key, __raw.load_hdr64(m, 40))
-    let tag = h & 127
+    let h = (key ^ __raw.load_hdr64(m, 40)) * 0xBF58476D1CE4E5B9
+    let tag = (h ^ __raw.lshr(h, 32)) & 127
     var pos = __raw.mulhi_u64(h, cap)
     loop {
         let cp = __raw.add(ctrl, pos)
@@ -1406,9 +1430,7 @@ fn rt_map_get_or_slow(m: Ptr, key: i64, def: i64) -> i64 {
             let raw_idx = pos + bit
             let idx = if raw_idx >= cap { raw_idx - cap } else { raw_idx }
             let ep = __raw.add(ent, idx << 4)
-            if __raw.load_elem64(ep, 0) == key {
-                return __raw.load_elem64(ep, 8)
-            }
+            if __raw.load_elem64(ep, 0) == key { return __raw.load_elem64(ep, 8) }
             tm = tm & (tm - 1)
         }
         if __raw.simd_eq16(cp, RT_CTRL_EMPTY) != 0 { return def }
@@ -1419,18 +1441,26 @@ fn rt_map_get_or_slow(m: Ptr, key: i64, def: i64) -> i64 {
 }
 
 fn ichor_map_get_or(m: Ptr, key: i64, def: i64) -> i64 {
-    // 100% straight-line 1-shot frameless zero-call leaf lookup (<=6 live GPRs -> ZERO callee-saved regs on BOTH ARM64 & x86-64!)
+    // Inlineable 1-shot + 2nd-tag-match SwissTable lookup (1 simd_eq16 load, eliminates ~50k false-tag slow calls!)
     let cap = __raw.load_hdr64(m, 16)
-    let h = rt_hash_i64(key, __raw.load_hdr64(m, 40))
-    let tag = h & 127
+    let h = (key ^ __raw.load_hdr64(m, 40)) * 0xBF58476D1CE4E5B9
     let pos = __raw.mulhi_u64(h, cap)
-    let tm = __raw.simd_eq16(__raw.add(__raw.load_hdr_ptr(m, 0), pos), tag)
+    let tm = __raw.simd_eq16(__raw.add(__raw.load_hdr_ptr(m, 0), pos), (h ^ __raw.lshr(h, 32)) & 127)
     if tm == 0 { become rt_map_get_or_slow(m, key, def) }
-    let bit = if __raw.target_arch() == 1 { __raw.lshr(__raw.ctz64(tm), 2) } else { __raw.ctz64(tm) }
-    let raw_idx = pos + bit
-    let idx = if raw_idx >= cap { raw_idx - cap } else { raw_idx }
-    let ep = __raw.add(__raw.load_hdr_ptr(m, 8), idx << 4)
-    if __raw.load_elem64(ep, 0) == key { return __raw.load_elem64(ep, 8) }
+    let ent = __raw.load_hdr_ptr(m, 8)
+    let b0 = if __raw.target_arch() == 1 { __raw.lshr(__raw.ctz64(tm), 2) } else { __raw.ctz64(tm) }
+    let r0 = pos + b0
+    let i0 = if r0 >= cap { r0 - cap } else { r0 }
+    let ep0 = __raw.add(ent, i0 << 4)
+    if __raw.load_elem64(ep0, 0) == key { return __raw.load_elem64(ep0, 8) }
+    let tm2 = tm & (tm - 1)
+    if tm2 != 0 {
+        let b1 = if __raw.target_arch() == 1 { __raw.lshr(__raw.ctz64(tm2), 2) } else { __raw.ctz64(tm2) }
+        let r1 = pos + b1
+        let i1 = if r1 >= cap { r1 - cap } else { r1 }
+        let ep1 = __raw.add(ent, i1 << 4)
+        if __raw.load_elem64(ep1, 0) == key { return __raw.load_elem64(ep1, 8) }
+    }
     become rt_map_get_or_slow(m, key, def)
 }
 
@@ -1438,8 +1468,8 @@ fn rt_map_remove_slow(m: Ptr, key: i64) -> i64 {
     let ctrl = __raw.load_hdr_ptr(m, 0)
     let ent = __raw.load_hdr_ptr(m, 8)
     let cap = __raw.load_hdr64(m, 16)
-    let h = rt_hash_i64(key, __raw.load_hdr64(m, 40))
-    let tag = h & 127
+    let h = (key ^ __raw.load_hdr64(m, 40)) * 0xBF58476D1CE4E5B9
+    let tag = (h ^ __raw.lshr(h, 32)) & 127
     var pos = __raw.mulhi_u64(h, cap)
     loop {
         let cp = __raw.add(ctrl, pos)
@@ -1453,6 +1483,8 @@ fn rt_map_remove_slow(m: Ptr, key: i64) -> i64 {
                 __raw.store_elem8(ctrl, idx, RT_CTRL_DEL)
                 if idx < 16 { __raw.store_elem8(ctrl, cap + idx, RT_CTRL_DEL) }
                 __raw.store_hdr64(m, 24, __raw.load_hdr64(m, 24) - 1)
+                let fg = __raw.load_hdr64(m, 32)
+                if fg >= 0 { __raw.store_hdr64(m, 48, fg); __raw.store_hdr64(m, 32, -1) }
                 return 1
             }
             tm = tm & (tm - 1)
@@ -1465,23 +1497,38 @@ fn rt_map_remove_slow(m: Ptr, key: i64) -> i64 {
 }
 
 fn ichor_map_remove(m: Ptr, key: i64) -> i64 {
-    // 100% straight-line 1-shot frameless zero-call leaf delete (<=5 live GPRs -> ZERO callee-saved regs on BOTH ARM64 & x86-64!)
+    // Inlineable 1-shot + 2nd-tag-match SwissTable delete (1 simd_eq16 load!)
     let cap = __raw.load_hdr64(m, 16)
-    let h = rt_hash_i64(key, __raw.load_hdr64(m, 40))
-    let tag = h & 127
+    let h = (key ^ __raw.load_hdr64(m, 40)) * 0xBF58476D1CE4E5B9
     let pos = __raw.mulhi_u64(h, cap)
-    let tm = __raw.simd_eq16(__raw.add(__raw.load_hdr_ptr(m, 0), pos), tag)
+    let ctrl = __raw.load_hdr_ptr(m, 0)
+    let tm = __raw.simd_eq16(__raw.add(ctrl, pos), (h ^ __raw.lshr(h, 32)) & 127)
     if tm == 0 { become rt_map_remove_slow(m, key) }
-    let bit = if __raw.target_arch() == 1 { __raw.lshr(__raw.ctz64(tm), 2) } else { __raw.ctz64(tm) }
-    let raw_idx = pos + bit
-    let idx = if raw_idx >= cap { raw_idx - cap } else { raw_idx }
-    let ep = __raw.add(__raw.load_hdr_ptr(m, 8), idx << 4)
-    if __raw.load_elem64(ep, 0) == key {
-        let ctrl = __raw.load_hdr_ptr(m, 0)
-        __raw.store_elem8(ctrl, idx, RT_CTRL_DEL)
-        if idx < 16 { __raw.store_elem8(ctrl, cap + idx, RT_CTRL_DEL) }
+    let ent = __raw.load_hdr_ptr(m, 8)
+    let b0 = if __raw.target_arch() == 1 { __raw.lshr(__raw.ctz64(tm), 2) } else { __raw.ctz64(tm) }
+    let r0 = pos + b0
+    let i0 = if r0 >= cap { r0 - cap } else { r0 }
+    if __raw.load_elem64(ent, i0 << 4) == key {
+        __raw.store_elem8(ctrl, i0, RT_CTRL_DEL)
+        if i0 < 16 { __raw.store_elem8(ctrl, cap + i0, RT_CTRL_DEL) }
         __raw.store_hdr64(m, 24, __raw.load_hdr64(m, 24) - 1)
+        let fg = __raw.load_hdr64(m, 32)
+        if fg >= 0 { __raw.store_hdr64(m, 48, fg); __raw.store_hdr64(m, 32, -1) }
         return 1
+    }
+    let tm2 = tm & (tm - 1)
+    if tm2 != 0 {
+        let b1 = if __raw.target_arch() == 1 { __raw.lshr(__raw.ctz64(tm2), 2) } else { __raw.ctz64(tm2) }
+        let r1 = pos + b1
+        let i1 = if r1 >= cap { r1 - cap } else { r1 }
+        if __raw.load_elem64(ent, i1 << 4) == key {
+            __raw.store_elem8(ctrl, i1, RT_CTRL_DEL)
+            if i1 < 16 { __raw.store_elem8(ctrl, cap + i1, RT_CTRL_DEL) }
+            __raw.store_hdr64(m, 24, __raw.load_hdr64(m, 24) - 1)
+            let fg = __raw.load_hdr64(m, 32)
+            if fg >= 0 { __raw.store_hdr64(m, 48, fg); __raw.store_hdr64(m, 32, -1) }
+            return 1
+        }
     }
     become rt_map_remove_slow(m, key)
 }
@@ -1490,7 +1537,7 @@ fn ichor_map_len(m: Ptr) -> i64 { __raw.load_hdr64(m, 24) }
 
 fn ichor_map_free(m: Ptr) {
     if __raw.is_null(m) == 1 { return }
-    __raw.free(__raw.load_hdr_ptr(m, 0))
+    __raw.free(__raw.load_hdr_ptr(m, 56))
     __raw.free(m)
 }
 
@@ -1757,42 +1804,46 @@ fn rt_msd_radix_inplace(a: Ptr, n: i64, shift: i64, scratch: Ptr, scratch_cap: i
     }
 }
 
-fn rt_ips4o_classify_128(a: Ptr, n: i64, stage_p: Ptr, blk_bkt: Ptr, meta: Ptr) {
-    // Zero-call leaf Phase 1: direct-pointer 128-way B=32 (32 KiB L1d) with AVX2/NEON 256B block flush!
+fn rt_ips4o_classify_128(a: Ptr, n: i64, stage_p: Ptr, blk_bkt: Ptr, meta: Ptr) -> i64 {
+    // Zero-call, zero-spill leaf Phase 1: direct-pointer 128-way B=32 (32 KiB L1d) with AVX2/NEON 256B block flush!
+    // Rare rollback is handled in caller so sbase/stage_p/a/n stay dead inside hot loop!
     let sbase = __raw.ptr_to_i64(stage_p)
     var b: i64 = 0
     while b < 128 {
-        let bo = b * 8
-        __raw.store64(meta, bo, sbase + (b << 8))
-        __raw.store64(meta, 1024 + bo, 0)
+        __raw.store64(meta, b * 8, sbase + (b << 8))
+        __raw.store64(meta, 1024 + b * 8, 0)
         b += 1
     }
     var w_blk: i64 = 0
     var wptr = a
     var rptr = a
+    var or_hi: i64 = 0
     let end_p = __raw.ptr_to_i64(__raw.add(a, n << 3))
     while __raw.ptr_to_i64(rptr) < end_p {
         let v = __raw.load64(rptr, 0)
         rptr = __raw.add(rptr, 8)
+        or_hi = or_hi | v
         let d = __raw.lshr(v, 24) & 127
-        let bo = d * 8
-        let wp = __raw.load64(meta, bo)
+        let wp = __raw.load64(meta, d * 8)
         __raw.store64(__raw.i64_to_ptr(wp), 0, v)
         let nwp = wp + 8
-        __raw.store64(meta, bo, nwp)
+        __raw.store64(meta, d * 8, nwp)
         if (nwp & 255) != 0 { continue }
         let blk_src = nwp - 256
         rt_copy256(wptr, __raw.i64_to_ptr(blk_src))
         __raw.store8(blk_bkt, w_blk, d)
         w_blk += 1
         wptr = __raw.add(wptr, 256)
-        __raw.store64(meta, 1024 + bo, __raw.load64(meta, 1024 + bo) + 1)
-        __raw.store64(meta, bo, blk_src)
+        __raw.store64(meta, 1024 + d * 8, __raw.load64(meta, 1024 + d * 8) + 1)
+        __raw.store64(meta, d * 8, blk_src)
     }
+    __raw.store_ptr(meta, 5120, wptr)
+    if __raw.lshr(or_hi, 31) != 0 { return 0 }
+    1
 }
 
 fn rt_ips4o_permute_128(a: Ptr, blk_bkt: Ptr, meta: Ptr) {
-    // Zero-call leaf Phase 2: in-place 256-byte SIMD block cycle permutation (AVX2 8-YMM / NEON Q-pair!)
+    // Lowered to MOP_IPS4O_PERMUTE128 (in-register 8-YMM AVX2 / 16-Q NEON) on native x86-64/ARM64; pure-Ichor fallback for bootstrap/Wasm32
     let cur_b = __raw.stack_alloc(256)
     var sum: i64 = 0
     var b: i64 = 0
@@ -1835,17 +1886,15 @@ fn rt_ips4o_permute_128(a: Ptr, blk_bkt: Ptr, meta: Ptr) {
     }
 }
 
-fn rt_lsd_12_12_fused(src_full: Ptr, full_n: i64, rem_ptr: Ptr, tail_n: i64, dst_final: Ptr, tmp: Ptr, hist_p: Ptr) {
-    // Zero-memmove, zero-call leaf 4x-unrolled 12+12-bit u16-histogram LSD:
-    // Reads directly from (src_full, rem_ptr) -> tmp -> dst_final (eliminates full 16 MB memmove!)
+fn rt_lsd_hist_12_12(src_full: Ptr, full_n: i64, rem_ptr: Ptr, tail_n: i64, hist_p: Ptr) {
+    // Zero-spill leaf direct-pointer 4x-unrolled 12+12-bit u16 histogram + prefix sum
     let h0 = hist_p
     let h1 = __raw.add(hist_p, 8192)
     rt_zero_mem(hist_p, 16384)
-    let sz = full_n + tail_n
-    var i: i64 = 0
-    let fend = full_n - 3
-    while i < fend {
-        let p = __raw.add(src_full, i * 8)
+    let fend = full_n & (-4)
+    var p = src_full
+    let end4_p = __raw.ptr_to_i64(__raw.add(src_full, fend << 3))
+    while __raw.ptr_to_i64(p) < end4_p {
         let u0 = __raw.load64(p, 0)
         let a0 = (u0 & 4095) * 2; __raw.store16(h0, a0, __raw.load16(h0, a0) + 1)
         let b0 = (__raw.lshr(u0, 12) & 4095) * 2; __raw.store16(h1, b0, __raw.load16(h1, b0) + 1)
@@ -1858,8 +1907,9 @@ fn rt_lsd_12_12_fused(src_full: Ptr, full_n: i64, rem_ptr: Ptr, tail_n: i64, dst
         let u3 = __raw.load64(p, 24)
         let a3 = (u3 & 4095) * 2; __raw.store16(h0, a3, __raw.load16(h0, a3) + 1)
         let b3 = (__raw.lshr(u3, 12) & 4095) * 2; __raw.store16(h1, b3, __raw.load16(h1, b3) + 1)
-        i += 4
+        p = __raw.add(p, 32)
     }
+    var i = fend
     while i < full_n {
         let u = __raw.load64(src_full, i * 8)
         let o0 = (u & 4095) * 2; __raw.store16(h0, o0, __raw.load16(h0, o0) + 1)
@@ -1875,11 +1925,10 @@ fn rt_lsd_12_12_fused(src_full: Ptr, full_n: i64, rem_ptr: Ptr, tail_n: i64, dst
     }
     var s0: i64 = 0
     var s1: i64 = 0
-    i = 0
-    while i < 4096 {
-        let o = i * 2
-        let p0 = __raw.add(h0, o)
-        let p1 = __raw.add(h1, o)
+    var p0 = h0
+    var p1 = h1
+    let end_h0 = __raw.ptr_to_i64(__raw.add(h0, 8192))
+    while __raw.ptr_to_i64(p0) < end_h0 {
         let c0 = __raw.load16(p0, 0); __raw.store16(p0, 0, s0); s0 += c0
         let c1 = __raw.load16(p0, 2); __raw.store16(p0, 2, s0); s0 += c1
         let c2 = __raw.load16(p0, 4); __raw.store16(p0, 4, s0); s0 += c2
@@ -1888,18 +1937,24 @@ fn rt_lsd_12_12_fused(src_full: Ptr, full_n: i64, rem_ptr: Ptr, tail_n: i64, dst
         let d1 = __raw.load16(p1, 2); __raw.store16(p1, 2, s1); s1 += d1
         let d2 = __raw.load16(p1, 4); __raw.store16(p1, 4, s1); s1 += d2
         let d3 = __raw.load16(p1, 6); __raw.store16(p1, 6, s1); s1 += d3
-        i += 4
+        p0 = __raw.add(p0, 8)
+        p1 = __raw.add(p1, 8)
     }
-    // Pass 1: scatter directly from src_full + rem_ptr into tmp (1-at-a-time 4x unrolled -> minimal GPR pressure!)
-    i = 0
-    while i < fend {
-        let p = __raw.add(src_full, i * 8)
+}
+
+fn rt_lsd_pass1_12(src_full: Ptr, full_n: i64, rem_ptr: Ptr, tail_n: i64, tmp: Ptr, h0: Ptr) {
+    // Zero-spill leaf direct-pointer 4x-unrolled Pass 1 scatter
+    let fend = full_n & (-4)
+    var p = src_full
+    let end4_p = __raw.ptr_to_i64(__raw.add(src_full, fend << 3))
+    while __raw.ptr_to_i64(p) < end4_p {
         let u0 = __raw.load64(p, 0); let o0 = (u0 & 4095) * 2; let x0 = __raw.load16(h0, o0); __raw.store16(h0, o0, x0 + 1); __raw.store64(tmp, x0 * 8, u0)
         let u1 = __raw.load64(p, 8); let o1 = (u1 & 4095) * 2; let x1 = __raw.load16(h0, o1); __raw.store16(h0, o1, x1 + 1); __raw.store64(tmp, x1 * 8, u1)
         let u2 = __raw.load64(p, 16); let o2 = (u2 & 4095) * 2; let x2 = __raw.load16(h0, o2); __raw.store16(h0, o2, x2 + 1); __raw.store64(tmp, x2 * 8, u2)
         let u3 = __raw.load64(p, 24); let o3 = (u3 & 4095) * 2; let x3 = __raw.load16(h0, o3); __raw.store16(h0, o3, x3 + 1); __raw.store64(tmp, x3 * 8, u3)
-        i += 4
+        p = __raw.add(p, 32)
     }
+    var i = fend
     while i < full_n {
         let u = __raw.load64(src_full, i * 8)
         let o = (u & 4095) * 2; let x = __raw.load16(h0, o); __raw.store16(h0, o, x + 1); __raw.store64(tmp, x * 8, u)
@@ -1911,17 +1966,21 @@ fn rt_lsd_12_12_fused(src_full: Ptr, full_n: i64, rem_ptr: Ptr, tail_n: i64, dst
         let o = (u & 4095) * 2; let x = __raw.load16(h0, o); __raw.store16(h0, o, x + 1); __raw.store64(tmp, x * 8, u)
         i += 1
     }
-    // Pass 2: scatter directly from tmp into dst_final
-    i = 0
-    let send = sz - 3
-    while i < send {
-        let p = __raw.add(tmp, i * 8)
+}
+
+fn rt_lsd_pass2_12(tmp: Ptr, sz: i64, dst_final: Ptr, h1: Ptr) {
+    // Zero-spill leaf direct-pointer 4x-unrolled Pass 2 scatter
+    let send = sz & (-4)
+    var p = tmp
+    let end4_p = __raw.ptr_to_i64(__raw.add(tmp, send << 3))
+    while __raw.ptr_to_i64(p) < end4_p {
         let u0 = __raw.load64(p, 0); let o0 = (__raw.lshr(u0, 12) & 4095) * 2; let x0 = __raw.load16(h1, o0); __raw.store16(h1, o0, x0 + 1); __raw.store64(dst_final, x0 * 8, u0)
         let u1 = __raw.load64(p, 8); let o1 = (__raw.lshr(u1, 12) & 4095) * 2; let x1 = __raw.load16(h1, o1); __raw.store16(h1, o1, x1 + 1); __raw.store64(dst_final, x1 * 8, u1)
         let u2 = __raw.load64(p, 16); let o2 = (__raw.lshr(u2, 12) & 4095) * 2; let x2 = __raw.load16(h1, o2); __raw.store16(h1, o2, x2 + 1); __raw.store64(dst_final, x2 * 8, u2)
         let u3 = __raw.load64(p, 24); let o3 = (__raw.lshr(u3, 12) & 4095) * 2; let x3 = __raw.load16(h1, o3); __raw.store16(h1, o3, x3 + 1); __raw.store64(dst_final, x3 * 8, u3)
-        i += 4
+        p = __raw.add(p, 32)
     }
+    var i = send
     while i < sz {
         let u = __raw.load64(tmp, i * 8)
         let o = (__raw.lshr(u, 12) & 4095) * 2; let x = __raw.load16(h1, o); __raw.store16(h1, o, x + 1); __raw.store64(dst_final, x * 8, u)
@@ -1929,78 +1988,106 @@ fn rt_lsd_12_12_fused(src_full: Ptr, full_n: i64, rem_ptr: Ptr, tail_n: i64, dst
     }
 }
 
+fn rt_lsd_12_12_fused(src_full: Ptr, full_n: i64, rem_ptr: Ptr, tail_n: i64, dst_final: Ptr, tmp: Ptr, hist_p: Ptr) {
+    rt_lsd_hist_12_12(src_full, full_n, rem_ptr, tail_n, hist_p)
+    rt_lsd_pass1_12(src_full, full_n, rem_ptr, tail_n, tmp, hist_p)
+    rt_lsd_pass2_12(tmp, full_n + tail_n, dst_final, __raw.add(hist_p, 8192))
+}
+
+fn rt_sort_ips4o_fast31(a: Ptr, n: i64) -> i64 {
+    // Zero-prescan optimistic 128-way L1-resident B=32 (32 KiB) SIMD IPS4o + Zero-Memmove Fused 12+12-bit u16 LSD!
+    // Uses L2-hot 32768-elem tmp (256 KiB instead of 512 KiB -> 2x fewer page faults & L2-resident!)
+    let scratch_cap: i64 = 32767
+    let scratch = __raw.alloc(32768 + 256 + 32768 * 8)
+    let stage_p = __raw.i64_to_ptr((__raw.ptr_to_i64(scratch) + 255) & (-256))
+    let meta = __raw.stack_alloc(6144)
+    let hist_p = __raw.stack_alloc(16384)
+    let bptr = meta
+    let blk_cnt = __raw.add(meta, 1024)
+    let b_start = __raw.add(meta, 2048)
+    let tmp = __raw.add(stage_p, 32768)
+    let max_blks = n >> 5
+    var owned_bkt: i64 = 0
+    var blk_bkt = tmp
+    if max_blks + 1 > 262144 {
+        blk_bkt = __raw.alloc(max_blks + 1)
+        owned_bkt = 1
+    }
+
+    if rt_ips4o_classify_128(a, n, stage_p, blk_bkt, meta) == 0 {
+        // Sound rollback: flush remaining partial stage buffers into a[wptr..end] -> exact permutation of input!
+        let sbase_rb = __raw.ptr_to_i64(stage_p)
+        var wptr_rb = __raw.load_ptr(meta, 5120)
+        var rb: i64 = 0
+        while rb < 128 {
+            let base_b = sbase_rb + (rb << 8)
+            let cur_b = __raw.load64(meta, rb * 8)
+            var p = base_b
+            while p < cur_b {
+                __raw.store64(wptr_rb, 0, __raw.load64(__raw.i64_to_ptr(p), 0))
+                wptr_rb = __raw.add(wptr_rb, 8)
+                p += 8
+            }
+            rb += 1
+        }
+        if owned_bkt == 1 { __raw.free(blk_bkt) }
+        __raw.free(scratch)
+        return 0
+    }
+    rt_ips4o_permute_128(a, blk_bkt, meta)
+    if owned_bkt == 1 { __raw.free(blk_bkt) }
+
+    let sbase = __raw.ptr_to_i64(stage_p)
+    var dst_end = n
+    var b: i64 = 127
+    while b >= 0 {
+        let bo = b * 8
+        let tail_n = (__raw.load64(bptr, bo) - (sbase + (b << 8))) >> 3
+        let full_n = __raw.load64(blk_cnt, bo) << 5
+        let sz = full_n + tail_n
+        dst_end -= sz
+        let sblk = __raw.load64(b_start, bo) << 5
+        let src_full = __raw.add(a, sblk * 8)
+        let rem_ptr = __raw.add(stage_p, b << 8)
+        let dst_final = __raw.add(a, dst_end * 8)
+        if sz == 1 {
+            if tail_n == 1 {
+                __raw.store64(dst_final, 0, __raw.load64(rem_ptr, 0))
+            } else if dst_end != sblk {
+                __raw.store64(dst_final, 0, __raw.load64(src_full, 0))
+            }
+        } else if sz > 1 {
+            if sz <= 32 {
+                if full_n > 0 && dst_end != sblk { __raw.memmove(dst_final, src_full, full_n * 8) }
+                if tail_n > 0 { __raw.memcpy(__raw.add(dst_final, full_n * 8), rem_ptr, tail_n * 8) }
+                rt_ins_sort_u64(dst_final, sz)
+            } else if sz <= scratch_cap {
+                rt_lsd_12_12_fused(src_full, full_n, rem_ptr, tail_n, dst_final, tmp, hist_p)
+            } else {
+                if full_n > 0 && dst_end != sblk { __raw.memmove(dst_final, src_full, full_n * 8) }
+                if tail_n > 0 { __raw.memcpy(__raw.add(dst_final, full_n * 8), rem_ptr, tail_n * 8) }
+                rt_msd_radix_inplace(dst_final, sz, 16, tmp, 32768)
+            }
+        }
+        b -= 1
+    }
+    __raw.free(scratch)
+    1
+}
+
 fn rt_radix_sort_u64_known(a: Ptr, n: i64, diff_mask: i64) {
     if n <= 32 { rt_ins_sort_u64(a, n); return }
     if diff_mask == 0 { return }
 
     let hi_bit = 63 - __raw.clz64(diff_mask)
-    let scratch_cap: i64 = 65535
     if hi_bit < 22 && n <= 32768 {
         let scratch = __raw.alloc(n * 8)
         rt_lsd_2pass_l1(a, n, scratch)
         __raw.free(scratch)
         return
     }
-
     if hi_bit <= 30 && n >= 4096 {
-        // 128-way L1-resident B=32 (32 KiB) SIMD IPS4o + Zero-Memmove Fused 12+12-bit u16 LSD!
-        // scratch[0..32767] holds the 128 bucket remainder tails; scratch[32768..] holds blk_bkt then 65536-elem tmp!
-        let scratch = __raw.alloc(32768 + 256 + 65536 * 8)
-        let stage_p = __raw.i64_to_ptr((__raw.ptr_to_i64(scratch) + 255) & (-256))
-        let meta = __raw.stack_alloc(6144)
-        let hist_p = __raw.stack_alloc(16384)
-        let bptr = meta
-        let blk_cnt = __raw.add(meta, 1024)
-        let b_start = __raw.add(meta, 2048)
-        let tmp = __raw.add(stage_p, 32768)
-        let max_blks = n >> 5
-        var owned_bkt: i64 = 0
-        var blk_bkt = tmp
-        if max_blks + 1 > 524288 {
-            blk_bkt = __raw.alloc(max_blks + 1)
-            owned_bkt = 1
-        }
-
-        rt_ips4o_classify_128(a, n, stage_p, blk_bkt, meta)
-        rt_ips4o_permute_128(a, blk_bkt, meta)
-        if owned_bkt == 1 { __raw.free(blk_bkt) }
-
-        let sbase = __raw.ptr_to_i64(stage_p)
-        var dst_end = n
-        var b: i64 = 127
-        while b >= 0 {
-            let bo = b * 8
-            let tail_n = (__raw.load64(bptr, bo) - (sbase + (b << 8))) >> 3
-            let full_n = __raw.load64(blk_cnt, bo) << 5
-            let sz = full_n + tail_n
-            dst_end -= sz
-            let sblk = __raw.load64(b_start, bo) << 5
-            let src_full = __raw.add(a, sblk * 8)
-            let rem_ptr = __raw.add(stage_p, b << 8)
-            let dst_final = __raw.add(a, dst_end * 8)
-            if sz == 1 {
-                if tail_n == 1 {
-                    __raw.store64(dst_final, 0, __raw.load64(rem_ptr, 0))
-                } else if dst_end != sblk {
-                    __raw.store64(dst_final, 0, __raw.load64(src_full, 0))
-                }
-            } else if sz > 1 {
-                if sz <= 32 {
-                    if full_n > 0 && dst_end != sblk { __raw.memmove(dst_final, src_full, full_n * 8) }
-                    if tail_n > 0 { __raw.memcpy(__raw.add(dst_final, full_n * 8), rem_ptr, tail_n * 8) }
-                    rt_ins_sort_u64(dst_final, sz)
-                } else if sz <= scratch_cap {
-                    rt_lsd_12_12_fused(src_full, full_n, rem_ptr, tail_n, dst_final, tmp, hist_p)
-                } else {
-                    if full_n > 0 && dst_end != sblk { __raw.memmove(dst_final, src_full, full_n * 8) }
-                    if tail_n > 0 { __raw.memcpy(__raw.add(dst_final, full_n * 8), rem_ptr, tail_n * 8) }
-                    rt_msd_radix_inplace(dst_final, sz, 16, tmp, 32768)
-                }
-            }
-            b -= 1
-        }
-        __raw.free(scratch)
-        return
+        if rt_sort_ips4o_fast31(a, n) == 1 { return }
     }
 
     let scratch = __raw.alloc(32768 * 8)
@@ -2013,22 +2100,23 @@ fn ichor_sort_asc(v: Ptr) {
     let n = __raw.load_hdr64(v, 8)
     if n <= 1 { return }
     let d = __raw.load_hdr_ptr(v, 0)
-    // Early-exit already-sorted check + 4x-unrolled branchless bitmask pre-scan (zero branch mispredicts on random arrays!)
+    // Fast already-sorted check (exits in ~5 ns on unsorted data!)
     let first = __raw.load64(d, 0)
-    var sign_or = first
-    var diff_mask: i64 = 0
     var sorted: i64 = 1
     var prev = first
     var i: i64 = 1
-    while i < n && sorted == 1 {
+    while i < n {
         let x = __raw.load64(d, i * 8)
-        sign_or = sign_or | x
-        diff_mask = diff_mask | (x ^ first)
-        if x < prev { sorted = 0 }
+        if x < prev { sorted = 0; break }
         prev = x
         i += 1
     }
     if sorted == 1 { return }
+    if n >= 4096 && rt_sort_ips4o_fast31(d, n) == 1 { return }
+    // General full-64-bit signed path (negatives or >= 2^31 or small n < 4096)
+    var sign_or = first
+    var diff_mask: i64 = 0
+    i = 1
     let end4 = n - 3
     while i < end4 {
         let p = __raw.add(d, i * 8)
@@ -2706,13 +2794,16 @@ fn rt_json_valid_num_slice(p_in: Ptr, end_p: Ptr) -> i64 {
 }
 
 fn rt_json_is_delim(c: i64) -> i64 {
-    if c == 0 || c == 44 || c == 125 || c == 93 || c == 32 || c == 10 || c == 13 || c == 9 { return 1 }
+    if __raw.ult(c, 64) == 1 {
+        return if ((1 << c) & 0x0000100100002601) != 0 { 1 } else { 0 }
+    }
+    if c == 125 || c == 93 { return 1 }
     0
 }
 
-fn rt_json_scan_leaf(s: Ptr, stk: Ptr, st: Ptr, roffs: Ptr, rcap: i64) -> i64 {
-    // 100% zero-call leaf 64B-chunk SIMDJSON scanner & validator: unlocks ALL 11 x86-64 GPRs!
-    // Returns 0 = done ok, 1 = pause to grow roffs, -1 = syntax error.
+fn rt_json_scan_slow_chunk(s: Ptr, stk: Ptr, st: Ptr, roffs: Ptr) -> i64 {
+    // Full RFC 8259 slow single-chunk handler (invoked only on chunks containing backslash escapes or non-simple-int numbers).
+    // Returns 0 = chunk ok (st updated, pos += 64), 2 = finished EOF ok, -1 = syntax error.
     let masks = __raw.stack_alloc(48)
     let tmp64 = __raw.stack_alloc(64)
     var pos = __raw.load64(st, 0)
@@ -2725,26 +2816,179 @@ fn rt_json_scan_leaf(s: Ptr, stk: Ptr, st: Ptr, roffs: Ptr, rcap: i64) -> i64 {
     var prev_esc = __raw.load64(st, 56)
     var esc_u_rem = __raw.load64(st, 64)
     var prev_scalar = __raw.load64(st, 72)
+    let base_p = __raw.add(s, pos)
+    var scan_p = base_p
+    if (__raw.ptr_to_i64(base_p) & 4095) > 4032 {
+        rt_zero_mem(tmp64, 64)
+        var ci: i64 = 0
+        while ci < 64 {
+            let b = __raw.load8(base_p, ci)
+            __raw.store8(tmp64, ci, b)
+            if b == 0 { break }
+            ci += 1
+        }
+        scan_p = tmp64
+    }
+    __raw.json_scan64(scan_p, masks)
+    var quotes = __raw.load64(masks, 0)
+    var bs = __raw.load64(masks, 8)
+    var ctrl = __raw.load64(masks, 16)
+    var op_m = __raw.load64(masks, 24)
+    var ws_m = __raw.load64(masks, 32)
+    let nuls = __raw.load64(masks, 40)
+    var done: i64 = 0
+    var chunk_len: i64 = 64
+    if nuls != 0 {
+        chunk_len = __raw.ctz64(nuls)
+        done = 1
+        let vm = if chunk_len == 0 { 0 } else { (1 << chunk_len) - 1 }
+        quotes = quotes & vm; bs = bs & vm; ctrl = ctrl & vm; op_m = op_m & vm
+        ws_m = (ws_m & vm) | (~vm)
+    }
+    var unesc_q = quotes
+    if (bs | prev_esc | esc_u_rem) != 0 {
+        var esc_q: i64 = 0
+        var cur_in = prev_in_str & 1
+        var e = prev_esc
+        var urem = esc_u_rem
+        var k: i64 = 0
+        while k < chunk_len {
+            let ch = __raw.load8(base_p, k)
+            if urem > 0 {
+                if rt_json_is_hex(ch) == 0 { return -1 }
+                urem -= 1
+            } else if e == 1 {
+                if cur_in == 1 {
+                    if ch == 34 || ch == 92 || ch == 47 || ch == 98 || ch == 102 || ch == 110 || ch == 114 || ch == 116 {
+                        if ch == 34 { esc_q = esc_q | (1 << k) }
+                    } else if ch == 117 { urem = 4 }
+                    else { return -1 }
+                }
+                e = 0
+            } else {
+                if ch == 34 { cur_in = cur_in ^ 1 }
+                else if ch == 92 && cur_in == 1 { e = 1 }
+            }
+            k += 1
+        }
+        prev_esc = e; esc_u_rem = urem
+        unesc_q = quotes & (~esc_q)
+    }
+    let str_mask = __raw.clmul_ones(unesc_q) ^ prev_in_str
+    prev_in_str = str_mask >> 63
+    if (ctrl & str_mask) != 0 { return -1 }
+    let non_str_op = op_m & (~str_mask)
+    let non_str_ws = ws_m & (~str_mask)
+    let delim = non_str_op | non_str_ws
+    let pseudo = ~(delim | str_mask | unesc_q)
+    let scalar_starts = pseudo & (~((pseudo << 1) | prev_scalar))
+    prev_scalar = __raw.lshr(pseudo, 63)
+    var tokens = non_str_op | (unesc_q & str_mask) | scalar_starts
+    while tokens != 0 {
+        let bit = __raw.ctz64(tokens)
+        tokens = tokens & (tokens - 1)
+        let p = __raw.add(base_p, bit)
+        let ch = __raw.load8(p, 0)
+        if state == 5 {
+            if ch == 44 {
+                if depth == 0 { return -1 }
+                state = if __raw.load8(stk, depth - 1) == 125 { 2 } else { 0 }
+                continue
+            }
+            if depth > 0 && ch == __raw.load8(stk, depth - 1) { depth -= 1; state = 5; continue }
+            return -1
+        }
+        if state != 0 {
+            if state == 3 { if ch != 58 { return -1 }; state = 0; continue }
+            if state == 2 { if ch != 34 { return -1 }; state = 3; continue }
+            if state == 1 {
+                if ch == 125 { depth -= 1; state = 5; continue }
+                if ch != 34 { return -1 }
+                state = 3; continue
+            }
+            if state == 4 {
+                if ch == 93 { depth -= 1; state = 5; continue }
+                state = 0
+            }
+        }
+        if depth <= 1 {
+            if depth == 0 {
+                if root_kind != 0 { return -1 }
+                root_kind = ch; root_ptr = p
+            } else {
+                if root_kind == 91 { __raw.store_ptr(roffs, root_elems * 8, p) }
+                root_elems += 1
+            }
+        }
+        if ch == 34 { state = 5 }
+        else if __raw.ult(ch - 48, 10) == 1 || ch == 45 {
+            let rest_d = __raw.lshr(delim, bit)
+            var ep = __raw.add(p, 1)
+            if rest_d != 0 { ep = __raw.add(p, __raw.ctz64(rest_d)) }
+            else { while rt_json_is_delim(__raw.load8(ep, 0)) == 0 { ep = __raw.add(ep, 1) } }
+            if rt_json_valid_num_slice(p, ep) == 0 { return -1 }
+            state = 5
+        } else if ch == 123 {
+            if depth >= 512 { return -1 }
+            __raw.store8(stk, depth, 125); depth += 1; state = 1
+        } else if ch == 91 {
+            if depth >= 512 { return -1 }
+            __raw.store8(stk, depth, 93); depth += 1; state = 4
+        } else if ch == 116 {
+            if __raw.load8(p, 1) != 114 || __raw.load8(p, 2) != 117 || __raw.load8(p, 3) != 101 || rt_json_is_delim(__raw.load8(p, 4)) == 0 { return -1 }
+            state = 5
+        } else if ch == 102 {
+            if __raw.load8(p, 1) != 97 || __raw.load8(p, 2) != 108 || __raw.load8(p, 3) != 115 || __raw.load8(p, 4) != 101 || rt_json_is_delim(__raw.load8(p, 5)) == 0 { return -1 }
+            state = 5
+        } else if ch == 110 {
+            if __raw.load8(p, 1) != 117 || __raw.load8(p, 2) != 108 || __raw.load8(p, 3) != 108 || rt_json_is_delim(__raw.load8(p, 4)) == 0 { return -1 }
+            state = 5
+        } else { return -1 }
+    }
+    __raw.store64(st, 0, pos + 64)
+    __raw.store64(st, 8, depth)
+    __raw.store64(st, 16, state)
+    __raw.store64(st, 24, root_elems)
+    __raw.store64(st, 32, root_kind)
+    __raw.store_ptr(st, 40, root_ptr)
+    __raw.store64(st, 48, prev_in_str)
+    __raw.store64(st, 56, prev_esc)
+    __raw.store64(st, 64, esc_u_rem)
+    __raw.store64(st, 72, prev_scalar)
+    if done == 1 {
+        if prev_in_str != 0 || prev_esc != 0 || esc_u_rem != 0 || depth != 0 || state != 5 { return -1 }
+        return 2
+    }
+    0
+}
+
+fn rt_json_scan_leaf(s: Ptr, stk: Ptr, st: Ptr, roffs: Ptr, rcap: i64) -> i64 {
+    // Ultra-compact zero-call leaf 64B-chunk SIMDJSON fast scanner (5 params -> zero-spill in 11 x86-64 GPRs!):
+    // Returns 0 = done ok, 1 = pause to grow roffs, 2 = pause for slow RFC 8259 chunk (escape/float/neg), -1 = syntax error.
+    let masks = __raw.stack_alloc(48)
+    let tmp64 = __raw.stack_alloc(64)
+    var pos = __raw.load64(st, 0)
+    var depth = __raw.load64(st, 8)
+    var state = __raw.load64(st, 16)
+    var root_elems = __raw.load64(st, 24)
+    var root_kind = __raw.load64(st, 32)
+    var root_ptr = __raw.load_ptr(st, 40)
+    var prev_in_str = __raw.load64(st, 48)
+    if __raw.load64(st, 56) != 0 || __raw.load64(st, 64) != 0 { return 2 }
+    var prev_scalar = __raw.load64(st, 72)
     var done: i64 = 0
     var failed: i64 = 0
 
     while done == 0 && failed == 0 {
         if root_elems + 64 > rcap {
-            __raw.store64(st, 0, pos)
-            __raw.store64(st, 8, depth)
-            __raw.store64(st, 16, state)
-            __raw.store64(st, 24, root_elems)
-            __raw.store64(st, 32, root_kind)
-            __raw.store_ptr(st, 40, root_ptr)
-            __raw.store64(st, 48, prev_in_str)
-            __raw.store64(st, 56, prev_esc)
-            __raw.store64(st, 64, esc_u_rem)
-            __raw.store64(st, 72, prev_scalar)
+            __raw.store64(st, 0, pos); __raw.store64(st, 8, depth); __raw.store64(st, 16, state)
+            __raw.store64(st, 24, root_elems); __raw.store64(st, 32, root_kind); __raw.store_ptr(st, 40, root_ptr)
+            __raw.store64(st, 48, prev_in_str); __raw.store64(st, 72, prev_scalar)
             return 1
         }
         let base_p = __raw.add(s, pos)
         var scan_p = base_p
-        if (__raw.ptr_to_i64(base_p) & 4095) > 4032 {
+        if (__raw.ptr_to_i64(base_p) & 4095) > 4032 && pos + 64 > __raw.load64(s, -8) {
             rt_zero_mem(tmp64, 64)
             var ci: i64 = 0
             while ci < 64 {
@@ -2762,62 +3006,31 @@ fn rt_json_scan_leaf(s: Ptr, stk: Ptr, st: Ptr, roffs: Ptr, rcap: i64) -> i64 {
         var op_m = __raw.load64(masks, 24)
         var ws_m = __raw.load64(masks, 32)
         let nuls = __raw.load64(masks, 40)
-        var chunk_len: i64 = 64
         if nuls != 0 {
-            chunk_len = __raw.ctz64(nuls)
+            let clen = __raw.ctz64(nuls)
             done = 1
-            let vm = if chunk_len == 0 { 0 } else { (1 << chunk_len) - 1 }
-            quotes = quotes & vm
-            bs = bs & vm
-            ctrl = ctrl & vm
-            op_m = op_m & vm
+            let vm = if clen == 0 { 0 } else { (1 << clen) - 1 }
+            quotes = quotes & vm; bs = bs & vm; ctrl = ctrl & vm; op_m = op_m & vm
             ws_m = (ws_m & vm) | (~vm)
         }
-        var unesc_q = quotes
-        var str_mask = __raw.clmul_ones(unesc_q) ^ prev_in_str
-        if (bs | prev_esc | esc_u_rem) != 0 {
-            var esc_q: i64 = 0
-            var cur_in = prev_in_str & 1
-            var e = prev_esc
-            var urem = esc_u_rem
-            var k: i64 = 0
-            while k < chunk_len {
-                let ch = __raw.load8(base_p, k)
-                if urem > 0 {
-                    if rt_json_is_hex(ch) == 0 { failed = 1; break }
-                    urem -= 1
-                } else if e == 1 {
-                    if cur_in == 1 {
-                        if ch == 34 || ch == 92 || ch == 47 || ch == 98 || ch == 102 || ch == 110 || ch == 114 || ch == 116 {
-                            if ch == 34 { esc_q = esc_q | (1 << k) }
-                        } else if ch == 117 {
-                            urem = 4
-                        } else {
-                            failed = 1; break
-                        }
-                    }
-                    e = 0
-                } else {
-                    if ch == 34 { cur_in = cur_in ^ 1 }
-                    else if ch == 92 && cur_in == 1 { e = 1 }
-                }
-                k += 1
-            }
-            if failed == 1 { break }
-            prev_esc = e
-            esc_u_rem = urem
-            unesc_q = quotes & (~esc_q)
-            str_mask = __raw.clmul_ones(unesc_q) ^ prev_in_str
+        if bs != 0 {
+            __raw.store64(st, 0, pos); __raw.store64(st, 8, depth); __raw.store64(st, 16, state)
+            __raw.store64(st, 24, root_elems); __raw.store64(st, 32, root_kind); __raw.store_ptr(st, 40, root_ptr)
+            __raw.store64(st, 48, prev_in_str); __raw.store64(st, 72, prev_scalar)
+            return 2
         }
-        prev_in_str = str_mask >> 63
+        let str_mask = __raw.clmul_ones(quotes) ^ prev_in_str
+        let next_in_str = str_mask >> 63
         if (ctrl & str_mask) != 0 { failed = 1; break }
         let non_str_op = op_m & (~str_mask)
         let non_str_ws = ws_m & (~str_mask)
-        let delim = non_str_op | non_str_ws
-        let pseudo = ~(delim | str_mask | unesc_q)
+        let pseudo = ~(non_str_op | non_str_ws | str_mask | quotes)
         let scalar_starts = pseudo & (~((pseudo << 1) | prev_scalar))
-        prev_scalar = __raw.lshr(pseudo, 63)
-        var tokens = non_str_op | (unesc_q & str_mask) | scalar_starts
+        let next_scalar = __raw.lshr(pseudo, 63)
+        var tokens = non_str_op | (quotes & str_mask) | scalar_starts
+        // Snapshot pre-chunk state on stack in case any token in this chunk needs slow float/neg fallback (rc=2)
+        let save_depth = depth; let save_state = state; let save_elems = root_elems
+        let save_rkind = root_kind; let save_rptr = root_ptr
 
         while tokens != 0 {
             let bit = __raw.ctz64(tokens)
@@ -2847,11 +3060,7 @@ fn rt_json_scan_leaf(s: Ptr, stk: Ptr, st: Ptr, roffs: Ptr, rcap: i64) -> i64 {
                     }
                     state = 0; continue
                 }
-                if depth > 0 && ch == __raw.load8(stk, depth - 1) {
-                    depth -= 1
-                    state = 5
-                    continue
-                }
+                if depth > 0 && ch == __raw.load8(stk, depth - 1) { depth -= 1; state = 5; continue }
                 failed = 1; break
             }
             if state != 0 {
@@ -2874,36 +3083,37 @@ fn rt_json_scan_leaf(s: Ptr, stk: Ptr, st: Ptr, roffs: Ptr, rcap: i64) -> i64 {
             if depth <= 1 {
                 if depth == 0 {
                     if root_kind != 0 { failed = 1; break }
-                    root_kind = ch
-                    root_ptr = p
+                    root_kind = ch; root_ptr = p
                 } else {
-                    if root_kind == 91 {
-                        __raw.store_ptr(roffs, root_elems * 8, p)
-                    }
+                    if root_kind == 91 { __raw.store_ptr(roffs, root_elems * 8, p) }
                     root_elems += 1
                 }
             }
             if ch == 34 {
                 state = 5
-            } else if __raw.ult(ch - 48, 10) == 1 || ch == 45 {
-                let rest_d = __raw.lshr(delim, bit)
-                var ep = __raw.add(p, 1)
-                if rest_d != 0 {
-                    ep = __raw.add(p, __raw.ctz64(rest_d))
-                } else {
-                    while rt_json_is_delim(__raw.load8(ep, 0)) == 0 { ep = __raw.add(ep, 1) }
-                }
-                if __raw.ult(ch - 49, 9) == 1 {
-                    var q = __raw.add(p, 1)
-                    let eaddr = __raw.ptr_to_i64(ep)
-                    while __raw.ptr_to_i64(q) < eaddr && __raw.ult(__raw.load8(q, 0) - 48, 10) == 1 { q = __raw.add(q, 1) }
-                    if __raw.ptr_to_i64(q) != eaddr {
-                        if rt_json_valid_num_slice(p, ep) == 0 { failed = 1; break }
-                    }
-                } else {
-                    if rt_json_valid_num_slice(p, ep) == 0 { failed = 1; break }
+            } else if ch == 48 {
+                if rt_json_is_delim(__raw.load8(p, 1)) == 0 {
+                    __raw.store64(st, 0, pos); __raw.store64(st, 8, save_depth); __raw.store64(st, 16, save_state)
+                    __raw.store64(st, 24, save_elems); __raw.store64(st, 32, save_rkind); __raw.store_ptr(st, 40, save_rptr)
+                    __raw.store64(st, 48, prev_in_str); __raw.store64(st, 72, prev_scalar)
+                    return 2
                 }
                 state = 5
+            } else if __raw.ult(ch - 49, 9) == 1 {
+                var q = __raw.add(p, 1)
+                while __raw.ult(__raw.load8(q, 0) - 48, 10) == 1 { q = __raw.add(q, 1) }
+                if rt_json_is_delim(__raw.load8(q, 0)) == 0 {
+                    __raw.store64(st, 0, pos); __raw.store64(st, 8, save_depth); __raw.store64(st, 16, save_state)
+                    __raw.store64(st, 24, save_elems); __raw.store64(st, 32, save_rkind); __raw.store_ptr(st, 40, save_rptr)
+                    __raw.store64(st, 48, prev_in_str); __raw.store64(st, 72, prev_scalar)
+                    return 2
+                }
+                state = 5
+            } else if ch == 45 {
+                __raw.store64(st, 0, pos); __raw.store64(st, 8, save_depth); __raw.store64(st, 16, save_state)
+                __raw.store64(st, 24, save_elems); __raw.store64(st, 32, save_rkind); __raw.store_ptr(st, 40, save_rptr)
+                __raw.store64(st, 48, prev_in_str); __raw.store64(st, 72, prev_scalar)
+                return 2
             } else if ch == 123 {
                 if depth >= 512 { failed = 1; break }
                 __raw.store8(stk, depth, 125)
@@ -2926,21 +3136,21 @@ fn rt_json_scan_leaf(s: Ptr, stk: Ptr, st: Ptr, roffs: Ptr, rcap: i64) -> i64 {
                 depth += 1
                 state = 4
             } else if ch == 116 {
-                if bit + 4 < chunk_len {
+                if done == 0 && bit <= 58 {
                     if __raw.load32_u(p, 0) != 0x65757274 || rt_json_is_delim(__raw.load8(p, 4)) == 0 { failed = 1; break }
                 } else {
                     if __raw.load8(p, 1) != 114 || __raw.load8(p, 2) != 117 || __raw.load8(p, 3) != 101 || rt_json_is_delim(__raw.load8(p, 4)) == 0 { failed = 1; break }
                 }
                 state = 5
             } else if ch == 102 {
-                if bit + 5 < chunk_len {
+                if done == 0 && bit <= 58 {
                     if __raw.load32_u(p, 0) != 0x736c6166 || __raw.load8(p, 4) != 101 || rt_json_is_delim(__raw.load8(p, 5)) == 0 { failed = 1; break }
                 } else {
                     if __raw.load8(p, 1) != 97 || __raw.load8(p, 2) != 108 || __raw.load8(p, 3) != 115 || __raw.load8(p, 4) != 101 || rt_json_is_delim(__raw.load8(p, 5)) == 0 { failed = 1; break }
                 }
                 state = 5
             } else if ch == 110 {
-                if bit + 4 < chunk_len {
+                if done == 0 && bit <= 58 {
                     if __raw.load32_u(p, 0) != 0x6c6c756e || rt_json_is_delim(__raw.load8(p, 4)) == 0 { failed = 1; break }
                 } else {
                     if __raw.load8(p, 1) != 117 || __raw.load8(p, 2) != 108 || __raw.load8(p, 3) != 108 || rt_json_is_delim(__raw.load8(p, 4)) == 0 { failed = 1; break }
@@ -2950,36 +3160,41 @@ fn rt_json_scan_leaf(s: Ptr, stk: Ptr, st: Ptr, roffs: Ptr, rcap: i64) -> i64 {
                 failed = 1; break
             }
         }
+        prev_in_str = next_in_str
+        prev_scalar = next_scalar
         pos += 64
     }
 
-    __raw.store64(st, 0, pos)
-    __raw.store64(st, 8, depth)
-    __raw.store64(st, 16, state)
-    __raw.store64(st, 24, root_elems)
-    __raw.store64(st, 32, root_kind)
-    __raw.store_ptr(st, 40, root_ptr)
-    __raw.store64(st, 48, prev_in_str)
-    __raw.store64(st, 56, prev_esc)
-    __raw.store64(st, 64, esc_u_rem)
-    __raw.store64(st, 72, prev_scalar)
-    if failed == 1 || prev_in_str != 0 || prev_esc != 0 || esc_u_rem != 0 || depth != 0 || state != 5 { return -1 }
+    __raw.store64(st, 0, pos); __raw.store64(st, 8, depth); __raw.store64(st, 16, state)
+    __raw.store64(st, 24, root_elems); __raw.store64(st, 32, root_kind); __raw.store_ptr(st, 40, root_ptr)
+    __raw.store64(st, 48, prev_in_str); __raw.store64(st, 72, prev_scalar)
+    if failed == 1 || prev_in_str != 0 || depth != 0 || state != 5 { return -1 }
     0
 }
 
 fn rt_json_parse_arm64(s: Ptr, doc: Ptr) {
+    let slen = ichor_str_len(s)
     var rcap: i64 = 4096
+    if slen > 0 {
+        let est = __raw.lshr(slen, 6) + 256
+        if est > rcap { rcap = est }
+    }
     var roffs = __raw.alloc(rcap * 8)
     let stk = __raw.stack_alloc(512)
     let st = __raw.stack_alloc(80)
     rt_zero_mem(st, 80)
     __raw.store_ptr(st, 40, s)
     var rc: i64 = 1
-    while rc == 1 {
+    while rc == 1 || rc == 2 {
         rc = rt_json_scan_leaf(s, stk, st, roffs, rcap)
         if rc == 1 {
             rcap = rcap * 4
             roffs = __raw.realloc(roffs, rcap * 8)
+        } else if rc == 2 {
+            let sc = rt_json_scan_slow_chunk(s, stk, st, roffs)
+            if sc == 0 { rc = 2 }
+            else if sc == 2 { rc = 0 }
+            else { rc = -1 }
         }
     }
     if rc != 0 {
