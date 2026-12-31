@@ -92,26 +92,33 @@ fn is_bulk_arg_op_x64(op: i64) -> i64 {
        (op >= MOP_VEC_SUM_I64 && op <= MOP_VEC_ESCAPE_F64) ||
        op == MOP_BYTES_COUNT_SUM_EQ || op == MOP_BYTES_STRIDE_FILL ||
        op == MOP_VEC_NBODY_PAIRS || op == MOP_IPS4O_PERMUTE128 ||
-       op == MOP_VEC_NBODY_KICK || op == MOP_VEC_NBODY_STEPS {
+       op == MOP_VEC_NBODY_KICK || op == MOP_VEC_NBODY_STEPS || op == MOP_VEC_SPECTRAL_ROWS {
         return 1
     }
     0
 }
 
-// Fast cached runtime AVX2 + FMA3 (+ optional POPCNT) probe:
-// 1 L1-cached load + branch (~0.3 ns) after first probe; preserves RBX, R8, R9, R10, RSI, RDI, R12..R15.
-// Returns patch offset of JCC (XCC_L) that branches when CPU lacks AVX2+FMA3 (+ POPCNT if need_popcnt==1).
-fn x64_emit_check_avx2(code: Bytes, avx2_cache_off: i64, need_popcnt: i64) -> i64 {
+// Fast cached runtime CPU feature probe:
+// Cache word bitmask (non-zero once probed):
+//   bit 0 (0x01): probed sentinel
+//   bit 1 (0x02): AVX2 + FMA3 + BMI1 + BMI2 + PCLMUL (XCR0 & 0x06 == 0x06)
+//   bit 2 (0x04): POPCNT
+//   bit 3 (0x08): AVX-512F + DQ + BW + VL (XCR0 & 0xE6 == 0xE6)
+//   bit 4 (0x10): AVX-512 VBMI
+//   bit 5 (0x20): AVX-512 VPCLMULQDQ
+// Preserves ALL allocatable GPRs (RBX, RCX, RDX, R8, R9, R10, RSI, RDI, R12..R15); touches ONLY RAX & R11!
+// Returns patch offset of JCC (XCC_NE) taken when (cached_mask & req_mask) != req_mask.
+fn x64_emit_check_feat(code: Bytes, avx2_cache_off: i64, req_mask: i64, wid: i64) -> i64 {
     let roff0 = x64.lea_rip_rel32(code, X64_R11, 0)
-    obj.add_reloc(REL_X64_LEA_DATA, roff0, X64_R11, "", avx2_cache_off)
+    obj.w_add_reloc(wid, REL_X64_LEA_DATA, roff0, X64_R11, "", avx2_cache_off)
     x64.mov_rm64(code, X64_RAX, X64_R11, 0)
     x64.test_rr(code, X64_RAX, X64_RAX)
     let j_cached = x64.jcc_rel32(code, XCC_NE, 0)
-    // Cold one-time probe: sets RAX = 1 (no AVX2+FMA), 2 (AVX2+FMA), or 3 (AVX2+FMA+POPCNT)
-    // Preserves ALL allocatable GPRs (RBX, RCX, RDX); only touches scratch RAX and R11!
+    // Cold one-time probe
     x64.push_r(code, X64_RBX)
     x64.push_r(code, X64_RCX)
     x64.push_r(code, X64_RDX)
+    x64.push_r(code, X64_R8)
     x64.mov_ri64(code, X64_R11, 1)
     x64.xor_rr(code, X64_RAX, X64_RAX)
     x64.cpuid(code)
@@ -120,44 +127,105 @@ fn x64_emit_check_avx2(code: Bytes, avx2_cache_off: i64, need_popcnt: i64) -> i6
     x64.mov_ri64(code, X64_RAX, 1)
     x64.xor_rr(code, X64_RCX, X64_RCX)
     x64.cpuid(code)
-    x64.mov32_rr(code, X64_RDX, X64_RCX)
-    x64.mov32_rr(code, X64_RAX, X64_RDX)
+    x64.mov32_rr(code, X64_R8, X64_RCX)
+    // POPCNT (bit 23)
+    x64.mov32_rr(code, X64_RAX, X64_R8)
+    x64.and_ri32(code, X64_RAX, 0x00800000)
+    x64.test_rr(code, X64_RAX, X64_RAX)
+    let j_nopop = x64.jcc_rel32(code, XCC_E, 0)
+    x64.or_ri32(code, X64_R11, 4)
+    x64.patch32(code, j_nopop, code.len() - (j_nopop + 4))
+    // OSXSAVE + AVX + FMA + PCLMUL
+    x64.mov32_rr(code, X64_RAX, X64_R8)
     x64.and_ri32(code, X64_RAX, 0x18001002)
     x64.cmp_ri32(code, X64_RAX, 0x18001002)
     let j_no1 = x64.jcc_rel32(code, XCC_NE, 0)
-    x64.push_r(code, X64_RDX)
     x64.xor_rr(code, X64_RCX, X64_RCX)
     x64.xgetbv(code)
-    x64.pop_r(code, X64_RDX)
+    x64.mov32_rr(code, X64_R8, X64_RAX)
     x64.and_ri32(code, X64_RAX, 6)
     x64.cmp_ri32(code, X64_RAX, 6)
     let j_no2 = x64.jcc_rel32(code, XCC_NE, 0)
-    x64.push_r(code, X64_RDX)
     x64.mov_ri64(code, X64_RAX, 7)
     x64.xor_rr(code, X64_RCX, X64_RCX)
     x64.cpuid(code)
-    x64.pop_r(code, X64_RDX)
-    x64.and_ri32(code, X64_RBX, 0x128)
-    x64.cmp_ri32(code, X64_RBX, 0x128)
+    // AVX2 + BMI1 + BMI2
+    x64.mov32_rr(code, X64_RAX, X64_RBX)
+    x64.and_ri32(code, X64_RAX, 0x128)
+    x64.cmp_ri32(code, X64_RAX, 0x128)
     let j_no3 = x64.jcc_rel32(code, XCC_NE, 0)
-    x64.shr_i(code, X64_RDX, 23)
-    x64.and_ri32(code, X64_RDX, 1)
-    x64.lea_m(code, X64_R11, X64_RDX, 2)
+    x64.or_ri32(code, X64_R11, 2)
+    // AVX-512 OS state (XCR0 & 0xE6 == 0xE6) + AVX-512F/DQ/BW/VL (EBX >> 16 & 0xC003 == 0xC003)
+    x64.mov32_rr(code, X64_RAX, X64_R8)
+    x64.and_ri32(code, X64_RAX, 0xE6)
+    x64.cmp_ri32(code, X64_RAX, 0xE6)
+    let j_no512a = x64.jcc_rel32(code, XCC_NE, 0)
+    x64.mov32_rr(code, X64_RAX, X64_RBX)
+    x64.shr_i(code, X64_RAX, 16)
+    x64.and_ri32(code, X64_RAX, 0xC003)
+    x64.cmp_ri32(code, X64_RAX, 0xC003)
+    let j_no512b = x64.jcc_rel32(code, XCC_NE, 0)
+    x64.or_ri32(code, X64_R11, 8)
+    // AVX-512 VBMI (ECX bit 1)
+    x64.mov32_rr(code, X64_RAX, X64_RCX)
+    x64.and_ri32(code, X64_RAX, 2)
+    x64.test_rr(code, X64_RAX, X64_RAX)
+    let j_novbmi = x64.jcc_rel32(code, XCC_E, 0)
+    x64.or_ri32(code, X64_R11, 16)
+    x64.patch32(code, j_novbmi, code.len() - (j_novbmi + 4))
+    // AVX-512 VPCLMULQDQ (ECX bit 10)
+    x64.mov32_rr(code, X64_RAX, X64_RCX)
+    x64.and_ri32(code, X64_RAX, 0x400)
+    x64.test_rr(code, X64_RAX, X64_RAX)
+    let j_novpcl = x64.jcc_rel32(code, XCC_E, 0)
+    x64.or_ri32(code, X64_R11, 32)
     let lbl_store = code.len()
     x64.patch32(code, j_no0, lbl_store - (j_no0 + 4))
     x64.patch32(code, j_no1, lbl_store - (j_no1 + 4))
     x64.patch32(code, j_no2, lbl_store - (j_no2 + 4))
     x64.patch32(code, j_no3, lbl_store - (j_no3 + 4))
+    x64.patch32(code, j_no512a, lbl_store - (j_no512a + 4))
+    x64.patch32(code, j_no512b, lbl_store - (j_no512b + 4))
+    x64.patch32(code, j_novpcl, lbl_store - (j_novpcl + 4))
+    x64.pop_r(code, X64_R8)
     x64.pop_r(code, X64_RDX)
     x64.pop_r(code, X64_RCX)
     x64.pop_r(code, X64_RBX)
     x64.mov_rr(code, X64_RAX, X64_R11)
     let roff1 = x64.lea_rip_rel32(code, X64_R11, 0)
-    obj.add_reloc(REL_X64_LEA_DATA, roff1, X64_R11, "", avx2_cache_off)
+    obj.w_add_reloc(wid, REL_X64_LEA_DATA, roff1, X64_R11, "", avx2_cache_off)
     x64.mov_mr64(code, X64_R11, 0, X64_RAX)
     x64.patch32(code, j_cached, code.len() - (j_cached + 4))
-    x64.cmp_ri32(code, X64_RAX, if need_popcnt == 1 { 3 } else { 2 })
-    x64.jcc_rel32(code, XCC_L, 0)
+    x64.and_ri32(code, X64_RAX, req_mask)
+    x64.cmp_ri32(code, X64_RAX, req_mask)
+    x64.jcc_rel32(code, XCC_NE, 0)
+}
+
+fn x64_emit_check_avx2(code: Bytes, avx2_cache_off: i64, need_popcnt: i64, wid: i64) -> i64 {
+    x64_emit_check_feat(code, avx2_cache_off, if need_popcnt == 1 { 6 } else { 2 }, wid)
+}
+
+fn x64_load_zmm_const128(code: Bytes, dst_z: i64, lo64: i64, hi64: i64) {
+    x64.mov_ri64(code, X64_RAX, lo64)
+    x64.vmovq_x_gpr(code, dst_z, X64_RAX)
+    x64.mov_ri64(code, X64_RAX, hi64)
+    x64.vpinsrq_x(code, dst_z, dst_z, X64_RAX, 1)
+    x64.vshufi64x2_z(code, dst_z, dst_z, dst_z, 0)
+}
+
+fn x64_load_zmm_bcast8(code: Bytes, dst_z: i64, bval: i64) {
+    x64.mov_ri64(code, X64_RAX, bval & 255)
+    x64.vpbroadcastb_zr(code, dst_z, X64_RAX)
+}
+
+fn x64_load_zmm_bcast32(code: Bytes, dst_z: i64, dval: i64) {
+    x64.mov_ri64(code, X64_RAX, dval & 0xFFFFFFFF)
+    x64.vpbroadcastd_zr(code, dst_z, X64_RAX)
+}
+
+fn x64_load_zmm_bcast64(code: Bytes, dst_z: i64, qval: i64) {
+    x64.mov_ri64(code, X64_RAX, qval)
+    x64.vpbroadcastq_zr(code, dst_z, X64_RAX)
 }
 
 // Helper: load 128-bit constant (lo64, hi64) duplicated into both lanes of YMM register using RAX scratch
@@ -256,38 +324,36 @@ fn store_gpr(code: Bytes, src_reg: i64, vr: i64, vloc: Vec[i64], spills_base_dis
     }
 }
 
-static mut g_use_avx_fp: i64 = 0
-
-fn load_fpr(code: Bytes, dst_xmm: i64, vr: i64, vloc: Vec[i64], spills_base_disp: i64) -> i64 {
+fn load_fpr(code: Bytes, dst_xmm: i64, vr: i64, vloc: Vec[i64], spills_base_disp: i64, use_avx_fp: i64) -> i64 {
     let loc = vloc[vr]
     if loc >= 0 { return loc }
     let sidx = -1 - loc
-    if g_use_avx_fp == 1 { x64.vmovsd_xm(code, dst_xmm, X64_RBP, spill_disp(sidx, spills_base_disp)) }
+    if use_avx_fp == 1 { x64.vmovsd_xm(code, dst_xmm, X64_RBP, spill_disp(sidx, spills_base_disp)) }
     else { x64.movsd_rm(code, dst_xmm, X64_RBP, spill_disp(sidx, spills_base_disp)) }
     dst_xmm
 }
 
-fn load_fpr_into(code: Bytes, dst_xmm: i64, vr: i64, vloc: Vec[i64], spills_base_disp: i64) {
+fn load_fpr_into(code: Bytes, dst_xmm: i64, vr: i64, vloc: Vec[i64], spills_base_disp: i64, use_avx_fp: i64) {
     let loc = vloc[vr]
     if loc >= 0 {
-        if g_use_avx_fp == 1 { x64.vmovapd_x(code, dst_xmm, loc) }
+        if use_avx_fp == 1 { x64.vmovapd_x(code, dst_xmm, loc) }
         else { x64.movsd_rr(code, dst_xmm, loc) }
     } else {
         let sidx = -1 - loc
-        if g_use_avx_fp == 1 { x64.vmovsd_xm(code, dst_xmm, X64_RBP, spill_disp(sidx, spills_base_disp)) }
+        if use_avx_fp == 1 { x64.vmovsd_xm(code, dst_xmm, X64_RBP, spill_disp(sidx, spills_base_disp)) }
         else { x64.movsd_rm(code, dst_xmm, X64_RBP, spill_disp(sidx, spills_base_disp)) }
     }
 }
 
-fn store_fpr(code: Bytes, src_xmm: i64, vr: i64, vloc: Vec[i64], spills_base_disp: i64) {
+fn store_fpr(code: Bytes, src_xmm: i64, vr: i64, vloc: Vec[i64], spills_base_disp: i64, use_avx_fp: i64) {
     if vr < 0 { return }
     let loc = vloc[vr]
     if loc >= 0 {
-        if g_use_avx_fp == 1 { x64.vmovapd_x(code, loc, src_xmm) }
+        if use_avx_fp == 1 { x64.vmovapd_x(code, loc, src_xmm) }
         else { x64.movsd_rr(code, loc, src_xmm) }
     } else {
         let sidx = -1 - loc
-        if g_use_avx_fp == 1 { x64.vmovsd_mx(code, X64_RBP, spill_disp(sidx, spills_base_disp), src_xmm) }
+        if use_avx_fp == 1 { x64.vmovsd_mx(code, X64_RBP, spill_disp(sidx, spills_base_disp), src_xmm) }
         else { x64.movsd_mr(code, X64_RBP, spill_disp(sidx, spills_base_disp), src_xmm) }
     }
 }
@@ -331,33 +397,25 @@ fn reg_slot_free_x64(pr: i64, lo: i64, hi: i64, ps_reg: Vec[i64], ps_lo: Vec[i64
     1
 }
 
-fn span_hits_pos_x64(lo: i64, hi: i64, positions: Vec[i64]) -> i64 {
-    var i: i64 = 0
-    while i < positions.len() {
-        let p = positions[i]
-        if lo < p && p < hi { return 1 }
-        i += 1
-    }
+fn span_hits_pos_x64(lo: i64, hi: i64, pref: Vec[i64]) -> i64 {
+    if hi <= lo + 1 { return 0 }
+    if pref[hi] > pref[lo + 1] { return 1 }
     0
 }
 
-fn slot_hits_pos_x64(lo: i64, hi: i64, positions: Vec[i64]) -> i64 {
-    var i: i64 = 0
-    while i < positions.len() {
-        let p = positions[i]
-        if lo <= p && p <= hi { return 1 }
-        i += 1
-    }
+fn slot_hits_pos_x64(lo: i64, hi: i64, pref: Vec[i64]) -> i64 {
+    if hi < lo { return 0 }
+    if pref[hi + 1] > pref[lo] { return 1 }
     0
 }
 
-fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
+fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64, wid: i64) {
     let is_win = if target_os == 3 { 1 } else { 0 }
-    let code = obj.code_buf()
-    obj.align_code(16)
+    let code = obj.w_code_buf(wid)
+    obj.w_align_code(wid, 16)
     let fn_start = code.len()
     let fname = mir.fn_name(fid)
-    obj.define_fn_loc(fname, fn_start, mir.fn_loc(fid))
+    obj.w_define_fn_loc(wid, fname, fn_start, mir.fn_loc(fid))
 
     let ioff = mir.fn_inst_off(fid)
     let ilen = mir.fn_inst_len(fid)
@@ -518,54 +576,87 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
     v = 0
     while v < nv { v_raw_lu.push(last_use[v]); v += 1 }
 
-    // Loop back-edge liveness extension & loop-header detection
-    var changed: i64 = 1
-    var iters: i64 = 0
-    while changed == 1 && iters < 8 {
-        changed = 0
-        iters += 1
-        k = 0
-        while k < ilen {
-            let idx = ioff + k
-            let op = mir.inst_op(idx)
-            var t0: i64 = -1
-            var t1: i64 = -1
-            if op == MOP_JMP { t0 = mir.inst_imm(idx) }
-            else if op == MOP_BR { t0 = mir.inst_b(idx); t1 = mir.inst_c(idx) }
-            else if op == MOP_BR_CMP || op == MOP_BR_FCMP { t0 = mir.inst_aoff(idx); t1 = mir.inst_alen(idx) }
-            var ti: i64 = 0
-            while ti < 2 {
-                let lid = if ti == 0 { t0 } else { t1 }
-                if lid >= 0 && lid < nlbls {
-                    let lp = lbl_pos[lid]
-                    if lp < k {
-                        is_loop_hdr[lid] = 1
-                        v = 0
-                        while v < nv {
-                            if def_pos[v] < lp && last_use[v] >= lp && last_use[v] < k {
-                                last_use[v] = k
-                                changed = 1
-                            }
-                            v += 1
-                        }
+    // Pre-collect actual loop back-edges once & extend liveness in O(backedges * nv) instead of scanning all ilen x 8
+    var be_lp = Vec.with_capacity(32)
+    var be_k = Vec.with_capacity(32)
+    k = 0
+    while k < ilen {
+        let idx = ioff + k
+        let op = mir.inst_op(idx)
+        var t0: i64 = -1
+        var t1: i64 = -1
+        if op == MOP_JMP { t0 = mir.inst_imm(idx) }
+        else if op == MOP_BR { t0 = mir.inst_b(idx); t1 = mir.inst_c(idx) }
+        else if op == MOP_BR_CMP || op == MOP_BR_FCMP { t0 = mir.inst_aoff(idx); t1 = mir.inst_alen(idx) }
+        if t0 >= 0 && t0 < nlbls && lbl_pos[t0] < k {
+            is_loop_hdr[t0] = 1
+            be_lp.push(lbl_pos[t0]); be_k.push(k)
+        }
+        if t1 >= 0 && t1 < nlbls && lbl_pos[t1] < k {
+            is_loop_hdr[t1] = 1
+            be_lp.push(lbl_pos[t1]); be_k.push(k)
+        }
+        k += 1
+    }
+    if be_lp.len() > 0 {
+        var changed: i64 = 1
+        var iters: i64 = 0
+        while changed == 1 && iters < 8 {
+            changed = 0
+            iters += 1
+            var bi0: i64 = 0
+            while bi0 < be_lp.len() {
+                let lp = be_lp[bi0]
+                let bk = be_k[bi0]
+                v = 0
+                while v < nv {
+                    if def_pos[v] < lp && last_use[v] >= lp && last_use[v] < bk {
+                        last_use[v] = bk
+                        changed = 1
                     }
+                    v += 1
                 }
-                ti += 1
+                bi0 += 1
             }
-            k += 1
         }
     }
 
-    // Mark vregs crossing any call
+    // Build O(1) prefix-sum tables for call/rcx/rdx/xmm clobber positions (eliminates O(calls * nv) blowup!)
+    var call_pref = Vec.with_capacity(ilen + 2)
+    var rcx_pref = Vec.with_capacity(ilen + 2)
+    var rdx_pref = Vec.with_capacity(ilen + 2)
+    var xmm_pref = Vec.with_capacity(ilen + 2)
+    var pk: i64 = 0
+    while pk <= ilen {
+        call_pref.push(0); rcx_pref.push(0); rdx_pref.push(0); xmm_pref.push(0)
+        pk += 1
+    }
     var ci: i64 = 0
-    while ci < call_positions.len() {
-        let cp = call_positions[ci]
+    while ci < call_positions.len() { call_pref[call_positions[ci] + 1] = call_pref[call_positions[ci] + 1] + 1; ci += 1 }
+    ci = 0
+    while ci < rcx_positions.len() { rcx_pref[rcx_positions[ci] + 1] = rcx_pref[rcx_positions[ci] + 1] + 1; ci += 1 }
+    ci = 0
+    while ci < rdx_positions.len() { rdx_pref[rdx_positions[ci] + 1] = rdx_pref[rdx_positions[ci] + 1] + 1; ci += 1 }
+    ci = 0
+    while ci < xmm_clobber_positions.len() { xmm_pref[xmm_clobber_positions[ci] + 1] = xmm_pref[xmm_clobber_positions[ci] + 1] + 1; ci += 1 }
+    pk = 1
+    while pk <= ilen {
+        call_pref[pk] = call_pref[pk] + call_pref[pk - 1]
+        rcx_pref[pk] = rcx_pref[pk] + rcx_pref[pk - 1]
+        rdx_pref[pk] = rdx_pref[pk] + rdx_pref[pk - 1]
+        xmm_pref[pk] = xmm_pref[pk] + xmm_pref[pk - 1]
+        pk += 1
+    }
+
+    // Mark vregs crossing any call in O(nv) using call_pref!
+    if call_positions.len() > 0 {
         v = 0
         while v < nv {
-            if def_pos[v] < cp && last_use[v] > cp { cross_call[v] = 1 }
+            let dp = def_pos[v]
+            let lu = last_use[v]
+            if lu > dp + 1 && call_pref[lu] > call_pref[dp + 1] { cross_call[v] = 1 }
             v += 1
         }
-        ci += 1
     }
 
     // 2. Linear-scan register allocation (up to 11 GPRs: 5 callee-saved + 6 caller-saved incl. RCX/RDX when clobber-free!)
@@ -692,7 +783,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
                     let lu0 = last_use[pd]
                     if pty == MTY_F64 {
                         let in_x = p_in_num[pidx]
-                        if span_hits_pos_x64(dp0, lu0, xmm_clobber_positions) == 0 {
+                        if span_hits_pos_x64(dp0, lu0, xmm_pref) == 0 {
                             vloc[pd] = in_x
                             xmm_used[in_x] = 1
                             ps_xmm_reg.push(in_x); ps_xmm_lo.push(0); ps_xmm_hi.push(lu0)
@@ -700,8 +791,8 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
                     } else {
                         let in_r = arg_gpr_os(p_in_num[pidx], 0)
                         var clob: i64 = 0
-                        if in_r == X64_RCX && span_hits_pos_x64(dp0, lu0, rcx_positions) == 1 { clob = 1 }
-                        if in_r == X64_RDX && span_hits_pos_x64(dp0, lu0, rdx_positions) == 1 { clob = 1 }
+                        if in_r == X64_RCX && span_hits_pos_x64(dp0, lu0, rcx_pref) == 1 { clob = 1 }
+                        if in_r == X64_RDX && span_hits_pos_x64(dp0, lu0, rdx_pref) == 1 { clob = 1 }
                         if clob == 0 {
                             vloc[pd] = in_r
                             gpr_used[in_r] = 1
@@ -832,48 +923,37 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
         }
         k += 1
     }
-    // Extend slot spans across loop back-edges & compute per-slot call-crossing!
-    var sc_chg: i64 = 1
-    var sc_it: i64 = 0
-    while sc_chg == 1 && sc_it < 4 {
-        sc_chg = 0
-        sc_it += 1
-        k = 0
-        while k < ilen {
-            let idx = ioff + k
-            let op = mir.inst_op(idx)
-            var t0: i64 = -1; var t1: i64 = -1
-            if op == MOP_JMP { t0 = mir.inst_imm(idx) }
-            else if op == MOP_BR { t0 = mir.inst_b(idx); t1 = mir.inst_c(idx) }
-            else if op == MOP_BR_CMP || op == MOP_BR_FCMP { t0 = mir.inst_aoff(idx); t1 = mir.inst_alen(idx) }
-            var ti: i64 = 0
-            while ti < 2 {
-                let lid = if ti == 0 { t0 } else { t1 }
-                if lid >= 0 && lid < nlbls && lbl_pos[lid] < k {
-                    let lp = lbl_pos[lid]
-                    s0 = 0
-                    while s0 < nslots {
-                        if slot_last[s0] >= lp && slot_first[s0] <= k {
-                            if lp < slot_first[s0] { slot_first[s0] = lp; sc_chg = 1 }
-                            if k > slot_last[s0] { slot_last[s0] = k; sc_chg = 1 }
-                        }
-                        s0 += 1
+    // Extend slot spans across pre-collected loop back-edges & compute per-slot call-crossing in O(nslots)!
+    if be_lp.len() > 0 {
+        var sc_chg: i64 = 1
+        var sc_it: i64 = 0
+        while sc_chg == 1 && sc_it < 4 {
+            sc_chg = 0
+            sc_it += 1
+            var bi0: i64 = 0
+            while bi0 < be_lp.len() {
+                let lp = be_lp[bi0]
+                let bk = be_k[bi0]
+                s0 = 0
+                while s0 < nslots {
+                    if slot_last[s0] >= lp && slot_first[s0] <= bk {
+                        if lp < slot_first[s0] { slot_first[s0] = lp; sc_chg = 1 }
+                        if bk > slot_last[s0] { slot_last[s0] = bk; sc_chg = 1 }
                     }
+                    s0 += 1
                 }
-                ti += 1
+                bi0 += 1
             }
-            k += 1
         }
     }
-    ci = 0
-    while ci < call_positions.len() {
-        let cp = call_positions[ci]
+    if call_positions.len() > 0 {
         s0 = 0
         while s0 < nslots {
-            if slot_first[s0] <= cp && cp <= slot_last[s0] { slot_cross[s0] = 1 }
+            if slot_last[s0] >= slot_first[s0] && call_pref[slot_last[s0] + 1] > call_pref[slot_first[s0]] {
+                slot_cross[s0] = 1
+            }
             s0 += 1
         }
-        ci += 1
     }
 
     // Promote hot mutable GPR slots greedily by weight using interval-aware reuse across non-overlapping spans!
@@ -917,8 +997,8 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
                 while pgi < gpr_promo_cs.len() {
                     let pr = gpr_promo_cs[pgi]
                     var ok_r: i64 = 1
-                    if pr == X64_RCX && slot_hits_pos_x64(slo, shi, rcx_positions) == 1 { ok_r = 0 }
-                    if pr == X64_RDX && slot_hits_pos_x64(slo, shi, rdx_positions) == 1 { ok_r = 0 }
+                    if pr == X64_RCX && slot_hits_pos_x64(slo, shi, rcx_pref) == 1 { ok_r = 0 }
+                    if pr == X64_RDX && slot_hits_pos_x64(slo, shi, rdx_pref) == 1 { ok_r = 0 }
                     if ok_r == 1 && reg_slot_free_x64(pr, slo, shi, ps_gpr_reg, ps_gpr_lo, ps_gpr_hi) == 1 {
                         picked_sr = pr; break
                     }
@@ -968,7 +1048,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
         let slo = slot_first[best_s]
         let shi = slot_last[best_s]
         var picked_xf: i64 = -1
-        if slot_hits_pos_x64(slo, shi, xmm_clobber_positions) == 0 || (is_win == 1 && has_simd_bulk == 0) {
+        if slot_hits_pos_x64(slo, shi, xmm_pref) == 0 || (is_win == 1 && has_simd_bulk == 0) {
             var pfi: i64 = 0
             while pfi < xmm_promo.len() {
                 let pr = xmm_promo[pfi]
@@ -1060,7 +1140,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
         let v_sc = (v_weight[v] * 64) / (lu - dp + 1)
         var picked: i64 = -1
         if vty == MTY_F64 {
-            if cc == 0 && is_p == 0 && span_hits_pos_x64(dp, lu, xmm_clobber_positions) == 0 {
+            if cc == 0 && is_p == 0 && span_hits_pos_x64(dp, lu, xmm_pref) == 0 {
                 // In-place FMA dest coalescing: reuse dying accumulator `c` directly so vfmadd231sd needs ZERO vmovapd!
                 let dop = mir.inst_op(ioff + dp)
                 if dop == MOP_FMADD || dop == MOP_FNMSUB {
@@ -1074,7 +1154,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
                     }
                 }
             }
-            if picked < 0 && cc == 0 && span_hits_pos_x64(dp, lu, xmm_clobber_positions) == 0 {
+            if picked < 0 && cc == 0 && span_hits_pos_x64(dp, lu, xmm_pref) == 0 {
                 var pi: i64 = 0
                 while pi < xmm_caller.len() {
                     let pr = xmm_caller[pi]
@@ -1095,7 +1175,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
                     pi += 1
                 }
             }
-            if picked < 0 && cc == 0 && span_hits_pos_x64(dp, lu, xmm_clobber_positions) == 0 {
+            if picked < 0 && cc == 0 && span_hits_pos_x64(dp, lu, xmm_pref) == 0 {
                 // Poletto-Sarkar density eviction for XMM registers
                 var ev_r: i64 = -1
                 var ev_sc: i64 = v_sc + 1
@@ -1129,8 +1209,8 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
                     let pr = gpr_caller[pi]
                     var clob: i64 = 0
                     if is_p == 1 && is_in_param_gpr[pr] == 1 { clob = 1 }
-                    if pr == X64_RCX && span_hits_pos_x64(dp, lu, rcx_positions) == 1 { clob = 1 }
-                    if pr == X64_RDX && span_hits_pos_x64(dp, lu, rdx_positions) == 1 { clob = 1 }
+                    if pr == X64_RCX && span_hits_pos_x64(dp, lu, rcx_pref) == 1 { clob = 1 }
+                    if pr == X64_RDX && span_hits_pos_x64(dp, lu, rdx_pref) == 1 { clob = 1 }
                     if clob == 0 && gpr_busy[pr] < dp &&
                        reg_slot_free_x64(pr, dp, lu, ps_gpr_reg, ps_gpr_lo, ps_gpr_hi) == 1 {
                         picked = pr; break
@@ -1159,8 +1239,8 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
                         let pr = gpr_caller[pi]
                         let vic = gpr_owner[pr]
                         var clob: i64 = 0
-                        if pr == X64_RCX && span_hits_pos_x64(dp, lu, rcx_positions) == 1 { clob = 1 }
-                        if pr == X64_RDX && span_hits_pos_x64(dp, lu, rdx_positions) == 1 { clob = 1 }
+                        if pr == X64_RCX && span_hits_pos_x64(dp, lu, rcx_pref) == 1 { clob = 1 }
+                        if pr == X64_RDX && span_hits_pos_x64(dp, lu, rdx_pref) == 1 { clob = 1 }
                         if clob == 0 && vic >= 0 && gpr_busy[pr] > lu &&
                            reg_slot_free_x64(pr, dp, lu, ps_gpr_reg, ps_gpr_lo, ps_gpr_hi) == 1 {
                             let vlu = last_use[vic]
@@ -1216,6 +1296,10 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
     }
     var used_cxmms = Vec.with_capacity(10)
     if is_win == 1 {
+        if xmm_clobber_positions.len() > 0 {
+            var xi1: i64 = 6
+            while xi1 <= 15 { xmm_used[xi1] = 1; xi1 += 1 }
+        }
         var xi2: i64 = 6
         while xi2 <= 15 {
             if xmm_used[xi2] == 1 { used_cxmms.push(xi2) }
@@ -1344,13 +1428,13 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             let pty = mir.inst_ty(idx)
             let pidx = mir.inst_imm(idx)
             if p_in_is_stk[pidx] == 0 {
-                if pty == MTY_F64 { store_fpr(code, p_in_num[pidx], pvr, vloc, spills_base_disp) }
+                if pty == MTY_F64 { store_fpr(code, p_in_num[pidx], pvr, vloc, spills_base_disp, 0) }
                 else { store_gpr(code, arg_gpr_os(p_in_num[pidx], is_win), pvr, vloc, spills_base_disp) }
             } else {
                 let stk_off = in_stk_base + p_in_num[pidx] * 8
                 if pty == MTY_F64 {
                     x64.movsd_rm(code, 14, X64_RBP, stk_off)
-                    store_fpr(code, 14, pvr, vloc, spills_base_disp)
+                    store_fpr(code, 14, pvr, vloc, spills_base_disp, 0)
                 } else {
                     x64.mov_rm64(code, X64_RAX, X64_RBP, stk_off)
                     store_gpr(code, X64_RAX, pvr, vloc, spills_base_disp)
@@ -1364,12 +1448,11 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
     let do_avx_ver = if is_win == 0 && (has_fma == 1 || has_avx_ops == 1) && has_self_tc == 0 && ilen <= 2200 { 1 } else { 0 }
     var j_sse_fb: i64 = -1
     if do_avx_ver == 1 {
-        j_sse_fb = x64_emit_check_avx2(code, avx2_cache_off, 0)
+        j_sse_fb = x64_emit_check_avx2(code, avx2_cache_off, 0, wid)
     }
     var ver_pass: i64 = if do_avx_ver == 1 { 1 } else { 0 }
     while ver_pass >= 0 {
     let use_avx_fp = ver_pass
-    g_use_avx_fp = use_avx_fp
     if do_avx_ver == 1 && ver_pass == 0 {
         x64.patch32(code, j_sse_fb, code.len() - (j_sse_fb + 4))
     }
@@ -1382,11 +1465,13 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
     var fix_lbl = Vec.with_capacity(128)
 
     // 6. Emit instructions
+    var last_emitted_op: i64 = MOP_NOP
     k = 0
     while k < ilen {
         let idx = ioff + k
         let op = mir.inst_op(idx)
         if op == MOP_NOP || op == MOP_PARAM { k += 1; continue }
+        last_emitted_op = op
         let ty = mir.inst_ty(idx)
         let dst = mir.inst_dst(idx)
         let a = mir.inst_a(idx)
@@ -1398,29 +1483,46 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             if is_loop_hdr[imm] == 1 { x64.nop_align(code, 16) }
             lbl_code_off[imm] = code.len()
         } else if op == MOP_CONST_I64 {
-            let dr = if dst >= 0 && vloc[dst] >= 0 { vloc[dst] } else { X64_RAX }
-            x64.mov_ri64(code, dr, imm)
-            if dst >= 0 && vloc[dst] < 0 { store_gpr(code, dr, dst, vloc, spills_base_disp) }
+            // Peephole: fuse single-use `const_i64` immediately followed by `ret dst` directly into RAX!
+            var fused_ret: i64 = 0
+            if dst >= 0 && vuses[dst] == 1 {
+                var nk = k + 1
+                while nk < ilen && mir.inst_op(ioff + nk) == MOP_NOP { nk += 1 }
+                if nk < ilen && mir.inst_op(ioff + nk) == MOP_RET &&
+                   mir.inst_ty(ioff + nk) != MTY_F64 && mir.inst_a(ioff + nk) == dst {
+                    x64.mov_ri64(code, X64_RAX, imm)
+                    if use_avx_fp == 1 && uses_ymm256 == 1 { x64.vzeroupper(code) }
+                    emit_epilogue_x64(code, used_cgprs, used_cxmms, 0, omit_fp)
+                    last_emitted_op = MOP_RET
+                    k = nk
+                    fused_ret = 1
+                }
+            }
+            if fused_ret == 0 {
+                let dr = if dst >= 0 && vloc[dst] >= 0 { vloc[dst] } else { X64_RAX }
+                x64.mov_ri64(code, dr, imm)
+                if dst >= 0 && vloc[dst] < 0 { store_gpr(code, dr, dst, vloc, spills_base_disp) }
+            }
         } else if op == MOP_CONST_F64 {
             x64.mov_ri64(code, X64_RAX, imm)
             let dr = if dst >= 0 && vloc[dst] >= 0 { vloc[dst] } else { 14 }
             if use_avx_fp == 1 { x64.vmovq_x_gpr(code, dr, X64_RAX) }
             else { x64.movq_xmm_gpr(code, dr, X64_RAX) }
-            if dst >= 0 && vloc[dst] < 0 { store_fpr(code, dr, dst, vloc, spills_base_disp) }
+            if dst >= 0 && vloc[dst] < 0 { store_fpr(code, dr, dst, vloc, spills_base_disp, use_avx_fp) }
         } else if op == MOP_ADDR_STR {
             let dr = if dst >= 0 && vloc[dst] >= 0 { vloc[dst] } else { X64_RAX }
             let disp_off = x64.lea_rip_rel32(code, dr, 0)
-            obj.add_reloc(REL_X64_LEA_RODATA, disp_off, dr, "", obj.str_rodata_off(imm))
+            obj.w_add_reloc(wid, REL_X64_LEA_RODATA, disp_off, dr, "", obj.str_rodata_off(imm))
             if dst >= 0 && vloc[dst] < 0 { store_gpr(code, dr, dst, vloc, spills_base_disp) }
         } else if op == MOP_ADDR_GLOB {
             let dr = if dst >= 0 && vloc[dst] >= 0 { vloc[dst] } else { X64_RAX }
             let disp_off = x64.lea_rip_rel32(code, dr, 0)
-            obj.add_reloc(REL_X64_LEA_DATA, disp_off, dr, "", obj.glob_data_off(imm))
+            obj.w_add_reloc(wid, REL_X64_LEA_DATA, disp_off, dr, "", obj.glob_data_off(imm))
             if dst >= 0 && vloc[dst] < 0 { store_gpr(code, dr, dst, vloc, spills_base_disp) }
         } else if op == MOP_ADDR_FN {
             let dr = if dst >= 0 && vloc[dst] >= 0 { vloc[dst] } else { X64_RAX }
             let disp_off = x64.lea_rip_rel32(code, dr, 0)
-            obj.add_reloc(REL_X64_LEA_FUNC, disp_off, dr, mir.sym_name(mir.inst_sym(idx)), 0)
+            obj.w_add_reloc(wid, REL_X64_LEA_FUNC, disp_off, dr, mir.sym_name(mir.inst_sym(idx)), 0)
             if dst >= 0 && vloc[dst] < 0 { store_gpr(code, dr, dst, vloc, spills_base_disp) }
         } else if op == MOP_FRAME_PTR {
             let dr = if dst >= 0 && vloc[dst] >= 0 { vloc[dst] } else { X64_RAX }
@@ -1429,12 +1531,12 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
         } else if op == MOP_SYMTAB_ADDR {
             let dr = if dst >= 0 && vloc[dst] >= 0 { vloc[dst] } else { X64_RAX }
             let disp_off = x64.lea_rip_rel32(code, dr, 0)
-            obj.add_reloc(REL_X64_LEA_RODATA, disp_off, dr, "__ICHOR_SYMTAB__", 0)
+            obj.w_add_reloc(wid, REL_X64_LEA_RODATA, disp_off, dr, "__ICHOR_SYMTAB__", 0)
             if dst >= 0 && vloc[dst] < 0 { store_gpr(code, dr, dst, vloc, spills_base_disp) }
         } else if op == MOP_COPY {
             if ty == MTY_F64 {
-                let sr = load_fpr(code, 14, a, vloc, spills_base_disp)
-                store_fpr(code, sr, dst, vloc, spills_base_disp)
+                let sr = load_fpr(code, 14, a, vloc, spills_base_disp, use_avx_fp)
+                store_fpr(code, sr, dst, vloc, spills_base_disp, use_avx_fp)
             } else {
                 let sr = load_gpr(code, X64_RAX, a, vloc, spills_base_disp)
                 store_gpr(code, sr, dst, vloc, spills_base_disp)
@@ -1487,8 +1589,8 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
                                 while k2 < ilen && mir.inst_op(ioff + k2) == MOP_NOP { k2 += 1 }
                                 if k2 < ilen && mir.inst_op(ioff + k2) == MOP_SLOT_STORE &&
                                    mir.inst_imm(ioff + k2) == imm && mir.inst_a(ioff + k2) == d1 {
-                                    let fa = load_fpr(code, 14, a1, vloc, spills_base_disp)
-                                    let fb = load_fpr(code, 15, b1, vloc, spills_base_disp)
+                                    let fa = load_fpr(code, 14, a1, vloc, spills_base_disp, use_avx_fp)
+                                    let fb = load_fpr(code, 15, b1, vloc, spills_base_disp, use_avx_fp)
                                     if use_avx_fp == 1 {
                                         if op1 == MOP_FMADD { x64.vfmadd231sd_x(code, sreg, fa, fb) }
                                         else { x64.vfnmadd231sd_x(code, sreg, fa, fb) }
@@ -1507,7 +1609,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
                 }
                 if fused_slot == 0 {
                     if dst >= 0 && vloc[dst] != sreg {
-                        if ty == MTY_F64 { store_fpr(code, sreg, dst, vloc, spills_base_disp) }
+                        if ty == MTY_F64 { store_fpr(code, sreg, dst, vloc, spills_base_disp, use_avx_fp) }
                         else { store_gpr(code, sreg, dst, vloc, spills_base_disp) }
                     }
                 }
@@ -1517,7 +1619,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
                     let dr = if dst >= 0 && vloc[dst] >= 0 { vloc[dst] } else { 14 }
                     if use_avx_fp == 1 { x64.vmovsd_xm(code, dr, X64_RBP, sd) }
                     else { x64.movsd_rm(code, dr, X64_RBP, sd) }
-                    if dst >= 0 && vloc[dst] < 0 { store_fpr(code, dr, dst, vloc, spills_base_disp) }
+                    if dst >= 0 && vloc[dst] < 0 { store_fpr(code, dr, dst, vloc, spills_base_disp, use_avx_fp) }
                 } else {
                     let dr = if dst >= 0 && vloc[dst] >= 0 { vloc[dst] } else { X64_RAX }
                     x64.mov_rm64(code, dr, X64_RBP, sd)
@@ -1527,12 +1629,12 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
         } else if op == MOP_SLOT_STORE {
             let sreg = slot_reg[imm]
             if sreg >= 0 {
-                if ty == MTY_F64 { load_fpr_into(code, sreg, a, vloc, spills_base_disp) }
+                if ty == MTY_F64 { load_fpr_into(code, sreg, a, vloc, spills_base_disp, use_avx_fp) }
                 else { load_gpr_into(code, sreg, a, vloc, spills_base_disp) }
             } else {
                 let sd = slot_disps[imm]
                 if ty == MTY_F64 {
-                    let sr = load_fpr(code, 14, a, vloc, spills_base_disp)
+                    let sr = load_fpr(code, 14, a, vloc, spills_base_disp, use_avx_fp)
                     if use_avx_fp == 1 { x64.vmovsd_mx(code, X64_RBP, sd, sr) }
                     else { x64.movsd_mr(code, X64_RBP, sd, sr) }
                 } else {
@@ -1586,12 +1688,12 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
                             // Memory-operand VEX folding: `t = load.f64 [base+imm]; d = op(other, t)` -> single vsubsd/vaddsd/vmulsd xm!
                             let other = if mir.inst_a(i1) == dst { mir.inst_b(i1) } else { mir.inst_a(i1) }
                             if other != dst {
-                                let fo = load_fpr(code, 15, other, vloc, spills_base_disp)
+                                let fo = load_fpr(code, 15, other, vloc, spills_base_disp, use_avx_fp)
                                 let dr1 = if vloc[d1] >= 0 { vloc[d1] } else { 14 }
                                 if op1 == MOP_FSUB { x64.vsubsd_xm(code, dr1, fo, base, imm) }
                                 else if op1 == MOP_FADD { x64.vaddsd_xm(code, dr1, fo, base, imm) }
                                 else { x64.vmulsd_xm(code, dr1, fo, base, imm) }
-                                if vloc[d1] < 0 { store_fpr(code, dr1, d1, vloc, spills_base_disp) }
+                                if vloc[d1] < 0 { store_fpr(code, dr1, d1, vloc, spills_base_disp, use_avx_fp) }
                                 did_mem_fma = 1
                                 k = k1
                             }
@@ -1602,7 +1704,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
                     let dr = if dst >= 0 && vloc[dst] >= 0 { vloc[dst] } else { 14 }
                     if use_avx_fp == 1 { x64.vmovsd_xm(code, dr, base, imm) }
                     else { x64.movsd_rm(code, dr, base, imm) }
-                    if dst >= 0 && vloc[dst] < 0 { store_fpr(code, dr, dst, vloc, spills_base_disp) }
+                    if dst >= 0 && vloc[dst] < 0 { store_fpr(code, dr, dst, vloc, spills_base_disp, use_avx_fp) }
                 }
             } else {
                 let dr = if dst >= 0 && vloc[dst] >= 0 { vloc[dst] } else { X64_RAX }
@@ -1617,7 +1719,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
         } else if op >= MOP_STORE8 && op <= MOP_STORE_F64 {
             let base = load_gpr(code, X64_R10, a, vloc, spills_base_disp)
             if op == MOP_STORE_F64 {
-                let vr = load_fpr(code, 14, b, vloc, spills_base_disp)
+                let vr = load_fpr(code, 14, b, vloc, spills_base_disp, use_avx_fp)
                 if use_avx_fp == 1 { x64.vmovsd_mx(code, base, imm, vr) }
                 else { x64.movsd_mr(code, base, imm, vr) }
             } else {
@@ -1824,22 +1926,22 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
                 let dr = if dst >= 0 && vloc[dst] >= 0 { vloc[dst] } else { 14 }
                 x64.pxor_rr(code, dr, dr)
                 x64.cvtsi2sd_r64(code, dr, ra)
-                if dst >= 0 && vloc[dst] < 0 { store_fpr(code, dr, dst, vloc, spills_base_disp) }
+                if dst >= 0 && vloc[dst] < 0 { store_fpr(code, dr, dst, vloc, spills_base_disp, use_avx_fp) }
             } else if op == MOP_FPTOSI {
-                let fa = load_fpr(code, 14, a, vloc, spills_base_disp)
+                let fa = load_fpr(code, 14, a, vloc, spills_base_disp, use_avx_fp)
                 x64.cvttsd2si_r64(code, X64_RAX, fa)
                 store_gpr(code, X64_RAX, dst, vloc, spills_base_disp)
             } else if op == MOP_F64_TO_BITS {
-                let fa = load_fpr(code, 14, a, vloc, spills_base_disp)
+                let fa = load_fpr(code, 14, a, vloc, spills_base_disp, use_avx_fp)
                 x64.movq_gpr_xmm(code, X64_RAX, fa)
                 store_gpr(code, X64_RAX, dst, vloc, spills_base_disp)
             } else if op == MOP_BITS_TO_F64 {
                 let ra = load_gpr(code, X64_RAX, a, vloc, spills_base_disp)
                 let dr = if dst >= 0 && vloc[dst] >= 0 { vloc[dst] } else { 14 }
                 x64.movq_xmm_gpr(code, dr, ra)
-                if dst >= 0 && vloc[dst] < 0 { store_fpr(code, dr, dst, vloc, spills_base_disp) }
+                if dst >= 0 && vloc[dst] < 0 { store_fpr(code, dr, dst, vloc, spills_base_disp, use_avx_fp) }
             } else if op == MOP_FNEG || op == MOP_FABS {
-                let fa = load_fpr(code, 14, a, vloc, spills_base_disp)
+                let fa = load_fpr(code, 14, a, vloc, spills_base_disp, use_avx_fp)
                 x64.movq_gpr_xmm(code, X64_RAX, fa)
                 if op == MOP_FNEG {
                     x64.mov_ri64(code, X64_R10, -9223372036854775807 - 1)
@@ -1850,9 +1952,9 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
                 }
                 let dr = if dst >= 0 && vloc[dst] >= 0 { vloc[dst] } else { 14 }
                 x64.movq_xmm_gpr(code, dr, X64_RAX)
-                if dst >= 0 && vloc[dst] < 0 { store_fpr(code, dr, dst, vloc, spills_base_disp) }
+                if dst >= 0 && vloc[dst] < 0 { store_fpr(code, dr, dst, vloc, spills_base_disp, use_avx_fp) }
             } else if op == MOP_FSQRT {
-                let fa = load_fpr(code, 14, a, vloc, spills_base_disp)
+                let fa = load_fpr(code, 14, a, vloc, spills_base_disp, use_avx_fp)
                 let dr = if dst >= 0 && vloc[dst] >= 0 { vloc[dst] } else { 14 }
                 if use_avx_fp == 1 {
                     x64.vsqrtsd_x(code, dr, fa, fa)
@@ -1860,15 +1962,15 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
                     if dr != fa { x64.pxor_rr(code, dr, dr) }
                     x64.sqrtsd(code, dr, fa)
                 }
-                if dst >= 0 && vloc[dst] < 0 { store_fpr(code, dr, dst, vloc, spills_base_disp) }
+                if dst >= 0 && vloc[dst] < 0 { store_fpr(code, dr, dst, vloc, spills_base_disp, use_avx_fp) }
             } else if op == MOP_FFLOOR || op == MOP_FCEIL {
-                load_fpr_into(code, 0, a, vloc, spills_base_disp)
+                load_fpr_into(code, 0, a, vloc, spills_base_disp, use_avx_fp)
                 let coff = x64.call_rel32(code, 0)
-                obj.add_reloc(REL_X64_CALL32, coff, 0, if op == MOP_FFLOOR { "floor" } else { "ceil" }, 0)
-                store_fpr(code, 0, dst, vloc, spills_base_disp)
+                obj.w_add_reloc(wid, REL_X64_CALL32, coff, 0, if op == MOP_FFLOOR { "floor" } else { "ceil" }, 0)
+                store_fpr(code, 0, dst, vloc, spills_base_disp, use_avx_fp)
             } else if op == MOP_FCMP {
-                let fa = load_fpr(code, 14, a, vloc, spills_base_disp)
-                let fb = load_fpr(code, 15, b, vloc, spills_base_disp)
+                let fa = load_fpr(code, 14, a, vloc, spills_base_disp, use_avx_fp)
+                let fb = load_fpr(code, 15, b, vloc, spills_base_disp, use_avx_fp)
                 if imm == FCMP_OGT {
                     x64.ucomisd(code, fa, fb); x64.setcc(code, XCC_A, X64_RAX); x64.movzx_rr8(code, X64_RAX, X64_RAX)
                 } else if imm == FCMP_OGE {
@@ -1892,8 +1994,8 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
                 store_gpr(code, X64_RAX, dst, vloc, spills_base_disp)
             } else {
                 let dr = if dst >= 0 && vloc[dst] >= 0 { vloc[dst] } else { 14 }
-                let fa = load_fpr(code, 14, a, vloc, spills_base_disp)
-                let fb = load_fpr(code, 15, b, vloc, spills_base_disp)
+                let fa = load_fpr(code, 14, a, vloc, spills_base_disp, use_avx_fp)
+                let fb = load_fpr(code, 15, b, vloc, spills_base_disp, use_avx_fp)
                 if use_avx_fp == 1 && (op == MOP_FADD || op == MOP_FSUB || op == MOP_FMUL || op == MOP_FDIV) {
                     if op == MOP_FADD { x64.vaddsd_x(code, dr, fa, fb) }
                     else if op == MOP_FSUB { x64.vsubsd_x(code, dr, fa, fb) }
@@ -1925,16 +2027,16 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
                     else if op == MOP_FMAX { x64.maxsd(code, 14, fb) }
                     x64.movsd_rr(code, dr, 14)
                 }
-                if dst >= 0 && vloc[dst] < 0 { store_fpr(code, dr, dst, vloc, spills_base_disp) }
+                if dst >= 0 && vloc[dst] < 0 { store_fpr(code, dr, dst, vloc, spills_base_disp, use_avx_fp) }
             }
         } else if op == MOP_FMADD || op == MOP_FNMSUB {
             // dst = a * b + c (MOP_FMADD) or c - a * b (MOP_FNMSUB)
             let dr = if dst >= 0 && vloc[dst] >= 0 { vloc[dst] } else { 14 }
             if use_avx_fp == 1 {
-                let fa = load_fpr(code, 14, a, vloc, spills_base_disp)
-                let fb = load_fpr(code, 15, b, vloc, spills_base_disp)
+                let fa = load_fpr(code, 14, a, vloc, spills_base_disp, use_avx_fp)
+                let fb = load_fpr(code, 15, b, vloc, spills_base_disp, use_avx_fp)
                 if dr != fa && dr != fb {
-                    load_fpr_into(code, dr, c, vloc, spills_base_disp)
+                    load_fpr_into(code, dr, c, vloc, spills_base_disp, use_avx_fp)
                     if op == MOP_FMADD { x64.vfmadd231sd_x(code, dr, fa, fb) }
                     else { x64.vfnmadd231sd_x(code, dr, fa, fb) }
                 } else {
@@ -1947,21 +2049,21 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
                     if tmp_d == 15 && s2 == 15 {
                         // Both 14 & 15 busy (both a and b spilled) -> compute a*b first
                         x64.vmulsd_x(code, 14, 14, 15)
-                        let fc = load_fpr(code, 15, c, vloc, spills_base_disp)
+                        let fc = load_fpr(code, 15, c, vloc, spills_base_disp, use_avx_fp)
                         if op == MOP_FMADD { x64.vaddsd_x(code, dr, fc, 14) }
                         else { x64.vsubsd_x(code, dr, fc, 14) }
                     } else {
-                        load_fpr_into(code, tmp_d, c, vloc, spills_base_disp)
+                        load_fpr_into(code, tmp_d, c, vloc, spills_base_disp, use_avx_fp)
                         if op == MOP_FMADD { x64.vfmadd231sd_x(code, tmp_d, s1, s2) }
                         else { x64.vfnmadd231sd_x(code, tmp_d, s1, s2) }
                         x64.movsd_rr(code, dr, tmp_d)
                     }
                 }
             } else {
-                load_fpr_into(code, 14, a, vloc, spills_base_disp)
-                let fb = load_fpr(code, 15, b, vloc, spills_base_disp)
+                load_fpr_into(code, 14, a, vloc, spills_base_disp, use_avx_fp)
+                let fb = load_fpr(code, 15, b, vloc, spills_base_disp, use_avx_fp)
                 x64.mulsd(code, 14, fb)
-                let fc = load_fpr(code, 15, c, vloc, spills_base_disp)
+                let fc = load_fpr(code, 15, c, vloc, spills_base_disp, use_avx_fp)
                 if op == MOP_FMADD {
                     x64.addsd(code, 14, fc)
                     x64.movsd_rr(code, dr, 14)
@@ -1976,7 +2078,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
                     }
                 }
             }
-            if dst >= 0 && vloc[dst] < 0 { store_fpr(code, dr, dst, vloc, spills_base_disp) }
+            if dst >= 0 && vloc[dst] < 0 { store_fpr(code, dr, dst, vloc, spills_base_disp, use_avx_fp) }
         } else if op == MOP_SELECT_TST {
             // dst = ((c & imm) != 0) ? a : b; fuse trailing MOP_SLOT_STORE into promoted reg!
             var tgt_reg: i64 = -1
@@ -2073,7 +2175,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
                 ck = 0
                 while ck < 8 { x64.vmovdqu_my(code, rd, ck * 32, ck); ck += 1 }
             } else {
-                let j_no_avx = x64_emit_check_avx2(code, avx2_cache_off, 0)
+                let j_no_avx = x64_emit_check_avx2(code, avx2_cache_off, 0, wid)
                 let rd = load_gpr(code, X64_R10, a, vloc, spills_base_disp)
                 let rs = load_gpr(code, X64_R11, b, vloc, spills_base_disp)
                 var ck: i64 = 0
@@ -2112,7 +2214,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
                     half += 1
                 }
             } else {
-                let j_no_avx = x64_emit_check_avx2(code, avx2_cache_off, 0)
+                let j_no_avx = x64_emit_check_avx2(code, avx2_cache_off, 0, wid)
                 let r1 = load_gpr(code, X64_R10, a, vloc, spills_base_disp)
                 let r2 = load_gpr(code, X64_R11, b, vloc, spills_base_disp)
                 var half: i64 = 0
@@ -2147,7 +2249,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             // Fast 128B/iter AVX2 zeroing (a=dst, b=nbytes; handles arbitrary nbytes >= 0)
             var j_no_avx: i64 = -1
             if use_avx_fp == 0 {
-                j_no_avx = x64_emit_check_avx2(code, avx2_cache_off, 0)
+                j_no_avx = x64_emit_check_avx2(code, avx2_cache_off, 0, wid)
             }
             load_gpr_into(code, X64_R10, a, vloc, spills_base_disp)
             load_gpr_into(code, X64_R11, b, vloc, spills_base_disp)
@@ -2213,7 +2315,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             let j_done0 = x64.jcc_rel32(code, XCC_LE, 0)
             x64.cmp_ri32(code, X64_R10, 32)
             let j_small = x64.jcc_rel32(code, XCC_L, 0)
-            let j_no_avx = x64_emit_check_avx2(code, avx2_cache_off, 1)
+            let j_no_avx = x64_emit_check_avx2(code, avx2_cache_off, 1, wid)
             x64.xor_rr(code, X64_RCX, X64_RCX)
             x64.xor_rr(code, X64_RDX, X64_RDX)
             x64.mov_rm64(code, X64_RAX, X64_RBP, 0 - (stage_base_disp + 32))
@@ -2329,13 +2431,13 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
         } else if op == MOP_SELECT {
             let rc = load_gpr(code, X64_R11, c, vloc, spills_base_disp)
             if ty == MTY_F64 {
-                load_fpr_into(code, 14, a, vloc, spills_base_disp)
-                let fb = load_fpr(code, 15, b, vloc, spills_base_disp)
+                load_fpr_into(code, 14, a, vloc, spills_base_disp, use_avx_fp)
+                let fb = load_fpr(code, 15, b, vloc, spills_base_disp, use_avx_fp)
                 x64.test_rr(code, rc, rc)
                 let jnz_off = x64.jcc_rel32(code, XCC_NE, 0)
                 x64.movsd_rr(code, 14, fb)
                 x64.patch32(code, jnz_off, code.len() - (jnz_off + 4))
-                store_fpr(code, 14, dst, vloc, spills_base_disp)
+                store_fpr(code, 14, dst, vloc, spills_base_disp, use_avx_fp)
             } else {
                 load_gpr_into(code, X64_RAX, a, vloc, spills_base_disp)
                 let rb = load_gpr(code, X64_R10, b, vloc, spills_base_disp)
@@ -2450,16 +2552,44 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             let j_sk1b = x64.jcc_rel32(code, XCC_NE, 0)
             x64.xor_rr(code, X64_RCX, X64_RCX)
             x64.xgetbv(code)
+            x64.mov32_rr(code, X64_RDX, X64_RAX)
             x64.and_ri32(code, X64_RAX, 6)
             x64.cmp_ri32(code, X64_RAX, 6)
             let j_sk1c = x64.jcc_rel32(code, XCC_NE, 0)
             x64.or_ri32(code, X64_R10, 2)
+            // AVX-512F+DQ+BW+VL (bit 4 = 16), VBMI (bit 5 = 32), VPCLMULQDQ (bit 6 = 64)
+            x64.and_ri32(code, X64_RDX, 0xE6)
+            x64.cmp_ri32(code, X64_RDX, 0xE6)
+            let j_sk512a = x64.jcc_rel32(code, XCC_NE, 0)
+            x64.mov_ri64(code, X64_RAX, 7)
+            x64.xor_rr(code, X64_RCX, X64_RCX)
+            x64.cpuid(code)
+            x64.mov32_rr(code, X64_RAX, X64_RBX)
+            x64.shr_i(code, X64_RAX, 16)
+            x64.and_ri32(code, X64_RAX, 0xC003)
+            x64.cmp_ri32(code, X64_RAX, 0xC003)
+            let j_sk512b = x64.jcc_rel32(code, XCC_NE, 0)
+            x64.or_ri32(code, X64_R10, 16)
+            x64.mov32_rr(code, X64_RAX, X64_RCX)
+            x64.and_ri32(code, X64_RAX, 2)
+            x64.test_rr(code, X64_RAX, X64_RAX)
+            let j_skvb = x64.jcc_rel32(code, XCC_E, 0)
+            x64.or_ri32(code, X64_R10, 32)
+            x64.patch32(code, j_skvb, code.len() - (j_skvb + 4))
+            x64.mov32_rr(code, X64_RAX, X64_RCX)
+            x64.and_ri32(code, X64_RAX, 0x400)
+            x64.test_rr(code, X64_RAX, X64_RAX)
+            let j_skvp = x64.jcc_rel32(code, XCC_E, 0)
+            x64.or_ri32(code, X64_R10, 64)
             let lbl_done = code.len()
             x64.patch32(code, j_no1, lbl_done - (j_no1 + 4))
             x64.patch32(code, j_no7, lbl_done - (j_no7 + 4))
             x64.patch32(code, j_sk1a, lbl_done - (j_sk1a + 4))
             x64.patch32(code, j_sk1b, lbl_done - (j_sk1b + 4))
             x64.patch32(code, j_sk1c, lbl_done - (j_sk1c + 4))
+            x64.patch32(code, j_sk512a, lbl_done - (j_sk512a + 4))
+            x64.patch32(code, j_sk512b, lbl_done - (j_sk512b + 4))
+            x64.patch32(code, j_skvp, lbl_done - (j_skvp + 4))
             x64.pop_r(code, X64_RBX)
             store_gpr(code, X64_R10, dst, vloc, spills_base_disp)
         } else if op == MOP_CLMUL_ONES {
@@ -2558,7 +2688,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             x64.movdqu_mr(code, X64_R8, 16, 2)
             x64.patch32(code, j_done, code.len() - (j_done + 4))
         } else if op == MOP_CRC32C_BLOCK4 {
-            // 4-way 4x-unrolled SSE4.2 CRC-32C + 4-byte GF(2) lookup combine!
+            // Runtime-dispatched AVX-512 VPCLMULQDQ 4xZMM (256B/iter) + 4-way SSE4.2 fallback!
             let aoff = mir.inst_aoff(idx)
             var ai: i64 = 0
             while ai < 4 {
@@ -2568,13 +2698,63 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
                 ai += 1
             }
             x64.push_r(code, X64_RBX)
+            x64.mov_rm64(code, X64_R9, X64_RBP, 0 - (stage_base_disp + 16))
+            x64.mov_rm64(code, X64_RAX, X64_RBP, 0 - (stage_base_disp + 24))
+            x64.mov32_rr(code, X64_RAX, X64_RAX)
+            x64.test_rr(code, X64_R9, X64_R9)
+            let j_done0 = x64.jcc_rel32(code, XCC_LE, 0)
+            // Fast path: AVX-512F + VPCLMULQDQ (bit 3 | bit 5 = 0x28) -> 4xZMM = 256B/iter fused vpternlogq
+            let j_no_vpcl = x64_emit_check_feat(code, avx2_cache_off, 0x28, wid)
+            x64.mov_rm64(code, X64_R8, X64_RBP, 0 - (stage_base_disp + 8))
+            x64.mov_rm64(code, X64_R9, X64_RBP, 0 - (stage_base_disp + 16))
+            x64.mov_rm64(code, X64_RAX, X64_RBP, 0 - (stage_base_disp + 24))
+            x64.mov32_rr(code, X64_RAX, X64_RAX)
+            x64.shl_i(code, X64_R9, 4) // nchunks * 16 blocks of 256B (>= 16)
+            x64.vmovdqu64_zm(code, 0, X64_R8, 0)
+            x64.vmovdqu64_zm(code, 1, X64_R8, 64)
+            x64.vmovdqu64_zm(code, 2, X64_R8, 128)
+            x64.vmovdqu64_zm(code, 3, X64_R8, 192)
+            x64.vmovd_x_gpr(code, 4, X64_RAX)
+            x64.vpxorq_z(code, 0, 0, 4)
+            x64.add_ri32(code, X64_R8, 256)
+            x64.sub_ri32(code, X64_R9, 1)
+            x64_load_zmm_const128(code, 4, 0xdcb17aa4, 0xb9e02b86) // K(256B), K(248B)
+            x64.nop_align(code, 16)
+            let vp_loop = code.len()
+            x64.vpclmulqdq_z(code, 5, 0, 4, 0x00); x64.vpclmulqdq_z(code, 0, 0, 4, 0x11); x64.vpternlogq_zm(code, 0, 5, X64_R8, 0, 0x96)
+            x64.vpclmulqdq_z(code, 6, 1, 4, 0x00); x64.vpclmulqdq_z(code, 1, 1, 4, 0x11); x64.vpternlogq_zm(code, 1, 6, X64_R8, 64, 0x96)
+            x64.vpclmulqdq_z(code, 7, 2, 4, 0x00); x64.vpclmulqdq_z(code, 2, 2, 4, 0x11); x64.vpternlogq_zm(code, 2, 7, X64_R8, 128, 0x96)
+            x64.vpclmulqdq_z(code, 8, 3, 4, 0x00); x64.vpclmulqdq_z(code, 3, 3, 4, 0x11); x64.vpternlogq_zm(code, 3, 8, X64_R8, 192, 0x96)
+            x64.add_ri32(code, X64_R8, 256)
+            x64.sub_ri32(code, X64_R9, 1)
+            let jvp = x64.jcc_rel32(code, XCC_NE, 0)
+            x64.patch32(code, jvp, vp_loop - (jvp + 4))
+            // Fold 256B (zmm0..3) -> 64B (zmm3) using exact Castagnoli K(192/128/64B)
+            x64_load_zmm_const128(code, 4, 0xa87ab8a8, 0xab7aff2a)
+            x64.vpclmulqdq_z(code, 5, 0, 4, 0x00); x64.vpclmulqdq_z(code, 0, 0, 4, 0x11); x64.vpternlogq_z(code, 3, 5, 0, 0x96)
+            x64_load_zmm_const128(code, 4, 0x6992cea2, 0x0d3b6092)
+            x64.vpclmulqdq_z(code, 6, 1, 4, 0x00); x64.vpclmulqdq_z(code, 1, 1, 4, 0x11); x64.vpternlogq_z(code, 3, 6, 1, 0x96)
+            x64_load_zmm_const128(code, 4, 0x740eef02, 0x9e4addf8)
+            x64.vpclmulqdq_z(code, 7, 2, 4, 0x00); x64.vpclmulqdq_z(code, 2, 2, 4, 0x11); x64.vpternlogq_z(code, 3, 7, 2, 0x96)
+            // Final 64B -> exact 32-bit CRC-32C via 8 HW crc32q instructions
+            x64.sub_ri32(code, X64_RSP, 64)
+            x64.vmovdqu64_mz(code, X64_RSP, 0, 3)
+            x64.xor32_rr(code, X64_RAX, X64_RAX)
+            var co: i64 = 0
+            while co < 64 {
+                x64.crc32_rm64(code, X64_RAX, X64_RSP, co)
+                co += 8
+            }
+            x64.add_ri32(code, X64_RSP, 64)
+            x64.vzeroupper(code)
+            let j_done_vp = x64.jmp_rel32(code, 0)
+            // Fallback: 4-way 4x-unrolled SSE4.2 CRC-32C + GF(2) lookup combine
+            x64.patch32(code, j_no_vpcl, code.len() - (j_no_vpcl + 4))
             x64.mov_rm64(code, X64_R8, X64_RBP, 0 - (stage_base_disp + 8))
             x64.mov_rm64(code, X64_R9, X64_RBP, 0 - (stage_base_disp + 16))
             x64.mov_rm64(code, X64_RAX, X64_RBP, 0 - (stage_base_disp + 24))
             x64.mov32_rr(code, X64_RAX, X64_RAX)
             x64.mov_rm64(code, X64_R11, X64_RBP, 0 - (stage_base_disp + 32))
-            x64.test_rr(code, X64_R9, X64_R9)
-            let j_done = x64.jcc_rel32(code, XCC_LE, 0)
             let outer_top = code.len()
             x64.xor_rr(code, X64_RCX, X64_RCX)
             x64.xor_rr(code, X64_RDX, X64_RDX)
@@ -2617,14 +2797,16 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             x64.sub_ri32(code, X64_R9, 1)
             let jo = x64.jcc_rel32(code, XCC_NE, 0)
             x64.patch32(code, jo, outer_top - (jo + 4))
-            x64.patch32(code, j_done, code.len() - (j_done + 4))
+            let lbl_crc_done = code.len()
+            x64.patch32(code, j_done0, lbl_crc_done - (j_done0 + 4))
+            x64.patch32(code, j_done_vp, lbl_crc_done - (j_done_vp + 4))
             x64.pop_r(code, X64_RBX)
             store_gpr(code, X64_RAX, dst, vloc, spills_base_disp)
         } else if op == MOP_B64_ENCODE {
-            // 2x-Unrolled AVX2 Mula-Lemire Base64 Encoder (48B -> 64B per iteration + 24B -> 32B tail)
+            // Runtime-dispatched AVX-512 VBMI (96B->128B/iter) + 2x AVX2 Mula-Lemire fallback!
             let aoff = mir.inst_aoff(idx)
             var ai: i64 = 0
-            while ai < 3 {
+            while ai < 4 {
                 let sdisp = 0 - (stage_base_disp + (ai + 1) * 8)
                 let gr = load_gpr(code, X64_RAX, mir.arg_vreg(aoff + ai), vloc, spills_base_disp)
                 x64.mov_mr64(code, X64_RBP, sdisp, gr)
@@ -2633,6 +2815,68 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             x64.mov_rm64(code, X64_R8, X64_RBP, 0 - (stage_base_disp + 8))
             x64.mov_rm64(code, X64_R9, X64_RBP, 0 - (stage_base_disp + 16))
             x64.mov_rm64(code, X64_R10, X64_RBP, 0 - (stage_base_disp + 24))
+            x64.cmp_ri32(code, X64_R9, 64)
+            let j_vbmi_small = x64.jcc_rel32(code, XCC_L, 0)
+            let j_no_vbmi = x64_emit_check_feat(code, avx2_cache_off, 0x18, wid)
+            // AVX-512 VBMI fast path: 4 instructions per 48B->64B (2x unrolled = 96B->128B/iter!)
+            x64.mov_rm64(code, X64_R11, X64_RBP, 0 - (stage_base_disp + 32))
+            x64.vmovdqu64_zm(code, 14, X64_R11, 0) // 64-byte Base64 ASCII table
+            x64.sub_ri32(code, X64_RSP, 64)
+            x64.mov_ri64(code, X64_RAX, 0x0000000102030405); x64.mov_mr64(code, X64_RSP, 0, X64_RAX)
+            x64.mov_ri64(code, X64_RAX, 0x0000060708090a0b); x64.mov_mr64(code, X64_RSP, 8, X64_RAX)
+            x64.mov_ri64(code, X64_RAX, 0x00000c0d0e0f1011); x64.mov_mr64(code, X64_RSP, 16, X64_RAX)
+            x64.mov_ri64(code, X64_RAX, 0x0000121314151617); x64.mov_mr64(code, X64_RSP, 24, X64_RAX)
+            x64.mov_ri64(code, X64_RAX, 0x000018191a1b1c1d); x64.mov_mr64(code, X64_RSP, 32, X64_RAX)
+            x64.mov_ri64(code, X64_RAX, 0x00001e1f20212223); x64.mov_mr64(code, X64_RSP, 40, X64_RAX)
+            x64.mov_ri64(code, X64_RAX, 0x0000242526272829); x64.mov_mr64(code, X64_RSP, 48, X64_RAX)
+            x64.mov_ri64(code, X64_RAX, 0x00002a2b2c2d2e2f); x64.mov_mr64(code, X64_RSP, 56, X64_RAX)
+            x64.vmovdqu64_zm(code, 6, X64_RSP, 0)
+            x64.add_ri32(code, X64_RSP, 64)
+            x64_load_zmm_bcast64(code, 15, 0x00060c12181e242a)
+            x64.xor_rr(code, X64_RAX, X64_RAX)
+            x64.mov_rr(code, X64_RCX, X64_R9)
+            x64.sub_ri32(code, X64_RCX, 112)
+            x64.cmp_ri32(code, X64_RCX, 0)
+            let j_vb_skip2 = x64.jcc_rel32(code, XCC_L, 0)
+            x64.nop_align(code, 16)
+            let vb_loop2 = code.len()
+            x64.vmovdqu64_zm(code, 0, X64_R8, 0)
+            x64.vmovdqu64_zm(code, 1, X64_R8, 48)
+            x64.vpermb_z(code, 0, 6, 0); x64.vpermb_z(code, 1, 6, 1)
+            x64.vpmultishiftqb_z(code, 0, 15, 0); x64.vpmultishiftqb_z(code, 1, 15, 1)
+            x64.vpermb_z(code, 0, 0, 14); x64.vpermb_z(code, 1, 1, 14)
+            x64.vmovdqu64_mz(code, X64_R10, 0, 0)
+            x64.vmovdqu64_mz(code, X64_R10, 64, 1)
+            x64.add_ri32(code, X64_R8, 96)
+            x64.add_ri32(code, X64_R10, 128)
+            x64.add_ri32(code, X64_RAX, 96)
+            x64.cmp_rr(code, X64_RAX, X64_RCX)
+            let jvb2 = x64.jcc_rel32(code, XCC_LE, 0)
+            x64.patch32(code, jvb2, vb_loop2 - (jvb2 + 4))
+            x64.patch32(code, j_vb_skip2, code.len() - (j_vb_skip2 + 4))
+            x64.mov_rr(code, X64_R11, X64_R9)
+            x64.sub_ri32(code, X64_R11, 64)
+            x64.cmp_rr(code, X64_RAX, X64_R11)
+            let j_vb_end1 = x64.jcc_rel32(code, XCC_G, 0)
+            let vb_loop1 = code.len()
+            x64.vmovdqu64_zm(code, 0, X64_R8, 0)
+            x64.vpermb_z(code, 0, 6, 0)
+            x64.vpmultishiftqb_z(code, 0, 15, 0)
+            x64.vpermb_z(code, 0, 0, 14)
+            x64.vmovdqu64_mz(code, X64_R10, 0, 0)
+            x64.add_ri32(code, X64_R8, 48)
+            x64.add_ri32(code, X64_R10, 64)
+            x64.add_ri32(code, X64_RAX, 48)
+            x64.cmp_rr(code, X64_RAX, X64_R11)
+            let jvb1 = x64.jcc_rel32(code, XCC_LE, 0)
+            x64.patch32(code, jvb1, vb_loop1 - (jvb1 + 4))
+            x64.patch32(code, j_vb_end1, code.len() - (j_vb_end1 + 4))
+            x64.vzeroupper(code)
+            let j_vb_done = x64.jmp_rel32(code, 0)
+            // AVX2 Mula-Lemire fallback (48B->64B/iter + 24B->32B tail)
+            let lbl_b64_avx2 = code.len()
+            x64.patch32(code, j_vbmi_small, lbl_b64_avx2 - (j_vbmi_small + 4))
+            x64.patch32(code, j_no_vbmi, lbl_b64_avx2 - (j_no_vbmi + 4))
             x64.xor_rr(code, X64_RAX, X64_RAX)
             x64.mov_rr(code, X64_R11, X64_R9)
             x64.sub_ri32(code, X64_R11, 28)
@@ -2726,13 +2970,15 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             x64.patch32(code, jb, loop_top - (jb + 4))
             x64.patch32(code, j_end1, code.len() - (j_end1 + 4))
             x64.vzeroupper(code)
-            x64.patch32(code, j_done, code.len() - (j_done + 4))
+            let lbl_b64e_done = code.len()
+            x64.patch32(code, j_done, lbl_b64e_done - (j_done + 4))
+            x64.patch32(code, j_vb_done, lbl_b64e_done - (j_vb_done + 4))
             store_gpr(code, X64_RAX, dst, vloc, spills_base_disp)
         } else if op == MOP_B64_DECODE {
-            // 2x-Unrolled AVX2 Mula-Lemire Base64 Decoder (64B -> 48B per iteration + 32B -> 24B tail, exact RFC 4648)
+            // Runtime-dispatched AVX-512 VBMI (128B->96B/iter, exact RFC 4648) + 2x AVX2 Mula-Lemire fallback!
             let aoff = mir.inst_aoff(idx)
             var ai: i64 = 0
-            while ai < 3 {
+            while ai < 4 {
                 let sdisp = 0 - (stage_base_disp + (ai + 1) * 8)
                 let gr = load_gpr(code, X64_RAX, mir.arg_vreg(aoff + ai), vloc, spills_base_disp)
                 x64.mov_mr64(code, X64_RBP, sdisp, gr)
@@ -2741,6 +2987,92 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             x64.mov_rm64(code, X64_R8, X64_RBP, 0 - (stage_base_disp + 8))
             x64.mov_rm64(code, X64_R9, X64_RBP, 0 - (stage_base_disp + 16))
             x64.mov_rm64(code, X64_R10, X64_RBP, 0 - (stage_base_disp + 24))
+            x64.cmp_ri32(code, X64_R9, 64)
+            let j_vbd_small = x64.jcc_rel32(code, XCC_L, 0)
+            let j_no_vbd = x64_emit_check_feat(code, avx2_cache_off, 0x18, wid)
+            // AVX-512 VBMI fast path: vpermi2b + vpmovb2m + kortestq + vpmaddubsw + vpmaddwd + vpermb + vmovdqu8{k3}
+            x64.mov_rm64(code, X64_R11, X64_RBP, 0 - (stage_base_disp + 32))
+            x64.vmovdqu64_zm(code, 7, X64_R11, 0)   // tab[0..63]
+            x64.vmovdqu64_zm(code, 8, X64_R11, 64)  // tab[64..127]
+            x64_load_zmm_bcast32(code, 11, 0x01400140)
+            x64_load_zmm_bcast32(code, 12, 0x00011000)
+            x64.sub_ri32(code, X64_RSP, 64)
+            x64.mov_ri64(code, X64_RAX, 0x090a040506000102); x64.mov_mr64(code, X64_RSP, 0, X64_RAX)
+            x64.mov_ri64(code, X64_RAX, 0x161011120c0d0e08); x64.mov_mr64(code, X64_RSP, 8, X64_RAX)
+            x64.mov_ri64(code, X64_RAX, 0x1c1d1e18191a1415); x64.mov_mr64(code, X64_RSP, 16, X64_RAX)
+            x64.mov_ri64(code, X64_RAX, 0x292a242526202122); x64.mov_mr64(code, X64_RSP, 24, X64_RAX)
+            x64.mov_ri64(code, X64_RAX, 0x363031322c2d2e28); x64.mov_mr64(code, X64_RSP, 32, X64_RAX)
+            x64.mov_ri64(code, X64_RAX, 0x3c3d3e38393a3435); x64.mov_mr64(code, X64_RSP, 40, X64_RAX)
+            x64.xor_rr(code, X64_RAX, X64_RAX)
+            x64.mov_mr64(code, X64_RSP, 48, X64_RAX)
+            x64.mov_mr64(code, X64_RSP, 56, X64_RAX)
+            x64.vmovdqu64_zm(code, 13, X64_RSP, 0)
+            x64.add_ri32(code, X64_RSP, 64)
+            x64.mov_ri64(code, X64_RAX, 0x0000FFFFFFFFFFFF)
+            x64.kmovq_kr(code, 3, X64_RAX) // exact 48-byte masked store!
+            x64.xor_rr(code, X64_RAX, X64_RAX)
+            x64.mov_rr(code, X64_RCX, X64_R9)
+            x64.sub_ri32(code, X64_RCX, 128)
+            x64.cmp_ri32(code, X64_RCX, 0)
+            let j_vbd_skip2 = x64.jcc_rel32(code, XCC_L, 0)
+            x64.nop_align(code, 16)
+            let vbd_loop2 = code.len()
+            x64.vmovdqu64_zm(code, 0, X64_R8, 0)
+            x64.vmovdqu64_zm(code, 3, X64_R8, 64)
+            x64.vmovdqu64_zr(code, 1, 0)
+            x64.vmovdqu64_zr(code, 4, 3)
+            x64.vpermi2b_z(code, 0, 7, 8)
+            x64.vpermi2b_z(code, 3, 7, 8)
+            x64.vporq_z(code, 1, 1, 0)
+            x64.vporq_z(code, 4, 4, 3)
+            x64.vpmovb2m_kz(code, 1, 1)
+            x64.vpmovb2m_kz(code, 2, 4)
+            x64.kortestq_kk(code, 1, 2)
+            let j_vbd_bad2 = x64.jcc_rel32(code, XCC_NE, 0)
+            x64.vpmaddubsw_z(code, 0, 0, 11); x64.vpmaddubsw_z(code, 3, 3, 11)
+            x64.vpmaddwd_z(code, 0, 0, 12); x64.vpmaddwd_z(code, 3, 3, 12)
+            x64.vpermb_z(code, 0, 13, 0); x64.vpermb_z(code, 3, 13, 3)
+            x64.vmovdqu8_mzk(code, X64_R10, 0, 0, 3)
+            x64.vmovdqu8_mzk(code, X64_R10, 48, 3, 3)
+            x64.add_ri32(code, X64_R8, 128)
+            x64.add_ri32(code, X64_R10, 96)
+            x64.add_ri32(code, X64_RAX, 128)
+            x64.cmp_rr(code, X64_RAX, X64_RCX)
+            let jvbd2 = x64.jcc_rel32(code, XCC_LE, 0)
+            x64.patch32(code, jvbd2, vbd_loop2 - (jvbd2 + 4))
+            x64.patch32(code, j_vbd_skip2, code.len() - (j_vbd_skip2 + 4))
+            x64.mov_rr(code, X64_R11, X64_R9)
+            x64.sub_ri32(code, X64_R11, 64)
+            x64.cmp_rr(code, X64_RAX, X64_R11)
+            let j_vbd_end1 = x64.jcc_rel32(code, XCC_G, 0)
+            let vbd_loop1 = code.len()
+            x64.vmovdqu64_zm(code, 0, X64_R8, 0)
+            x64.vmovdqu64_zr(code, 1, 0)
+            x64.vpermi2b_z(code, 0, 7, 8)
+            x64.vporq_z(code, 1, 1, 0)
+            x64.vpmovb2m_kz(code, 1, 1)
+            x64.kortestq_kk(code, 1, 1)
+            let j_vbd_bad1 = x64.jcc_rel32(code, XCC_NE, 0)
+            x64.vpmaddubsw_z(code, 0, 0, 11)
+            x64.vpmaddwd_z(code, 0, 0, 12)
+            x64.vpermb_z(code, 0, 13, 0)
+            x64.vmovdqu8_mzk(code, X64_R10, 0, 0, 3)
+            x64.add_ri32(code, X64_R8, 64)
+            x64.add_ri32(code, X64_R10, 48)
+            x64.add_ri32(code, X64_RAX, 64)
+            x64.cmp_rr(code, X64_RAX, X64_R11)
+            let jvbd1 = x64.jcc_rel32(code, XCC_LE, 0)
+            x64.patch32(code, jvbd1, vbd_loop1 - (jvbd1 + 4))
+            let lbl_vbd_exit = code.len()
+            x64.patch32(code, j_vbd_bad2, lbl_vbd_exit - (j_vbd_bad2 + 4))
+            x64.patch32(code, j_vbd_bad1, lbl_vbd_exit - (j_vbd_bad1 + 4))
+            x64.patch32(code, j_vbd_end1, lbl_vbd_exit - (j_vbd_end1 + 4))
+            x64.vzeroupper(code)
+            let j_vbd_done = x64.jmp_rel32(code, 0)
+            // AVX2 Mula-Lemire fallback (64B->48B/iter + 32B->24B tail)
+            let lbl_b64d_avx2 = code.len()
+            x64.patch32(code, j_vbd_small, lbl_b64d_avx2 - (j_vbd_small + 4))
+            x64.patch32(code, j_no_vbd, lbl_b64d_avx2 - (j_no_vbd + 4))
             x64.xor_rr(code, X64_RAX, X64_RAX)
             x64.mov_rr(code, X64_R11, X64_R9)
             x64.sub_ri32(code, X64_R11, 40)
@@ -2822,7 +3154,9 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             x64.patch32(code, j_bad2, lbl_bad - (j_bad2 + 4))
             x64.patch32(code, j_end1, lbl_bad - (j_end1 + 4))
             x64.vzeroupper(code)
-            x64.patch32(code, j_done0, code.len() - (j_done0 + 4))
+            let lbl_b64d_done = code.len()
+            x64.patch32(code, j_done0, lbl_b64d_done - (j_done0 + 4))
+            x64.patch32(code, j_vbd_done, lbl_b64d_done - (j_vbd_done + 4))
             store_gpr(code, X64_RAX, dst, vloc, spills_base_disp)
         } else if op == MOP_JSON_SCAN64 {
             // AVX2 64-byte 2-vpshufb nibble-LUT SIMDJSON classifier: fills 6 x u64 at [b + 0..40]
@@ -2876,7 +3210,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             x64.mov_mr64(code, r_msk, 32, X64_RAX)
             if use_avx_fp == 0 { x64.vzeroupper(code) }
         } else if op == MOP_VEC_SUM_I64 {
-            // AVX2 4x-unrolled i64 sum (16 elems = 128B/iter) + exact scalar tail/fallback
+            // AVX2 4x-unrolled 64-bit integer sum (16 elems = 128B/iter) + exact scalar tail
             let aoff = mir.inst_aoff(idx)
             var ai: i64 = 0
             while ai < 3 {
@@ -2894,7 +3228,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             let j_done0 = x64.jcc_rel32(code, XCC_LE, 0)
             x64.cmp_ri32(code, X64_R10, 16)
             let j_small = x64.jcc_rel32(code, XCC_L, 0)
-            let j_no_avx = x64_emit_check_avx2(code, avx2_cache_off, 0)
+            let j_no_avx = x64_emit_check_avx2(code, avx2_cache_off, 0, wid)
             x64.vpxor_y(code, 0, 0, 0)
             x64.vpxor_y(code, 1, 1, 1)
             x64.vpxor_y(code, 2, 2, 2)
@@ -2959,7 +3293,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             x64.add_rr(code, X64_R9, X64_RDX)
             x64.cmp_ri32(code, X64_R10, 8)
             let j_small = x64.jcc_rel32(code, XCC_L, 0)
-            let j_no_avx = x64_emit_check_avx2(code, avx2_cache_off, 0)
+            let j_no_avx = x64_emit_check_avx2(code, avx2_cache_off, 0, wid)
             x64.mov_rm64(code, X64_RCX, X64_RBP, 0 - (stage_base_disp + 32))
             x64.mov_rm64(code, X64_RDX, X64_RBP, 0 - (stage_base_disp + 48))
             x64.vmovq_x_gpr(code, 4, X64_RDX)
@@ -3051,7 +3385,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             let jf8 = x64.jcc_rel32(code, XCC_L, 0)
             x64.cmp_ri32(code, X64_RAX, 1073741823)
             let jf9 = x64.jcc_rel32(code, XCC_G, 0)
-            let j_no_avx = x64_emit_check_avx2(code, avx2_cache_off, 0)
+            let j_no_avx = x64_emit_check_avx2(code, avx2_cache_off, 0, wid)
             // Fast 32-bit-lane AVX2 modular recurrence (16 elems = 128B/iter using ONLY 2 YMMs + vpmovzxdq!)
             x64.mov_rm64(code, X64_R11, X64_RBP, 0 - (stage_base_disp + 48))
             x64.mov_rm64(code, X64_RAX, X64_RBP, 0 - (stage_base_disp + 32))
@@ -3160,6 +3494,225 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             x64.patch32(code, j_done0, lbl_done - (j_done0 + 4))
             x64.patch32(code, j_done1, lbl_done - (j_done1 + 4))
             x64.patch32(code, j_done2, lbl_done - (j_done2 + 4))
+        } else if op == MOP_VEC_SPECTRAL_ROWS {
+            // Outer-row 16-row AVX-512F / 8-row AVX2 / exact 64-bit scalar spectral matvec!
+            // 100% IEEE-754 bit-exact left-to-right per-row sum (zero horizontal reduction, zero FMA),
+            // strictly guarded by runtime alias check (v_data != out_data) & exact i32 overflow guard (m + n < 46000)!
+            let aoff = mir.inst_aoff(idx)
+            var ai: i64 = 0
+            while ai < 5 {
+                let sdisp = 0 - (stage_base_disp + (ai + 1) * 8)
+                let gr = load_gpr(code, X64_RAX, mir.arg_vreg(aoff + ai), vloc, spills_base_disp)
+                x64.mov_mr64(code, X64_RBP, sdisp, gr)
+                ai += 1
+            }
+            x64.push_r(code, X64_RSI)
+            x64.push_r(code, X64_RDI)
+            x64.mov_rm64(code, X64_R10, X64_RBP, 0 - (stage_base_disp + 32)) // m
+            x64.test_rr(code, X64_R10, X64_R10)
+            let j_done0 = x64.jcc_rel32(code, XCC_LE, 0)
+            x64.mov_rm64(code, X64_RSI, X64_RBP, 0 - (stage_base_disp + 24)) // out_data
+            x64.mov_rm64(code, X64_RCX, X64_RBP, 0 - (stage_base_disp + 16)) // n
+            x64.test_rr(code, X64_RCX, X64_RCX)
+            let j_n0 = x64.jcc_rel32(code, XCC_LE, 0)
+            x64.xor_rr(code, X64_R9, X64_R9) // row_i = 0
+            // Soundness guards: v_data != out_data && m + n < 46000 (max d < 1.06e9 < 2^31)
+            x64.mov_rm64(code, X64_R8, X64_RBP, 0 - (stage_base_disp + 8))
+            x64.cmp_rr(code, X64_R8, X64_RSI)
+            let j_fb0 = x64.jcc_rel32(code, XCC_E, 0)
+            x64.lea_sib(code, X64_RAX, X64_R10, X64_RCX, 0, 0)
+            x64.cmp_ri32(code, X64_RAX, 46000)
+            let j_fb1 = x64.jcc_rel32(code, XCC_GE, 0)
+            // Tier 1: AVX-512F 16 rows simultaneously (2x ZMM)
+            x64.cmp_ri32(code, X64_R10, 16)
+            let j_skip512 = x64.jcc_rel32(code, XCC_L, 0)
+            let j_no512 = x64_emit_check_feat(code, avx2_cache_off, 0x08, wid)
+            x64.sub_ri32(code, X64_RSP, 128)
+            x64.mov_ri64(code, X64_RAX, 1); x64.vmovd_x_gpr(code, 8, X64_RAX); x64.vpbroadcastd_y(code, 8, 8)
+            x64.mov_ri64(code, X64_RAX, 4607182418800017408); x64.vmovq_x_gpr(code, 9, X64_RAX); x64.vbroadcastsd_zx(code, 9, 9)
+            x64.mov_rm64(code, X64_R11, X64_RBP, 0 - (stage_base_disp + 40)) // transp
+            let outer16 = code.len()
+            // Build 16 initial d0(r9+k) at [rsp+0..63] and s0(r9+k) at [rsp+64..127]
+            x64.lea_m(code, X64_RAX, X64_R9, 1)
+            x64.imul_rr(code, X64_RAX, X64_R9)
+            x64.sar_i(code, X64_RAX, 1)
+            x64.add_ri32(code, X64_RAX, 1)
+            x64.lea_sib(code, X64_RDX, X64_RAX, X64_R9, 0, 0)
+            x64.test_rr(code, X64_R11, X64_R11)
+            x64.cmovcc(code, XCC_E, X64_RAX, X64_RDX) // RAX = d0(r9)
+            x64.lea_m(code, X64_R8, X64_R9, 2)
+            x64.sub_rr(code, X64_R8, X64_R11) // R8 = step_d = r9 + 2 - transp
+            x64.lea_sib(code, X64_RDX, X64_R9, X64_R11, 0, 1) // RDX = s0 = r9 + 1 + transp
+            x64.mov_rr(code, X64_RDI, X64_RSP)
+            x64.mov_ri64(code, X64_RCX, 16)
+            let init16 = code.len()
+            x64.mov_mr32(code, X64_RDI, 0, X64_RAX)
+            x64.mov_mr32(code, X64_RDI, 64, X64_RDX)
+            x64.add_rr(code, X64_RAX, X64_R8)
+            x64.add_ri32(code, X64_R8, 1)
+            x64.add_ri32(code, X64_RDX, 1)
+            x64.add_ri32(code, X64_RDI, 4)
+            x64.sub_ri32(code, X64_RCX, 1)
+            let jinit16 = x64.jcc_rel32(code, XCC_NE, 0)
+            x64.patch32(code, jinit16, init16 - (jinit16 + 4))
+            x64.vmovdqu_ym(code, 4, X64_RSP, 0)
+            x64.vmovdqu_ym(code, 5, X64_RSP, 32)
+            x64.vmovdqu_ym(code, 6, X64_RSP, 64)
+            x64.vmovdqu_ym(code, 7, X64_RSP, 96)
+            x64.vxorpd_z(code, 0, 0, 0)
+            x64.vxorpd_z(code, 1, 1, 1)
+            x64.mov_rm64(code, X64_R8, X64_RBP, 0 - (stage_base_disp + 8))   // v_data
+            x64.mov_rm64(code, X64_RCX, X64_RBP, 0 - (stage_base_disp + 16)) // n
+            x64.nop_align(code, 16)
+            let inner16 = code.len()
+            x64.vcvtdq2pd_zy(code, 2, 4); x64.vcvtdq2pd_zy(code, 3, 5)
+            x64.vdivpd_z(code, 2, 9, 2);  x64.vdivpd_z(code, 3, 9, 3)
+            x64.vbroadcastsd_zm(code, 10, X64_R8, 0)
+            x64.vmulpd_z(code, 2, 2, 10); x64.vmulpd_z(code, 3, 3, 10)
+            x64.vaddpd_z(code, 0, 0, 2);  x64.vaddpd_z(code, 1, 1, 3)
+            x64.vpaddd_y(code, 4, 4, 6);  x64.vpaddd_y(code, 5, 5, 7)
+            x64.vpaddd_y(code, 6, 6, 8);  x64.vpaddd_y(code, 7, 7, 8)
+            x64.add_ri32(code, X64_R8, 8)
+            x64.sub_ri32(code, X64_RCX, 1)
+            let jin16 = x64.jcc_rel32(code, XCC_NE, 0)
+            x64.patch32(code, jin16, inner16 - (jin16 + 4))
+            x64.vmovupd_mz(code, X64_RSI, 0, 0)
+            x64.vmovupd_mz(code, X64_RSI, 64, 1)
+            x64.add_ri32(code, X64_RSI, 128)
+            x64.add_ri32(code, X64_R9, 16)
+            x64.mov_rr(code, X64_RAX, X64_R10)
+            x64.sub_rr(code, X64_RAX, X64_R9)
+            x64.cmp_ri32(code, X64_RAX, 16)
+            let jout16 = x64.jcc_rel32(code, XCC_GE, 0)
+            x64.patch32(code, jout16, outer16 - (jout16 + 4))
+            x64.add_ri32(code, X64_RSP, 128)
+            x64.vzeroupper(code)
+            // Tier 2: AVX2 8 rows simultaneously (2x YMM)
+            let lbl_avx2_sp = code.len()
+            x64.patch32(code, j_skip512, lbl_avx2_sp - (j_skip512 + 4))
+            x64.patch32(code, j_no512, lbl_avx2_sp - (j_no512 + 4))
+            x64.mov_rr(code, X64_RAX, X64_R10)
+            x64.sub_rr(code, X64_RAX, X64_R9)
+            x64.cmp_ri32(code, X64_RAX, 8)
+            let j_skip8 = x64.jcc_rel32(code, XCC_L, 0)
+            let j_no256 = x64_emit_check_avx2(code, avx2_cache_off, 0, wid)
+            x64.sub_ri32(code, X64_RSP, 64)
+            x64.mov_ri64(code, X64_RAX, 1); x64.vmovd_x_gpr(code, 8, X64_RAX); x64.vpbroadcastd_x(code, 8, 8)
+            x64.mov_ri64(code, X64_RAX, 4607182418800017408); x64.vmovq_x_gpr(code, 9, X64_RAX); x64.vbroadcastsd_y(code, 9, 9)
+            x64.mov_rm64(code, X64_R11, X64_RBP, 0 - (stage_base_disp + 40))
+            let outer8 = code.len()
+            x64.lea_m(code, X64_RAX, X64_R9, 1)
+            x64.imul_rr(code, X64_RAX, X64_R9)
+            x64.sar_i(code, X64_RAX, 1)
+            x64.add_ri32(code, X64_RAX, 1)
+            x64.lea_sib(code, X64_RDX, X64_RAX, X64_R9, 0, 0)
+            x64.test_rr(code, X64_R11, X64_R11)
+            x64.cmovcc(code, XCC_E, X64_RAX, X64_RDX)
+            x64.lea_m(code, X64_R8, X64_R9, 2)
+            x64.sub_rr(code, X64_R8, X64_R11)
+            x64.lea_sib(code, X64_RDX, X64_R9, X64_R11, 0, 1)
+            x64.mov_rr(code, X64_RDI, X64_RSP)
+            x64.mov_ri64(code, X64_RCX, 8)
+            let init8 = code.len()
+            x64.mov_mr32(code, X64_RDI, 0, X64_RAX)
+            x64.mov_mr32(code, X64_RDI, 32, X64_RDX)
+            x64.add_rr(code, X64_RAX, X64_R8)
+            x64.add_ri32(code, X64_R8, 1)
+            x64.add_ri32(code, X64_RDX, 1)
+            x64.add_ri32(code, X64_RDI, 4)
+            x64.sub_ri32(code, X64_RCX, 1)
+            let jinit8 = x64.jcc_rel32(code, XCC_NE, 0)
+            x64.patch32(code, jinit8, init8 - (jinit8 + 4))
+            x64.vmovdqu_xm(code, 4, X64_RSP, 0)
+            x64.vmovdqu_xm(code, 5, X64_RSP, 16)
+            x64.vmovdqu_xm(code, 6, X64_RSP, 32)
+            x64.vmovdqu_xm(code, 7, X64_RSP, 48)
+            x64.vpxor_y(code, 0, 0, 0)
+            x64.vpxor_y(code, 1, 1, 1)
+            x64.mov_rm64(code, X64_R8, X64_RBP, 0 - (stage_base_disp + 8))
+            x64.mov_rm64(code, X64_RCX, X64_RBP, 0 - (stage_base_disp + 16))
+            x64.nop_align(code, 16)
+            let inner8 = code.len()
+            x64.vcvtdq2pd_y(code, 2, 4); x64.vcvtdq2pd_y(code, 3, 5)
+            x64.vdivpd_y(code, 2, 9, 2); x64.vdivpd_y(code, 3, 9, 3)
+            x64.vbroadcastsd_ym(code, 10, X64_R8, 0)
+            x64.vmulpd_y(code, 2, 2, 10); x64.vmulpd_y(code, 3, 3, 10)
+            x64.vaddpd_y(code, 0, 0, 2);  x64.vaddpd_y(code, 1, 1, 3)
+            x64.vpaddd_x(code, 4, 4, 6);  x64.vpaddd_x(code, 5, 5, 7)
+            x64.vpaddd_x(code, 6, 6, 8);  x64.vpaddd_x(code, 7, 7, 8)
+            x64.add_ri32(code, X64_R8, 8)
+            x64.sub_ri32(code, X64_RCX, 1)
+            let jin8 = x64.jcc_rel32(code, XCC_NE, 0)
+            x64.patch32(code, jin8, inner8 - (jin8 + 4))
+            x64.vmovupd_my(code, X64_RSI, 0, 0)
+            x64.vmovupd_my(code, X64_RSI, 32, 1)
+            x64.add_ri32(code, X64_RSI, 64)
+            x64.add_ri32(code, X64_R9, 8)
+            x64.mov_rr(code, X64_RAX, X64_R10)
+            x64.sub_rr(code, X64_RAX, X64_R9)
+            x64.cmp_ri32(code, X64_RAX, 8)
+            let jout8 = x64.jcc_rel32(code, XCC_GE, 0)
+            x64.patch32(code, jout8, outer8 - (jout8 + 4))
+            x64.add_ri32(code, X64_RSP, 64)
+            x64.vzeroupper(code)
+            // Tier 3: Exact 64-bit scalar row-by-row tail & fallback
+            let lbl_sc = code.len()
+            x64.patch32(code, j_fb0, lbl_sc - (j_fb0 + 4))
+            x64.patch32(code, j_fb1, lbl_sc - (j_fb1 + 4))
+            x64.patch32(code, j_skip8, lbl_sc - (j_skip8 + 4))
+            x64.patch32(code, j_no256, lbl_sc - (j_no256 + 4))
+            x64.cmp_rr(code, X64_R9, X64_R10)
+            let j_done1 = x64.jcc_rel32(code, XCC_GE, 0)
+            x64.mov_rm64(code, X64_RDX, X64_RBP, 0 - (stage_base_disp + 40)) // transp
+            x64.mov_ri64(code, X64_RAX, 4607182418800017408)
+            x64.movq_xmm_gpr(code, 14, X64_RAX)
+            let sc_outer = code.len()
+            x64.pxor_rr(code, 0, 0)
+            x64.mov_rm64(code, X64_R8, X64_RBP, 0 - (stage_base_disp + 8))   // v_data
+            x64.mov_rm64(code, X64_RCX, X64_RBP, 0 - (stage_base_disp + 16)) // n
+            x64.xor_rr(code, X64_RDI, X64_RDI) // j = 0
+            let sc_inner = code.len()
+            x64.lea_sib(code, X64_RAX, X64_R9, X64_RDI, 0, 0)
+            x64.lea_m(code, X64_R11, X64_RAX, 1)
+            x64.imul_rr(code, X64_RAX, X64_R11)
+            x64.sar_i(code, X64_RAX, 1)
+            x64.mov_rr(code, X64_R11, X64_R9)
+            x64.test_rr(code, X64_RDX, X64_RDX)
+            x64.cmovcc(code, XCC_NE, X64_R11, X64_RDI)
+            x64.lea_sib(code, X64_RAX, X64_RAX, X64_R11, 0, 1)
+            x64.cvtsi2sd_r64(code, 15, X64_RAX)
+            x64.movsd_rr(code, 1, 14)
+            x64.divsd(code, 1, 15)
+            x64.movsd_rm(code, 2, X64_R8, 0)
+            x64.mulsd(code, 1, 2)
+            x64.addsd(code, 0, 1)
+            x64.add_ri32(code, X64_R8, 8)
+            x64.add_ri32(code, X64_RDI, 1)
+            x64.cmp_rr(code, X64_RDI, X64_RCX)
+            let jsi = x64.jcc_rel32(code, XCC_L, 0)
+            x64.patch32(code, jsi, sc_inner - (jsi + 4))
+            x64.movsd_mr(code, X64_RSI, 0, 0)
+            x64.add_ri32(code, X64_RSI, 8)
+            x64.add_ri32(code, X64_R9, 1)
+            x64.cmp_rr(code, X64_R9, X64_R10)
+            let jso = x64.jcc_rel32(code, XCC_L, 0)
+            x64.patch32(code, jso, sc_outer - (jso + 4))
+            let j_done2 = x64.jmp_rel32(code, 0)
+            // n <= 0: zero-fill out[0..m-1]
+            x64.patch32(code, j_n0, code.len() - (j_n0 + 4))
+            x64.xor_rr(code, X64_RAX, X64_RAX)
+            let zloop = code.len()
+            x64.mov_mr64(code, X64_RSI, 0, X64_RAX)
+            x64.add_ri32(code, X64_RSI, 8)
+            x64.sub_ri32(code, X64_R10, 1)
+            let jz = x64.jcc_rel32(code, XCC_NE, 0)
+            x64.patch32(code, jz, zloop - (jz + 4))
+            let lbl_sp_done = code.len()
+            x64.patch32(code, j_done0, lbl_sp_done - (j_done0 + 4))
+            x64.patch32(code, j_done1, lbl_sp_done - (j_done1 + 4))
+            x64.patch32(code, j_done2, lbl_sp_done - (j_done2 + 4))
+            x64.pop_r(code, X64_RDI)
+            x64.pop_r(code, X64_RSI)
         } else if op == MOP_VEC_SPECTRAL_ROW {
             // AVX2 4-wide f64 spectral row with STRICT sequential lane 0->1->2->3 accumulation (100% IEEE-754 bit-exact!)
             let aoff = mir.inst_aoff(idx)
@@ -3184,7 +3737,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             x64.lea_sib(code, X64_RAX, X64_RCX, X64_R10, 0, 0)
             x64.cmp_ri32(code, X64_RAX, 46000)
             let jf2 = x64.jcc_rel32(code, XCC_GE, 0)
-            let j_no_avx = x64_emit_check_avx2(code, avx2_cache_off, 0)
+            let j_no_avx = x64_emit_check_avx2(code, avx2_cache_off, 0, wid)
             // Build xmm4=[d0,d1,d2,d3], xmm5=[s0,s1,s2,s3], xmm6=[16,16,16,16], ymm7=[1.0..1.0], xmm0=0.0
             x64.mov_rm64(code, X64_RCX, X64_RBP, 0 - (stage_base_disp + 24))
             x64.mov_rm64(code, X64_RDX, X64_RBP, 0 - (stage_base_disp + 32))
@@ -3285,7 +3838,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             let lbl_done = code.len()
             x64.patch32(code, j_done0, lbl_done - (j_done0 + 4))
             x64.patch32(code, j_done1, lbl_done - (j_done1 + 4))
-            store_fpr(code, 0, dst, vloc, spills_base_disp)
+            store_fpr(code, 0, dst, vloc, spills_base_disp, use_avx_fp)
         } else if op == MOP_VEC_ESCAPE_F64 {
             // AVX2 16-wide (4 x YMM) + 8-wide tail + exact per-iteration POPCNT early exit + SSE2 fallback (100% IEEE-754 bit-exact!)
             let aoff = mir.inst_aoff(idx)
@@ -3294,7 +3847,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
                 let sdisp = 0 - (stage_base_disp + (ai + 1) * 8)
                 let av = mir.arg_vreg(aoff + ai)
                 if mir.arg_ty(aoff + ai) == MTY_F64 {
-                    let fr = load_fpr(code, 14, av, vloc, spills_base_disp)
+                    let fr = load_fpr(code, 14, av, vloc, spills_base_disp, use_avx_fp)
                     x64.movsd_mr(code, X64_RBP, sdisp, fr)
                 } else {
                     let gr = load_gpr(code, X64_RAX, av, vloc, spills_base_disp)
@@ -3312,7 +3865,85 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             let j_done1 = x64.jcc_rel32(code, XCC_LE, 0)
             x64.cmp_ri32(code, X64_R10, 8)
             let j_small = x64.jcc_rel32(code, XCC_L, 0)
-            let j_no_avx = x64_emit_check_avx2(code, avx2_cache_off, 1)
+            let j_no_avx = x64_emit_check_avx2(code, avx2_cache_off, 1, wid)
+            // Tier 1: AVX-512F 32-wide (4 x ZMM = 32 pixels simultaneously, 100% IEEE-754 bit-exact!)
+            x64.cmp_ri32(code, X64_R10, 32)
+            let j_skip32 = x64.jcc_rel32(code, XCC_L, 0)
+            let j_no512_esc = x64_emit_check_feat(code, avx2_cache_off, 0x08, wid)
+            x64.vbroadcastsd_zm(code, 12, X64_RBP, 0 - (stage_base_disp + 48))
+            x64.vbroadcastsd_zm(code, 13, X64_RBP, 0 - (stage_base_disp + 56))
+            x64.sub_ri32(code, X64_RSP, 272)
+            let outer32 = code.len()
+            x64.vbroadcastsd_zm(code, 14, X64_RBP, 0 - (stage_base_disp + 32))
+            x64.vbroadcastsd_zm(code, 15, X64_RBP, 0 - (stage_base_disp + 40))
+            x64.mov_rr(code, X64_RAX, X64_R9)
+            var ck32: i64 = 0
+            while ck32 < 32 {
+                x64.vcvtsi2sd_x(code, 8, 8, X64_RAX)
+                x64.vmovsd_mx(code, X64_RSP, ck32 * 8, 8)
+                if ck32 < 31 { x64.add_ri32(code, X64_RAX, 1) }
+                ck32 += 1
+            }
+            var zc: i64 = 0
+            while zc < 4 {
+                x64.vmovupd_zm(code, 8, X64_RSP, zc * 64)
+                x64.vmulpd_z(code, 8, 8, 14)
+                x64.vaddpd_z(code, 8, 8, 15)
+                x64.vmovupd_mz(code, X64_RSP, zc * 64, 8)
+                zc += 1
+            }
+            x64.mov_mr64(code, X64_RSP, 256, X64_R9)
+            x64.vxorpd_z(code, 0, 0, 0); x64.vxorpd_z(code, 1, 1, 1)
+            x64.vxorpd_z(code, 2, 2, 2); x64.vxorpd_z(code, 3, 3, 3)
+            x64.vxorpd_z(code, 4, 4, 4); x64.vxorpd_z(code, 5, 5, 5)
+            x64.vxorpd_z(code, 6, 6, 6); x64.vxorpd_z(code, 7, 7, 7)
+            x64.mov_rm64(code, X64_RCX, X64_RBP, 0 - (stage_base_disp + 24))
+            x64.mov_ri64(code, X64_R11, 0xFFFFFFFF)
+            x64.nop_align(code, 16)
+            let inner32 = code.len()
+            // Pair (0,1): zr0=0, zr1=1, zi0=4, zi1=5
+            x64.vmulpd_z(code, 8, 0, 0); x64.vmulpd_z(code, 9, 4, 4)
+            x64.vmulpd_z(code, 10, 1, 1); x64.vmulpd_z(code, 11, 5, 5)
+            x64.vaddpd_z(code, 14, 8, 9); x64.vaddpd_z(code, 15, 10, 11)
+            x64.vcmppd_kzz(code, 1, 13, 14, 5); x64.vcmppd_kzz(code, 2, 13, 15, 5)
+            x64.kmovw_rk(code, X64_R9, 1); x64.kmovw_rk(code, X64_RDX, 2)
+            x64.shl_i(code, X64_RDX, 8); x64.or_rr(code, X64_R9, X64_RDX)
+            x64.vaddpd_z(code, 14, 0, 0); x64.vaddpd_z(code, 15, 1, 1)
+            x64.vmulpd_z(code, 4, 14, 4); x64.vmulpd_z(code, 5, 15, 5)
+            x64.vaddpd_z(code, 4, 4, 12); x64.vaddpd_z(code, 5, 5, 12)
+            x64.vsubpd_z(code, 0, 8, 9); x64.vsubpd_z(code, 1, 10, 11)
+            x64.vaddpd_zm(code, 0, 0, X64_RSP, 0); x64.vaddpd_zm(code, 1, 1, X64_RSP, 64)
+            // Pair (2,3): zr2=2, zr3=3, zi2=6, zi3=7
+            x64.vmulpd_z(code, 8, 2, 2); x64.vmulpd_z(code, 9, 6, 6)
+            x64.vmulpd_z(code, 10, 3, 3); x64.vmulpd_z(code, 11, 7, 7)
+            x64.vaddpd_z(code, 14, 8, 9); x64.vaddpd_z(code, 15, 10, 11)
+            x64.vcmppd_kzz(code, 1, 13, 14, 5); x64.vcmppd_kzz(code, 2, 13, 15, 5)
+            x64.kmovw_rk(code, X64_RAX, 1); x64.kmovw_rk(code, X64_RDX, 2)
+            x64.shl_i(code, X64_RDX, 8); x64.or_rr(code, X64_RAX, X64_RDX)
+            x64.shl_i(code, X64_RAX, 16); x64.or_rr(code, X64_R9, X64_RAX)
+            x64.and_rr(code, X64_R11, X64_R9)
+            let j_gdone32 = x64.jcc_rel32(code, XCC_E, 0)
+            x64.popcnt_rr(code, X64_RAX, X64_R11)
+            x64.add_rr(code, X64_R8, X64_RAX)
+            x64.vaddpd_z(code, 14, 2, 2); x64.vaddpd_z(code, 15, 3, 3)
+            x64.vmulpd_z(code, 6, 14, 6); x64.vmulpd_z(code, 7, 15, 7)
+            x64.vaddpd_z(code, 6, 6, 12); x64.vaddpd_z(code, 7, 7, 12)
+            x64.vsubpd_z(code, 2, 8, 9); x64.vsubpd_z(code, 3, 10, 11)
+            x64.vaddpd_zm(code, 2, 2, X64_RSP, 128); x64.vaddpd_zm(code, 3, 3, X64_RSP, 192)
+            x64.sub_ri32(code, X64_RCX, 1)
+            let ji32 = x64.jcc_rel32(code, XCC_NE, 0)
+            x64.patch32(code, ji32, inner32 - (ji32 + 4))
+            x64.patch32(code, j_gdone32, code.len() - (j_gdone32 + 4))
+            x64.mov_rm64(code, X64_R9, X64_RSP, 256)
+            x64.add_ri32(code, X64_R9, 32)
+            x64.sub_ri32(code, X64_R10, 32)
+            x64.cmp_ri32(code, X64_R10, 32)
+            let jo32 = x64.jcc_rel32(code, XCC_GE, 0)
+            x64.patch32(code, jo32, outer32 - (jo32 + 4))
+            x64.add_ri32(code, X64_RSP, 272)
+            let lbl_esc_avx2 = code.len()
+            x64.patch32(code, j_skip32, lbl_esc_avx2 - (j_skip32 + 4))
+            x64.patch32(code, j_no512_esc, lbl_esc_avx2 - (j_no512_esc + 4))
             x64.vmovsd_xm(code, 12, X64_RBP, 0 - (stage_base_disp + 48)); x64.vbroadcastsd_y(code, 12, 12)
             x64.vmovsd_xm(code, 13, X64_RBP, 0 - (stage_base_disp + 56)); x64.vbroadcastsd_y(code, 13, 13)
             // 16-wide (4 x YMM) main loop: folds cr0..3 from [rsp+0..96], saturates both 256-bit FP pipes!
@@ -3484,13 +4115,13 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             x64.mov_mr64(code, X64_RBP, 0 - (stage_base_disp + 8), gr0)
             let gr1 = load_gpr(code, X64_RAX, mir.arg_vreg(aoff + 1), vloc, spills_base_disp)
             x64.mov_mr64(code, X64_RBP, 0 - (stage_base_disp + 16), gr1)
-            let fr2 = load_fpr(code, 14, mir.arg_vreg(aoff + 2), vloc, spills_base_disp)
+            let fr2 = load_fpr(code, 14, mir.arg_vreg(aoff + 2), vloc, spills_base_disp, use_avx_fp)
             x64.movsd_mr(code, X64_RBP, 0 - (stage_base_disp + 24), fr2)
             x64.mov_rm64(code, X64_R8, X64_RBP, 0 - (stage_base_disp + 8))
             x64.mov_rm64(code, X64_R9, X64_RBP, 0 - (stage_base_disp + 16))
             x64.cmp_ri32(code, X64_R9, 2)
             let j_done0 = x64.jcc_rel32(code, XCC_L, 0)
-            let j_no_avx = x64_emit_check_avx2(code, avx2_cache_off, 0)
+            let j_no_avx = x64_emit_check_avx2(code, avx2_cache_off, 0, wid)
             x64.push_r(code, X64_RBX)
             x64.push_r(code, X64_RSI)
             x64.push_r(code, X64_RDI)
@@ -3712,7 +4343,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             x64.mov_mr64(code, X64_RBP, 0 - (stage_base_disp + 8), gr0)
             let gr1 = load_gpr(code, X64_RAX, mir.arg_vreg(aoff + 1), vloc, spills_base_disp)
             x64.mov_mr64(code, X64_RBP, 0 - (stage_base_disp + 16), gr1)
-            let fr2 = load_fpr(code, 14, mir.arg_vreg(aoff + 2), vloc, spills_base_disp)
+            let fr2 = load_fpr(code, 14, mir.arg_vreg(aoff + 2), vloc, spills_base_disp, use_avx_fp)
             x64.movsd_mr(code, X64_RBP, 0 - (stage_base_disp + 24), fr2)
             x64.mov_rm64(code, X64_R8, X64_RBP, 0 - (stage_base_disp + 8))
             x64.mov_rm64(code, X64_R9, X64_RBP, 0 - (stage_base_disp + 16))
@@ -3737,7 +4368,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             x64.mov_mr64(code, X64_RBP, 0 - (stage_base_disp + 8), gr0)
             let gr1 = load_gpr(code, X64_RAX, mir.arg_vreg(aoff + 1), vloc, spills_base_disp)
             x64.mov_mr64(code, X64_RBP, 0 - (stage_base_disp + 16), gr1)
-            let fr2 = load_fpr(code, 14, mir.arg_vreg(aoff + 2), vloc, spills_base_disp)
+            let fr2 = load_fpr(code, 14, mir.arg_vreg(aoff + 2), vloc, spills_base_disp, use_avx_fp)
             x64.movsd_mr(code, X64_RBP, 0 - (stage_base_disp + 24), fr2)
             let gr3 = load_gpr(code, X64_RAX, mir.arg_vreg(aoff + 3), vloc, spills_base_disp)
             x64.mov_mr64(code, X64_RBP, 0 - (stage_base_disp + 32), gr3)
@@ -3752,7 +4383,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             let j_lt2 = x64.jcc_rel32(code, XCC_L, 0)
             x64.cmp_ri32(code, X64_R9, 16)
             let j_gt16 = x64.jcc_rel32(code, XCC_G, 0)
-            let j_no_avx = x64_emit_check_avx2(code, avx2_cache_off, 0)
+            let j_no_avx = x64_emit_check_avx2(code, avx2_cache_off, 0, wid)
             // One-time distinct-pointer check across data[0..n-1]
             x64.xor_rr(code, X64_R10, X64_R10)
             let d_out = code.len()
@@ -4179,7 +4810,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             x64.cmp_ri32(code, X64_RCX, 128)
             let j_ps = x64.jcc_rel32(code, XCC_L, 0)
             x64.patch32(code, j_ps, ps_lp - (j_ps + 4))
-            let j_no_avx = x64_emit_check_avx2(code, avx2_cache_off, 0)
+            let j_no_avx = x64_emit_check_avx2(code, avx2_cache_off, 0, wid)
             // AVX2 in-register cycle permute: cur_b stays in YMM0..YMM7!
             x64.xor_rr(code, X64_RCX, X64_RCX)
             let b_lp = code.len()
@@ -4323,7 +4954,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             let sym = if op == MOP_MEMCPY { "memcpy" } else if op == MOP_MEMMOVE { "memmove" } else { "memset" }
             if use_avx_fp == 1 && uses_ymm256 == 1 { x64.vzeroupper(code) }
             let coff = x64.call_rel32(code, 0)
-            obj.add_reloc(REL_X64_CALL32, coff, 0, sym, 0)
+            obj.w_add_reloc(wid, REL_X64_CALL32, coff, 0, sym, 0)
         } else if op == MOP_JMP {
             let joff = x64.jmp_rel32(code, 0)
             fix_off.push(joff); fix_lbl.push(imm)
@@ -4369,8 +5000,8 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
                 }
             }
         } else if op == MOP_BR_FCMP {
-            let fa = load_fpr(code, 14, a, vloc, spills_base_disp)
-            let fb = load_fpr(code, 15, b, vloc, spills_base_disp)
+            let fa = load_fpr(code, 14, a, vloc, spills_base_disp, use_avx_fp)
+            let fb = load_fpr(code, 15, b, vloc, spills_base_disp, use_avx_fp)
             let t_lbl = mir.inst_aoff(idx)
             let f_lbl = mir.inst_alen(idx)
             var fall_f: i64 = 0
@@ -4406,7 +5037,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             if op == MOP_LOAD_F64_IDX {
                 let dr = if dst >= 0 && vloc[dst] >= 0 { vloc[dst] } else { 14 }
                 x64.movsd_rm_sib(code, dr, base, iv, 3, 0)
-                if dst >= 0 && vloc[dst] < 0 { store_fpr(code, dr, dst, vloc, spills_base_disp) }
+                if dst >= 0 && vloc[dst] < 0 { store_fpr(code, dr, dst, vloc, spills_base_disp, use_avx_fp) }
             } else {
                 let dr = if dst >= 0 && vloc[dst] >= 0 { vloc[dst] } else { X64_RAX }
                 if op == MOP_LOAD64_IDX { x64.mov_rm64_sib(code, dr, base, iv, 3, 0) }
@@ -4418,7 +5049,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             let base = load_gpr(code, X64_R10, a, vloc, spills_base_disp)
             let iv = load_gpr(code, X64_R11, b, vloc, spills_base_disp)
             if op == MOP_STORE_F64_IDX {
-                let vr = load_fpr(code, 14, c, vloc, spills_base_disp)
+                let vr = load_fpr(code, 14, c, vloc, spills_base_disp, use_avx_fp)
                 x64.movsd_mr_sib(code, base, iv, 3, 0, vr)
             } else {
                 let vr = load_gpr(code, X64_RAX, c, vloc, spills_base_disp)
@@ -4513,7 +5144,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
                     let av = mir.arg_vreg(aoff + ai)
                     let sdisp = 0 - (stage_base_disp + (ai + 1) * 8)
                     if mir.arg_ty(aoff + ai) == MTY_F64 {
-                        let fr = load_fpr(code, 14, av, vloc, spills_base_disp)
+                        let fr = load_fpr(code, 14, av, vloc, spills_base_disp, use_avx_fp)
                         x64.movsd_mr(code, X64_RBP, sdisp, fr)
                     } else {
                         let gr = load_gpr(code, X64_RAX, av, vloc, spills_base_disp)
@@ -4538,7 +5169,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
                     if ai < 4 {
                         if is_fp_a == 1 {
                             if need_stage == 1 { x64.movsd_rm(code, ai, X64_RBP, sdisp) }
-                            else { load_fpr_into(code, ai, av, vloc, spills_base_disp) }
+                            else { load_fpr_into(code, ai, av, vloc, spills_base_disp, use_avx_fp) }
                             if op == MOP_CALL_VARARG {
                                 // Win64 varargs ABI: float arg in slot 0..3 must ALSO be passed in RCX/RDX/R8/R9!
                                 x64.movq_gpr_xmm(code, arg_gpr_os(ai, 1), ai)
@@ -4551,7 +5182,7 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
                     } else {
                         if is_fp_a == 1 {
                             if need_stage == 1 { x64.movsd_rm(code, 14, X64_RBP, sdisp) }
-                            else { load_fpr_into(code, 14, av, vloc, spills_base_disp) }
+                            else { load_fpr_into(code, 14, av, vloc, spills_base_disp, use_avx_fp) }
                             if is_self_tc == 1 { x64.movsd_mr(code, X64_RBP, 48 + nstk * 8, 14) }
                             else { x64.movsd_mr(code, X64_RSP, 32 + nstk * 8, 14) }
                         } else {
@@ -4565,11 +5196,11 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
                 } else if is_fp_a == 1 {
                     if nf < 8 {
                         if need_stage == 1 { x64.movsd_rm(code, nf, X64_RBP, sdisp) }
-                        else { load_fpr_into(code, nf, av, vloc, spills_base_disp) }
+                        else { load_fpr_into(code, nf, av, vloc, spills_base_disp, use_avx_fp) }
                         nf += 1
                     } else {
                         if need_stage == 1 { x64.movsd_rm(code, 14, X64_RBP, sdisp) }
-                        else { load_fpr_into(code, 14, av, vloc, spills_base_disp) }
+                        else { load_fpr_into(code, 14, av, vloc, spills_base_disp, use_avx_fp) }
                         if is_self_tc == 1 { x64.movsd_mr(code, X64_RBP, 16 + nstk * 8, 14) }
                         else { x64.movsd_mr(code, X64_RSP, nstk * 8, 14) }
                         nstk += 1
@@ -4605,11 +5236,11 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
                     if use_avx_fp == 1 && uses_ymm256 == 1 { x64.vzeroupper(code) }
                     emit_epilogue_x64(code, used_cgprs, used_cxmms, 1, omit_fp)
                     let joff = x64.jmp_rel32(code, 0)
-                    obj.add_reloc(REL_X64_JMP32, joff, 0, tsym, 0)
+                    obj.w_add_reloc(wid, REL_X64_JMP32, joff, 0, tsym, 0)
                 } else {
                     if use_avx_fp == 1 && uses_ymm256 == 1 { x64.vzeroupper(code) }
                     let coff = x64.call_rel32(code, 0)
-                    obj.add_reloc(REL_X64_CALL32, coff, 0, tsym, 0)
+                    obj.w_add_reloc(wid, REL_X64_CALL32, coff, 0, tsym, 0)
                     emit_epilogue_x64(code, used_cgprs, used_cxmms, 0, omit_fp)
                 }
             } else if op == MOP_CALL_IND {
@@ -4622,21 +5253,21 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
                     x64.mov_mr64(code, outp, 0, X64_RAX)
                     x64.mov_mr64(code, outp, 8, X64_R11)
                 } else if dst >= 0 {
-                    if ty == MTY_F64 { store_fpr(code, 0, dst, vloc, spills_base_disp) }
+                    if ty == MTY_F64 { store_fpr(code, 0, dst, vloc, spills_base_disp, use_avx_fp) }
                     else { store_gpr(code, X64_RAX, dst, vloc, spills_base_disp) }
                 }
             } else {
                 if use_avx_fp == 1 && uses_ymm256 == 1 { x64.vzeroupper(code) }
                 let coff = x64.call_rel32(code, 0)
-                obj.add_reloc(REL_X64_CALL32, coff, 0, mir.sym_name(mir.inst_sym(idx)), 0)
+                obj.w_add_reloc(wid, REL_X64_CALL32, coff, 0, mir.sym_name(mir.inst_sym(idx)), 0)
                 if dst >= 0 {
-                    if ty == MTY_F64 { store_fpr(code, 0, dst, vloc, spills_base_disp) }
+                    if ty == MTY_F64 { store_fpr(code, 0, dst, vloc, spills_base_disp, use_avx_fp) }
                     else { store_gpr(code, X64_RAX, dst, vloc, spills_base_disp) }
                 }
             }
         } else if op == MOP_RET {
             if a >= 0 {
-                if ty == MTY_F64 { load_fpr_into(code, 0, a, vloc, spills_base_disp) }
+                if ty == MTY_F64 { load_fpr_into(code, 0, a, vloc, spills_base_disp, use_avx_fp) }
                 else { load_gpr_into(code, X64_RAX, a, vloc, spills_base_disp) }
             }
             if use_avx_fp == 1 && uses_ymm256 == 1 { x64.vzeroupper(code) }
@@ -4663,14 +5294,16 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
             }
         } else if op == MOP_TRAP {
             let coff = x64.call_rel32(code, 0)
-            obj.add_reloc(REL_X64_CALL32, coff, 0, "abort", 0)
+            obj.w_add_reloc(wid, REL_X64_CALL32, coff, 0, "abort", 0)
             x64.ud2(code)
         }
         k += 1
     }
 
-    if use_avx_fp == 1 && uses_ymm256 == 1 { x64.vzeroupper(code) }
-    emit_epilogue_x64(code, used_cgprs, used_cxmms, 0, omit_fp)
+    if last_emitted_op != MOP_RET && last_emitted_op != MOP_TRAP && last_emitted_op != MOP_TAILCALL {
+        if use_avx_fp == 1 && uses_ymm256 == 1 { x64.vzeroupper(code) }
+        emit_epilogue_x64(code, used_cgprs, used_cxmms, 0, omit_fp)
+    }
 
     // 7. Patch internal branches for this pass
     var fi3: i64 = 0
@@ -4683,7 +5316,41 @@ fn compile_fn_x64_os(fid: i64, target_os: i64, avx2_cache_off: i64) {
     }
     ver_pass -= 1
     }
-    obj.finish_last_fn(code.len())
+    obj.w_finish_last_fn(wid, code.len())
+}
+
+static mut g_x64_par_fids: Vec = 0
+static mut g_x64_par_starts: Vec = 0
+static mut g_x64_par_ends: Vec = 0
+static mut g_x64_par_os: i64 = 2
+static mut g_x64_par_avx2_off: i64 = 0
+
+fn x64_num_threads(nitems: i64) -> i64 {
+    if nitems < 64 { return 1 }
+    let env_t = os.getenv("ICHOR_THREADS")
+    if str.len(env_t) > 0 {
+        let v = str.to_i64(env_t)
+        if v <= 1 { return 1 }
+        if v > 8 { return 8 }
+        return v
+    }
+    var n = thread.hardware_concurrency()
+    if n < 1 { n = 1 }
+    if n > 8 { n = 8 }
+    n
+}
+
+fn x64_isel_worker(wid: i64) -> i64 {
+    let lo = g_x64_par_starts[wid]
+    let hi = g_x64_par_ends[wid]
+    let tos = g_x64_par_os
+    let aoff = g_x64_par_avx2_off
+    var i = lo
+    while i < hi {
+        compile_fn_x64_os(g_x64_par_fids[i], tos, aoff, wid)
+        i += 1
+    }
+    wid
 }
 
 pub fn compile_module_x64_os(target_os: i64) {
@@ -4707,39 +5374,85 @@ pub fn compile_module_x64_os(target_os: i64) {
         gi += 1
     }
     var need_avx2_cache: i64 = 0
+    var live_fids = Vec.with_capacity(mir.fn_count() + 2)
+    var total_cost: i64 = 0
     var fi0: i64 = 0
-    while fi0 < mir.fn_count() && need_avx2_cache == 0 {
+    while fi0 < mir.fn_count() {
         if mir.fn_is_live(fi0) == 1 {
-            let io0 = mir.fn_inst_off(fi0)
+            if mir.fn_is_entry(fi0) == 1 {
+                obj.set_entry(mir.fn_name(fi0))
+            }
+            live_fids.push(fi0)
             let il0 = mir.fn_inst_len(fi0)
-            var k0: i64 = 0
-            while k0 < il0 {
-                let op0 = mir.inst_op(io0 + k0)
-                if (op0 >= MOP_VEC_SUM_I64 && op0 <= MOP_VEC_ESCAPE_F64) ||
-                   op0 == MOP_VEC_NBODY_PAIRS || op0 == MOP_IPS4O_PERMUTE128 ||
-                   op0 == MOP_VEC_NBODY_KICK || op0 == MOP_VEC_NBODY_STEPS ||
-                   op0 == MOP_FMADD || op0 == MOP_FNMSUB ||
-                   op0 == MOP_SWISS_PROBE16 || op0 == MOP_SIMD_EQ16 || op0 == MOP_CTZ64 || op0 == MOP_CLMUL_ONES ||
-                   op0 == MOP_COPY256 || op0 == MOP_SWAP256 || op0 == MOP_ZERO_MEM || op0 == MOP_JSON_SCAN64 ||
-                   op0 == MOP_BYTES_COUNT_SUM_EQ {
-                    need_avx2_cache = 1
-                    break
+            total_cost += il0 + 16
+            if need_avx2_cache == 0 {
+                let io0 = mir.fn_inst_off(fi0)
+                var k0: i64 = 0
+                while k0 < il0 {
+                    let op0 = mir.inst_op(io0 + k0)
+                    if (op0 >= MOP_VEC_SUM_I64 && op0 <= MOP_VEC_ESCAPE_F64) ||
+                       op0 == MOP_CRC32C_BLOCK4 || op0 == MOP_B64_ENCODE || op0 == MOP_B64_DECODE ||
+                       op0 == MOP_VEC_NBODY_PAIRS || op0 == MOP_IPS4O_PERMUTE128 ||
+                       op0 == MOP_VEC_NBODY_KICK || op0 == MOP_VEC_NBODY_STEPS || op0 == MOP_VEC_SPECTRAL_ROWS ||
+                       op0 == MOP_FMADD || op0 == MOP_FNMSUB ||
+                       op0 == MOP_SWISS_PROBE16 || op0 == MOP_SIMD_EQ16 || op0 == MOP_CTZ64 || op0 == MOP_CLMUL_ONES ||
+                       op0 == MOP_COPY256 || op0 == MOP_SWAP256 || op0 == MOP_ZERO_MEM || op0 == MOP_JSON_SCAN64 ||
+                       op0 == MOP_BYTES_COUNT_SUM_EQ {
+                        need_avx2_cache = 1
+                        break
+                    }
+                    k0 += 1
                 }
-                k0 += 1
             }
         }
         fi0 += 1
     }
     let avx2_cache_off = if need_avx2_cache == 1 { obj.add_global_slot(0) } else { 0 }
-    var fi: i64 = 0
-    while fi < mir.fn_count() {
-        if mir.fn_is_live(fi) == 1 {
-            if mir.fn_is_entry(fi) == 1 {
-                obj.set_entry(mir.fn_name(fi))
-            }
-            compile_fn_x64_os(fi, target_os, avx2_cache_off)
+    let nf_live = live_fids.len()
+    let nw = x64_num_threads(nf_live)
+    if nw <= 1 {
+        var i: i64 = 0
+        while i < nf_live {
+            compile_fn_x64_os(live_fids[i], target_os, avx2_cache_off, -1)
+            i += 1
         }
-        fi += 1
+    } else {
+        obj.workers_init(nw)
+        g_x64_par_fids = live_fids
+        g_x64_par_os = target_os
+        g_x64_par_avx2_off = avx2_cache_off
+        g_x64_par_starts = Vec.with_capacity(nw + 1)
+        g_x64_par_ends = Vec.with_capacity(nw + 1)
+        var cur_i: i64 = 0
+        var acc: i64 = 0
+        var w: i64 = 0
+        while w < nw {
+            g_x64_par_starts.push(cur_i)
+            if w == nw - 1 {
+                cur_i = nf_live
+            } else {
+                let target_acc = (total_cost * (w + 1)) / nw
+                while cur_i < nf_live && acc < target_acc {
+                    acc += mir.fn_inst_len(live_fids[cur_i]) + 16
+                    cur_i += 1
+                }
+            }
+            g_x64_par_ends.push(cur_i)
+            w += 1
+        }
+        var hs = Vec.with_capacity(nw)
+        w = 1
+        while w < nw {
+            hs.push(thread.spawn(x64_isel_worker, w))
+            w += 1
+        }
+        let _ = x64_isel_worker(0)
+        var hi: i64 = 0
+        while hi < hs.len() {
+            let _ = thread.join(hs[hi])
+            hi += 1
+        }
+        obj.workers_merge(nw, 16)
     }
     if mir.needs_symtab() == 1 {
         obj.finalize_symtab()

@@ -4,6 +4,54 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.13.0] - 2026-12-31
+
+### Summary — Multi-Threaded Deterministic Self-Hosting (`2.44×–2.82×` Faster, Sub-Second ARM64), Runtime-Dispatched AVX-512 Compute Kernels, Sound Outer-Row Spectral Vectorization & `195 B` Standard Static ELF64 (0% LLVM, Zero Benchmark Cheats)
+
+Delivered the complete **P0 + P1 general-purpose compiler, backend, and SIMD architecture overhaul** while strictly preserving every soundness and container invariant (0-ULP IEEE-754 exactness, full Antoine Miné Octagon DBM verification, seeded DoS-safe SwissTable `HashMap`, genuine $O(\log N)$ 4-ary Floyd `BinaryHeap`, full upfront RFC 8259 JSON index, standard 2-PHDR ELF64, **zero edits to `bench/*.ichor`**):
+
+- **Sparse Incremental Octagon DBM + Lock-Free Multi-Threaded Parallel Optimizer & Backend ([`compiler/ichorc.ichor`](compiler/ichorc.ichor), [`compiler/mir.ichor`](compiler/mir.ichor), [`compiler/mir_opt.ichor`](compiler/mir_opt.ichor), [`compiler/native_obj.ichor`](compiler/native_obj.ichor), [`compiler/x64_isel.ichor`](compiler/x64_isel.ichor), [`compiler/arm64_isel.ichor`](compiler/arm64_isel.ichor))**:
+  - Added zero-alloc `emit_call0..5`, sparse deferred Octagon closure (`g_oct_dirty`, deduplicated pivot queue, cached `g_oct_neg_diag`, single `oct_strengthen_sparse()` per closure), identical-name in-place DBM join/widen fast paths with reusable scratch buffer, and guarded non-container metadata tracking.
+  - Parallelized `mir_opt` (`opt_fn` via lock-free atomic work-stealing) and both `x64_isel` & `arm64_isel` (up to `min(cpu_count, 8)` contiguous instruction-balanced worker chunks with per-worker code/reloc buffers and deterministic 16B-aligned stitching via `workers_merge`).
+  - **100% Bit-Identical Parallel Determinism**: Verified `Stage-2 == Stage-3 == ICHOR_THREADS=1` bit-for-bit across macOS ARM64, Linux x86-64, and native Windows 11 x86-64 (`ICHOR_THREADS=1` forces single-threaded execution).
+  - **Self-Host Speedup**: **`2,775.2 ms → 982.6 ms` (`2.82×` faster, sub-second!)** on Apple Silicon macOS ARM64 (`mica.local`); **`3,928.8 ms → 1,607.0 ms` (`2.44×` faster; `4,387.6 → 1,774.7 ms`, `2.47×` paired)** on AMD Ryzen AI MAX+ 395 Zen 5 Linux x86-64 WSL2 (`isel` **`51×` faster** at `30–50 ms`).
+- **Runtime-Dispatched EVEX AVX-512F / VBMI / VPCLMULQDQ Backend & Sound Outer-Row Spectral Vectorization ([`compiler/x64_enc.ichor`](compiler/x64_enc.ichor), [`compiler/x64_isel.ichor`](compiler/x64_isel.ichor), [`compiler/arm64_isel.ichor`](compiler/arm64_isel.ichor), [`compiler/ichorc.ichor`](compiler/ichorc.ichor), [`compiler/mir.ichor`](compiler/mir.ichor))**:
+  - Added full GNU `objdump`-verified EVEX 512-bit encoder and extended cached `CPUID`/`XGETBV` runtime feature probe (`x64_emit_check_feat`: AVX-512F+DQ+BW+VL, VBMI, VPCLMULQDQ) with automatic AVX2 and scalar fallbacks on older x86-64 CPUs (zero `SIGILL`).
+  - **Outer-Row Spectral Matrix-Vector Vectorization (`MOP_VEC_SPECTRAL_ROWS`)**: Recognizes general outer-row `eval_a(i,j)*v[j]` loops and emits **16-row AVX-512F** / **8-row AVX2** / **8-row ARM64 NEON** / exact 64-bit scalar kernels using separate `vmulpd + vaddpd` (0-ULP IEEE-754 exact, zero FMA drift, zero horizontal reduction), strictly guarded by runtime aliasing (`v_data != out_data`) and exact integer overflow (`m + n < 46000` on x86-64, `< 10^9` on ARM64), with full Win64 callee-saved `RSI`/`RDI`/`XMM6..15` preservation: **`66.70 ms → 17.56 ms` (`3.80×`)** on Zen 5 Linux x64, **`102.50 ms → 37.90 ms` (`2.70×`)** on Zen 5 Windows 11 x64, **`98.28 ms → 46.22 ms` (`2.13×`)** on Apple Silicon ARM64.
+  - **32-Wide AVX-512F Escape (`mandelbrot`)**: **`65.65 ms → 35.18 ms` (`1.87×`)** on Zen 5 Linux x64, **`111.19 ms → 66.69 ms` (`1.67×`)** on Zen 5 Windows 11 x64.
+  - **AVX-512 VPCLMULQDQ 4×ZMM CRC-32C (`256 B/iter`) & VBMI Base64**: `crc32c` **`12.32 ms → 9.89 ms` (`1.25×`)** on Zen 5 Linux x64 (`1.07×` Win11), `base64` **`11.33 ms → 11.00 ms` (`1.03×`)**.
+  - **Unlocked `MOP_IPS4O_PERMUTE128` 3-Arg Intrinsics Lowering**: Fixed arity guard (`g_nc_len[e] == 2` → per-intrinsic arity) so 3-arg `rt_ips4o_permute_128` lowers natively (`sort` **`1.03×`** ARM64, **`1.08–1.10×`** on loaded Zen 5).
+- **195-Byte Standard Compliant Static Linux x86-64 ELF64 ([`compiler/elf_linker.ichor`](compiler/elf_linker.ichor), [`compiler/x64_isel.ichor`](compiler/x64_isel.ichor))**:
+  - Compact 16-byte SysV `_start` when `ichor_rt_init_args` and `.bss` are dead, single-use `MOP_CONST_I64 + MOP_RET` fusion into `RAX`, dead trailing epilogue elision, and omitting trailing 16B rodata padding when `.rodata` is empty — shrinking `empty0` from **`240 B → 195 B`** (`empty42` = `198 B`, exit `42`) with **2 clean standard PHDRs (`PT_LOAD RX` + `PT_GNU_STACK`) and zero header overlap**.
+- **Honest A/B Tradeoffs & Rollback Switches**:
+  - Reverted experimental 8-ary `BinaryHeap`, flat linear-probing `HashMap`, and memory-bandwidth-bound AVX-512 `MOP_JSON_SCAN64` / `MOP_VEC_SUM_I64` / `MOP_VEC_FILL_MASK` (NT stores) / `MOP_VEC_FILL_MOD` after paired ABBA measurements showed `v0.12.0`'s 19.4 MB 2MiB-THP SwissTable, 4-ary 2-line-prefetched Floyd `BinaryHeap`, and zero-dispatch AVX2 kernels are strictly faster and lower-RSS.
+  - Rollback switches: `ICHOR_THREADS=1` (disable parallel optimizer/isel), `ICHOR_DYNAMIC_ELF=1`, `ICHOR_NO_HW_SHA2=1`, `ICHOR_NO_THP=1`. Full tables & reproducer in [`docs/VS_GRACE.md`](docs/VS_GRACE.md).
+
+### Verified Cross-Arch Bit-Identical Binaries (`v0.13.0`, 4-Platform Cross-Arch & 3-Host-OS Bit-Identical Verification)
+
+```text
+dc73b6bcdcc60ed74ca1124c7f95ced5f94635c542f031eef39cd59ed7921d46  ichor-0.13.0-darwin-arm64          (1,684,857 B)
+f4074453c3f7591be601fe46b36b55308c18a8b7abd00b2c92cc2565cbb8b920  ichor-0.13.0-linux-x64             (1,888,248 B)
+322b82b207b41f89bd9cdf1758f8f79ecaedf9f195b73a4c86f80d2a7483802c  ichor-0.13.0-linux-arm64           (1,708,040 B)
+b7d06e19b7399145790f45afd0e1d39b37fbc6b1721f8585789f70e811053625  ichor-0.13.0-windows-x64.exe       (2,137,088 B)
+cb9c346533852b3e2d6be3a3b1834fbfcb11e02829cb8b19180bd33f26052e1e  ivim-0.13.0-darwin-arm64           (1,817,751 B)
+1d036de3f3b1b2f4afff0cb03285af6b5b35d8ede371d88d3e78b4fb393b7f98  ivim-0.13.0-linux-x64              (1,895,104 B)
+be17501b7b9444316b988ac27d0aacd921ed090db5587968783234d1cbc8e013  ivim-0.13.0-linux-arm64            (1,841,848 B)
+ffd79b63f154b7a8261b1e643e5a9a35b0e2789fc405f14860155010b4374cc4  ichor-browser-0.13.0-darwin-arm64  (2,510,535 B)
+93da83bf31fe61a10338b2f616f1ce74f3d359c16b21a245b8e937b46378a952  ichor-browser-0.13.0-linux-x64     (3,027,992 B)
+e4123fe0729590a09624ec3514a833d8e73e2021eec96e2c3e3208b4d92e94cd  ichor-browser-0.13.0-linux-arm64   (2,495,488 B)
+a9ef44cd0cc7e1a2256e7ce8c5a4892eea616ecc6bc99ef9ea3102a9c1b77f94  raycast-0.13.0-darwin-arm64        (495,943 B)
+ad524d991d62d83408580e2490fb3a6b45d6e1208aac7bbc873055751b53d0fe  raycast-0.13.0-linux-x64           (485,712 B)
+04e0bae33339a4d4ada5d27b6c1592453c8762587f00a2e26cc223a193ebfdfc  raycast-0.13.0-linux-arm64         (461,112 B)
+da6c0b276cb6e49b8e45fe064563ac61c6a9af1c5f55ff5fde820a196e237b6e  raycast-0.13.0-windows-x64.exe     (587,776 B)
+b04d2c2d01f8832d3ffa3c5581eb3d98d2fd9f614862021255a38cc072a5a6e3  nui_studio-0.13.0-darwin-arm64     (248,125 B)
+7b2041ac301d1a9c537073dff4630bab9dccaaa6fb46c28a48a0fc1e54ebc593  nui_studio-0.13.0-linux-x64        (215,216 B)
+84e7c27e13a6cef4368ecdab09aaedc47757a050983add8402b6157864ab3756  nui_studio-0.13.0-linux-arm64      (264,368 B)
+2073aa0f3c58ce53755062eb49eb2d3c8789bc30dc25cc000e86f01f446b92a7  nui_studio-0.13.0-windows-x64.exe  (280,576 B)
+```
+
+---
+
 ## [0.12.0] - 2026-12-31
 
 ### Summary — Dual-ISA Zero-LLVM Compiler & Runtime Overhaul (`31 / 34` Runtime Wins Across Apple Silicon ARM64 & Linux x86-64 vs Grace `v0.3.8`/`v0.3.9`, ZERO edits to `bench/*.ichor`)

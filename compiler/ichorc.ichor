@@ -178,7 +178,19 @@ const OCT_NEG_INF: i64 = -1000000000000000
 const OCT_MAX_C: i64   = 1000000000000
 static mut g_oct_m: Vec = 0
 static mut g_oct_names: StrVec = 0
+static mut g_oct_name_map: StrMap = 0
 static mut g_oct_n: i64 = 0
+static mut g_oct_dirty: i64 = 0
+static mut g_oct_neg_diag: i64 = 0
+static mut g_oct_const_ok: i64 = 0
+static mut g_oct_q_u: Vec = 0
+static mut g_oct_q_v: Vec = 0
+static mut g_oct_pivs: Vec = 0
+static mut g_oct_nz_i: Vec = 0
+static mut g_oct_nz_j: Vec = 0
+static mut g_oct_tmp_m: Vec = 0
+static mut g_prof_oct_ns: i64 = 0
+static mut g_prof_on_cg: i64 = 0
 static mut g_oct_reachable: i64 = 1
 static mut g_oct_silent: i64 = 0
 static mut g_oct_in_closure: i64 = 0
@@ -476,7 +488,20 @@ fn init_pools() {
         oi += 1
     }
     g_oct_names = StrVec.with_capacity(64)
+    g_oct_name_map = StrMap.with_capacity(128)
     g_oct_n = 0
+    g_oct_dirty = 0
+    g_oct_neg_diag = 0
+    g_oct_const_ok = 0
+    g_oct_q_u = Vec.with_capacity(16)
+    g_oct_q_v = Vec.with_capacity(16)
+    g_oct_pivs = Vec.with_capacity(32)
+    g_oct_nz_i = Vec.with_capacity(OCT_STRIDE + 4)
+    g_oct_nz_j = Vec.with_capacity(OCT_STRIDE + 4)
+    g_oct_tmp_m = Vec.with_capacity(OCT_MAT_SZ)
+    var otmi: i64 = 0
+    while otmi < OCT_MAT_SZ { g_oct_tmp_m.push(OCT_INF); otmi += 1 }
+    g_prof_oct_ns = 0
     g_oct_reachable = 1
     g_oct_silent = 0
     g_oct_in_closure = 0
@@ -2653,7 +2678,12 @@ fn has_substr(s: str, sub: str) -> i64 {
 
 fn oct_reset_domain_only() {
     g_oct_names.clear()
+    g_oct_name_map.clear()
     g_oct_n = 0
+    g_oct_dirty = 0
+    g_oct_neg_diag = 0
+    g_oct_q_u.clear()
+    g_oct_q_v.clear()
     g_oct_reachable = 1
     g_even_vars.clear()
     g_even_names.clear()
@@ -2698,12 +2728,7 @@ fn oct_idx(i: i64, j: i64) -> i64 {
 }
 
 fn oct_find_var(name: str) -> i64 {
-    var i: i64 = 0
-    while i < g_oct_n {
-        if str.eq(g_oct_names.get(i), name) == 1 { return i }
-        i += 1
-    }
-    return -1
+    g_oct_name_map.get_or(name, -1)
 }
 
 fn oct_var(name: str) -> i64 {
@@ -2713,6 +2738,7 @@ fn oct_var(name: str) -> i64 {
     if g_oct_n >= OCT_MAX_V { return -1 }
     let id = g_oct_n
     g_oct_names.push(name)
+    g_oct_name_map.insert(name, id)
     g_oct_n += 1
     let d = g_oct_n * 2
     let p = id * 2
@@ -2750,9 +2776,10 @@ fn oct_unal_set(name: str, v: i64) {
 
 fn oct_forget(name: str) {
     if str.len(name) == 0 { return }
-    g_even_vars.insert(name, 0)
+    if g_even_vars.contains(name) == 1 { g_even_vars.insert(name, 0) }
     let v = oct_find_var(name)
     if v < 0 { return }
+    oct_ensure_closed()
     let d = g_oct_n * 2
     let p = v * 2
     let n = p + 1
@@ -2771,11 +2798,12 @@ fn oct_forget(name: str) {
 // Exact existential projection of variable `name` from a closed Octagon DBM.
 fn oct_remove_var(name: str) {
     if str.len(name) == 0 { return }
-    g_even_vars.insert(name, 0)
-    g_vec_empty.insert(name, 0)
-    g_unaliased_containers.insert(name, 0)
+    if g_even_vars.contains(name) == 1 { g_even_vars.insert(name, 0) }
+    if g_vec_empty.contains(name) == 1 { g_vec_empty.insert(name, 0) }
+    if g_unaliased_containers.contains(name) == 1 { g_unaliased_containers.insert(name, 0) }
     let v = oct_find_var(name)
     if v < 0 { return }
+    oct_ensure_closed()
     let last = g_oct_n - 1
     if v != last {
         let d = g_oct_n * 2
@@ -2803,95 +2831,197 @@ fn oct_remove_var(name: str) {
             g_oct_m[oct_idx(i, nl)] = t2
             i += 1
         }
-        g_oct_names.set(v, g_oct_names.get(last))
+        let moved = g_oct_names.get(last)
+        g_oct_names.set(v, moved)
+        g_oct_name_map.insert(moved, v)
     }
+    g_oct_name_map.insert(name, -1)
     let _ = g_oct_names.pop()
     g_oct_n -= 1
+    if g_oct_neg_diag == 1 { oct_recompute_neg_diag() }
 }
 
-fn oct_has_neg_diag() -> i64 {
+fn oct_recompute_neg_diag() {
     let d = g_oct_n * 2
     var i: i64 = 0
     while i < d {
-        if g_oct_m[oct_idx(i, i)] < 0 { return 1 }
+        if g_oct_m[oct_idx(i, i)] < 0 { g_oct_neg_diag = 1; return }
         i += 1
     }
-    0
+    g_oct_neg_diag = 0
+}
+
+fn oct_has_neg_diag() -> i64 {
+    oct_ensure_closed()
+    g_oct_neg_diag
 }
 
 fn oct_tighten(i: i64, j: i64, c_in: i64) {
     var c = c_in
     if c >= OCT_INF { return }
     if c < OCT_NEG_INF { c = OCT_NEG_INF }
+    var chg: i64 = 0
     let idx = oct_idx(i, j)
-    if c < g_oct_m[idx] { g_oct_m[idx] = c }
+    if c < g_oct_m[idx] { g_oct_m[idx] = c; chg = 1 }
     let ci = j ^ 1
     let cj = i ^ 1
     let cidx = oct_idx(ci, cj)
-    if c < g_oct_m[cidx] { g_oct_m[cidx] = c }
+    if c < g_oct_m[cidx] { g_oct_m[cidx] = c; chg = 1 }
+    if chg == 1 {
+        g_oct_dirty = 1
+        if g_oct_q_u.len() <= 8 {
+            g_oct_q_u.push(i)
+            g_oct_q_v.push(j)
+        }
+    }
+}
+
+fn oct_relax_pivot(k: i64) {
+    let d = g_oct_n * 2
+    g_oct_nz_i.clear()
+    g_oct_nz_j.clear()
+    var i: i64 = 0
+    while i < d {
+        if g_oct_m[oct_idx(i, k)] < OCT_INF { g_oct_nz_i.push(i) }
+        if g_oct_m[oct_idx(k, i)] < OCT_INF { g_oct_nz_j.push(i) }
+        i += 1
+    }
+    let ni = g_oct_nz_i.len()
+    let nj = g_oct_nz_j.len()
+    if ni == 0 || nj == 0 { return }
+    var ii: i64 = 0
+    while ii < ni {
+        let ri = g_oct_nz_i[ii]
+        let mik = g_oct_m[oct_idx(ri, k)]
+        var jj: i64 = 0
+        while jj < nj {
+            let rj = g_oct_nz_j[jj]
+            let mkj = g_oct_m[oct_idx(k, rj)]
+            var cand: i64 = OCT_NEG_INF
+            if mik > OCT_NEG_INF && mkj > OCT_NEG_INF {
+                cand = mik + mkj
+                if cand < OCT_NEG_INF { cand = OCT_NEG_INF }
+            }
+            let ij = oct_idx(ri, rj)
+            if cand < g_oct_m[ij] { g_oct_m[ij] = cand }
+            jj += 1
+        }
+        ii += 1
+    }
+}
+
+fn oct_strengthen_sparse() {
+    let d = g_oct_n * 2
+    g_oct_nz_i.clear()
+    var i: i64 = 0
+    while i < d {
+        let opp = i ^ 1
+        let cell = oct_idx(i, opp)
+        let v = g_oct_m[cell]
+        if v < OCT_INF {
+            if v > OCT_NEG_INF {
+                let half = if v >= 0 { v / 2 } else { 0 - ((0 - v + 1) / 2) }
+                if half * 2 < v { g_oct_m[cell] = half * 2 }
+            }
+            g_oct_nz_i.push(i)
+        }
+        i += 1
+    }
+    // Antoine Mine (2006) §4.2 strengthening only over non-INF diagonal pairs
+    let ni = g_oct_nz_i.len()
+    var ii: i64 = 0
+    while ii < ni {
+        let ri = g_oct_nz_i[ii]
+        let mi = g_oct_m[oct_idx(ri, ri ^ 1)]
+        var jj: i64 = 0
+        while jj < ni {
+            let rj = g_oct_nz_i[jj] ^ 1
+            let mj = g_oct_m[oct_idx(rj ^ 1, rj)]
+            var cand: i64 = OCT_NEG_INF
+            if mi > OCT_NEG_INF && mj > OCT_NEG_INF {
+                let s = mi + mj
+                cand = if s >= 0 { s / 2 } else { 0 - ((0 - s + 1) / 2) }
+                if cand < OCT_NEG_INF { cand = OCT_NEG_INF }
+            }
+            let ij = oct_idx(ri, rj)
+            if cand < g_oct_m[ij] { g_oct_m[ij] = cand }
+            jj += 1
+        }
+        ii += 1
+    }
+}
+
+fn oct_close_edge(u: i64, v: i64) {
+    let ub = u ^ 1
+    let vb = v ^ 1
+    oct_relax_pivot(u)
+    if v != u { oct_relax_pivot(v) }
+    if vb != u && vb != v { oct_relax_pivot(vb) }
+    if ub != u && ub != v && ub != vb { oct_relax_pivot(ub) }
+    if vb != u && g_oct_m[oct_idx(ub, u)] < OCT_INF {
+        oct_relax_pivot(u)
+        if v != u { oct_relax_pivot(v) }
+    }
+}
+
+fn oct_add_unique_piv(p: i64) {
+    var i: i64 = 0
+    let n = g_oct_pivs.len()
+    while i < n {
+        if g_oct_pivs[i] == p { return }
+        i += 1
+    }
+    g_oct_pivs.push(p)
 }
 
 fn oct_close() {
     let d = g_oct_n * 2
     var k: i64 = 0
     while k < d {
-        var i: i64 = 0
-        while i < d {
-            let mik = g_oct_m[oct_idx(i, k)]
-            if mik < OCT_INF {
-                var j: i64 = 0
-                while j < d {
-                    let mkj = g_oct_m[oct_idx(k, j)]
-                    if mkj < OCT_INF {
-                        var cand: i64 = OCT_NEG_INF
-                        if mik > OCT_NEG_INF && mkj > OCT_NEG_INF {
-                            cand = mik + mkj
-                            if cand < OCT_NEG_INF { cand = OCT_NEG_INF }
-                        }
-                        let ij = oct_idx(i, j)
-                        if cand < g_oct_m[ij] { g_oct_m[ij] = cand }
-                    }
-                    j += 1
-                }
-            }
-            i += 1
-        }
+        oct_relax_pivot(k)
         k += 1
     }
-    // Integer tightening: M[i][i^1] = 2 * floor(M[i][i^1] / 2)
-    var i: i64 = 0
-    while i < d {
-        let opp = i ^ 1
-        let cell = oct_idx(i, opp)
-        let v = g_oct_m[cell]
-        if v < OCT_INF && v > OCT_NEG_INF {
-            let half = if v >= 0 { v / 2 } else { 0 - ((0 - v + 1) / 2) }
-            if half * 2 < v { g_oct_m[cell] = half * 2 }
-        }
-        i += 1
+    oct_recompute_neg_diag()
+    if g_oct_neg_diag == 0 {
+        oct_strengthen_sparse()
+        oct_recompute_neg_diag()
     }
-    // Antoine Mine (2006) §4.2 strengthening: M[i, j] = min(M[i, j], (M[i, i^1] + M[j^1, j]) / 2)
-    i = 0
-    while i < d {
-        let mi = g_oct_m[oct_idx(i, i ^ 1)]
-        if mi < OCT_INF {
-            var j: i64 = 0
-            while j < d {
-                let mj = g_oct_m[oct_idx(j ^ 1, j)]
-                if mj < OCT_INF {
-                    var cand: i64 = OCT_NEG_INF
-                    if mi > OCT_NEG_INF && mj > OCT_NEG_INF {
-                        let s = mi + mj
-                        cand = if s >= 0 { s / 2 } else { 0 - ((0 - s + 1) / 2) }
-                        if cand < OCT_NEG_INF { cand = OCT_NEG_INF }
-                    }
-                    let ij = oct_idx(i, j)
-                    if cand < g_oct_m[ij] { g_oct_m[ij] = cand }
-                }
-                j += 1
-            }
+    g_oct_dirty = 0
+    g_oct_q_u.clear()
+    g_oct_q_v.clear()
+}
+
+fn oct_ensure_closed() {
+    if g_oct_dirty == 0 { return }
+    let qn = g_oct_q_u.len()
+    g_oct_dirty = 0
+    if qn > 0 && qn <= 8 {
+        g_oct_pivs.clear()
+        var qi: i64 = 0
+        while qi < qn {
+            let u = g_oct_q_u[qi]
+            let v = g_oct_q_v[qi]
+            oct_add_unique_piv(u)
+            oct_add_unique_piv(v)
+            oct_add_unique_piv(v ^ 1)
+            oct_add_unique_piv(u ^ 1)
+            qi += 1
         }
-        i += 1
+        var pi: i64 = 0
+        let pn = g_oct_pivs.len()
+        while pi < pn {
+            oct_relax_pivot(g_oct_pivs[pi])
+            pi += 1
+        }
+        oct_recompute_neg_diag()
+        if g_oct_neg_diag == 0 {
+            oct_strengthen_sparse()
+            oct_recompute_neg_diag()
+        }
+        g_oct_q_u.clear()
+        g_oct_q_v.clear()
+    } else {
+        oct_close()
     }
 }
 
@@ -2902,7 +3032,6 @@ fn oct_add_ge(name: str, lo: i64) {
     let v = oct_var(name)
     if v < 0 { return }
     oct_tighten(2 * v, 2 * v + 1, 0 - 2 * cl)
-    oct_close()
 }
 
 fn oct_add_le(name: str, hi: i64) {
@@ -2912,7 +3041,6 @@ fn oct_add_le(name: str, hi: i64) {
     let v = oct_var(name)
     if v < 0 { return }
     oct_tighten(2 * v + 1, 2 * v, 2 * ch)
-    oct_close()
 }
 
 fn oct_add_eq_const(name: str, c: i64) {
@@ -2928,7 +3056,6 @@ fn oct_add_eq_const(name: str, c: i64) {
     if v < 0 { return }
     oct_tighten(2 * v, 2 * v + 1, 0 - 2 * c)
     oct_tighten(2 * v + 1, 2 * v, 2 * c)
-    oct_close()
 }
 
 fn oct_get_lo(name: str) -> i64 {
@@ -2955,7 +3082,6 @@ fn oct_add_diff(a: str, b: str, c: i64) {
     let ib = oct_var(b)
     if ia < 0 || ib < 0 { return }
     oct_tighten(2 * ib, 2 * ia, c)
-    oct_close()
 }
 
 fn oct_proves_ge(name: str, lo: i64) -> i64 {
@@ -3063,6 +3189,7 @@ fn oct_fn_is_pure_scalar(cn: str) -> i64 {
 // Compact OctState Snapshot & Sound Least-Upper-Bound (Join) Operators!
 // ===========================================================================
 fn oct_snap_push() -> i64 {
+    oct_ensure_closed()
     let sid = g_os_reach.len()
     g_os_reach.push(g_oct_reachable)
     g_os_n.push(g_oct_n)
@@ -3135,7 +3262,9 @@ fn oct_restore_snap(sid: i64) {
     let noff = g_os_name_off[sid]
     var i: i64 = 0
     while i < n {
-        g_oct_names.push(g_os_names.get(noff + i))
+        let nm = g_os_names.get(noff + i)
+        g_oct_names.push(nm)
+        g_oct_name_map.insert(nm, i)
         i += 1
     }
     g_oct_n = n
@@ -3162,6 +3291,7 @@ fn oct_restore_snap(sid: i64) {
     let unl = g_os_un_len[sid]
     i = 0
     while i < unl { oct_unal_set(g_os_un.get(uno + i), 1); i += 1 }
+    oct_recompute_neg_diag()
 }
 
 fn oct_snap_has_neg_diag(sid: i64) -> i64 {
@@ -3186,6 +3316,18 @@ fn oct_snap_find_var(sid: i64, nm: str) -> i64 {
     return -1
 }
 
+fn oct_snap_same_names(sid: i64) -> i64 {
+    let n = g_oct_n
+    if n != g_os_n[sid] { return 0 }
+    let noff = g_os_name_off[sid]
+    var i: i64 = 0
+    while i < n {
+        if str.eq(g_oct_names.get(i), g_os_names.get(noff + i)) == 0 { return 0 }
+        i += 1
+    }
+    1
+}
+
 // Pointwise-max least upper bound: cur := join(cur, snap[sid]) (Mine 2006, Theorem 2)
 fn oct_join_snap_into_cur(sid: i64) {
     if g_os_reach[sid] == 0 { return }
@@ -3196,6 +3338,112 @@ fn oct_join_snap_into_cur(sid: i64) {
     if oct_has_neg_diag() == 1 || oct_snap_has_neg_diag(sid) == 1 {
         oct_reset_domain_only()
         g_oct_reachable = 1
+        return
+    }
+    // Fast path (99% of if/else & loop joins): identical variable set in identical order -> in-place pointwise max!
+    if oct_snap_same_names(sid) == 1 {
+        let d = g_oct_n * 2
+        let moff = g_os_m_off[sid]
+        var i: i64 = 0
+        while i < d {
+            let row_o = i * OCT_STRIDE
+            let row_s = moff + i * d
+            var j: i64 = 0
+            while j < d {
+                let v2 = g_os_m[row_s + j]
+                if v2 > g_oct_m[row_o + j] { g_oct_m[row_o + j] = v2 }
+                j += 1
+            }
+            i += 1
+        }
+        // Intersect auxiliary sound facts in place without heap StrMap allocs on small/empty sets
+        let evo = g_os_ev_off[sid]; let evl = g_os_ev_len[sid]
+        if g_even_names.len() > 0 {
+            if evl == 0 {
+                g_even_vars.clear(); g_even_names.clear()
+            } else if evl <= 16 {
+                i = 0
+                while i < g_even_names.len() {
+                    let nm = g_even_names.get(i)
+                    var found: i64 = 0
+                    var k2: i64 = 0
+                    while k2 < evl {
+                        if str.eq(g_os_ev.get(evo + k2), nm) == 1 { found = 1; break }
+                        k2 += 1
+                    }
+                    if found == 0 { g_even_vars.insert(nm, 0) }
+                    i += 1
+                }
+            } else {
+                var ev_keep = StrMap.with_capacity(evl + 4)
+                i = 0
+                while i < evl { ev_keep.insert(g_os_ev.get(evo + i), 1); i += 1 }
+                i = 0
+                while i < g_even_names.len() {
+                    let nm = g_even_names.get(i)
+                    if ev_keep.get_or(nm, 0) == 0 { g_even_vars.insert(nm, 0) }
+                    i += 1
+                }
+            }
+        }
+        let emo = g_os_em_off[sid]; let eml = g_os_em_len[sid]
+        if g_vec_empty_names.len() > 0 {
+            if eml == 0 {
+                g_vec_empty.clear(); g_vec_empty_names.clear()
+            } else if eml <= 16 {
+                i = 0
+                while i < g_vec_empty_names.len() {
+                    let nm = g_vec_empty_names.get(i)
+                    var found: i64 = 0
+                    var k2: i64 = 0
+                    while k2 < eml {
+                        if str.eq(g_os_em.get(emo + k2), nm) == 1 { found = 1; break }
+                        k2 += 1
+                    }
+                    if found == 0 { g_vec_empty.insert(nm, 0) }
+                    i += 1
+                }
+            } else {
+                var em_keep = StrMap.with_capacity(eml + 4)
+                i = 0
+                while i < eml { em_keep.insert(g_os_em.get(emo + i), 1); i += 1 }
+                i = 0
+                while i < g_vec_empty_names.len() {
+                    let nm = g_vec_empty_names.get(i)
+                    if em_keep.get_or(nm, 0) == 0 { g_vec_empty.insert(nm, 0) }
+                    i += 1
+                }
+            }
+        }
+        let uno = g_os_un_off[sid]; let unl = g_os_un_len[sid]
+        if g_unal_names.len() > 0 {
+            if unl == 0 {
+                g_unaliased_containers.clear(); g_unal_names.clear()
+            } else if unl <= 16 {
+                i = 0
+                while i < g_unal_names.len() {
+                    let nm = g_unal_names.get(i)
+                    var found: i64 = 0
+                    var k2: i64 = 0
+                    while k2 < unl {
+                        if str.eq(g_os_un.get(uno + k2), nm) == 1 { found = 1; break }
+                        k2 += 1
+                    }
+                    if found == 0 { g_unaliased_containers.insert(nm, 0) }
+                    i += 1
+                }
+            } else {
+                var un_keep = StrMap.with_capacity(unl + 4)
+                i = 0
+                while i < unl { un_keep.insert(g_os_un.get(uno + i), 1); i += 1 }
+                i = 0
+                while i < g_unal_names.len() {
+                    let nm = g_unal_names.get(i)
+                    if un_keep.get_or(nm, 0) == 0 { g_unaliased_containers.insert(nm, 0) }
+                    i += 1
+                }
+            }
+        }
         return
     }
     var common = StrVec.with_capacity(g_oct_n + 1)
@@ -3216,9 +3464,6 @@ fn oct_join_snap_into_cur(sid: i64) {
     let dn = nn * 2
     let ds = g_os_n[sid] * 2
     let moff = g_os_m_off[sid]
-    var tmp_m = Vec.with_capacity(dn * dn + 1)
-    i = 0
-    while i < dn * dn { tmp_m.push(OCT_INF); i += 1 }
     i = 0
     while i < nn {
         let i1 = map1[i]
@@ -3233,7 +3478,7 @@ fn oct_join_snap_into_cur(sid: i64) {
                 while q < 2 {
                     let v1 = g_oct_m[oct_idx(2 * i1 + p, 2 * j1 + q)]
                     let v2 = g_os_m[moff + (2 * i2 + p) * ds + (2 * j2 + q)]
-                    tmp_m[(2 * i + p) * dn + (2 * j + q)] = if v1 > v2 { v1 } else { v2 }
+                    g_oct_tmp_m[(2 * i + p) * dn + (2 * j + q)] = if v1 > v2 { v1 } else { v2 }
                     q += 1
                 }
                 p += 1
@@ -3274,18 +3519,23 @@ fn oct_join_snap_into_cur(sid: i64) {
     oct_reset_domain_only()
     g_oct_reachable = 1
     i = 0
-    while i < nn { g_oct_names.push(common.get(i)); i += 1 }
+    while i < nn {
+        let nm = common.get(i)
+        g_oct_names.push(nm)
+        g_oct_name_map.insert(nm, i)
+        i += 1
+    }
     g_oct_n = nn
     i = 0
     while i < dn {
         var j: i64 = 0
         while j < dn {
-            g_oct_m[oct_idx(i, j)] = tmp_m[i * dn + j]
+            g_oct_m[oct_idx(i, j)] = g_oct_tmp_m[i * dn + j]
             j += 1
         }
         i += 1
     }
-    oct_close()
+    // Pointwise max of two strongly-closed integer Octagon DBMs is already strongly closed (Mine 2006, Theorem 2)
     i = 0
     while i < new_ev.len() { oct_even_set(new_ev.get(i), 1); i += 1 }
     i = 0
@@ -3302,53 +3552,68 @@ fn oct_cur_le_snap(prev_sid: i64) -> i64 {
     let dp = np * 2
     let noff = g_os_name_off[prev_sid]
     let moff = g_os_m_off[prev_sid]
-    var cmap = Vec.with_capacity(np + 1)
-    var i: i64 = 0
-    while i < np {
-        cmap.push(oct_find_var(g_os_names.get(noff + i)))
-        i += 1
-    }
-    i = 0
-    while i < np {
-        let i1 = cmap[i]
-        var j: i64 = 0
-        while j < np {
-            let j1 = cmap[j]
-            var p: i64 = 0
-            while p < 2 {
-                var q: i64 = 0
-                while q < 2 {
-                    let vp = g_os_m[moff + (2 * i + p) * dp + (2 * j + q)]
-                    if vp < OCT_INF {
-                        if i1 < 0 || j1 < 0 { return 0 }
-                        let vc = g_oct_m[oct_idx(2 * i1 + p, 2 * j1 + q)]
-                        if vc > vp { return 0 }
-                    }
-                    q += 1
-                }
-                p += 1
+    if oct_snap_same_names(prev_sid) == 1 {
+        var i: i64 = 0
+        while i < dp {
+            let row_o = i * OCT_STRIDE
+            let row_s = moff + i * dp
+            var j: i64 = 0
+            while j < dp {
+                let vp = g_os_m[row_s + j]
+                if vp < OCT_INF && g_oct_m[row_o + j] > vp { return 0 }
+                j += 1
             }
-            j += 1
+            i += 1
         }
-        i += 1
+    } else {
+        var cmap = Vec.with_capacity(np + 1)
+        var i: i64 = 0
+        while i < np {
+            cmap.push(oct_find_var(g_os_names.get(noff + i)))
+            i += 1
+        }
+        i = 0
+        while i < np {
+            let i1 = cmap[i]
+            var j: i64 = 0
+            while j < np {
+                let j1 = cmap[j]
+                var p: i64 = 0
+                while p < 2 {
+                    var q: i64 = 0
+                    while q < 2 {
+                        let vp = g_os_m[moff + (2 * i + p) * dp + (2 * j + q)]
+                        if vp < OCT_INF {
+                            if i1 < 0 || j1 < 0 { return 0 }
+                            let vc = g_oct_m[oct_idx(2 * i1 + p, 2 * j1 + q)]
+                            if vc > vp { return 0 }
+                        }
+                        q += 1
+                    }
+                    p += 1
+                }
+                j += 1
+            }
+            i += 1
+        }
     }
     let evo = g_os_ev_off[prev_sid]; let evl = g_os_ev_len[prev_sid]
-    i = 0
-    while i < evl {
-        if g_even_vars.get_or(g_os_ev.get(evo + i), 0) == 0 { return 0 }
-        i += 1
+    var ai: i64 = 0
+    while ai < evl {
+        if g_even_vars.get_or(g_os_ev.get(evo + ai), 0) == 0 { return 0 }
+        ai += 1
     }
     let emo = g_os_em_off[prev_sid]; let eml = g_os_em_len[prev_sid]
-    i = 0
-    while i < eml {
-        if g_vec_empty.get_or(g_os_em.get(emo + i), 0) == 0 { return 0 }
-        i += 1
+    ai = 0
+    while ai < eml {
+        if g_vec_empty.get_or(g_os_em.get(emo + ai), 0) == 0 { return 0 }
+        ai += 1
     }
     let uno = g_os_un_off[prev_sid]; let unl = g_os_un_len[prev_sid]
-    i = 0
-    while i < unl {
-        if g_unaliased_containers.get_or(g_os_un.get(uno + i), 0) == 0 { return 0 }
-        i += 1
+    ai = 0
+    while ai < unl {
+        if g_unaliased_containers.get_or(g_os_un.get(uno + ai), 0) == 0 { return 0 }
+        ai += 1
     }
     1
 }
@@ -3360,6 +3625,66 @@ fn oct_widen_prev_with_cur(prev_sid: i64) {
         return
     }
     if g_os_reach[prev_sid] == 0 || oct_snap_has_neg_diag(prev_sid) == 1 {
+        return
+    }
+    if oct_snap_same_names(prev_sid) == 1 {
+        let d = g_oct_n * 2
+        let moff = g_os_m_off[prev_sid]
+        var i: i64 = 0
+        while i < d {
+            let row_o = i * OCT_STRIDE
+            let row_s = moff + i * d
+            var j: i64 = 0
+            while j < d {
+                let vc = g_oct_m[row_o + j]
+                let vp = g_os_m[row_s + j]
+                g_oct_m[row_o + j] = if vc <= vp { vp } else { OCT_INF }
+                j += 1
+            }
+            i += 1
+        }
+        let evo = g_os_ev_off[prev_sid]; let evl = g_os_ev_len[prev_sid]
+        if g_even_names.len() > 0 {
+            if evl == 0 { g_even_vars.clear(); g_even_names.clear() }
+            else {
+                i = 0
+                while i < g_even_names.len() {
+                    let nm = g_even_names.get(i)
+                    var found: i64 = 0; var k2: i64 = 0
+                    while k2 < evl { if str.eq(g_os_ev.get(evo + k2), nm) == 1 { found = 1; break }; k2 += 1 }
+                    if found == 0 { g_even_vars.insert(nm, 0) }
+                    i += 1
+                }
+            }
+        }
+        let emo = g_os_em_off[prev_sid]; let eml = g_os_em_len[prev_sid]
+        if g_vec_empty_names.len() > 0 {
+            if eml == 0 { g_vec_empty.clear(); g_vec_empty_names.clear() }
+            else {
+                i = 0
+                while i < g_vec_empty_names.len() {
+                    let nm = g_vec_empty_names.get(i)
+                    var found: i64 = 0; var k2: i64 = 0
+                    while k2 < eml { if str.eq(g_os_em.get(emo + k2), nm) == 1 { found = 1; break }; k2 += 1 }
+                    if found == 0 { g_vec_empty.insert(nm, 0) }
+                    i += 1
+                }
+            }
+        }
+        let uno = g_os_un_off[prev_sid]; let unl = g_os_un_len[prev_sid]
+        if g_unal_names.len() > 0 {
+            if unl == 0 { g_unaliased_containers.clear(); g_unal_names.clear() }
+            else {
+                i = 0
+                while i < g_unal_names.len() {
+                    let nm = g_unal_names.get(i)
+                    var found: i64 = 0; var k2: i64 = 0
+                    while k2 < unl { if str.eq(g_os_un.get(uno + k2), nm) == 1 { found = 1; break }; k2 += 1 }
+                    if found == 0 { g_unaliased_containers.insert(nm, 0) }
+                    i += 1
+                }
+            }
+        }
         return
     }
     var common = StrVec.with_capacity(g_oct_n + 1)
@@ -3380,9 +3705,6 @@ fn oct_widen_prev_with_cur(prev_sid: i64) {
     let dn = nn * 2
     let ds = g_os_n[prev_sid] * 2
     let moff = g_os_m_off[prev_sid]
-    var tmp_m = Vec.with_capacity(dn * dn + 1)
-    i = 0
-    while i < dn * dn { tmp_m.push(OCT_INF); i += 1 }
     i = 0
     while i < nn {
         let i1 = map1[i]
@@ -3397,7 +3719,7 @@ fn oct_widen_prev_with_cur(prev_sid: i64) {
                 while q < 2 {
                     let vc = g_oct_m[oct_idx(2 * i1 + p, 2 * j1 + q)]
                     let vp = g_os_m[moff + (2 * i2 + p) * ds + (2 * j2 + q)]
-                    tmp_m[(2 * i + p) * dn + (2 * j + q)] = if vc <= vp { vp } else { OCT_INF }
+                    g_oct_tmp_m[(2 * i + p) * dn + (2 * j + q)] = if vc <= vp { vp } else { OCT_INF }
                     q += 1
                 }
                 p += 1
@@ -3433,13 +3755,18 @@ fn oct_widen_prev_with_cur(prev_sid: i64) {
     oct_reset_domain_only()
     g_oct_reachable = 1
     i = 0
-    while i < nn { g_oct_names.push(common.get(i)); i += 1 }
+    while i < nn {
+        let nm = common.get(i)
+        g_oct_names.push(nm)
+        g_oct_name_map.insert(nm, i)
+        i += 1
+    }
     g_oct_n = nn
     i = 0
     while i < dn {
         var j: i64 = 0
         while j < dn {
-            g_oct_m[oct_idx(i, j)] = tmp_m[i * dn + j]
+            g_oct_m[oct_idx(i, j)] = g_oct_tmp_m[i * dn + j]
             j += 1
         }
         i += 1
@@ -3474,10 +3801,13 @@ fn ver_pop_to(mark: i64) {
     while i >= mark {
         let nm = g_ver_b_name.get(i)
         let key = g_ver_b_key.get(i)
+        let bvt = g_ver_b_vt[i]
         g_ver_loc_map.insert(nm, g_ver_b_prev[i])
         oct_remove_var(key)
-        oct_remove_var(str.concat("len:", key))
-        oct_remove_var(str.concat("cap:", key))
+        if bvt == VT_BYTES || is_vec_vt(bvt) == 1 {
+            oct_remove_var(str.concat("len:", key))
+            oct_remove_var(str.concat("cap:", key))
+        }
         i -= 1
     }
     while g_ver_b_vt.len() > mark {
@@ -4015,12 +4345,12 @@ fn oct_forget_globals() {
     }
 }
 
-fn oct_eval_const_int(e: i64, ok_out: Vec[i64]) -> i64 {
-    ok_out[0] = 0
+fn oct_eval_const_int(e: i64) -> i64 {
+    g_oct_const_ok = 0
     if e < 0 { return 0 }
     let k = g_nk[e]
     if k == NK_INT {
-        ok_out[0] = 1
+        g_oct_const_ok = 1
         return g_ni0[e]
     }
     if k == NK_UNARY && g_ni0[e] == TK_MINUS {
@@ -4028,7 +4358,7 @@ fn oct_eval_const_int(e: i64, ok_out: Vec[i64]) -> i64 {
         if sub >= 0 && g_nk[sub] == NK_INT {
             let sv = g_ni0[sub]
             if sv >= 0 - OCT_MAX_C && sv <= OCT_MAX_C {
-                ok_out[0] = 1
+                g_oct_const_ok = 1
                 return 0 - sv
             }
         }
@@ -4038,24 +4368,26 @@ fn oct_eval_const_int(e: i64, ok_out: Vec[i64]) -> i64 {
         let nm = g_ns0.get(e)
         // Never resolve to a top-level `const` when shadowed by a local/param/global!
         if ver_is_shadowed_ident(nm) == 0 && g_const_has.contains(nm) == 1 && g_const_vt.get_or(nm, VT_I64) == VT_I64 {
-            ok_out[0] = 1
+            g_oct_const_ok = 1
             return g_const_val.get_or(nm, 0)
         }
         return 0
     }
     if k == NK_BINARY {
         let op = g_ni0[e]
-        var ok_l: Vec[i64] = Vec.with_capacity(1); ok_l.push(0)
-        var ok_r: Vec[i64] = Vec.with_capacity(1); ok_r.push(0)
-        let lv = oct_eval_const_int(g_ni1[e], ok_l)
-        let rv = oct_eval_const_int(g_ni2[e], ok_r)
-        if ok_l[0] == 1 && ok_r[0] == 1 &&
+        let lv = oct_eval_const_int(g_ni1[e])
+        let ok_l = g_oct_const_ok
+        if ok_l == 0 { g_oct_const_ok = 0; return 0 }
+        let rv = oct_eval_const_int(g_ni2[e])
+        let ok_r = g_oct_const_ok
+        g_oct_const_ok = 0
+        if ok_r == 1 &&
            lv >= 0 - OCT_MAX_C && lv <= OCT_MAX_C &&
            rv >= 0 - OCT_MAX_C && rv <= OCT_MAX_C {
-            if op == TK_PLUS { ok_out[0] = 1; return lv + rv }
-            if op == TK_MINUS { ok_out[0] = 1; return lv - rv }
+            if op == TK_PLUS { g_oct_const_ok = 1; return lv + rv }
+            if op == TK_MINUS { g_oct_const_ok = 1; return lv - rv }
             if op == TK_STAR && lv >= -1000000 && lv <= 1000000 && rv >= -1000000 && rv <= 1000000 {
-                ok_out[0] = 1; return lv * rv
+                g_oct_const_ok = 1; return lv * rv
             }
         }
     }
@@ -4106,10 +4438,10 @@ fn oct_inject_cond(cond: i64, negated: i64) {
     if eff_op == 0 { return }
 
     // Resolve left/right integer Octagon keys or compile-time constants
-    var ok_lc: Vec[i64] = Vec.with_capacity(1); ok_lc.push(0)
-    var ok_rc: Vec[i64] = Vec.with_capacity(1); ok_rc.push(0)
-    let lcv = oct_eval_const_int(cl, ok_lc)
-    let rcv = oct_eval_const_int(cr, ok_rc)
+    let lcv = oct_eval_const_int(cl)
+    let ok_lc = g_oct_const_ok
+    let rcv = oct_eval_const_int(cr)
+    let ok_rc = g_oct_const_ok
     var lkey = oct_len_name(cl)
     if str.len(lkey) == 0 && g_nk[cl] == NK_IDENT && ver_is_i64_var(g_ns0.get(cl)) == 1 {
         lkey = ver_lookup_key(g_ns0.get(cl))
@@ -4120,7 +4452,7 @@ fn oct_inject_cond(cond: i64, negated: i64) {
     }
 
     // key op const
-    if str.len(lkey) > 0 && ok_rc[0] == 1 && rcv >= 0 - OCT_MAX_C && rcv <= OCT_MAX_C {
+    if str.len(lkey) > 0 && ok_rc == 1 && rcv >= 0 - OCT_MAX_C && rcv <= OCT_MAX_C {
         if eff_op == TK_GT && rcv < OCT_MAX_C { oct_add_ge(lkey, rcv + 1) }
         else if eff_op == TK_GE { oct_add_ge(lkey, rcv) }
         else if eff_op == TK_LT && rcv > 0 - OCT_MAX_C { oct_add_le(lkey, rcv - 1) }
@@ -4129,7 +4461,7 @@ fn oct_inject_cond(cond: i64, negated: i64) {
         return
     }
     // const op key
-    if ok_lc[0] == 1 && str.len(rkey) > 0 && lcv >= 0 - OCT_MAX_C && lcv <= OCT_MAX_C {
+    if ok_lc == 1 && str.len(rkey) > 0 && lcv >= 0 - OCT_MAX_C && lcv <= OCT_MAX_C {
         let fop = oct_flip_cmp_op(eff_op)
         if fop == TK_GT && lcv < OCT_MAX_C { oct_add_ge(rkey, lcv + 1) }
         else if fop == TK_GE { oct_add_ge(rkey, lcv) }
@@ -4159,9 +4491,8 @@ fn oct_rhs_bounded_safe_loop(rhs: i64, mut_set: StrMap, shrunk_set: StrMap, flag
         if g_unaliased_containers.get_or(base, 0) == 0 && (flags[0] == 1 || flags[1] == 1) { return 0 }
         return 1
     }
-    var ok_c: Vec[i64] = Vec.with_capacity(1); ok_c.push(0)
-    let cv = oct_eval_const_int(rhs, ok_c)
-    if ok_c[0] == 1 && cv <= OCT_MAX_C { return 1 }
+    let cv = oct_eval_const_int(rhs)
+    if g_oct_const_ok == 1 && cv <= OCT_MAX_C { return 1 }
     if g_nk[rhs] == NK_IDENT && ver_is_i64_var(g_ns0.get(rhs)) == 1 {
         let rk = ver_lookup_key(g_ns0.get(rhs))
         if mut_set.contains(rk) == 1 { return 0 }
@@ -4765,9 +5096,8 @@ fn oct_resolve_mcall_callee(e: i64) -> str {
 
 fn oct_check_ensures_one(rv: i64, op: i64, cval: i64) -> i64 {
     if rv < 0 { return oct_const_satisfies(0, op, cval) }
-    var ok_c: Vec[i64] = Vec.with_capacity(1); ok_c.push(0)
-    let cv = oct_eval_const_int(rv, ok_c)
-    if ok_c[0] == 1 { return oct_const_satisfies(cv, op, cval) }
+    let cv = oct_eval_const_int(rv)
+    if g_oct_const_ok == 1 { return oct_const_satisfies(cv, op, cval) }
     let k = g_nk[rv]
     if k == NK_IDENT {
         let nm = g_ns0.get(rv)
@@ -5203,9 +5533,8 @@ fn ver_key_to_src_name(key: str) -> str {
 }
 
 fn oct_bind_arg_temp(arg: i64, tnm: str, is_const_out: Vec[i64], cval_out: Vec[i64], idx: i64) {
-    var ok_a: Vec[i64] = Vec.with_capacity(1); ok_a.push(0)
-    let aval = oct_eval_const_int(arg, ok_a)
-    if ok_a[0] == 1 {
+    let aval = oct_eval_const_int(arg)
+    if g_oct_const_ok == 1 {
         is_const_out[idx] = 1
         cval_out[idx] = aval
         oct_add_eq_const(tnm, aval)
@@ -5372,6 +5701,27 @@ fn oct_verify_call_args_and_req(cn: str, e: i64, arg_off: i64, is_print: i64) {
     g_oct_call_depth -= 1
 }
 
+// Returns 0 iff `e` is a pure scalar comparison/arithmetic/literal expression with NO checks, NO calls, NO contracts, NO mutations.
+fn oct_expr_needs_verify(e: i64) -> i64 {
+    if e < 0 { return 0 }
+    let k = g_nk[e]
+    if k == NK_INT || k == NK_FLOAT || k == NK_STR || k == NK_BOOL { return 0 }
+    if k == NK_IDENT {
+        let nm = g_ns0.get(e)
+        if ver_is_shadowed_ident(nm) == 1 || g_const_has.contains(nm) == 1 { return 0 }
+        return 1
+    }
+    if k == NK_UNARY { return oct_expr_needs_verify(g_ni1[e]) }
+    if k == NK_CAST { return oct_expr_needs_verify(g_ni0[e]) }
+    if k == NK_BINARY {
+        let op = g_ni0[e]
+        if op == TK_SLASH || op == TK_PCT { return 1 }
+        if oct_expr_needs_verify(g_ni1[e]) == 1 { return 1 }
+        return oct_expr_needs_verify(g_ni2[e])
+    }
+    1
+}
+
 fn oct_verify_expr(e: i64) {
     oct_verify_expr_ex(e, 0)
 }
@@ -5435,34 +5785,28 @@ fn oct_verify_expr_ex(e: i64, check_ret_ens: i64) {
         let l = g_ni1[e]
         let r = g_ni2[e]
         // Exact short-circuiting abstract interpretation for `&&` and `||`!
-        if op == TK_ANDAND {
+        if op == TK_ANDAND || op == TK_OROR {
+            let neg_fall = if op == TK_ANDAND { 0 } else { 1 }
             oct_verify_expr_ex(l, 0)
             if g_oct_reachable == 0 { return }
             let l_pure = oct_expr_is_pure(l)
+            if l_pure == 1 && oct_expr_is_pure(r) == 1 {
+                if oct_expr_needs_verify(r) == 1 {
+                    let pre_sid = oct_snap_push()
+                    oct_inject_cond(l, neg_fall)
+                    oct_verify_expr_ex(r, 0)
+                    oct_restore_snap(pre_sid)
+                }
+                if check_ret_ens == 1 && g_oct_reachable == 1 { oct_check_ensures(e) }
+                return
+            }
             let pre_sid = oct_snap_push()
-            // Short-circuit path (l is false; r is NOT evaluated)
-            if l_pure == 1 { oct_inject_cond(l, 1) }
+            // Short-circuit path (r is NOT evaluated)
+            if l_pure == 1 { oct_inject_cond(l, 1 - neg_fall) }
             let sc_sid = oct_snap_push()
-            // Fall-through path (l is true; r IS evaluated)
+            // Fall-through path (r IS evaluated)
             oct_restore_snap(pre_sid)
-            if l_pure == 1 { oct_inject_cond(l, 0) }
-            oct_verify_expr_ex(r, 0)
-            // Join short-circuit path and fall-through path!
-            oct_join_snap_into_cur(sc_sid)
-            if check_ret_ens == 1 && g_oct_reachable == 1 { oct_check_ensures(e) }
-            return
-        }
-        if op == TK_OROR {
-            oct_verify_expr_ex(l, 0)
-            if g_oct_reachable == 0 { return }
-            let l_pure = oct_expr_is_pure(l)
-            let pre_sid = oct_snap_push()
-            // Short-circuit path (l is true; r is NOT evaluated)
-            if l_pure == 1 { oct_inject_cond(l, 0) }
-            let sc_sid = oct_snap_push()
-            // Fall-through path (l is false; r IS evaluated)
-            oct_restore_snap(pre_sid)
-            if l_pure == 1 { oct_inject_cond(l, 1) }
+            if l_pure == 1 { oct_inject_cond(l, neg_fall) }
             oct_verify_expr_ex(r, 0)
             // Join short-circuit path and fall-through path!
             oct_join_snap_into_cur(sc_sid)
@@ -5515,8 +5859,8 @@ fn oct_verify_expr_ex(e: i64, check_ret_ens: i64) {
         oct_verify_expr_ex(rhs, 0)
         if g_oct_reachable == 0 { return }
         // Snapshot rhs facts right after rhs is evaluated
-        var ok_r: Vec[i64] = Vec.with_capacity(1); ok_r.push(0)
-        let rcv = oct_eval_const_int(rhs, ok_r)
+        let rcv = oct_eval_const_int(rhs)
+        let ok_r_val = g_oct_const_ok
         let r_len_key = oct_len_name(rhs)
         var r_var_key = ""
         var r_var_even: i64 = 0
@@ -5539,9 +5883,12 @@ fn oct_verify_expr_ex(e: i64, check_ret_ens: i64) {
             let nm = g_ns0.get(tgt)
             let key = ver_lookup_key(nm)
             if str.len(key) > 0 {
-                oct_mark_var_aliased(key)
-                oct_forget(str.concat("len:", key))
-                oct_forget(str.concat("cap:", key))
+                let is_c = ver_is_container_var(nm)
+                if is_c == 1 {
+                    oct_mark_var_aliased(key)
+                    oct_forget(str.concat("len:", key))
+                    oct_forget(str.concat("cap:", key))
+                }
                 if ver_is_i64_var(nm) == 0 {
                     oct_forget(key)
                 } else if op == TK_EQ {
@@ -5549,7 +5896,7 @@ fn oct_verify_expr_ex(e: i64, check_ret_ens: i64) {
                         // `x = x`: identity assignment preserves bounds
                     } else {
                         oct_forget(key)
-                        if ok_r[0] == 1 {
+                        if ok_r_val == 1 {
                             oct_add_eq_const(key, rcv)
                         } else if str.len(r_var_key) > 0 {
                             oct_add_diff(key, r_var_key, 0)
@@ -6007,6 +6354,7 @@ fn oct_verify_expr_ex(e: i64, check_ret_ens: i64) {
         let saved_sil = g_oct_silent
         g_oct_silent = 1
         var w_iter: i64 = 0
+        var last_brk_a: i64 = -1
         while w_iter < 6 {
             oct_restore_snap(inv_sid)
             oct_verify_expr_ex(cond, 0)
@@ -6042,7 +6390,7 @@ fn oct_verify_expr_ex(e: i64, check_ret_ens: i64) {
             g_oct_loop_break_sid.push(oct_snap_push_bot())
             g_oct_loop_cont_sid.push(oct_snap_push_bot())
             if g_oct_reachable == 1 { oct_verify_block_ex(b, 0) }
-            let _ = g_oct_loop_break_sid.pop()
+            last_brk_a = g_oct_loop_break_sid.pop()
             let cont_a = g_oct_loop_cont_sid.pop()
             oct_join_snap_into_cur(cont_a)
             if oct_cur_le_snap(inv_sid) == 1 { break }
@@ -6063,6 +6411,14 @@ fn oct_verify_expr_ex(e: i64, check_ret_ens: i64) {
             inv_sid = oct_snap_push()
         }
         g_oct_silent = saved_sil
+        // Inside an outer silent fixpoint pass, converged Phase A already computed the exact post-loop state!
+        if saved_sil == 1 && w_iter < 6 && last_brk_a >= 0 {
+            oct_restore_snap(inv_sid)
+            oct_verify_expr_ex(cond, 0)
+            if g_oct_reachable == 1 && cond_pure == 1 { oct_inject_cond(cond, 1) }
+            oct_join_snap_into_cur(last_brk_a)
+            return
+        }
 
         // Phase B: Final verification pass under the converged inductive invariant `inv_sid`!
         oct_restore_snap(inv_sid)
@@ -6129,7 +6485,8 @@ fn oct_verify_expr_ex(e: i64, check_ret_ens: i64) {
             if str.len(even_then) > 0 { oct_even_set(even_then, 1) }
         }
         oct_verify_block_ex(g_ni1[e], check_ret_ens)
-        let then_out_sid = oct_snap_push()
+        let then_reach = g_oct_reachable
+        let then_out_sid = if then_reach == 1 { oct_snap_push() } else { -1 }
         // Else branch (or fallthrough when no `else`)
         oct_restore_snap(pre_sid)
         if cond_pure == 1 {
@@ -6143,7 +6500,9 @@ fn oct_verify_expr_ex(e: i64, check_ret_ens: i64) {
             oct_check_ensures(-1)
         }
         // Exact least-upper-bound join of then and else post-states!
-        oct_join_snap_into_cur(then_out_sid)
+        if then_out_sid >= 0 {
+            oct_join_snap_into_cur(then_out_sid)
+        }
         return
     }
     if k == NK_BLOCK { oct_verify_block_ex(e, check_ret_ens); return }
@@ -6156,12 +6515,13 @@ fn oct_verify_expr_ex(e: i64, check_ret_ens: i64) {
         let saved_sil_l = g_oct_silent
         g_oct_silent = 1
         var l_iter: i64 = 0
+        var last_brk_l: i64 = -1
         while l_iter < 6 {
             oct_restore_snap(linv_sid)
             g_oct_loop_break_sid.push(oct_snap_push_bot())
             g_oct_loop_cont_sid.push(oct_snap_push_bot())
             oct_verify_block_ex(g_ni0[e], 0)
-            let _ = g_oct_loop_break_sid.pop()
+            last_brk_l = g_oct_loop_break_sid.pop()
             let cont_l = g_oct_loop_cont_sid.pop()
             oct_join_snap_into_cur(cont_l)
             if oct_cur_le_snap(linv_sid) == 1 { break }
@@ -6170,6 +6530,10 @@ fn oct_verify_expr_ex(e: i64, check_ret_ens: i64) {
             l_iter += 1
         }
         g_oct_silent = saved_sil_l
+        if saved_sil_l == 1 && l_iter < 6 && last_brk_l >= 0 {
+            oct_restore_snap(last_brk_l)
+            return
+        }
         oct_restore_snap(linv_sid)
         g_oct_loop_break_sid.push(oct_snap_push_bot())
         g_oct_loop_cont_sid.push(oct_snap_push_bot())
@@ -6249,8 +6613,8 @@ fn oct_verify_block_ex(b: i64, check_ret_ens: i64) {
             var vt = g_ni0[st]
             if vt < 0 { vt = ver_infer_vt(val) }
             if vt == VT_VOID { vt = -1 }
-            var ok_v: Vec[i64] = Vec.with_capacity(1); ok_v.push(0)
-            let cv = oct_eval_const_int(val, ok_v)
+            let cv = oct_eval_const_int(val)
+            let ok_v_val = g_oct_const_ok
             let lv_key = oct_len_name(val)
             var rhs_var_key = ""
             var rhs_var_even: i64 = 0
@@ -6330,7 +6694,7 @@ fn oct_verify_block_ex(b: i64, check_ret_ens: i64) {
             let key = ver_bind(nm, vt)
             if str.len(key) > 0 {
                 if vt == VT_I64 {
-                    if ok_v[0] == 1 {
+                    if ok_v_val == 1 {
                         oct_add_eq_const(key, cv)
                     } else if str.len(rhs_var_key) > 0 {
                         oct_add_diff(key, rhs_var_key, 0)
@@ -6505,39 +6869,27 @@ fn f64_str_to_bits(s: str) -> i64 {
 }
 
 fn mir_call0(name: str, rty: i64) -> i64 {
-    var a = Vec.with_capacity(1)
-    var t = Vec.with_capacity(1)
-    mir.emit_call(name, rty, a, t)
+    mir.emit_call0(name, rty)
 }
 
 fn mir_call1(name: str, rty: i64, a0: i64, t0: i64) -> i64 {
-    var a = Vec.with_capacity(1); a.push(a0)
-    var t = Vec.with_capacity(1); t.push(t0)
-    mir.emit_call(name, rty, a, t)
+    mir.emit_call1(name, rty, a0, t0)
 }
 
 fn mir_call2(name: str, rty: i64, a0: i64, t0: i64, a1: i64, t1: i64) -> i64 {
-    var a = Vec.with_capacity(2); a.push(a0); a.push(a1)
-    var t = Vec.with_capacity(2); t.push(t0); t.push(t1)
-    mir.emit_call(name, rty, a, t)
+    mir.emit_call2(name, rty, a0, t0, a1, t1)
 }
 
 fn mir_call3(name: str, rty: i64, a0: i64, t0: i64, a1: i64, t1: i64, a2: i64, t2: i64) -> i64 {
-    var a = Vec.with_capacity(3); a.push(a0); a.push(a1); a.push(a2)
-    var t = Vec.with_capacity(3); t.push(t0); t.push(t1); t.push(t2)
-    mir.emit_call(name, rty, a, t)
+    mir.emit_call3(name, rty, a0, t0, a1, t1, a2, t2)
 }
 
 fn mir_call4(name: str, rty: i64, a0: i64, t0: i64, a1: i64, t1: i64, a2: i64, t2: i64, a3: i64, t3: i64) -> i64 {
-    var a = Vec.with_capacity(4); a.push(a0); a.push(a1); a.push(a2); a.push(a3)
-    var t = Vec.with_capacity(4); t.push(t0); t.push(t1); t.push(t2); t.push(t3)
-    mir.emit_call(name, rty, a, t)
+    mir.emit_call4(name, rty, a0, t0, a1, t1, a2, t2, a3, t3)
 }
 
 fn mir_call5(name: str, rty: i64, a0: i64, t0: i64, a1: i64, t1: i64, a2: i64, t2: i64, a3: i64, t3: i64, a4: i64, t4: i64) -> i64 {
-    var a = Vec.with_capacity(5); a.push(a0); a.push(a1); a.push(a2); a.push(a3); a.push(a4)
-    var t = Vec.with_capacity(5); t.push(t0); t.push(t1); t.push(t2); t.push(t3); t.push(t4)
-    mir.emit_call(name, rty, a, t)
+    mir.emit_call5(name, rty, a0, t0, a1, t1, a2, t2, a3, t3, a4, t4)
 }
 
 fn mir_call_i32_1(name: str, a0: i64, t0: i64) -> i64 {
@@ -8426,6 +8778,106 @@ fn try_cg_vec_for(e: i64) -> i64 {
     let ivar = g_ns0.get(e)
     if lo_nd < 0 || hi_nd < 0 || body < 0 || g_nk[body] != NK_BLOCK { return 0 }
 
+    // Case 0: Outer-row spectral matvec:
+    //   `for i in 0..out.len() { var sum: f64 = 0.0; for j in 0..v.len() { sum += eval_a(i, j) * v[j] }; out[i] = sum }`
+    //   Vectorizes across 16 rows (AVX-512) / 8 rows (AVX2/NEON) with exact integer recurrence & runtime alias/overflow guards!
+    if g_nk[lo_nd] == NK_INT && g_ni0[lo_nd] == 0 &&
+       g_nk[hi_nd] == NK_MCALL && str.eq(g_ns0.get(hi_nd), "len") == 1 && g_nc_len[hi_nd] == 0 &&
+       g_ni0[hi_nd] >= 0 && g_nk[g_ni0[hi_nd]] == NK_IDENT {
+        var b0: i64 = -1; var b1: i64 = -1; var b2: i64 = -1
+        if g_ni0[body] < 0 && g_nc_len[body] == 3 {
+            b0 = child_at(body, 0)
+            let s1 = child_at(body, 1)
+            let s2 = child_at(body, 2)
+            if g_nk[s1] == NK_EXPR_STMT { b1 = g_ni0[s1] }
+            if g_nk[s2] == NK_EXPR_STMT { b2 = g_ni0[s2] }
+        } else if g_ni0[body] >= 0 && g_nc_len[body] == 2 {
+            b0 = child_at(body, 0)
+            let s1 = child_at(body, 1)
+            if g_nk[s1] == NK_EXPR_STMT { b1 = g_ni0[s1] }
+            b2 = g_ni0[body]
+        }
+        if b0 >= 0 && b1 >= 0 && b2 >= 0 &&
+           g_nk[b0] == NK_VAR && g_nk[b1] == NK_FOR && str.eq(g_ns1.get(b1), "1") == 0 &&
+           g_nk[b2] == NK_ASSIGN && g_ni0[b2] == TK_EQ {
+            let onm = g_ns0.get(g_ni0[hi_nd])
+            let oidx = loc_find(onm)
+            let sum_nm = g_ns0.get(b0)
+            let sum_init = g_ni1[b0]
+            let jvar = g_ns0.get(b1)
+            let jlo = g_ni0[b1]; let jhi = g_ni1[b1]; let jbody = g_ni2[b1]
+            let lhs2 = g_ni1[b2]; let rhs2 = g_ni2[b2]
+            if oidx >= 0 && g_loc_vt[oidx] == VT_VEC_F64 &&
+               (g_ni0[b0] == VT_F64 || g_ni0[b0] < 0) && sum_init >= 0 && g_nk[sum_init] == NK_FLOAT &&
+               f64_str_to_bits(g_ns0.get(sum_init)) == 0 &&
+               str.eq(sum_nm, ivar) == 0 && str.eq(sum_nm, jvar) == 0 && str.eq(sum_nm, onm) == 0 &&
+               str.eq(ivar, jvar) == 0 &&
+               jlo >= 0 && g_nk[jlo] == NK_INT && g_ni0[jlo] == 0 &&
+               jhi >= 0 && g_nk[jhi] == NK_MCALL && str.eq(g_ns0.get(jhi), "len") == 1 && g_nc_len[jhi] == 0 &&
+               g_ni0[jhi] >= 0 && g_nk[g_ni0[jhi]] == NK_IDENT &&
+               jbody >= 0 && g_nk[jbody] == NK_BLOCK &&
+               lhs2 >= 0 && g_nk[lhs2] == NK_INDEX && g_oct_proved_bounds[lhs2] == 1 &&
+               g_ni0[lhs2] >= 0 && g_nk[g_ni0[lhs2]] == NK_IDENT && str.eq(g_ns0.get(g_ni0[lhs2]), onm) == 1 &&
+               g_ni1[lhs2] >= 0 && g_nk[g_ni1[lhs2]] == NK_IDENT && str.eq(g_ns0.get(g_ni1[lhs2]), ivar) == 1 &&
+               rhs2 >= 0 && g_nk[rhs2] == NK_IDENT && str.eq(g_ns0.get(rhs2), sum_nm) == 1 {
+                let vnm = g_ns0.get(g_ni0[jhi])
+                let vidx = loc_find(vnm)
+                var jstmt: i64 = -1
+                if g_ni0[jbody] < 0 && g_nc_len[jbody] == 1 {
+                    let js0 = child_at(jbody, 0)
+                    if g_nk[js0] == NK_EXPR_STMT { jstmt = g_ni0[js0] }
+                } else if g_ni0[jbody] >= 0 && g_nc_len[jbody] == 0 {
+                    jstmt = g_ni0[jbody]
+                }
+                if vidx >= 0 && g_loc_vt[vidx] == VT_VEC_F64 && str.eq(vnm, sum_nm) == 0 &&
+                   jstmt >= 0 && g_nk[jstmt] == NK_ASSIGN && g_ni0[jstmt] == TK_PLUSEQ &&
+                   g_ni1[jstmt] >= 0 && g_nk[g_ni1[jstmt]] == NK_IDENT && str.eq(g_ns0.get(g_ni1[jstmt]), sum_nm) == 1 &&
+                   g_ni2[jstmt] >= 0 && g_nk[g_ni2[jstmt]] == NK_BINARY && g_ni0[g_ni2[jstmt]] == TK_STAR {
+                    let rl = g_ni1[g_ni2[jstmt]]; let rr = g_ni2[g_ni2[jstmt]]
+                    var call_nd: i64 = -1; var idx_nd: i64 = -1
+                    if rl >= 0 && g_nk[rl] == NK_CALL && rr >= 0 && g_nk[rr] == NK_INDEX { call_nd = rl; idx_nd = rr }
+                    else if rr >= 0 && g_nk[rr] == NK_CALL && rl >= 0 && g_nk[rl] == NK_INDEX { call_nd = rr; idx_nd = rl }
+                    if call_nd >= 0 && idx_nd >= 0 && g_oct_proved_bounds[idx_nd] == 1 &&
+                       g_ni0[idx_nd] >= 0 && g_nk[g_ni0[idx_nd]] == NK_IDENT && str.eq(g_ns0.get(g_ni0[idx_nd]), vnm) == 1 &&
+                       g_ni1[idx_nd] >= 0 && g_nk[g_ni1[idx_nd]] == NK_IDENT && str.eq(g_ns0.get(g_ni1[idx_nd]), jvar) == 1 &&
+                       g_nc_len[call_nd] == 2 && g_ni0[call_nd] >= 0 && g_nk[g_ni0[call_nd]] == NK_IDENT {
+                        var cn = g_ns0.get(g_ni0[call_nd])
+                        if g_fn_ret.contains(cn) == 0 && str.len(g_cur_mod) > 0 {
+                            let mfn = str.concat(g_cur_mod, str.concat("__", cn))
+                            if g_fn_ret.contains(mfn) == 1 { cn = mfn }
+                        }
+                        if is_spectral_eval_fn(cn) == 1 {
+                            let ca0 = child_at(call_nd, 0); let ca1 = child_at(call_nd, 1)
+                            var transp: i64 = -1
+                            if ca0 >= 0 && g_nk[ca0] == NK_IDENT && str.eq(g_ns0.get(ca0), ivar) == 1 &&
+                               ca1 >= 0 && g_nk[ca1] == NK_IDENT && str.eq(g_ns0.get(ca1), jvar) == 1 {
+                                transp = 0
+                            } else if ca0 >= 0 && g_nk[ca0] == NK_IDENT && str.eq(g_ns0.get(ca0), jvar) == 1 &&
+                                      ca1 >= 0 && g_nk[ca1] == NK_IDENT && str.eq(g_ns0.get(ca1), ivar) == 1 {
+                                transp = 1
+                            }
+                            if transp >= 0 {
+                                let vptr = mir.emit_slot_load(g_loc_slot[vidx], MTY_PTR)
+                                let nv = mir.emit_load(MOP_LOAD64, MTY_I64, vptr, 8)
+                                let vdata = mir.emit_load(MOP_LOAD64, MTY_PTR, vptr, 0)
+                                let optr = mir.emit_slot_load(g_loc_slot[oidx], MTY_PTR)
+                                let mv = mir.emit_load(MOP_LOAD64, MTY_I64, optr, 8)
+                                let odata = mir.emit_load(MOP_LOAD64, MTY_PTR, optr, 0)
+                                let tv = mir.emit_const_i64(transp)
+                                g_bounds_elided += 2
+                                var args = Vec.with_capacity(5); args.push(vdata); args.push(nv); args.push(odata); args.push(mv); args.push(tv)
+                                var atys = Vec.with_capacity(5); atys.push(MTY_PTR); atys.push(MTY_I64); atys.push(MTY_PTR); atys.push(MTY_I64); atys.push(MTY_I64)
+                                let _ = mir.emit_n_op(MOP_VEC_SPECTRAL_ROWS, MTY_VOID, args, atys)
+                                g_term = 0; g_last_vr = -1; g_last_vt = VT_VOID
+                                return 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Single-statement loop bodies: Case 1 (Vec[i64] sum), Case 2 (Vec[i64] affine fill), Case 3 (Spectral f64 row)
     var single_e: i64 = -1
     if g_ni0[body] < 0 && g_nc_len[body] == 1 {
@@ -9919,26 +10371,26 @@ fn cg_expr(e: i64) {
             }
             g_last_vr = -1; g_last_vt = VT_VOID; return
         }
-        if g_cur_is_rt == 1 && (g_target_arch == 1 || g_target_arch == 2) && g_nc_len[e] == 2 {
-            if str.eq(cn, "rt_copy256") == 1 {
+        if g_cur_is_rt == 1 && (g_target_arch == 1 || g_target_arch == 2) {
+            if g_nc_len[e] == 2 && str.eq(cn, "rt_copy256") == 1 {
                 cg_expr(child_at(e, 0)); let a0 = g_last_vr
                 cg_expr(child_at(e, 1)); let a1 = g_last_vr
                 mir.emit_copy256(a0, a1)
                 g_last_vr = -1; g_last_vt = VT_VOID; return
             }
-            if str.eq(cn, "rt_swap256") == 1 {
+            if g_nc_len[e] == 2 && str.eq(cn, "rt_swap256") == 1 {
                 cg_expr(child_at(e, 0)); let a0 = g_last_vr
                 cg_expr(child_at(e, 1)); let a1 = g_last_vr
                 mir.emit_swap256(a0, a1)
                 g_last_vr = -1; g_last_vt = VT_VOID; return
             }
-            if str.eq(cn, "rt_zero_mem") == 1 {
+            if g_nc_len[e] == 2 && str.eq(cn, "rt_zero_mem") == 1 {
                 cg_expr(child_at(e, 0)); let a0 = g_last_vr
                 cg_expr(child_at(e, 1)); let a1 = g_last_vr
                 mir.emit_zero_mem(a0, a1)
                 g_last_vr = -1; g_last_vt = VT_VOID; return
             }
-            if str.eq(cn, "rt_ips4o_permute_128") == 1 {
+            if g_nc_len[e] == 3 && str.eq(cn, "rt_ips4o_permute_128") == 1 {
                 cg_expr(child_at(e, 0)); let a0 = g_last_vr
                 cg_expr(child_at(e, 1)); let a1 = g_last_vr
                 cg_expr(child_at(e, 2)); let a2 = g_last_vr
@@ -9947,19 +10399,19 @@ fn cg_expr(e: i64) {
                 let _ = mir.emit_n_op(MOP_IPS4O_PERMUTE128, MTY_VOID, pa, pt)
                 g_last_vr = -1; g_last_vt = VT_VOID; return
             }
-            if str.eq(cn, "rt_swiss_probe16") == 1 {
+            if g_nc_len[e] == 2 && str.eq(cn, "rt_swiss_probe16") == 1 {
                 cg_expr(child_at(e, 0)); let a0 = g_last_vr
                 cg_expr(child_at(e, 1)); let a1 = g_last_vr
                 g_last_vr = mir.emit_swiss_probe16(a0, a1)
                 g_last_vt = VT_I64; return
             }
-            if str.eq(cn, "rt_swiss_probe16_notomb") == 1 {
+            if g_nc_len[e] == 2 && str.eq(cn, "rt_swiss_probe16_notomb") == 1 {
                 cg_expr(child_at(e, 0)); let a0 = g_last_vr
                 cg_expr(child_at(e, 1)); let a1 = g_last_vr
                 g_last_vr = mir.emit_swiss_probe16_notomb(a0, a1)
                 g_last_vt = VT_I64; return
             }
-            if str.eq(cn, "rt_swiss_insert_probe16_arm64") == 1 {
+            if g_nc_len[e] == 2 && str.eq(cn, "rt_swiss_insert_probe16_arm64") == 1 {
                 cg_expr(child_at(e, 0)); let a0 = g_last_vr
                 cg_expr(child_at(e, 1)); let a1 = g_last_vr
                 g_last_vr = mir.emit_swiss_insert_probe16_arm64(a0, a1)
@@ -12876,7 +13328,9 @@ fn cg_fn(fn_id: i64) {
 
     // Run real 2N x 2N Octagon DBM verifier over user functions before emitting MIR!
     if is_rt == 0 {
+        let t_o0 = if g_prof_on_cg == 1 { time.now_ns() } else { 0 }
         oct_verify_fn(fn_id)
+        if g_prof_on_cg == 1 { g_prof_oct_ns += time.now_ns() - t_o0 }
     }
 
     let fn_loc_s = if is_rt == 0 {
@@ -13195,6 +13649,9 @@ fn base_of_path(path: str) -> str {
 }
 
 fn compile_to_mir(src: str) {
+    let prof_on = if str.eq(os.getenv("ICHOR_PROFILE"), "1") == 1 { 1 } else { 0 }
+    g_prof_on_cg = prof_on
+    let t_p0 = if prof_on == 1 { time.now_ns() } else { 0 }
     init_pools()
     mir.reset()
     g_empty_str_sid = mir.intern_str("")
@@ -13231,6 +13688,7 @@ fn compile_to_mir(src: str) {
     if g_type_errors > 0 || g_oct_errors > 0 { return }
     let prog = new_node(NK_PROG, 0, 0, 0, "", "")
     set_children(prog, items)
+    let t_p1 = if prof_on == 1 { time.now_ns() } else { 0 }
 
     // Pass 1: register consts, static mut globals, and function signatures
     var i: i64 = 0
@@ -13289,9 +13747,11 @@ fn compile_to_mir(src: str) {
     }
 
     // Pass 1.5: compute transitive capabilities, interprocedural param-escape summaries, & fresh-owned returns
+    let t_p2 = if prof_on == 1 { time.now_ns() } else { 0 }
     compute_transitive_caps(prog)
     compute_param_escapes(prog)
     compute_fresh_returns(prog)
+    let t_p3 = if prof_on == 1 { time.now_ns() } else { 0 }
 
     // Pass 2: verify (Octagon DBM) & emit all regular functions directly into MIR
     i = 0
@@ -13383,11 +13843,22 @@ fn compile_to_mir(src: str) {
         mir.end_fn()
     }
 
+    let t_p4 = if prof_on == 1 { time.now_ns() } else { 0 }
     if g_oct_errors == 0 && g_type_errors == 0 {
         if g_include_rt == 1 {
             emit_rt_helpers_mir()
         }
         mopt.optimize_module()
+    }
+    if prof_on == 1 {
+        let t_p5 = time.now_ns()
+        eprintln(str.concat("PROFILE parse_ms=", str.from_i64((t_p1 - t_p0) / 1000000)))
+        eprintln(str.concat("PROFILE sig_ms=", str.from_i64((t_p2 - t_p1) / 1000000)))
+        eprintln(str.concat("PROFILE interproc_ms=", str.from_i64((t_p3 - t_p2) / 1000000)))
+        eprintln(str.concat("PROFILE cg_oct_ms=", str.from_i64((t_p4 - t_p3) / 1000000)))
+        eprintln(str.concat("PROFILE   oct_only_ms=", str.from_i64(g_prof_oct_ns / 1000000)))
+        eprintln(str.concat("PROFILE   mir_cg_ms=", str.from_i64(((t_p4 - t_p3) - g_prof_oct_ns) / 1000000)))
+        eprintln(str.concat("PROFILE mirotp_ms=", str.from_i64((t_p5 - t_p4) / 1000000)))
     }
 }
 
@@ -13407,19 +13878,35 @@ fn emit_mir_text() -> str {
 }
 
 fn compile_to_native_bytes(src: str, target_arch: i64, target_os: i64, ident: str) -> Bytes {
+    let prof_on = if str.eq(os.getenv("ICHOR_PROFILE"), "1") == 1 { 1 } else { 0 }
     g_target_arch = target_arch
     g_target_os = target_os
     compile_to_mir(src)
     if g_oct_errors > 0 || g_type_errors > 0 {
         return Bytes.with_capacity(1)
     }
+    let t_b0 = if prof_on == 1 { time.now_ns() } else { 0 }
     if target_arch == 1 && target_os == 1 {
         a64_isel.compile_module_arm64(1)
-        return macho.link_arm64(ident)
+        let t_b1 = if prof_on == 1 { time.now_ns() } else { 0 }
+        let out = macho.link_arm64(ident)
+        if prof_on == 1 {
+            let t_b2 = time.now_ns()
+            eprintln(str.concat("PROFILE isel_ms=", str.from_i64((t_b1 - t_b0) / 1000000)))
+            eprintln(str.concat("PROFILE link_ms=", str.from_i64((t_b2 - t_b1) / 1000000)))
+        }
+        return out
     }
     if target_arch == 2 && target_os == 2 {
         x64_isel.compile_module_x64_os(2)
-        return elf.link_elf64(2)
+        let t_b1 = if prof_on == 1 { time.now_ns() } else { 0 }
+        let out = elf.link_elf64(2)
+        if prof_on == 1 {
+            let t_b2 = time.now_ns()
+            eprintln(str.concat("PROFILE isel_ms=", str.from_i64((t_b1 - t_b0) / 1000000)))
+            eprintln(str.concat("PROFILE link_ms=", str.from_i64((t_b2 - t_b1) / 1000000)))
+        }
+        return out
     }
     if target_arch == 2 && target_os == 3 {
         x64_isel.compile_module_x64_os(3)
@@ -15534,16 +16021,16 @@ fn run_lsp_server() -> i64 {
 pub fn main() -> i64 {
     let argc = sys.argc()
     if argc < 2 {
-        println("ichor 0.12.0 (100% pure-ichor self-hosted, 0% LLVM, 0% Clang, 0% Go, 0% C, octagon-dbm, arm64, x86-64, windows-x64, wasm32)")
+        println("ichor 0.13.0 (100% pure-ichor self-hosted, 0% LLVM, 0% Clang, 0% Go, 0% C, octagon-dbm, arm64, x86-64, windows-x64, wasm32)")
         return 0
     }
     let cmd = sys.arg(1)
     if str.eq(cmd, "--version") == 1 || str.eq(cmd, "-V") == 1 || str.eq(cmd, "version") == 1 {
-        println("ichor 0.12.0 (100% pure-ichor self-hosted, 0% LLVM, 0% Clang, 0% Go, 0% C, octagon-dbm, arm64, x86-64, windows-x64, wasm32)")
+        println("ichor 0.13.0 (100% pure-ichor self-hosted, 0% LLVM, 0% Clang, 0% Go, 0% C, octagon-dbm, arm64, x86-64, windows-x64, wasm32)")
         return 0
     }
     if str.eq(cmd, "--help") == 1 || str.eq(cmd, "-h") == 1 || str.eq(cmd, "help") == 1 {
-        println("Ichor 0.12.0 — 100% Pure-Ichor Zero-LLVM Self-Hosted Systems Compiler (0% LLVM, 0% Clang, 0% MSVC, 0% C)")
+        println("Ichor 0.13.0 — 100% Pure-Ichor Zero-LLVM Self-Hosted Systems Compiler (0% LLVM, 0% Clang, 0% MSVC, 0% C)")
         println("  ichor build <file.ichor> [--target native|macos-arm64|linux-x64|linux-arm64|windows-x64|wasm32] [--emit-mir] [-o out]")
         println("  ichor run <file.ichor>        Compile and execute natively (zero external toolchain)")
         println("  ichor test <file.ichor...>    Compile and run all `test \"...\" { ... }` blocks with timing")

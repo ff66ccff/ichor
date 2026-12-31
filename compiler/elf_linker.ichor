@@ -178,19 +178,30 @@ fn link_elf64_static_x64(imps: StrVec) -> Bytes {
     var icall_fix_syms = StrVec.with_capacity(16)
 
     // _start (offset 0 of stubs)
-    x64.xor_rr(stubs, X64_RBP, X64_RBP)
-    x64.mov_rm64(stubs, X64_RDI, X64_RSP, 0)         // argc
-    x64.lea_m(stubs, X64_RSI, X64_RSP, 8)            // argv
-    if need_bss == 1 {
-        x64.lea_sib(stubs, X64_RDX, X64_RSI, X64_RDI, 3, 8) // envp = argv + argc*8 + 8
-        bss_fix_offs.push(x64.mov_mr64_rip(stubs, 0, X64_RDX)); bss_fix_disps.push(0)
+    // When argc/argv/envp are dead (pruned by MIR DCE), emit compact 16-byte Linux SysV _start
+    // (Linux psABI §3.4.1 guarantees RSP is already 16B-aligned at _start -> 195B standard ELF64!).
+    let need_start_args: i64 = if need_bss == 1 || obj.has_fn("ichor_rt_init_args") == 1 { 1 } else { 0 }
+    if need_start_args == 0 {
+        x64.xor32_rr(stubs, X64_RBP, X64_RBP)          // 2B: RBP = 0 (ABI frame chain root)
+        icall_fix_offs.push(x64.call_rel32(stubs, 0)); icall_fix_syms.push("__MAIN__") // 5B
+        x64.mov32_rr(stubs, X64_RDI, X64_RAX)          // 2B: status = main()
+        x64.mov_ri64(stubs, X64_RAX, 231)              // 5B: SYS_exit_group
+        x64.syscall_op(stubs)                          // 2B (total 16B, already 16B-aligned!)
+    } else {
+        x64.xor_rr(stubs, X64_RBP, X64_RBP)
+        x64.mov_rm64(stubs, X64_RDI, X64_RSP, 0)       // argc
+        x64.lea_m(stubs, X64_RSI, X64_RSP, 8)          // argv
+        if need_bss == 1 {
+            x64.lea_sib(stubs, X64_RDX, X64_RSI, X64_RDI, 3, 8) // envp = argv + argc*8 + 8
+            bss_fix_offs.push(x64.mov_mr64_rip(stubs, 0, X64_RDX)); bss_fix_disps.push(0)
+        }
+        x64.and_ri32(stubs, X64_RSP, -16)
+        icall_fix_offs.push(x64.call_rel32(stubs, 0)); icall_fix_syms.push("__MAIN__")
+        x64.mov_rr(stubs, X64_RDI, X64_RAX)
+        x64.mov_ri64(stubs, X64_RAX, 231)              // SYS_exit_group
+        x64.syscall_op(stubs)
+        x64.ud2(stubs)
     }
-    x64.and_ri32(stubs, X64_RSP, -16)
-    icall_fix_offs.push(x64.call_rel32(stubs, 0)); icall_fix_syms.push("__MAIN__")
-    x64.mov_rr(stubs, X64_RDI, X64_RAX)
-    x64.mov_ri64(stubs, X64_RAX, 231)                // SYS_exit_group
-    x64.syscall_op(stubs)
-    x64.ud2(stubs)
 
     // Emit each needed stub
     if strvec_has(need, "memcpy") == 1 {
@@ -837,7 +848,7 @@ fn link_elf64_static_x64(imps: StrVec) -> Bytes {
     let stubs_vaddr = BASE + stubs_off
     let text_off = align_up(stubs_off + stubs.len(), 16)
     let text_vaddr = BASE + text_off
-    let rodata_off = align_up(text_off + code.len(), 16)
+    let rodata_off = if rodata.len() > 0 { align_up(text_off + code.len(), 16) } else { text_off + code.len() }
     let rodata_vaddr = BASE + rodata_off
     let rx_filesz = rodata_off + rodata.len()
 

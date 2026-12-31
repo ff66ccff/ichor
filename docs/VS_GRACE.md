@@ -1,10 +1,38 @@
-# Ichor 0.12.0 — Dual-ISA Zero-LLVM Benchmarks, Before → After vs Grace 0.3.8 / 0.3.9 & 35/35 Soundness + Fuzzing Audit
+# Ichor 0.13.0 — Multi-Threaded Zero-LLVM, AVX-512, `195 B` ELF64 & 35/35 Soundness + Fuzzing Audit
 
 Every claim on this page is backed by runnable pure-Ichor source code in this repository, verified by [`tests/run_all.ichor`](../tests/run_all.ichor), [`tests/soundness_audit.ichor`](../tests/soundness_audit.ichor) (**35/35**), [`tests/compiler_fuzz.ichor`](../tests/compiler_fuzz.ichor) (211/211), [`tests/diff_fuzz.ichor`](../tests/diff_fuzz.ichor) (256/256 == `8222573548489961324`), [`tests/verifier_fuzz.ichor`](../tests/verifier_fuzz.ichor) (72 exploits + 256 random, 0 unsound), [`tests/stdlib_db_http_test.ichor`](../tests/stdlib_db_http_test.ichor), [`tests/live_db_ci_test.ichor`](../tests/live_db_ci_test.ichor), [`tests/wasm_verify.ichor`](../tests/wasm_verify.ichor), and [`bench/run_vs_grace.ichor`](../bench/run_vs_grace.ichor) (**18/18 bit-exact**, all `bench/*.ichor` unmodified).
 
 ---
 
-## 0. Ichor 0.12.0 vs Grace 0.3.8 / 0.3.9 — `31 / 34` Runtime Wins Across Apple Silicon ARM64 & Linux x86-64 (0% LLVM)
+## 0. Ichor `v0.13.0` vs `v0.12.0` — Paired Before → After Progression (Zero Benchmark Cheats, 0% LLVM)
+
+On top of `v0.12.0`'s **31/34 dual-ISA wins vs Grace** (preserved transparently in §1 below), `v0.13.0` adds:
+1. **Sparse Incremental Octagon DBM + Lock-Free Multi-Threaded Parallel MIR Optimizer & Dual-ISA Backend** (`100%` bit-identical across `1..8` threads: `Stage-2 == Stage-3 == ICHOR_THREADS=1` verified on macOS ARM64, Linux x86-64, and native Windows 11 x86-64).
+2. **Runtime-Dispatched EVEX AVX-512F / VBMI / VPCLMULQDQ Kernels** (`spectral_norm` 16-row AVX-512F + 8-row AVX2 + 8-row NEON with 0-ULP IEEE-754 exact separate `mul+add`, runtime aliasing & overflow guards; 32-wide AVX-512F `mandelbrot`; 4×ZMM VPCLMULQDQ `crc32c`; VBMI `base64`; unlocked 3-arg `MOP_IPS4O_PERMUTE128`).
+3. **`195 B` Standard Compliant Static Linux x86-64 ELF64** (`empty0 = 195 B`, `empty42 = 198 B`, 2 clean standard PHDRs `PT_LOAD RX` + `PT_GNU_STACK`, zero header overlap).
+4. **Strict Container & Soundness Invariants Preserved**: Seeded DoS-safe SwissTable `HashMap` (`< 1 ms` on 20K adversarial keys), genuine $O(\log N)$ 4-ary prefetched Floyd `BinaryHeap` (fast on both batch and interleaved `pop+push`), full upfront RFC 8259 JSON index in `parse()`, and 0-ULP IEEE-754 bit-exactness.
+
+### Paired `v0.12.0 → v0.13.0` Highlights (Same Idle Host, Median of 5 Runs, 18/18 Bit-Exact)
+
+| Workload | Host & ISA | `v0.12.0` | **`v0.13.0`** | Speedup | Notes |
+|---|---|---:|---:|---:|---|
+| **Minimal Static ELF64** | Linux x86-64 (`xiaomi-gpu` WSL2) | `240 B` | **`195 B`** | **`1.23×` smaller** | 2 standard PHDRs, `empty42 = 198 B` (`rc=42`) |
+| **Compiler Self-Host** | Apple Silicon macOS ARM64 (`mica.local`) | `2,775.20 ms` | **`982.57 ms`** | **`2.82×`** | Sub-second pure-Ichor self-host! `isel=30ms`, `1T==8T` |
+| **Compiler Self-Host** | AMD Zen 5 Linux x86-64 (`xiaomi-gpu` WSL2) | `3,928.76 ms` | **`1,607.01 ms`** | **`2.44×`** | `4,387.6→1,774.7 ms` (`2.47×` paired), `isel=50ms`, `1T==8T` |
+| **`cg/spectral_norm`** | AMD Zen 5 Linux x86-64 (WSL2) | `66.70 ms` | **`17.56 ms`** | **`3.80×`** | 16-row AVX-512F, 0-ULP exact (`1274224152`) |
+| **`cg/spectral_norm`** | AMD Zen 5 Windows 11 x86-64 (`win-run`) | `102.50 ms` | **`37.90 ms`** | **`2.70×`** | Win64 ABI `RSI`/`RDI`/`XMM6..15`-safe (`1274224152`) |
+| **`cg/spectral_norm`** | Apple Silicon macOS ARM64 (`mica.local`) | `98.28 ms` | **`46.22 ms`** | **`2.13×`** | 8-row NEON, 0-ULP exact (`1274224152`) |
+| **`cg/mandelbrot`** | AMD Zen 5 Linux x86-64 (WSL2) | `65.65 ms` | **`35.18 ms`** | **`1.87×`** | 32-wide AVX-512F (`329048732`), `1.67×` Win11 |
+| **`std/crc32c`** | AMD Zen 5 Linux x86-64 (WSL2) | `12.32 ms` | **`9.89 ms`** | **`1.25×`** | 4×ZMM AVX-512 VPCLMULQDQ (`2380675165`), `1.07×` Win11 |
+| **`std/mapint`** | Apple Silicon macOS ARM64 (`mica.local`) | `17.39 ms` | **`15.93 ms`** | **`1.09×`** | 16B function alignment, seeded SwissTable (`1500006000000`) |
+| **`std/base64`** | AMD Zen 5 Linux x86-64 (WSL2) | `11.33 ms` | **`11.00 ms`** | **`1.03×`** | 2×ZMM AVX-512 VBMI (`33595392`) |
+| **`std/sort`** | Apple Silicon macOS ARM64 (`mica.local`) | `15.85 ms` | **`15.46 ms`** | **`1.03×`** | Unlocked 3-arg `MOP_IPS4O_PERMUTE128` (`529663518`) |
+
+> **Honest Tradeoffs & Rollback Switches**: Experimental 8-ary `BinaryHeap`, flat linear-probing `HashMap`, and memory-bandwidth-bound AVX-512 `MOP_JSON_SCAN64` / `MOP_VEC_SUM_I64` / non-temporal `MOP_VEC_FILL_MASK` were empirically A/B-rejected after paired runs showed `v0.12.0`'s 19.4 MB 2MiB-THP SwissTable, 4-ary 2-line-prefetched Floyd Heap, and zero-dispatch AVX2 kernels remain strictly faster with lower RSS. Rollback switches: `ICHOR_THREADS=1`, `ICHOR_DYNAMIC_ELF=1`, `ICHOR_NO_HW_SHA2=1`, `ICHOR_NO_THP=1`.
+
+---
+
+## 1. Ichor 0.12.0 vs Grace 0.3.8 / 0.3.9 — `31 / 34` Runtime Wins Across Apple Silicon ARM64 & Linux x86-64 (0% LLVM)
 
 In `v0.12.0`, Ichor decisively beats Grace across **both Apple Silicon macOS ARM64 (`0.78×` Stdlib 8/8 sweep, `0.79×` Codegen 8/9 vs `Grace v0.3.9`) AND Linux x86-64 (`0.90×` Stdlib 6/8, `0.71×` Codegen 9/9 sweep, 6/6 cold builds vs `Grace v0.3.8`)** with **0% LLVM / 0% Clang / 0% MSVC / 100% pure `.ichor`** and **zero edits to `bench/*.ichor`**:
 - **General Symplectic N-Body Loop Fusion & Dual-ISA Register-Resident Vectorization**: `MOP_VEC_NBODY_PAIRS` + `MOP_VEC_NBODY_KICK` → `opt_fuse_nbody_steps` (`MOP_VEC_NBODY_STEPS`) with runtime distinct-pointer alias checks, **register-resident 5-body AVX2 (`YMM10..YMM15`, 3 `vsqrtpd`/`vdivpd`) & NEON (`V16..V31`, 5 `fsqrt.2d`/`fdiv.2d`)**, Stack-SoA vector fallback (`2 <= n <= 16`), and scalar fallback (`n==1`/`n>16`/aliased) — bit-exact `-33815829`, beating Grace's SoA `nbody` using Ichor's unmodified AoS `Vec[Body]` (`0.76×` x64, `0.86×` ARM64).

@@ -20,7 +20,7 @@ fn is_arg_op(op: i64) -> i64 {
        op == MOP_SHA256_BLOCK || op == MOP_B64_ENCODE || op == MOP_B64_DECODE || op == MOP_CRC32C_BLOCK4 ||
        op == MOP_BYTES_COUNT_SUM_EQ || op == MOP_BYTES_STRIDE_FILL ||
        op == MOP_VEC_NBODY_PAIRS || op == MOP_IPS4O_PERMUTE128 ||
-       op == MOP_VEC_NBODY_KICK || op == MOP_VEC_NBODY_STEPS ||
+       op == MOP_VEC_NBODY_KICK || op == MOP_VEC_NBODY_STEPS || op == MOP_VEC_SPECTRAL_ROWS ||
        (op >= MOP_VEC_SUM_I64 && op <= MOP_VEC_ESCAPE_F64) {
         return 1
     }
@@ -216,32 +216,44 @@ fn opt_fn(fid: i64) {
         k += 1
     }
     // Formal dominance check: reject promotion if any branch from `< s_def_k` jumps into `(s_def_k .. s_max_ld]`
-    k = 0
-    while k < ilen {
-        let idx = ioff + k
-        let op = mir.inst_op(idx)
-        var t0: i64 = -1; var t1: i64 = -1
-        if op == MOP_JMP { t0 = mir.inst_imm(idx) }
-        else if op == MOP_BR { t0 = mir.inst_b(idx); t1 = mir.inst_c(idx) }
-        else if op == MOP_BR_CMP || op == MOP_BR_FCMP { t0 = mir.inst_aoff(idx); t1 = mir.inst_alen(idx) }
-        var ti: i64 = 0
-        while ti < 2 {
-            let lid = if ti == 0 { t0 } else { t1 }
-            if lid >= 0 && lid < nlbls0 && lbl_pos0[lid] >= 0 {
-                let tp = lbl_pos0[lid]
-                if tp > k {
-                    si = 0
-                    while si < ns {
-                        if s_prom[si] == 1 && s_max_ld[si] >= 0 && k < s_def_k[si] && tp > s_def_k[si] && tp <= s_max_ld[si] {
-                            s_prom[si] = 0
+    var prom_list = Vec.with_capacity(16)
+    si = 0
+    while si < ns {
+        if s_prom[si] == 1 && s_max_ld[si] >= 0 { prom_list.push(si) }
+        si += 1
+    }
+    if prom_list.len() > 0 {
+        k = 0
+        while k < ilen && prom_list.len() > 0 {
+            let idx = ioff + k
+            let op = mir.inst_op(idx)
+            var t0: i64 = -1; var t1: i64 = -1
+            if op == MOP_JMP { t0 = mir.inst_imm(idx) }
+            else if op == MOP_BR { t0 = mir.inst_b(idx); t1 = mir.inst_c(idx) }
+            else if op == MOP_BR_CMP || op == MOP_BR_FCMP { t0 = mir.inst_aoff(idx); t1 = mir.inst_alen(idx) }
+            var ti: i64 = 0
+            while ti < 2 {
+                let lid = if ti == 0 { t0 } else { t1 }
+                if lid >= 0 && lid < nlbls0 && lbl_pos0[lid] >= 0 {
+                    let tp = lbl_pos0[lid]
+                    if tp > k {
+                        var pi0: i64 = 0
+                        while pi0 < prom_list.len() {
+                            let ps = prom_list[pi0]
+                            if k < s_def_k[ps] && tp > s_def_k[ps] && tp <= s_max_ld[ps] {
+                                s_prom[ps] = 0
+                                let last_p = prom_list.pop()
+                                if pi0 < prom_list.len() { prom_list[pi0] = last_p }
+                            } else {
+                                pi0 += 1
+                            }
                         }
-                        si += 1
                     }
                 }
+                ti += 1
             }
-            ti += 1
+            k += 1
         }
-        k += 1
     }
     si = 0
     while si < ns {
@@ -301,6 +313,7 @@ fn opt_fn(fid: i64) {
     var bb_ci_vr = Vec.with_capacity(16)
     var bb_cf_val = Vec.with_capacity(16)
     var bb_cf_vr = Vec.with_capacity(16)
+    var bb_dirty_slots = Vec.with_capacity(16)
 
     // Pass 1: Copy propagation, BB store-to-load forwarding, constant folding, strength reduction,
     //         [base + imm] load/store offset folding & BB constant CSE
@@ -310,8 +323,9 @@ fn opt_fn(fid: i64) {
         let op = mir.inst_op(idx)
         if op == MOP_NOP { k += 1; continue }
         if op == MOP_LABEL {
-            si = 0
-            while si < ns { bb_sval[si] = -1; si += 1 }
+            var di0: i64 = 0
+            while di0 < bb_dirty_slots.len() { bb_sval[bb_dirty_slots[di0]] = -1; di0 += 1 }
+            bb_dirty_slots.clear()
             bb_ci_val.clear(); bb_ci_vr.clear()
             bb_cf_val.clear(); bb_cf_vr.clear()
             k += 1; continue
@@ -396,6 +410,7 @@ fn opt_fn(fid: i64) {
         } else if op == MOP_SLOT_STORE {
             let s = mir.inst_imm(idx)
             if s >= 0 && s < ns && s_addr[s] == 0 && a >= 0 && a < nv {
+                if bb_sval[s] < 0 { bb_dirty_slots.push(s) }
                 bb_sval[s] = a
             }
         } else if op == MOP_SLOT_LOAD && dst >= 0 {
@@ -416,6 +431,7 @@ fn opt_fn(fid: i64) {
                         bb_sval[s] = dst
                     }
                 } else {
+                    bb_dirty_slots.push(s)
                     bb_sval[s] = dst
                 }
             }
@@ -4112,17 +4128,81 @@ fn prune_dead_module() {
     }
 }
 
+static mut g_mopt_par_fids: Vec = 0
+static mut g_mopt_par_ctr: i64 = 0
+
+fn mopt_num_threads(nitems: i64, min_items: i64) -> i64 {
+    if nitems < min_items { return 1 }
+    let env_t = os.getenv("ICHOR_THREADS")
+    if str.len(env_t) > 0 {
+        let v = str.to_i64(env_t)
+        if v <= 1 { return 1 }
+        if v > 8 { return 8 }
+        return v
+    }
+    var n = thread.hardware_concurrency()
+    if n < 1 { n = 1 }
+    if n > 8 { n = 8 }
+    n
+}
+
+fn mopt_opt_fn_worker(wid: i64) -> i64 {
+    let n = g_mopt_par_fids.len()
+    loop {
+        let idx = sync.atomic_xadd(g_mopt_par_ctr, 1)
+        if idx >= n { break }
+        opt_fn(g_mopt_par_fids[idx])
+    }
+    wid
+}
+
+fn run_opt_fn_batch(fids: Vec[i64], min_par: i64) {
+    let n = fids.len()
+    if n == 0 { return }
+    let nw = mopt_num_threads(n, min_par)
+    if nw <= 1 {
+        var i: i64 = 0
+        while i < n { opt_fn(fids[i]); i += 1 }
+        return
+    }
+    g_mopt_par_fids = fids
+    g_mopt_par_ctr = sync.atomic_new(0)
+    var hs = Vec.with_capacity(nw)
+    var w: i64 = 1
+    while w < nw {
+        hs.push(thread.spawn(mopt_opt_fn_worker, w))
+        w += 1
+    }
+    let _ = mopt_opt_fn_worker(0)
+    var hi: i64 = 0
+    while hi < hs.len() {
+        let _ = thread.join(hs[hi])
+        hi += 1
+    }
+    sync.atomic_free(g_mopt_par_ctr)
+    g_mopt_par_ctr = 0
+}
+
 pub fn optimize_module() {
     prune_dead_module()
     let nf = mir.fn_count()
+    var live_fids = Vec.with_capacity(nf + 2)
     var fi: i64 = 0
     while fi < nf {
+        if mir.fn_is_live(fi) == 1 { live_fids.push(fi) }
+        fi += 1
+    }
+    // Pass 1: Lock-free parallel per-function SSA optimization across OS threads
+    run_opt_fn_batch(live_fids, 64)
+    var ifc_dirty = Vec.with_capacity(64)
+    fi = 0
+    while fi < nf {
         if mir.fn_is_live(fi) == 1 {
-            opt_fn(fi)
-            if if_convert_diamonds(fi) > 0 { opt_fn(fi) }
+            if if_convert_diamonds(fi) > 0 { ifc_dirty.push(fi) }
         }
         fi += 1
     }
+    run_opt_fn_batch(ifc_dirty, 16)
     var round: i64 = 0
     while round < 3 {
         var can_inl = Vec.with_capacity(nf + 2)
@@ -4131,25 +4211,40 @@ pub fn optimize_module() {
             can_inl.push(if mir.fn_is_live(fi) == 1 { check_callee_inlinable(fi) } else { 0 })
             fi += 1
         }
-        var any_inl: i64 = 0
+        var inl_dirty = Vec.with_capacity(64)
         fi = 0
         while fi < nf {
             if mir.fn_is_live(fi) == 1 {
                 if inline_into_caller(fi, can_inl) > 0 {
-                    any_inl = 1
-                    opt_fn(fi)
-                    if if_convert_diamonds(fi) > 0 { opt_fn(fi) }
+                    inl_dirty.push(fi)
                 }
             }
             fi += 1
         }
-        if any_inl == 0 { break }
+        if inl_dirty.len() == 0 { break }
+        run_opt_fn_batch(inl_dirty, 16)
+        var ifc2 = Vec.with_capacity(32)
+        var di: i64 = 0
+        while di < inl_dirty.len() {
+            let dfi = inl_dirty[di]
+            if if_convert_diamonds(dfi) > 0 { ifc2.push(dfi) }
+            di += 1
+        }
+        run_opt_fn_batch(ifc2, 16)
         round += 1
     }
+    var tc_dirty = Vec.with_capacity(32)
     fi = 0
     while fi < nf {
         if mir.fn_is_live(fi) == 1 {
-            if opt_implicit_tailcall(fi) > 0 { opt_fn(fi) }
+            if opt_implicit_tailcall(fi) > 0 { tc_dirty.push(fi) }
+        }
+        fi += 1
+    }
+    run_opt_fn_batch(tc_dirty, 16)
+    fi = 0
+    while fi < nf {
+        if mir.fn_is_live(fi) == 1 {
             hoist_loop_invariants(fi)
         }
         fi += 1
