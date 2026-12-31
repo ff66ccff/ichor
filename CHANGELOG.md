@@ -8,7 +8,7 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ### Fixed
 
-- **URL path resolution** ([`std.url`](std/url.ichor)) now keeps the directory slash when a path ends in `.` or `..` and preserves empty segments between slashes. For example, resolving `child//../file` under `/a/` now yields `/a/child/file`. Regression tests cover both URL resolution and the request path sent after an HTTP redirect.
+- **URL path resolution** ([`std.url`](std/url.ichor)) now keeps the directory slash when a path ends in `.` or `..` and preserves empty segments between slashes. For example, resolving `child//../file` under `/a/` now yields `/a/child/file`. Absolute and scheme-relative URLs with an authority now follow the same path rules without rewriting the authority, query or fragment. Regression tests check the request paths sent after HTTP redirects.
 
 ## [0.21.1] - 2027-01-01
 
