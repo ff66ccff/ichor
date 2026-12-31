@@ -792,3 +792,97 @@ pub fn ignore_sigpipe() with sys.Ffi, fs.Read {
         let _ = __raw.call_c4_i32(__raw.i64_to_ptr(fp), 13, 1, 0, 0)
     }
 }
+
+fn get_os_envp() -> i64 with sys.Ffi, fs.Read {
+    let h = dl_open("", 0)
+    if is_macos() == 1 {
+        let f_ns = dl_sym(h, "_NSGetEnviron")
+        if f_ns != 0 {
+            var at = Vec.with_capacity(0)
+            var av = Vec.with_capacity(0)
+            let rbuf = alloc_bytes(8)
+            var envp: i64 = 0
+            if call_raw(f_ns, FT_PTR, at, av, rbuf) == 0 {
+                let pp = mem_load64(rbuf, 0)
+                if pp != 0 { envp = mem_load64(pp, 0) }
+            }
+            free_ptr(rbuf)
+            return envp
+        }
+        return 0
+    }
+    let p_env = dl_sym(h, "environ")
+    if p_env != 0 { return mem_load64(p_env, 0) }
+    0
+}
+
+// Read the full live process environment (char **environ) into a Dict, keeping the last value for duplicate keys.
+pub fn read_os_environ() -> i64 with sys.Ffi, fs.Read {
+    let d = V.mk_empty_dict()
+    let envp = get_os_envp()
+    if envp == 0 { return d }
+    var i: i64 = 0
+    while i < 16384 {
+        let ep = mem_load64(envp, i * 8)
+        if ep == 0 { break }
+        let s = read_cstr(ep, -1)
+        let n = str.len(s)
+        var eq_i: i64 = -1
+        var j: i64 = 0
+        while j < n {
+            if str.byte_at(s, j) == 61 { eq_i = j; break }
+            j += 1
+        }
+        if eq_i > 0 {
+            V.tbl_set_s(d, str.slice(s, 0, eq_i), V.mk_str(str.slice(s, eq_i + 1, n)))
+        }
+        i += 1
+    }
+    d
+}
+
+// Deduplicate any duplicate environment variables at startup so getenv() and child processes keep the last value (#43472).
+pub fn dedup_os_environ() with sys.Ffi, fs.Read, fs.Write {
+    let envp = get_os_envp()
+    if envp == 0 { return }
+    var seen = StrMap.with_capacity(64)
+    var dup_k = StrVec.with_capacity(4)
+    var dup_v = StrVec.with_capacity(4)
+    var i: i64 = 0
+    while i < 16384 {
+        let ep = mem_load64(envp, i * 8)
+        if ep == 0 { break }
+        let s = read_cstr(ep, -1)
+        let n = str.len(s)
+        var eq_i: i64 = -1
+        var j: i64 = 0
+        while j < n {
+            if str.byte_at(s, j) == 61 { eq_i = j; break }
+            j += 1
+        }
+        if eq_i > 0 {
+            let k = str.slice(s, 0, eq_i)
+            let v = str.slice(s, eq_i + 1, n)
+            let st = seen.get_or(k, -1)
+            if st == -1 {
+                seen.insert(k, 0)
+            } else if st == 0 {
+                let di = dup_k.len()
+                dup_k.push(k)
+                dup_v.push(v)
+                seen.insert(k, di + 1)
+            } else {
+                dup_v.set(st - 1, v)
+            }
+        }
+        i += 1
+    }
+    var di: i64 = 0
+    while di < dup_k.len() {
+        let k = dup_k.get(di)
+        let v = dup_v.get(di)
+        let _ = pos.unsetenv(k)
+        let _ = pos.setenv(k, v)
+        di += 1
+    }
+}
