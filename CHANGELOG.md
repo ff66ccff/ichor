@@ -4,6 +4,12 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- **Compiler path-separator determinism** (`compiler/ichorc.ichor`, `tests/windows_native_test.ichor`): native output identifiers now use the basename for both `/` and `\\` separators, so the same cross-target build remains byte-identical when invoked with Windows-style or slash-style source paths. Added a Windows x64 regression assertion that builds the same macOS ARM64 artifact through both path forms.
+
 ## [0.20.0] - 2027-01-01
 
 ### Summary — **IchorCast**: Real-Time Exchange Rates (`open.er-api.com`), Timestamped Persistent Cache & Natural Chinese/Symbol Currency Conversion
