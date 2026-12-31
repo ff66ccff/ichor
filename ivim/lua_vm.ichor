@@ -383,6 +383,7 @@ static mut g_brk_flag: i64 = 0
 static mut g_yield_flag: i64 = 0
 static mut g_goto_lbl: str = ""
 static mut g_err_flag: i64 = 0
+static mut g_gc_stopped: i64 = 0
 static mut g_err_val: i64 = 0
 static mut g_err_is_syntax: i64 = 0
 static mut g_call_depth: i64 = 0
@@ -2177,7 +2178,15 @@ fn call_stdlib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
     if fid == BI_JIT_NOOP { set_mret1(VID_NIL); return VID_NIL }
     if fid == BI_GETFENV { set_mret1(g_G); return g_G }
     if fid == BI_SETFENV { set_mret1(a1); return a1 }
-    if fid == BI_COLLECT { set_mret1(V.mk_int(0)); return V.mk_int(0) }
+    if fid == BI_COLLECT {
+        let opt = if n >= 1 && V.kind(a1) == VK_STR { V.raw_str(a1) } else { "collect" }
+        if str.eq(opt, "stop") == 1 { g_gc_stopped = 1; set_mret1(V.mk_int(0)); return V.mk_int(0) }
+        if str.eq(opt, "restart") == 1 { g_gc_stopped = 0; set_mret1(V.mk_int(0)); return V.mk_int(0) }
+        if str.eq(opt, "collect") == 1 || str.eq(opt, "step") == 1 {
+            gc_sweep_weak_tables()
+        }
+        set_mret1(V.mk_int(0)); return V.mk_int(0)
+    }
 
     // string.*
     if fid >= 100 && fid <= 119 { return call_str_lib(fid, args, host) }
@@ -3138,6 +3147,7 @@ fn call_io_lib(fid: i64, args: i64) -> i64 {
         let p = V.as_str(a1)
         let m = if n >= 2 && V.kind(a2) == VK_STR { V.raw_str(a2) } else { "r" }
         let is_r = if str.byte_at(m, 0) == 114 { 1 } else { 0 }
+        let is_a = if str.byte_at(m, 0) == 97 { 1 } else { 0 }
         if is_r == 1 && pos.stat_kind(p) != 1 {
             g_mret.clear(); g_mret.push(VID_NIL); g_mret.push(V.mk_str("No such file")); return VID_NIL
         }
@@ -3145,6 +3155,9 @@ fn call_io_lib(fid: i64, args: i64) -> i64 {
         g_fh_path.push(p); g_fh_mode.push(m)
         g_fh_buf.push(if is_r == 1 { fs.read_text(p) } else { "" })
         g_fh_pos.push(0); g_fh_open.push(1)
+        if is_a == 1 && pos.stat_kind(p) != 1 {
+            let _ = fs.write_text(p, "")
+        }
         let fh = V.mk_table()
         V.tbl_set_s(fh, "__fh", V.mk_int(id))
         V.tbl_set_mt(fh, g_fh_mt)
@@ -3226,6 +3239,15 @@ fn call_io_lib(fid: i64, args: i64) -> i64 {
                 while i <= n { let _ = pos.write_fd_str(fd, V.as_str(V.tbl_get_i(args, i))); i += 1 }
                 set_mret1(a1); return a1
             }
+            if str.byte_at(g_fh_mode.get(id), 0) == 97 {
+                var chunk = ""
+                var i: i64 = 2
+                while i <= n { chunk = str.concat(chunk, V.as_str(V.tbl_get_i(args, i))); i += 1 }
+                let fp = g_fh_path.get(id)
+                let prev_disk = if pos.stat_kind(fp) == 1 { fs.read_text(fp) } else { "" }
+                let _ = fs.write_text(fp, str.concat(prev_disk, chunk))
+                set_mret1(a1); return a1
+            }
             var cur = g_fh_buf.get(id)
             var i: i64 = 2
             while i <= n { cur = str.concat(cur, V.as_str(V.tbl_get_i(args, i))); i += 1 }
@@ -3247,7 +3269,8 @@ fn call_io_lib(fid: i64, args: i64) -> i64 {
             let r = V.mk_int(np); set_mret1(r); return r
         }
         if fid == BI_IO_FCLOSE {
-            if g_fh_open[id] == 1 && str.byte_at(g_fh_mode.get(id), 0) != 114 {
+            let fm0 = str.byte_at(g_fh_mode.get(id), 0)
+            if g_fh_open[id] == 1 && fm0 != 114 && fm0 != 97 {
                 let _ = fs.write_text(g_fh_path.get(id), g_fh_buf.get(id))
             }
             g_fh_open[id] = 0
@@ -3255,6 +3278,179 @@ fn call_io_lib(fid: i64, args: i64) -> i64 {
         }
     }
     set_mret1(VID_NIL); VID_NIL
+}
+
+fn gc_mark_val(vid: i64, mk_tbl: Vec[i64], mk_cl: Vec[i64], mk_thr: Vec[i64], work_t: Vec[i64], work_c: Vec[i64]) {
+    if vid <= 0 || vid >= INT_TAG_VM { return }
+    let k = V.kind(vid)
+    if k == VK_TABLE {
+        let tid = V.tbl_id(vid)
+        if tid >= 0 && tid < mk_tbl.len() && mk_tbl[tid] == 0 {
+            mk_tbl[tid] = 1
+            work_t.push(tid)
+        }
+    } else if k == VK_FUNC {
+        let fid = V.func_id(vid)
+        if fid < 0 {
+            let cid = (0 - fid) - 1
+            if cid >= 0 && cid < mk_cl.len() && mk_cl[cid] == 0 {
+                mk_cl[cid] = 1
+                work_c.push(cid)
+            }
+        }
+    } else if k == VK_THREAD {
+        let thid = V.thread_id(vid)
+        if thid >= 0 && thid < mk_thr.len() { mk_thr[thid] = 1 }
+    }
+}
+
+fn gc_is_unmarked_obj(vid: i64, mk_tbl: Vec[i64], mk_cl: Vec[i64], mk_thr: Vec[i64]) -> i64 {
+    if vid <= 0 || vid >= INT_TAG_VM { return 0 }
+    let k = V.kind(vid)
+    if k == VK_TABLE {
+        let tid = V.tbl_id(vid)
+        return if tid >= 0 && tid < mk_tbl.len() && mk_tbl[tid] == 0 { 1 } else { 0 }
+    }
+    if k == VK_FUNC {
+        let fid = V.func_id(vid)
+        if fid < 0 {
+            let cid = (0 - fid) - 1
+            return if cid >= 0 && cid < mk_cl.len() && mk_cl[cid] == 0 { 1 } else { 0 }
+        }
+        return 0
+    }
+    if k == VK_THREAD {
+        let thid = V.thread_id(vid)
+        return if thid >= 0 && thid < mk_thr.len() && mk_thr[thid] == 0 { 1 } else { 0 }
+    }
+    0
+}
+
+fn gc_sweep_weak_tables() {
+    let n_weak = V.weak_tid_count()
+    if n_weak == 0 { return }
+    let nt = V.tbl_total()
+    let nc = g_cl_ast.len()
+    let nth = g_co_fn.len()
+    var mk_tbl = Vec.with_capacity(nt + 1)
+    var i: i64 = 0
+    while i < nt { mk_tbl.push(0); i += 1 }
+    var mk_cl = Vec.with_capacity(nc + 1)
+    i = 0; while i < nc { mk_cl.push(0); i += 1 }
+    var mk_thr = Vec.with_capacity(nth + 1)
+    i = 0; while i < nth { mk_thr.push(0); i += 1 }
+    var work_t = Vec.with_capacity(256)
+    var work_c = Vec.with_capacity(128)
+
+    // Strong roots: _G, Vim vars, active bytecode stack, active call frames, mret, coroutines
+    gc_mark_val(g_G, mk_tbl, mk_cl, mk_thr, work_t, work_c)
+    gc_mark_val(ST.vars_g(), mk_tbl, mk_cl, mk_thr, work_t, work_c)
+    gc_mark_val(ST.vars_v(), mk_tbl, mk_cl, mk_thr, work_t, work_c)
+    i = 0
+    while i < g_bc_sp && i < g_bc_regs.len() {
+        gc_mark_val(g_bc_regs[i], mk_tbl, mk_cl, mk_thr, work_t, work_c)
+        i += 1
+    }
+    i = 0
+    while i < g_stack_fn.len() {
+        gc_mark_val(g_stack_fn[i], mk_tbl, mk_cl, mk_thr, work_t, work_c)
+        i += 1
+    }
+    i = 0
+    while i < g_mret.len() {
+        gc_mark_val(g_mret[i], mk_tbl, mk_cl, mk_thr, work_t, work_c)
+        i += 1
+    }
+    i = 0
+    while i < nth {
+        if g_co_status[i] != 2 {
+            gc_mark_val(g_co_fn[i], mk_tbl, mk_cl, mk_thr, work_t, work_c)
+            gc_mark_val(g_co_xfer[i], mk_tbl, mk_cl, mk_thr, work_t, work_c)
+        }
+        i += 1
+    }
+
+    var wt_i: i64 = 0
+    var wc_i: i64 = 0
+    while wt_i < work_t.len() || wc_i < work_c.len() {
+        while wt_i < work_t.len() {
+            let tid = work_t[wt_i]
+            wt_i += 1
+            let mt = V.tbl_mt_by_tid(tid)
+            var wk: i64 = 0; var wv: i64 = 0
+            if mt > 0 && V.kind(mt) == VK_TABLE {
+                gc_mark_val(mt, mk_tbl, mk_cl, mk_thr, work_t, work_c)
+                let mv = V.tbl_get_s(mt, "__mode")
+                if V.kind(mv) == VK_STR {
+                    let ms = V.raw_str(mv)
+                    if str.contains(ms, "k") == 1 { wk = 1 }
+                    if str.contains(ms, "v") == 1 { wv = 1 }
+                }
+            }
+            var ei = V.tbl_head_by_tid(tid)
+            while ei >= 0 {
+                if V.ent_dead_at(ei) == 0 {
+                    if wk == 0 { gc_mark_val(V.ent_key_at(ei), mk_tbl, mk_cl, mk_thr, work_t, work_c) }
+                    if wv == 0 { gc_mark_val(V.ent_val_at(ei), mk_tbl, mk_cl, mk_thr, work_t, work_c) }
+                }
+                ei = V.ent_next_at(ei)
+            }
+        }
+        while wc_i < work_c.len() {
+            let cid = work_c[wc_i]
+            wc_i += 1
+            let pid = g_cl_proto[cid]
+            if pid >= 0 {
+                let uvc = g_bc_p_uvcnt[pid]
+                let uo = g_cl_uv_off[cid]
+                var ui: i64 = 0
+                while ui < uvc {
+                    let uvs = g_cl_uvs[uo + ui]
+                    if uvs >= 0 && uvs < g_uv_val.len() {
+                        gc_mark_val(g_uv_val[uvs], mk_tbl, mk_cl, mk_thr, work_t, work_c)
+                    }
+                    ui += 1
+                }
+            } else {
+                var ev = g_cl_env[cid]
+                while ev >= 0 && ev < g_env_bhead.len() {
+                    gc_mark_val(g_env_va[ev], mk_tbl, mk_cl, mk_thr, work_t, work_c)
+                    var bi = g_env_bhead[ev]
+                    while bi >= 0 {
+                        gc_mark_val(g_eb_val[bi], mk_tbl, mk_cl, mk_thr, work_t, work_c)
+                        bi = g_eb_next[bi]
+                    }
+                    ev = g_env_parent[ev]
+                }
+            }
+        }
+    }
+
+    // Sweep entries from weak tables whose weak key or weak value is unmarked
+    var wi: i64 = 0
+    while wi < n_weak {
+        let tid = V.weak_tid_at(wi)
+        wi += 1
+        let mt = V.tbl_mt_by_tid(tid)
+        if mt <= 0 || V.kind(mt) != VK_TABLE { continue }
+        let mv = V.tbl_get_s(mt, "__mode")
+        if V.kind(mv) != VK_STR { continue }
+        let ms = V.raw_str(mv)
+        let wk = str.contains(ms, "k")
+        let wv = str.contains(ms, "v")
+        if wk == 0 && wv == 0 { continue }
+        var ei = V.tbl_head_by_tid(tid)
+        while ei >= 0 {
+            if V.ent_dead_at(ei) == 0 {
+                let dead_k = if wk == 1 { gc_is_unmarked_obj(V.ent_key_at(ei), mk_tbl, mk_cl, mk_thr) } else { 0 }
+                let dead_v = if wv == 1 { gc_is_unmarked_obj(V.ent_val_at(ei), mk_tbl, mk_cl, mk_thr) } else { 0 }
+                if dead_k == 1 || dead_v == 1 {
+                    V.tbl_kill_ent(tid, ei)
+                }
+            }
+            ei = V.ent_next_at(ei)
+        }
+    }
 }
 
 fn co_thread_main(cid: i64, host: fn(i64, i64) -> i64) -> i64 {

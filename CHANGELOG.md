@@ -4,6 +4,34 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.19.0] - 2027-01-01
+
+### Summary — `ivim`: Neovim v0.13.0 Upstream Parity Milestone (**127 / 492 Specs 100% PASS**, `+27` New 100%-Passing Specs, All `9/9` `shada/` = `291/291`, API Level 15 Metadata, `editor/put_spec` `225/225`)
+
+Completed Waves 61–62 of upstream Neovim v0.13.0 functional test parity across pure-Ichor `ivim` (`12` `.ichor` files, `+2,642 / -236` lines, `0%` C / Go / Rust / Python / Lua):
+
+- **Measured Full-Suite & Wave Progress (upstream Neovim `test/functional/` 492 specs)**:
+  - **Baseline (`v0.18.0`, commit `0f8fe92`)**: `100 / 492` specs 100% PASS (`4,201+` passes).
+  - **Post-Wave 61c full sweep (`xiaomi-gpu` WSL2 `/dev/shm`-isolated, `workers=10`, `timeout=30s`)**: **`4,270 PASS / 2,267 FAIL / 2 ERR / 53 SKIP` (`65.3%`)** | **`108 / 492` specs 100% PASS**, with **`shada/` `9/9` (`291/291 = 100.0%`)**, **`script/` `4/4` (`121/121 = 100.0%`)**, and `_root` `1/1` (`3/3 = 100.0%`).
+  - **Post-Wave 62a–62c verified on `xiaomi-gpu` WSL2 + `mote` (`macos-arm64`)**: **`127 / 492` specs 100% PASS (`+27` since `v0.18.0`)** — including `shada/{compatibility,merging,shada,buffers,errors,history,marks,registers,variables}_spec.lua` (`291/291`), `api/version_spec.lua` (`13/13`), `api/fast_spec.lua` (`2/2`), `api/menu_spec.lua` (`3/3`), `api/server_notifications_spec.lua` (`4/4`), `autocmd/dirchanged_spec.lua` (`11/11`), `autocmd/modechanged_spec.lua` (`2/2`), `autocmd/searchwrapped_spec.lua` (`3/3`), `autocmd/tabmove_spec.lua` (`4/4`), `autocmd/textchanged_spec.lua` (`4/4`), `editor/put_spec.lua` (`225/225`), `editor/cmdwin_spec.lua` (`17/17`), `editor/textobject_spec.lua` (`2/2`), `ex_cmds/arg_spec.lua` (`1/1`), `ex_cmds/encoding_spec.lua` (`3/3`), `ex_cmds/file_spec.lua` (`1/1`), `ex_cmds/ls_spec.lua` (`2/2`), `ex_cmds/sign_spec.lua` (`2/2`), `ex_cmds/uptime_spec.lua` (`2/2`), `lua/func_memoize_spec.lua` (`6/6`), `lua/log_spec.lua` (`6/6`), `lua/with_spec.lua` (`70/70`), `options/belloff_spec.lua` (`1/1`), `options/winfixbuf_spec.lua` (`4/4`), `plugin/lsp/codelens_spec.lua` (`8/8`), `vimscript/match_functions_spec.lua` (`7/7`), `vimscript/reltime_spec.lua` (`2/2`), and `vimscript/uniq_spec.lua` (`2/2`).
+- **Complete ShaDa Spec Parity (`9/9`, `291/291`) & Official Neovim v0.13.0 API Level 15 Metadata ([`ivim/state.ichor`](ivim/state.ichor), [`ivim/api_meta.ichor`](ivim/api_meta.ichor), [`ivim/api_core.ichor`](ivim/api_core.ichor))**:
+  - Completed `shada` merging, changelist `rshada!` replacement, file-mark/jump/register/variable/buffer/error edge cases (`shada_skip_file` honoring `&shada` `r` patterns), and added pure-Ichor `ivim/api_meta.ichor` shipping the complete Neovim v0.13.0 API Level 15 schema (`263` functions, `69` UI events, `10` UI options) decoded via `enc.base64_decode` + `MP.decode`.
+- **Lua VM Weak-Table GC, RPC Job Polling & Fast-Event Guards ([`ivim/lua_vm.ichor`](ivim/lua_vm.ichor), [`ivim/engine.ichor`](ivim/engine.ichor), [`ivim/mpack.ichor`](ivim/mpack.ichor), [`ivim/val.ichor`](ivim/val.ichor))**:
+  - Implemented real mark-and-sweep weak-table garbage collection (`__mode = 'k'/'v'/'kv'`), `io.open(..., 'a')` append mode, `uv.new_check` handle scheduling & `vim._in_fast_event` guards, active `job`+`rpc` channel polling with immediate stale-event cancellation on `chanclose`, `PATH` lookup for `jobstart`, `2048`-level deep nesting support for msgpack/values, and `nvim_ui_send`.
+- **Editor, Autocmd, Vimscript & Match Functions Parity ([`ivim/normal.ichor`](ivim/normal.ichor), [`ivim/vimscript.ichor`](ivim/vimscript.ichor), [`ivim/ui.ichor`](ivim/ui.ichor))**:
+  - Implemented Neovim v0.13 `il`/`al` line textobjects (`yal` cursor preservation + `TextYankPost`), per-window match overlays (`matchadd`, `matchaddpos`, `matchdelete`, `getmatches`, `setmatches`, `clearmatches`), `:ls` exact buffer flags (`%`/`#`/`a`/`h`/`R`/`F`/`+` + filter flags), `:sign place`/`unplace`/`list`, `:swapname`, `:uptime`, `:argadd`/`:args`/`:argument`, `:tabmove` + `TabMoved` + tabline drag-to-move, `ModeChanged` (`no`/`nt`/`niI` + `v:event`), `DirChanged`, `SearchWrapped`, `TextChanged`/`TextChangedI`/`TextChangedP`, `belloff` all 8 triggers, `winfixbuf` (`E1513`), `reltime*`, `uniq` comparator/boolean errors, curly-brace `let` interpolation, `byteidx`/`charidx`/`utf16idx`/`str2list`/`strgetchar`/`strtrans`, and `VS.exec_cmdline_command` for literal `\n` inside `:normal!`.
+- **Verification**: **12/12 internal conformance layers passing** (`mote`), bit-identical `PATH=/nonexistent` cross-arch builds (`darwin-arm64`, `linux-x64`, `linux-arm64`), macOS ARM64 Mach-O adhoc codesign & runtime verification (`mote`), and live `~/.config/nvim` smoke check (`hq`).
+
+### Verified Cross-Arch Bit-Identical `ivim v0.19.0` Binaries
+
+```text
+2cef83f337e8e3217d61eee137a26798da44715e03509ef0a8e6edfd8e7b4af0  ivim-0.19.0-darwin-arm64  (3,320,343 B)
+cae8210615610da5df9c3bf23adc27d5a1a1f79f424fa4a34148a9a183953153  ivim-0.19.0-linux-x64     (3,516,160 B)
+b4cf3e0a257d455dc792a87b40968b0bac28a899ff8d52a7fcf90820c96cb7d7  ivim-0.19.0-linux-arm64   (3,352,296 B)
+```
+
+---
+
 ## [0.18.1] - 2027-01-01
 
 ### Summary — Browser Build Fix: `StrMap` Method Names
