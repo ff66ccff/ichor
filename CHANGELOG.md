@@ -4,6 +4,16 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.18.1] - 2027-01-01
+
+### Summary — Browser Build Fix: `StrMap` Method Names
+
+`browser/main.ichor` did not compile on `main` from `v0.8.5` (`41f152a`) through `v0.18.0`. That commit changed 18 lines in [`browser/js_vm.ichor`](browser/js_vm.ichor) and [`browser/wpt.ichor`](browser/wpt.ichor) back to `StrMap.has` / `set` / `get`, which do not exist, and the compiler has rejected unknown methods since `v0.10.1`. CI stopped at step 8 of [`tests/run_all.ichor`](tests/run_all.ichor) with 22 `error[undefined_method]` diagnostics.
+
+- Restored `contains` / `insert` / `get_or`, the same edit `v0.12.0` made after `v0.8.4`. No other source changes.
+
+---
+
 ## [0.18.0] - 2026-12-31
 
 ### Summary — `ivim`: Neovim v0.13.0 Upstream Functional Test Parity Milestone (**100 / 492 Specs 100% PASS**, `+28` New 100%-Passing Specs, `+287` Passes, `-29` Timeouts)
