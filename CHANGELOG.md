@@ -4,6 +4,12 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- **URL path resolution** ([`std.url`](std/url.ichor)) now keeps the directory slash when a path ends in `.` or `..` and preserves empty segments between slashes. For example, resolving `child//../file` under `/a/` now yields `/a/child/file`. Added regression tests in [`tests/selfhost_suite.ichor`](tests/selfhost_suite.ichor).
+
 ## [0.20.0] - 2027-01-01
 
 ### Summary — **IchorCast**: Real-Time Exchange Rates (`open.er-api.com`), Timestamped Persistent Cache & Natural Chinese/Symbol Currency Conversion
