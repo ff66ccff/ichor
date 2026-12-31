@@ -73,6 +73,8 @@ static mut g_ins_cmd: i64 = 0
 static mut g_ins_pending_tc: i64 = 0 // deferred TextChanged when insert edit happened inside mapping/macro
 static mut g_cmd_hist_idx: i64 = -1
 static mut g_cmd_ctrl_r: i64 = 0
+static mut g_cmd_expr_mode: i64 = 0
+static mut g_cmd_expr_buf: str = ""
 static mut g_cmd_ctrl_v: i64 = 0
 static mut g_map_depth: i64 = 0
 static mut g_map_pending: str = ""
@@ -94,6 +96,7 @@ pub fn flush_pending_map(ex_fn: fn(str) -> i64, lua_fn: fn(i64, i64) -> i64, exp
 pub fn reset_pending() {
     g_count = 0; g_reg = ""; g_op = 0; g_op_force = 0; g_prefix = 0; g_tobj_prefix = 0
     ST.set_op_pending(0)
+    ST.set_state_reg_pending(0)
     ST.set_replace_pending(0)
     ST.set_showcmd_str("")
 }
@@ -412,9 +415,15 @@ fn apply_operator(op: i64, sr0_in: i64, sc0_in: i64, er0_in: i64, ec0_in: i64, l
                 if op == 99 {
                     ST.undo_group_begin()
                     let ln_c = ST.buf_get_line(b, sr)
-                    let had_txt = if str.len(ln_c) > 0 { 1 } else { 0 }
+                    var keep_ind = ""
+                    if V.as_bool_i64(ST.get_option_val("autoindent", 1, b)) == 1 {
+                        var ii: i64 = 0
+                        while ii < str.len(ln_c) && (str.byte_at(ln_c, ii) == 32 || str.byte_at(ln_c, ii) == 9) { ii += 1 }
+                        keep_ind = str.slice(ln_c, 0, ii)
+                    }
+                    let had_txt = if str.len(ln_c) > str.len(keep_ind) { 1 } else { 0 }
                     if had_txt == 1 {
-                        let lv = V.mk_list(); V.tbl_set_i(lv, 1, V.mk_str(""))
+                        let lv = V.mk_list(); V.tbl_set_i(lv, 1, V.mk_str(keep_ind))
                         let _ = ST.buf_set_text(b, sr, 0, sr, str.len(ln_c), lv)
                     }
                     if er > sr {
@@ -424,7 +433,7 @@ fn apply_operator(op: i64, sr0_in: i64, sc0_in: i64, er0_in: i64, ec0_in: i64, l
                     }
                     if had_txt == 0 && er == sr { ST.buf_tick_bump(b) }
                     ST.set_mode("i")
-                    ST.win_set_cursor_insert(w, sr + 1, 0)
+                    ST.win_set_cursor_insert(w, sr + 1, str.len(keep_ind))
                 } else {
                     let del_cnt = er - sr + 1
                     let _ = ST.buf_set_lines(b, sr, er + 1, V.mk_list(), 1)
@@ -886,6 +895,7 @@ fn search_in_buf(pat: str, dir: i64, ic: i64, ex_fn: fn(str) -> i64) -> i64 {
     let r0 = ST.win_get_crow(w) - 1
     let c0 = ST.win_get_ccol(w)
     let ws = V.as_bool_i64(ST.get_option_val("wrapscan", 0, 0))
+    RX.set_default_magic(V.as_bool_i64(ST.get_option_val("magic", 0, 0)))
     var wrapped: i64 = 0
     var step: i64 = 0
     while step <= n {
@@ -899,6 +909,7 @@ fn search_in_buf(pat: str, dir: i64, ic: i64, ex_fn: fn(str) -> i64) -> i64 {
         if dir > 0 {
             let st = if step == 0 { c0 + 1 } else { 0 }
             if st <= str.len(ln) && RX.vim_search(pat, ln, st, ic) == 1 {
+                RX.set_default_magic(1)
                 apply_search_match(b, w, r0, c0, r, RX.last_match_start(0), RX.last_match_end(0))
                 if wrapped == 1 { let _ = ex_fn("doautocmd <nomodeline> SearchWrapped") }
                 return 1
@@ -917,6 +928,7 @@ fn search_in_buf(pat: str, dir: i64, ic: i64, ex_fn: fn(str) -> i64) -> i64 {
                 p = ms + 1
             }
             if best_s >= 0 {
+                RX.set_default_magic(1)
                 apply_search_match(b, w, r0, c0, r, best_s, best_e)
                 if wrapped == 1 { let _ = ex_fn("doautocmd <nomodeline> SearchWrapped") }
                 return 1
@@ -924,6 +936,7 @@ fn search_in_buf(pat: str, dir: i64, ic: i64, ex_fn: fn(str) -> i64) -> i64 {
         }
         step += 1
     }
+    RX.set_default_magic(1)
     ST.set_err(str.concat("E486: Pattern not found: ", pat))
     0
 }
@@ -1514,7 +1527,7 @@ fn handle_insert_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn: fn(i64, 
         return
     }
     if k == 8 || k == 127 { // <BS>
-        g_ins_buf = str.concat(g_ins_buf, "\x08")
+        g_ins_buf = str.concat(g_ins_buf, U.utf8_encode(8))
         if c > 0 {
             let p = U.char_prev_off(ln, c)
             let _ = ST.buf_set_text(b, r - 1, p, r - 1, c, V.mk_list())
@@ -1531,7 +1544,7 @@ fn handle_insert_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn: fn(i64, 
         return
     }
     if k == 20 { // <C-t> add one shiftwidth of indent
-        g_ins_buf = str.concat(g_ins_buf, "\x14")
+        g_ins_buf = str.concat(g_ins_buf, U.utf8_encode(20))
         let ts_raw = V.as_int(ST.get_option_val("tabstop", 1, b))
         let ts = if ts_raw > 0 { ts_raw } else { 8 }
         let sw_raw = V.as_int(ST.get_option_val("shiftwidth", 1, b))
@@ -1789,27 +1802,28 @@ fn handle_terminal_key(k: i64, k_str: str) {
         return
     }
     var out = ""
+    let esc_c = U.utf8_encode(27)
     if str.len(k_str) == 3 && str.byte_at(k_str, 0) == K_SPECIAL {
         let k1 = str.byte_at(k_str, 1); let k2 = str.byte_at(k_str, 2)
-        if k1 == 107 && k2 == 117 { out = "\x1b[A" }
-        else if k1 == 107 && k2 == 100 { out = "\x1b[B" }
-        else if k1 == 107 && k2 == 114 { out = "\x1b[C" }
-        else if k1 == 107 && k2 == 108 { out = "\x1b[D" }
-        else if k1 == 107 && k2 == 104 { out = "\x1b[H" }
-        else if k1 == 64 && k2 == 55 { out = "\x1b[F" }
-        else if k1 == 107 && k2 == 68 { out = "\x1b[3~" }
-        else if k1 == 107 && k2 == 80 { out = "\x1b[5~" }
-        else if k1 == 107 && k2 == 78 { out = "\x1b[6~" }
-        else if k1 == 107 && k2 == 66 { out = "\x1b[Z" }
-        else if k1 == 107 && k2 == 98 { out = "\x7f" }
+        if k1 == 107 && k2 == 117 { out = str.concat(esc_c, "[A") }
+        else if k1 == 107 && k2 == 100 { out = str.concat(esc_c, "[B") }
+        else if k1 == 107 && k2 == 114 { out = str.concat(esc_c, "[C") }
+        else if k1 == 107 && k2 == 108 { out = str.concat(esc_c, "[D") }
+        else if k1 == 107 && k2 == 104 { out = str.concat(esc_c, "[H") }
+        else if k1 == 64 && k2 == 55 { out = str.concat(esc_c, "[F") }
+        else if k1 == 107 && k2 == 68 { out = str.concat(esc_c, "[3~") }
+        else if k1 == 107 && k2 == 80 { out = str.concat(esc_c, "[5~") }
+        else if k1 == 107 && k2 == 78 { out = str.concat(esc_c, "[6~") }
+        else if k1 == 107 && k2 == 66 { out = str.concat(esc_c, "[Z") }
+        else if k1 == 107 && k2 == 98 { out = U.utf8_encode(127) }
     } else if str.len(k_str) == 4 && str.byte_at(k_str, 0) == K_SPECIAL && str.byte_at(k_str, 1) == KS_MOD {
         let mb = str.byte_at(k_str, 2); let ch = str.byte_at(k_str, 3)
-        if (mb & 8) != 0 { out = str.concat("\x1b", U.utf8_encode(ch)) }
+        if (mb & 8) != 0 { out = str.concat(esc_c, U.utf8_encode(ch)) }
         else if (mb & 4) != 0 && ch >= 97 && ch <= 122 { out = U.utf8_encode(ch - 96) }
         else if (mb & 4) != 0 && ch >= 65 && ch <= 90 { out = U.utf8_encode(ch - 64) }
         else { out = U.utf8_encode(ch) }
     } else if k == 8 {
-        out = "\x7f"
+        out = U.utf8_encode(127)
     } else if k == 13 || k == 10 {
         out = "\r"
     } else {
@@ -1862,9 +1876,29 @@ fn handle_cmdline_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn: fn(i64,
         open_cmdwin(pref, buf, p + 1, ex_fn)
         return
     }
+    if g_cmd_expr_mode == 1 {
+        if k == 27 || k == 3 { g_cmd_expr_mode = 0; g_cmd_expr_buf = ""; return }
+        if k == 13 || k == 10 {
+            let ex_s = g_cmd_expr_buf
+            g_cmd_expr_mode = 0; g_cmd_expr_buf = ""
+            let rtxt = expr_fn(ex_s)
+            if str.len(rtxt) > 0 {
+                ST.set_cmd_buf(str.concat(str.slice(buf, 0, p), str.concat(rtxt, str.slice(buf, p, str.len(buf)))))
+                ST.set_cmd_pos(p + str.len(rtxt))
+            }
+            return
+        }
+        if k == 8 || k == 127 {
+            if str.len(g_cmd_expr_buf) > 0 { g_cmd_expr_buf = str.slice(g_cmd_expr_buf, 0, str.len(g_cmd_expr_buf) - 1) }
+            return
+        }
+        g_cmd_expr_buf = str.concat(g_cmd_expr_buf, k_str)
+        return
+    }
     if g_cmd_ctrl_r == 1 {
         g_cmd_ctrl_r = 0
         if k == 27 || k == 3 { return }
+        if k == 61 { g_cmd_expr_mode = 1; g_cmd_expr_buf = ""; return }
         if str.len(k_str) >= 1 {
             var rtxt = ST.reg_get_text(str.slice(k_str, 0, 1))
             // Strip trailing newline for cmdline insertion
@@ -1942,7 +1976,7 @@ fn handle_cmdline_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn: fn(i64,
             ST.hist_add("=", buf)
             let ev_res = expr_fn(buf)
             ST.reg_set("=", ev_res, 0)
-            g_reg = "="
+            g_reg = "="; ST.set_state_reg_pending(1)
         } else if pref == 47 || pref == 63 { // '/' or '?'
             let dir = if pref == 47 { 1 } else { -1 }
             // Split optional trailing /{offset} or ?{offset} (e.g. /a/e+1 or ?a?e+1)
@@ -1975,7 +2009,24 @@ fn handle_cmdline_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn: fn(i64,
             }
             ST.set_last_search_ex(pat_s, dir, has_off, off_end, off_line, off_num, 1, buf, pref)
             let ic = V.as_bool_i64(ST.get_option_val("ignorecase", 0, 0))
-            let _ = search_in_buf(pat_s, dir, ic, ex_fn)
+            let sw = ST.cur_win()
+            let sr0 = ST.win_get_crow(sw) - 1
+            let sc0 = ST.win_get_ccol(sw)
+            let ok_s = search_in_buf(pat_s, dir, ic, ex_fn)
+            if g_op != 0 {
+                if ok_s == 1 {
+                    let tr = ST.win_get_crow(sw) - 1
+                    let tc = ST.win_get_ccol(sw)
+                    let _ = ST.win_set_cursor(sw, sr0 + 1, sc0)
+                    let lw_s = if has_off == 1 && off_line == 1 { 1 } else { 0 }
+                    let incl_s = if lw_s == 1 || (has_off == 1 && off_end == 1) { 1 } else { 0 }
+                    var mo = Vec.with_capacity(4)
+                    mo.push(tr); mo.push(tc); mo.push(incl_s); mo.push(lw_s)
+                    apply_motion_target(mo, 0)
+                } else {
+                    reset_pending()
+                }
+            }
         }
         return
     }
@@ -1986,6 +2037,7 @@ fn handle_cmdline_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn: fn(i64,
         } else if str.len(buf) == 0 {
             ST.set_cmd_aborted(1); ST.set_cmd_replace(0)
             ST.set_mode("n")
+            reset_pending()
         }
         return
     }
@@ -2387,6 +2439,35 @@ fn feed_keys_impl(raw_keys_in: str, remap: i64, force_flush: i64, ex_fn: fn(str)
         }
 
         if ST.showmatch_active() == 1 { ST.showmatch_cancel() }
+        // Invoke vim.on_key(key, typed) listeners before dispatching keystroke
+        if ST.in_on_key() == 0 && (ST.on_key_lua_cnt() > 0 || ST.on_key_count() > 0) {
+            ST.set_in_on_key(1)
+            var ok_discard: i64 = 0
+            if ST.on_key_lua_cnt() > 0 && V.kind(ST.on_key_lua_fn()) == VK_FUNC {
+                let oka = V.mk_list()
+                V.tbl_set_i(oka, 1, V.mk_str(k_str))
+                V.tbl_set_i(oka, 2, V.mk_str(k_str))
+                V.tbl_set_argn(oka, 2)
+                let rv_ok = lua_fn(ST.on_key_lua_fn(), oka)
+                if V.as_bool_i64(rv_ok) == 1 { ok_discard = 1 }
+            }
+            var oki: i64 = 0
+            let okc = ST.on_key_count()
+            while oki < okc {
+                let cb_ok = ST.on_key_cb_at(oki)
+                if V.kind(cb_ok) == VK_FUNC {
+                    let oka = V.mk_list()
+                    V.tbl_set_i(oka, 1, V.mk_str(k_str))
+                    V.tbl_set_i(oka, 2, V.mk_str(k_str))
+                    V.tbl_set_argn(oka, 2)
+                    let rv_ok = lua_fn(cb_ok, oka)
+                    if V.kind(rv_ok) == VK_STR && str.len(V.raw_str(rv_ok)) == 0 { ok_discard = 1 }
+                }
+                oki += 1
+            }
+            ST.set_in_on_key(0)
+            if ok_discard == 1 { continue }
+        }
         let m = ST.get_mode()
         let pre_b = ST.cur_buf()
         let pre_w = ST.cur_win()
@@ -2395,8 +2476,8 @@ fn feed_keys_impl(raw_keys_in: str, remap: i64, force_flush: i64, ex_fn: fn(str)
         let pre_r = ST.win_get_crow(pre_w)
         let pre_c = ST.win_get_ccol(pre_w)
         if str.eq(m, "i") == 1 || str.eq(m, "R") == 1 {
-            // Neovim Insert-mode hot path: coalesce consecutive printable ASCII chars with no active mappings/abbrs into a single buf_set_text edit!
-            if str.eq(m, "i") == 1 && k_code >= 33 && k_code <= 126 && is_abbr_kw_byte(k_code) == 1 && g_ins_cg_pending == 0 && g_ins_ctrl_bs == 0 && g_ins_cr_pending == 0 && g_ins_expr_mode == 0 && g_ins_cv_mode == 0 && ST.showmatch_active() == 0 {
+            // Neovim Insert-mode hot path: coalesce consecutive printable ASCII chars with no active mappings/abbrs/on_key into a single buf_set_text edit!
+            if str.eq(m, "i") == 1 && ST.on_key_count() == 0 && ST.on_key_lua_cnt() == 0 && k_code >= 33 && k_code <= 126 && is_abbr_kw_byte(k_code) == 1 && g_ins_cg_pending == 0 && g_ins_ctrl_bs == 0 && g_ins_cr_pending == 0 && g_ins_expr_mode == 0 && g_ins_cv_mode == 0 && ST.showmatch_active() == 0 {
                 var run_sb = StringBuilder.with_capacity(16)
                 run_sb.push_str(k_str)
                 while i < n {
@@ -2523,11 +2604,11 @@ fn handle_select_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn: fn(i64, 
     let m = ST.get_mode()
     if g_sel_cr_pending == 1 {
         g_sel_cr_pending = 0
-        if k >= 32 && k < 127 { g_reg = U.utf8_encode(k) }
+        if k >= 32 && k < 127 { g_reg = U.utf8_encode(k); ST.set_state_reg_pending(1) }
         return
     }
     if k == 27 || k == 3 { // <Esc> / <C-c>
-        g_reg = ""
+        g_reg = ""; ST.set_state_reg_pending(0)
         ST.set_mode("n"); reset_pending(); return
     }
     if k == 7 { // <C-g>: toggle Select <-> Visual
@@ -2654,7 +2735,7 @@ fn handle_normal_or_visual_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn
                 ST.set_mode("c"); ST.set_cmd_prefix(61); ST.set_cmd_buf(""); ST.set_cmd_pos(0)
                 return
             }
-            g_reg = k_str; return
+            g_reg = k_str; ST.set_state_reg_pending(1); return
         } // "{reg}
         if pf == 109 { let _ = ST.buf_set_mark(b, k_str, r0 + 1, c0); reset_pending(); return } // m{mark}
         if pf == 39 || pf == 96 || pf == 139 || pf == 196 { // '{mark} / `{mark} / g'{mark} / g`{mark}
@@ -3263,7 +3344,7 @@ fn handle_normal_or_visual_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn
 
     // Mode switches & direct Normal commands
     if k == 58 { ST.set_mode("c"); ST.set_cmd_prefix(58); ST.set_cmd_buf(""); ST.set_cmd_pos(0); reset_pending(); return }
-    if k == 47 || k == 63 { ST.set_mode("c"); ST.set_cmd_prefix(k); ST.set_cmd_buf(""); ST.set_cmd_pos(0); reset_pending(); return }
+    if k == 47 || k == 63 { ST.set_mode("c"); ST.set_cmd_prefix(k); ST.set_cmd_buf(""); ST.set_cmd_pos(0); if g_op == 0 { reset_pending() }; return }
     if k == 118 {
         if g_op != 0 { g_op_force = 1; return }
         ST.set_mode("v"); ST.set_vis_anchor(r0 + 1, c0); reset_pending(); return
@@ -3545,7 +3626,9 @@ fn do_put_cmd(is_after: i64, cursor_after: i64, adjust_indent: i64, is_vis: i64,
     let ts = if ts_raw > 0 { ts_raw } else { 8 }
 
     // Special ". register with <C-t> / <BS> control characters
-    if is_dot_reg == 1 && (str.contains(txt, "\x14") == 1 || str.contains(txt, "\x08") == 1) {
+    let s_ct = U.utf8_encode(20)
+    let s_bs = U.utf8_encode(8)
+    if is_dot_reg == 1 && (str.contains(txt, s_ct) == 1 || str.contains(txt, s_bs) == 1) {
         if is_vis == 1 {
             let m = ST.get_mode()
             var vb = Vec.with_capacity(4); vb.push(0); vb.push(0); vb.push(0); vb.push(0)
@@ -3564,7 +3647,7 @@ fn do_put_cmd(is_after: i64, cursor_after: i64, adjust_indent: i64, is_vis: i64,
                         let elv = V.mk_list(); V.tbl_set_i(elv, 1, V.mk_str(""))
                         let _ = ST.buf_set_text(b, rr, s, rr, e, elv)
                     }
-                    if str.contains(txt, "\x14") == 1 { do_put_indent_line(b, rr, cnt) }
+                    if str.contains(txt, s_ct) == 1 { do_put_indent_line(b, rr, cnt) }
                     rr += 1
                 }
             }
@@ -3573,7 +3656,7 @@ fn do_put_cmd(is_after: i64, cursor_after: i64, adjust_indent: i64, is_vis: i64,
             return
         }
         let crow = ST.win_get_crow(w); let ccol = ST.win_get_ccol(w)
-        if str.contains(txt, "\x08") == 1 {
+        if str.contains(txt, s_bs) == 1 {
             let cur_ln = ST.buf_get_line(b, crow - 1)
             let ins_c = if is_after == 1 && str.len(cur_ln) > 0 { U.char_next_off(cur_ln, ccol) } else { ccol }
             if ins_c == 0 && crow == 1 { ST.bell_ring(); return }
@@ -3586,7 +3669,7 @@ fn do_put_cmd(is_after: i64, cursor_after: i64, adjust_indent: i64, is_vis: i64,
             ST.undo_group_end()
             return
         }
-        if str.contains(txt, "\x14") == 1 {
+        if str.contains(txt, s_ct) == 1 {
             ST.undo_group_begin()
             do_put_indent_line(b, crow - 1, cnt)
             ST.undo_group_end()
