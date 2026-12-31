@@ -143,11 +143,19 @@ pub fn handle_rpc_message(chan_id: i64, out_fd: i64, msg: i64) {
         let msgid = V.as_int(V.tbl_get_i(msg, 2))
         let method = V.as_str(V.tbl_get_i(msg, 3))
         let params = V.tbl_get_i(msg, 4)
+        if str.eq(method, "nvim_get_mode") == 1 {
+            let _ = ENG.poll_timers_and_procs()
+            ENG.flush_scheduled()
+        }
         if str.eq(method, "nvim_input") == 1 {
             let orig_len = str.len(V.as_str(V.tbl_get_i(params, 1)))
             let raw = ENG.prep_nvim_input(params)
             let pkt = MP.encode_rpc_response(msgid, VID_NIL, V.mk_int(orig_len))
             let _ = pos.write_fd(out_fd, pkt)
+            if ST.defer_input() == 1 {
+                ST.input_push(raw)
+                return
+            }
             if ST.in_wait() == 1 {
                 var wi: i64 = 0
                 while wi < str.len(raw) {
@@ -387,6 +395,10 @@ fn process_stdio_rx_reentrant() -> i64 {
 fn embed_poll_nonblock() -> i64 {
     if g_stdio_cid <= 0 { return 0 }
     flush_rpc_notifications(g_stdio_cid, 1)
+    if UI.is_dirty() == 1 && ST.chan_has_ui(g_stdio_cid) == 1 {
+        UI.clear_dirty()
+        send_ui_redraw(g_stdio_cid, 1)
+    }
     var work: i64 = 0
     if poll_and_service(0, 1) == 1 {
         let chunk = pos.read_fd(0, 65536)
@@ -405,6 +417,10 @@ fn embed_poll_nonblock() -> i64 {
         work += process_stdio_rx_reentrant()
     }
     flush_rpc_notifications(g_stdio_cid, 1)
+    if UI.is_dirty() == 1 && ST.chan_has_ui(g_stdio_cid) == 1 {
+        UI.clear_dirty()
+        send_ui_redraw(g_stdio_cid, 1)
+    }
     work
 }
 
@@ -432,7 +448,9 @@ pub fn run_embed_loop() {
             cur.append(chunk)
             g_stdio_rx_vid = V.mk_blob(cur)
             let _ = process_stdio_rx_reentrant()
-            if ST.chan_has_ui(stdio_cid) == 1 { continue }
+            let tw_rx = ENG.poll_timers_and_procs()
+            if tw_rx > 0 { UI.mark_dirty() }
+            if ST.chan_has_ui(stdio_cid) == 1 && UI.is_dirty() == 0 && ST.sched_count() == 0 { continue }
         }
         if ENG.has_pending_map() == 1 {
             let tlen = V.as_int(ST.get_option_val("timeoutlen", 0, 0))
