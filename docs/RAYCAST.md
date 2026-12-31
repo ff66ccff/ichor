@@ -6,7 +6,7 @@ Live WebAssembly app: **[ichorlang.org/ichorcast.html](https://ichorlang.org/ich
 
 ---
 
-## Studio Design, Iconography & Capabilities (`v0.20.0`)
+## Studio Design, Iconography & Capabilities (`v0.23.0`)
 
 | Layer | Files | Production Capabilities |
 |---|---|---|
@@ -45,15 +45,15 @@ PATH=/nonexistent ./build/ichor build ui/web_pack.ichor -o build/nui_pack
 
 ---
 
-## Measured Cross-Platform Footprint & Verification (`v0.20.0`)
+## Measured Cross-Platform Footprint & Verification (`v0.23.0`)
 
 | Platform | Binary Size | Verification |
 |---|---:|---|
-| **macOS ARM64 (AppKit)** | **952 KiB** (ad-hoc signed Mach-O) | **PASS** (real native AppKit + SQLite WAL live FX cache double-run + `codesign -v` + cross-host bit-identical SHA-256 `982f0f3d...` vs Windows x64 compiler) |
-| **Linux x86-64 (GTK3)** | **975 KiB** (ELF64) | **PASS** (deterministic `PATH=/nonexistent` ELF64 build + GitHub Actions CI real GTK3 under Xvfb) |
-| **Linux ARM64 (GTK3)** | **963 KiB** (ELF64) | **PASS** (deterministic `PATH=/nonexistent` ELF64 build + GitHub Actions CI real GTK3 under Xvfb) |
-| **Windows 11 x86-64 (`xiaomi-gpu`, Win32)** | **1,146 KiB** (PE32+ `.exe`) | **PASS** (real Win32 + headless double-run + persistent FX KV + live `curl.exe` FX API + cross-host bit-identical SHA-256 `e8d5d3ba...`) |
-| **Web Wasm32 (Chromium Native DOM)** | **157 KiB** (`.wasm`) | **PASS** (Node WebAssembly `94821` + Chromium Playwright live `open.er-api.com` fetch, `localStorage` timestamped cache verification, offline-reload hydration, visual audit, `0` console/page errors) |
+| **macOS ARM64 (AppKit)** | **984 KiB** (ad-hoc signed Mach-O) | **PASS** (`mica` real AppKit + SQLite WAL double-run + virtualized row-pool scroll + Apple M4 Pro A/B: `23.0 ms` search, `23.8 / 27.3 MiB` idle/active footprint, `0.00% / 3.43%` idle/active CPU, `0.88 / 0.89 MiB` GPU resident, `0` leaks, `codesign -v`, cross-host bit-identical SHA-256 `3350dd5f...`) |
+| **Linux x86-64 (GTK3)** | **1,012 KiB** (ELF64) | **PASS** (deterministic `PATH=/nonexistent` ELF64 build + GitHub Actions CI real GTK3 under Xvfb) |
+| **Linux ARM64 (GTK3)** | **1,028 KiB** (ELF64) | **PASS** (deterministic `PATH=/nonexistent` ELF64 build + GitHub Actions CI real GTK3 under Xvfb) |
+| **Windows 11 x86-64 (`xiaomi-gpu`, Win32)** | **1,193 KiB** (PE32+ `.exe`) | **PASS** (real Win32 + headless double-run + persistent FX KV + cross-host bit-identical SHA-256 `ca3dd65c...`) |
+| **Web Wasm32 (Chromium Native DOM)** | **157 KiB** (`.wasm`) | **PASS** (Node WebAssembly `94821` + Chromium Playwright live `open.er-api.com` fetch, `localStorage` timestamped cache verification, offline-reload hydration, `0` console/page errors) |
 
 ## Honest Scope Notes
 
