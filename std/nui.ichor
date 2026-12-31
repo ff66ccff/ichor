@@ -94,6 +94,10 @@ static mut g_user_handler: fn(i64, i64, i64) = 0
 static mut g_has_handler: i64 = 0
 static mut g_last_ev_kind: i64 = 0
 
+// Requested while a layout pass is queued; carried out right after that pass
+static mut g_late_sel: Vec = 0
+static mut g_late_focus: i64 = 0
+
 // Portable reactive state slots (identical semantics on Native and Wasm32!)
 static mut g_st_i64: Vec = 0
 static mut g_st_str: StrVec = 0
@@ -124,7 +128,61 @@ fn nui_dispatch(wid: i64, ev_kind: i64, ev_id: i64, val: i64) {
     g_last_ev_kind = ev_kind
     if g_has_handler == 1 {
         let h = g_user_handler
+        // Whatever the handler changes is laid out once, when it returns
+        L.begin_update()
         h(ev_id, wid, val)
+        L.end_update()
+    }
+}
+
+fn backend_select(wid: i64, idx: i64) {
+    let os_id = nui_target_os()
+    if os_id == 1 { mac.set_selected(wid, idx) }
+    else if os_id == 2 { lin.set_selected(wid, idx) }
+    else if os_id == 3 { win32.set_selected(wid, idx) }
+}
+
+fn backend_focus(wid: i64) {
+    let os_id = nui_target_os()
+    if os_id == 1 { mac.focus(wid) }
+    else if os_id == 2 { lin.focus(wid) }
+    else if os_id == 3 { win32.focus(wid) }
+}
+
+// Selecting a list row scrolls to it, which needs the list's final size
+fn select_after_layout(wid: i64) {
+    var i: i64 = 0
+    while i < g_late_sel.len() {
+        if g_late_sel[i] == wid { return }
+        i += 1
+    }
+    g_late_sel.push(wid)
+}
+
+fn nui_apply_layout(win: i64) {
+    if g_backend_ok == 0 { return }
+    let os_id = nui_target_os()
+    if os_id == 1 { mac.apply_layout(win) }
+    else if os_id == 2 { lin.apply_layout(win) }
+    else if os_id == 3 { win32.apply_layout(win) }
+
+    var kept: i64 = 0
+    var i: i64 = 0
+    while i < g_late_sel.len() {
+        let wid = g_late_sel[i]
+        if L.window_of(wid) == win {
+            backend_select(wid, L.get_selected(wid))
+        } else {
+            g_late_sel[kept] = wid
+            kept += 1
+        }
+        i += 1
+    }
+    while g_late_sel.len() > kept { let _ = g_late_sel.pop() }
+    if g_late_focus != 0 && L.window_of(g_late_focus) == win {
+        let wid = g_late_focus
+        g_late_focus = 0
+        backend_focus(wid)
     }
 }
 
@@ -132,6 +190,8 @@ fn ensure_runtime() {
     if g_nui_init == 1 { return }
     g_nui_init = 1
     L.ensure_init()
+    L.set_apply(nui_apply_layout)
+    g_late_sel = Vec.with_capacity(4)
     g_st_i64 = Vec.with_capacity(64)
     g_st_str = StrVec.with_capacity(64)
     g_bind_slot = Vec.with_capacity(64)
@@ -1355,6 +1415,7 @@ pub fn add_rich_item(lst_id: i64, kind: i64, icon: str, title: str, subtitle: st
 
 pub fn scroll_to_selected(wid: i64) {
     if g_backend_ok == 0 { return }
+    if L.layout_queued(L.window_of(wid)) == 1 { select_after_layout(wid); return }
     let os_id = nui_target_os()
     if os_id == 1 { mac.scroll_to_selected(wid) }
     else if os_id == 2 { lin.scroll_to_selected(wid) }
@@ -1479,16 +1540,21 @@ pub fn get_checked(wid: i64) -> i64 { L.get_checked(wid) }
 
 pub fn set_selected(wid: i64, idx: i64) {
     L.set_selected(wid, idx)
-    if L.kind(wid) == WK_TABS { L.set_active_tab(wid, idx) }
+    let k = L.kind(wid)
+    if k == WK_TABS { L.set_active_tab(wid, idx) }
     if g_backend_ok == 0 { return }
-    let os_id = nui_target_os()
-    if os_id == 1 { mac.set_selected(wid, idx) }
-    else if os_id == 2 { lin.set_selected(wid, idx) }
-    else if os_id == 3 { win32.set_selected(wid, idx) }
-    if L.kind(wid) == WK_TABS {
-        let w = L.window_of(wid)
-        if w > 0 { relayout(w) }
+    if (k == WK_LIST || k == WK_GRID) && L.layout_queued(L.window_of(wid)) == 1 {
+        select_after_layout(wid)
+        return
     }
+    if k == WK_TABS {
+        L.begin_update()
+        backend_select(wid, idx)
+        relayout(L.window_of(wid))
+        L.end_update()
+        return
+    }
+    backend_select(wid, idx)
 }
 
 pub fn get_selected(wid: i64) -> i64 {
@@ -1533,27 +1599,35 @@ pub fn menu_item(menu_h: i64, lbl: str, shortcut: str, ev_id: i64) {
 pub fn alert(win: i64, title: str, msg: str) {
     if g_backend_ok == 0 { return }
     let os_id = nui_target_os()
+    let upd = L.suspend_updates()
     if os_id == 1 { mac.alert(win, title, msg) }
     else if os_id == 2 { lin.alert(win, title, msg) }
     else if os_id == 3 { win32.alert(win, title, msg) }
+    L.resume_updates(upd)
 }
 
 pub fn open_file_dialog(win: i64, title: str) -> str {
     if g_backend_ok == 0 { return "" }
     let os_id = nui_target_os()
-    if os_id == 1 { return mac.open_file_dialog(win, title) }
-    if os_id == 2 { return lin.open_file_dialog(win, title) }
-    if os_id == 3 { return win32.open_file_dialog(win, title) }
-    ""
+    let upd = L.suspend_updates()
+    let path = if os_id == 1 { mac.open_file_dialog(win, title) }
+        else if os_id == 2 { lin.open_file_dialog(win, title) }
+        else if os_id == 3 { win32.open_file_dialog(win, title) }
+        else { "" }
+    L.resume_updates(upd)
+    path
 }
 
 pub fn save_file_dialog(win: i64, title: str) -> str {
     if g_backend_ok == 0 { return "" }
     let os_id = nui_target_os()
-    if os_id == 1 { return mac.save_file_dialog(win, title) }
-    if os_id == 2 { return lin.save_file_dialog(win, title) }
-    if os_id == 3 { return win32.save_file_dialog(win, title) }
-    ""
+    let upd = L.suspend_updates()
+    let path = if os_id == 1 { mac.save_file_dialog(win, title) }
+        else if os_id == 2 { lin.save_file_dialog(win, title) }
+        else if os_id == 3 { win32.save_file_dialog(win, title) }
+        else { "" }
+    L.resume_updates(upd)
+    path
 }
 
 pub fn clipboard_set(text: str) {
@@ -1594,18 +1668,9 @@ pub fn stop_timer(tid: i64) {
 // Layout Solve, Lifecycle & Inspection / Verification APIs
 // ===========================================================================
 
-pub fn relayout(win: i64) {
-    let rw0 = L.req_w(win)
-    let rh0 = L.req_h(win)
-    let rw = if rw0 > 0 { rw0 } else if L.rect_w(win) > 0 { L.rect_w(win) } else { 960 }
-    let rh = if rh0 > 0 { rh0 } else if L.rect_h(win) > 0 { L.rect_h(win) } else { 640 }
-    L.solve(win, rw, rh)
-    if g_backend_ok == 0 { return }
-    let os_id = nui_target_os()
-    if os_id == 1 { mac.apply_layout(win) }
-    else if os_id == 2 { lin.apply_layout(win) }
-    else if os_id == 3 { win32.apply_layout(win) }
-}
+// Lays the window out now, or once at the end of the event being handled.
+// rect_* are up to date either way.
+pub fn relayout(win: i64) { L.request_layout(win) }
 
 pub fn rect_x(wid: i64) -> i64 { L.rect_x(wid) }
 pub fn rect_y(wid: i64) -> i64 { L.rect_y(wid) }
@@ -1613,6 +1678,8 @@ pub fn rect_w(wid: i64) -> i64 { L.rect_w(wid) }
 pub fn rect_h(wid: i64) -> i64 { L.rect_h(wid) }
 pub fn native_handle(wid: i64) -> i64 { L.get_native_h(wid) }
 pub fn widget_count() -> i64 { L.count() }
+// Layout passes run so far. The browser lays the page out itself, so it is 0 there.
+pub fn layout_passes() -> i64 { L.layout_passes() }
 
 pub fn set_handler(handler: fn(i64, i64, i64)) {
     ensure_runtime()
@@ -1636,9 +1703,12 @@ pub fn run(win: i64, handler: fn(i64, i64, i64)) -> i64 {
 pub fn quit(win: i64) {
     if g_backend_ok == 0 { return }
     let os_id = nui_target_os()
+    L.drop_layout(win)
     if os_id == 1 { mac.quit(win) }
     else if os_id == 2 { lin.quit(win) }
     else if os_id == 3 { win32.quit(win) }
+    // The close handler may have queued one more, and the widgets are gone now
+    L.drop_layout(win)
 }
 
 // Programmatic native OS control triggers (for honest real-control E2E tests)
@@ -1703,10 +1773,10 @@ pub fn simulate_select(wid: i64, idx: i64) {
 
 pub fn focus(wid: i64) {
     if g_backend_ok == 0 { return }
-    let os_id = nui_target_os()
-    if os_id == 1 { mac.focus(wid) }
-    else if os_id == 2 { lin.focus(wid) }
-    else if os_id == 3 { win32.focus(wid) }
+    // The widget may only become visible in the pass that is queued
+    if L.layout_queued(L.window_of(wid)) == 1 { g_late_focus = wid; return }
+    g_late_focus = 0
+    backend_focus(wid)
 }
 
 pub fn simulate_key(wid: i64, key_code: i64) {
@@ -1730,6 +1800,8 @@ pub fn show_window(win: i64) {
 
 pub fn hide_window(win: i64) {
     if g_backend_ok == 0 { return }
+    // A focus change that is still queued has to happen before the window hides
+    if L.layout_queued(win) == 1 { L.flush_layout() }
     let os_id = nui_target_os()
     if os_id == 1 { mac.hide_window(win) }
     else if os_id == 2 { lin.hide_window(win) }
@@ -1748,9 +1820,13 @@ pub fn is_window_visible(win: i64) -> i64 {
 pub fn set_window_height(win: i64, h: i64) {
     if g_backend_ok == 0 { L.set_height(win, h); return }
     let os_id = nui_target_os()
+    // AppKit and Win32 report the new size from inside the call
+    L.begin_update()
     if os_id == 1 { mac.set_window_height(win, h) }
     else if os_id == 2 { lin.set_window_height(win, h) }
     else if os_id == 3 { win32.set_window_height(win, h) }
+    relayout(win)
+    L.end_update()
 }
 
 pub fn register_hotkey(win: i64, mods: i64, keycode: i64, ev_id: i64) -> i64 {

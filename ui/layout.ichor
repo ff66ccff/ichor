@@ -141,6 +141,15 @@ static mut g_item_ipath: StrVec = 0
 static mut g_item_color: Vec = 0
 static mut g_item_dead: i64 = 0
 
+// Layout passes queued while an event is being handled (see "Layout Passes" below)
+static mut g_upd_depth: i64 = 0      // events being handled right now, nested ones included
+static mut g_upd_busy: i64 = 0       // 1 while passes run
+static mut g_upd_stale: i64 = 0      // 1 = a queued window changed since it was last solved
+static mut g_upd_wins: Vec = 0       // windows waiting for their pass
+static mut g_upd_passes: i64 = 0
+static mut g_apply_fn: fn(i64) = 0
+static mut g_has_apply: i64 = 0
+
 pub fn ensure_init() {
     if g_inited == 1 { return }
     g_inited = 1
@@ -207,6 +216,8 @@ pub fn ensure_init() {
     g_item_ipath = StrVec.with_capacity(128)
     g_item_color = Vec.with_capacity(128)
     g_item_dead = 0
+    g_upd_wins = Vec.with_capacity(4)
+    g_upd_stale = 0
     // Sentinel widget 0
     push_slot(0, 0, "", "", 0)
 }
@@ -422,14 +433,14 @@ pub fn set_aux_h(id: i64, h: i64) { if valid(id) == 1 { g_aux_h[id] = h } }
 pub fn get_aux2_h(id: i64) -> i64 { if valid(id) == 0 { return 0 }; g_aux2_h[id] }
 pub fn set_aux2_h(id: i64, h: i64) { if valid(id) == 1 { g_aux2_h[id] = h } }
 
-pub fn rect_x(id: i64) -> i64 { if valid(id) == 0 { return 0 }; g_cx[id] }
-pub fn rect_y(id: i64) -> i64 { if valid(id) == 0 { return 0 }; g_cy[id] }
-pub fn rect_w(id: i64) -> i64 { if valid(id) == 0 { return 0 }; g_cw[id] }
-pub fn rect_h(id: i64) -> i64 { if valid(id) == 0 { return 0 }; g_ch[id] }
+pub fn rect_x(id: i64) -> i64 { if valid(id) == 0 { return 0 }; settle(); g_cx[id] }
+pub fn rect_y(id: i64) -> i64 { if valid(id) == 0 { return 0 }; settle(); g_cy[id] }
+pub fn rect_w(id: i64) -> i64 { if valid(id) == 0 { return 0 }; settle(); g_cw[id] }
+pub fn rect_h(id: i64) -> i64 { if valid(id) == 0 { return 0 }; settle(); g_ch[id] }
 pub fn req_w(id: i64) -> i64 { if valid(id) == 0 { return -1 }; g_req_w[id] }
 pub fn req_h(id: i64) -> i64 { if valid(id) == 0 { return -1 }; g_req_h[id] }
-pub fn abs_x(id: i64) -> i64 { if valid(id) == 0 { return 0 }; g_ax[id] }
-pub fn abs_y(id: i64) -> i64 { if valid(id) == 0 { return 0 }; g_ay[id] }
+pub fn abs_x(id: i64) -> i64 { if valid(id) == 0 { return 0 }; settle(); g_ax[id] }
+pub fn abs_y(id: i64) -> i64 { if valid(id) == 0 { return 0 }; settle(); g_ay[id] }
 
 fn compact_items_if_needed() {
     if g_item_dead < 128 { return }
@@ -987,4 +998,109 @@ pub fn solve(win_id: i64, w: i64, h: i64) {
     if valid(win_id) == 0 { return }
     measure(win_id)
     arrange(win_id, 0, 0, w, h, 0, 0)
+}
+
+// ===========================================================================
+// Layout Passes: at most one per window for each native event
+// ===========================================================================
+//
+// A pass solves a window and hands the result to the native toolkit, which is
+// the expensive half. While an event is being handled, request_layout() only
+// queues the window, and the pass runs once when the outermost event returns.
+// Outside an event it runs at once. rect_*/abs_* solve a queued window first,
+// so whoever reads geometry in between sees the current tree.
+
+pub fn set_apply(f: fn(i64)) {
+    g_apply_fn = f
+    g_has_apply = 1
+}
+
+pub fn layout_passes() -> i64 { g_upd_passes }
+
+pub fn layout_queued(win: i64) -> i64 {
+    if valid(win) == 0 { return 0 }
+    var i: i64 = 0
+    while i < g_upd_wins.len() {
+        if g_upd_wins[i] == win { return 1 }
+        i += 1
+    }
+    0
+}
+
+fn solve_window(win: i64) {
+    let w = if g_req_w[win] > 0 { g_req_w[win] } else if g_cw[win] > 0 { g_cw[win] } else { 960 }
+    let h = if g_req_h[win] > 0 { g_req_h[win] } else if g_ch[win] > 0 { g_ch[win] } else { 640 }
+    solve(win, w, h)
+}
+
+fn settle() {
+    if g_upd_stale == 0 { return }
+    g_upd_stale = 0
+    var i: i64 = 0
+    while i < g_upd_wins.len() {
+        solve_window(g_upd_wins[i])
+        i += 1
+    }
+}
+
+// Run the queued passes now, even in the middle of an event.
+pub fn flush_layout() {
+    if g_inited == 0 || g_upd_busy == 1 { return }
+    g_upd_busy = 1
+    // A pass can raise native events that queue another one. If that never
+    // settles, stop and leave the rest to the next event.
+    var guard: i64 = 0
+    while g_upd_wins.len() > 0 && guard < 8 {
+        let win = g_upd_wins.pop()
+        solve_window(win)
+        g_upd_passes += 1
+        if g_has_apply == 1 {
+            let f = g_apply_fn
+            f(win)
+        }
+        guard += 1
+    }
+    g_upd_busy = 0
+}
+
+pub fn request_layout(win: i64) {
+    if valid(win) == 0 { return }
+    if layout_queued(win) == 0 { g_upd_wins.push(win) }
+    g_upd_stale = 1
+    if g_upd_depth == 0 { flush_layout() }
+}
+
+pub fn begin_update() { g_upd_depth += 1 }
+
+pub fn end_update() {
+    g_upd_depth -= 1
+    if g_upd_depth == 0 { flush_layout() }
+}
+
+// A modal dialog opened by a handler runs its own event loop. Bring the window
+// up to date first, then let the events of that loop lay out on their own.
+pub fn suspend_updates() -> i64 {
+    let saved = g_upd_depth * 2 + g_upd_busy
+    g_upd_depth = 0
+    g_upd_busy = 0
+    flush_layout()
+    saved
+}
+
+pub fn resume_updates(saved: i64) {
+    g_upd_depth = saved / 2
+    g_upd_busy = saved % 2
+}
+
+// Forget a queued pass: the window's native widgets are going away.
+pub fn drop_layout(win: i64) {
+    var i: i64 = 0
+    while i < g_upd_wins.len() {
+        if g_upd_wins[i] == win {
+            g_upd_wins[i] = g_upd_wins[g_upd_wins.len() - 1]
+            let _ = g_upd_wins.pop()
+            return
+        }
+        i += 1
+    }
 }
