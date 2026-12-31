@@ -130,7 +130,7 @@ static mut g_ch: Vec = 0
 static mut g_ax: Vec = 0
 static mut g_ay: Vec = 0
 
-// Item lists for WK_SELECT, WK_LIST and WK_GRID (flat compactable table)
+// Item lists for WK_SELECT, WK_LIST and WK_GRID (flat compactable table with O(1) indexing)
 static mut g_item_owner: Vec = 0
 static mut g_item_text: StrVec = 0
 static mut g_item_kind: Vec = 0
@@ -139,9 +139,17 @@ static mut g_item_sub: StrVec = 0
 static mut g_item_acc: StrVec = 0
 static mut g_item_ipath: StrVec = 0
 static mut g_item_color: Vec = 0
+static mut g_item_next: Vec = 0
 static mut g_item_dead: i64 = 0
+static mut g_item_cnt: Vec = 0
+static mut g_item_first: Vec = 0
+static mut g_item_last: Vec = 0
+static mut g_item_contig: Vec = 0
+static mut g_slot_cur_owner: i64 = 0
+static mut g_slot_cur_idx: i64 = -1
+static mut g_slot_cur_slot: i64 = -1
 
-// Layout passes queued while an event is being handled (see "Layout Passes" below)
+// Layout & batched item passes queued while an event is being handled (see "Layout Passes" below)
 static mut g_upd_depth: i64 = 0      // events being handled right now, nested ones included
 static mut g_upd_busy: i64 = 0       // 1 while passes run
 static mut g_upd_stale: i64 = 0      // 1 = a queued window changed since it was last solved
@@ -149,6 +157,10 @@ static mut g_upd_wins: Vec = 0       // windows waiting for their pass
 static mut g_upd_passes: i64 = 0
 static mut g_apply_fn: fn(i64) = 0
 static mut g_has_apply: i64 = 0
+static mut g_dirty_items: Vec = 0    // WK_LIST / WK_GRID widgets waiting for a single batched sync
+static mut g_items_fn: fn(i64) = 0
+static mut g_has_items_fn: i64 = 0
+static mut g_items_busy: i64 = 0
 
 pub fn ensure_init() {
     if g_inited == 1 { return }
@@ -215,9 +227,19 @@ pub fn ensure_init() {
     g_item_acc = StrVec.with_capacity(128)
     g_item_ipath = StrVec.with_capacity(128)
     g_item_color = Vec.with_capacity(128)
+    g_item_next = Vec.with_capacity(128)
     g_item_dead = 0
+    g_item_cnt = Vec.with_capacity(256)
+    g_item_first = Vec.with_capacity(256)
+    g_item_last = Vec.with_capacity(256)
+    g_item_contig = Vec.with_capacity(256)
+    g_slot_cur_owner = 0
+    g_slot_cur_idx = -1
+    g_slot_cur_slot = -1
     g_upd_wins = Vec.with_capacity(4)
     g_upd_stale = 0
+    g_dirty_items = Vec.with_capacity(8)
+    g_items_busy = 0
     // Sentinel widget 0
     push_slot(0, 0, "", "", 0)
 }
@@ -277,6 +299,10 @@ fn push_slot(kind: i64, parent: i64, text: str, ph: str, ev_id: i64) -> i64 {
     g_ch.push(0)
     g_ax.push(0)
     g_ay.push(0)
+    g_item_cnt.push(0)
+    g_item_first.push(-1)
+    g_item_last.push(-1)
+    g_item_contig.push(1)
     id
 }
 
@@ -454,10 +480,22 @@ fn compact_items_if_needed() {
     let na = StrVec.with_capacity(cap)
     let np = StrVec.with_capacity(cap)
     let nc = Vec.with_capacity(cap)
+    let nx = Vec.with_capacity(cap)
+    var w: i64 = 0
+    let wn = g_item_cnt.len()
+    while w < wn {
+        g_item_cnt[w] = 0
+        g_item_first[w] = -1
+        g_item_last[w] = -1
+        g_item_contig[w] = 1
+        w += 1
+    }
     var rd: i64 = 0
     while rd < n {
-        if g_item_owner[rd] >= 0 {
-            no.push(g_item_owner[rd])
+        let ow = g_item_owner[rd]
+        if ow >= 0 && ow < wn {
+            let slot = no.len()
+            no.push(ow)
             nt.push(g_item_text.get(rd))
             nk.push(g_item_kind[rd])
             ni.push(g_item_icon.get(rd))
@@ -465,6 +503,18 @@ fn compact_items_if_needed() {
             na.push(g_item_acc.get(rd))
             np.push(g_item_ipath.get(rd))
             nc.push(g_item_color[rd])
+            nx.push(-1)
+            if g_item_cnt[ow] == 0 {
+                g_item_first[ow] = slot
+                g_item_last[ow] = slot
+                g_item_contig[ow] = 1
+            } else {
+                let prev = g_item_last[ow]
+                nx[prev] = slot
+                if slot != prev + 1 { g_item_contig[ow] = 0 }
+                g_item_last[ow] = slot
+            }
+            g_item_cnt[ow] = g_item_cnt[ow] + 1
         }
         rd += 1
     }
@@ -476,17 +526,18 @@ fn compact_items_if_needed() {
     g_item_acc = na
     g_item_ipath = np
     g_item_color = nc
+    g_item_next = nx
     g_item_dead = 0
+    g_slot_cur_owner = 0
+    g_slot_cur_idx = -1
+    g_slot_cur_slot = -1
 }
 
 pub fn add_rich_item(owner: i64, kind: i64, icon: str, title: str, subtitle: str, accessory: str, icon_path: str, color_rgb: i64) -> i64 {
     ensure_init()
-    var idx: i64 = 0
-    var i: i64 = 0
-    while i < g_item_owner.len() {
-        if g_item_owner[i] == owner { idx += 1 }
-        i += 1
-    }
+    if valid(owner) == 0 { return 0 }
+    let idx = g_item_cnt[owner]
+    let slot = g_item_owner.len()
     g_item_owner.push(owner)
     g_item_text.push(title)
     g_item_kind.push(kind)
@@ -495,6 +546,18 @@ pub fn add_rich_item(owner: i64, kind: i64, icon: str, title: str, subtitle: str
     g_item_acc.push(accessory)
     g_item_ipath.push(icon_path)
     g_item_color.push(color_rgb)
+    g_item_next.push(-1)
+    if idx == 0 {
+        g_item_first[owner] = slot
+        g_item_last[owner] = slot
+        g_item_contig[owner] = 1
+    } else {
+        let prev = g_item_last[owner]
+        g_item_next[prev] = slot
+        if slot != prev + 1 { g_item_contig[owner] = 0 }
+        g_item_last[owner] = slot
+    }
+    g_item_cnt[owner] = idx + 1
     idx
 }
 
@@ -503,41 +566,56 @@ pub fn add_item(owner: i64, label: str) -> i64 {
 }
 
 pub fn clear_items(owner: i64) {
-    if g_inited == 0 { return }
-    var i: i64 = 0
-    while i < g_item_owner.len() {
-        if g_item_owner[i] == owner {
-            g_item_owner[i] = -1
-            g_item_dead += 1
-        }
-        i += 1
+    if valid(owner) == 0 { return }
+    var cur = g_item_first[owner]
+    while cur >= 0 {
+        let nxt = g_item_next[cur]
+        g_item_owner[cur] = -1
+        g_item_next[cur] = -1
+        g_item_dead += 1
+        cur = nxt
+    }
+    g_item_cnt[owner] = 0
+    g_item_first[owner] = -1
+    g_item_last[owner] = -1
+    g_item_contig[owner] = 1
+    if g_slot_cur_owner == owner {
+        g_slot_cur_owner = 0
+        g_slot_cur_idx = -1
+        g_slot_cur_slot = -1
     }
     compact_items_if_needed()
 }
 
 pub fn item_count(owner: i64) -> i64 {
-    if g_inited == 0 { return 0 }
-    var n: i64 = 0
-    var i: i64 = 0
-    while i < g_item_owner.len() {
-        if g_item_owner[i] == owner { n += 1 }
-        i += 1
-    }
-    n
+    if valid(owner) == 0 { return 0 }
+    g_item_cnt[owner]
 }
 
 fn find_item_slot(owner: i64, target_idx: i64) -> i64 {
-    if g_inited == 0 || target_idx < 0 { return -1 }
-    var idx: i64 = 0
-    var i: i64 = 0
-    while i < g_item_owner.len() {
-        if g_item_owner[i] == owner {
-            if idx == target_idx { return i }
-            idx += 1
-        }
-        i += 1
+    if valid(owner) == 0 || target_idx < 0 || target_idx >= g_item_cnt[owner] { return -1 }
+    if g_item_contig[owner] == 1 {
+        return g_item_first[owner] + target_idx
     }
-    return -1
+    if owner == g_slot_cur_owner {
+        if target_idx == g_slot_cur_idx { return g_slot_cur_slot }
+        if target_idx == g_slot_cur_idx + 1 && g_slot_cur_slot >= 0 {
+            let nxt = g_item_next[g_slot_cur_slot]
+            g_slot_cur_idx = target_idx
+            g_slot_cur_slot = nxt
+            return nxt
+        }
+    }
+    var cur = g_item_first[owner]
+    var idx: i64 = 0
+    while cur >= 0 && idx < target_idx {
+        cur = g_item_next[cur]
+        idx += 1
+    }
+    g_slot_cur_owner = owner
+    g_slot_cur_idx = target_idx
+    g_slot_cur_slot = cur
+    cur
 }
 
 pub fn item_text(owner: i64, target_idx: i64) -> str {
@@ -1015,7 +1093,51 @@ pub fn set_apply(f: fn(i64)) {
     g_has_apply = 1
 }
 
+pub fn set_items_apply(f: fn(i64)) {
+    g_items_fn = f
+    g_has_items_fn = 1
+}
+
+pub fn updating() -> i64 { if g_upd_depth > 0 { 1 } else { 0 } }
+
 pub fn layout_passes() -> i64 { g_upd_passes }
+
+pub fn items_queued(wid: i64) -> i64 {
+    if valid(wid) == 0 { return 0 }
+    var i: i64 = 0
+    while i < g_dirty_items.len() {
+        if g_dirty_items[i] == wid { return 1 }
+        i += 1
+    }
+    0
+}
+
+pub fn flush_items() {
+    if g_inited == 0 || g_items_busy == 1 { return }
+    g_items_busy = 1
+    var guard: i64 = 0
+    while g_dirty_items.len() > 0 && guard < 32 {
+        let wid = g_dirty_items[0]
+        var j: i64 = 1
+        while j < g_dirty_items.len() {
+            g_dirty_items[j - 1] = g_dirty_items[j]
+            j += 1
+        }
+        let _ = g_dirty_items.pop()
+        if valid(wid) == 1 && g_has_items_fn == 1 {
+            let f = g_items_fn
+            f(wid)
+        }
+        guard += 1
+    }
+    g_items_busy = 0
+}
+
+pub fn request_items_sync(wid: i64) {
+    if valid(wid) == 0 { return }
+    if items_queued(wid) == 0 { g_dirty_items.push(wid) }
+    if g_upd_depth == 0 && g_upd_busy == 0 { flush_items() }
+}
 
 pub fn layout_queued(win: i64) -> i64 {
     if valid(win) == 0 { return 0 }
@@ -1074,7 +1196,10 @@ pub fn begin_update() { g_upd_depth += 1 }
 
 pub fn end_update() {
     g_upd_depth -= 1
-    if g_upd_depth == 0 { flush_layout() }
+    if g_upd_depth == 0 {
+        flush_layout()
+        flush_items()
+    }
 }
 
 // A modal dialog opened by a handler runs its own event loop. Bring the window
@@ -1084,6 +1209,7 @@ pub fn suspend_updates() -> i64 {
     g_upd_depth = 0
     g_upd_busy = 0
     flush_layout()
+    flush_items()
     saved
 }
 
@@ -1099,8 +1225,18 @@ pub fn drop_layout(win: i64) {
         if g_upd_wins[i] == win {
             g_upd_wins[i] = g_upd_wins[g_upd_wins.len() - 1]
             let _ = g_upd_wins.pop()
-            return
+            break
         }
         i += 1
     }
+    var kept: i64 = 0
+    var j: i64 = 0
+    while j < g_dirty_items.len() {
+        if window_of(g_dirty_items[j]) != win {
+            g_dirty_items[kept] = g_dirty_items[j]
+            kept += 1
+        }
+        j += 1
+    }
+    while g_dirty_items.len() > kept { let _ = g_dirty_items.pop() }
 }
