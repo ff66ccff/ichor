@@ -14,14 +14,24 @@ pub const CALC_KIND_TIMESTAMP: i64 = 5
 pub const CALC_KIND_CURRENCY: i64  = 6
 pub const CALC_KIND_TIMEZONE: i64  = 7
 
-// Parser context indices inside ctx = ui.arr_new(16):
+// Parser & Live FX context indices inside ctx = ui.arr_new(64):
 //   0: cursor position
 //   1: error flag (0 = ok, 1 = err)
 //   2: op/func seen flag (0 = bare literal, 1 = has math operator/function/paren)
 //   3: base-eval parsed i64 value
 //   4: unit-eval valid flag
 //   5: color R, 6: color G, 7: color B
-pub fn new_ctx() -> i64 { ui.arr_new(16) }
+//   8..13: YMDHMS / HSL scratch
+//   16: fx_live (0 = offline ref fallback, 1 = real fetched/cached rates)
+//   17: fx_fetched_at (local Unix timestamp when cached)
+//   18: fx_provider_at (upstream provider update Unix timestamp)
+//   19: fx_base_idx (default target currency idx; 1 = CNY)
+//   20..47: 28 currency slots storing micro-rates (rate_per_1_USD * 1_000_000)
+pub fn new_ctx() -> i64 {
+    let c = ui.arr_new(64)
+    ui.arr_set(c, 19, 1) // Default base currency: CNY
+    c
+}
 
 // ===========================================================================
 // Pure-Ichor f64 Transcendental Math (Identical on Native & Wasm32)
@@ -948,55 +958,490 @@ fn eval_math_str(ctx: i64, q_in: str) -> str {
 }
 
 // ===========================================================================
-// Currency Converter & World Timezone Engine (Raycast Natural Language!)
+// Live Real-Time Currency Exchange Rate Engine + Timestamped Cache + Natural Input
 // ===========================================================================
 
-fn currency_usd_rate(code: str) -> f64 {
-    if ui.str_eq(code, "usd") == 1 || ui.str_eq(code, "$") == 1 { return 1.0 }
-    if ui.str_eq(code, "cny") == 1 || ui.str_eq(code, "rmb") == 1 { return 7.25 }
-    if ui.str_eq(code, "eur") == 1 { return 0.92 }
-    if ui.str_eq(code, "gbp") == 1 { return 0.79 }
-    if ui.str_eq(code, "jpy") == 1 { return 154.5 }
-    if ui.str_eq(code, "hkd") == 1 { return 7.78 }
-    if ui.str_eq(code, "krw") == 1 { return 1390.0 }
-    if ui.str_eq(code, "cad") == 1 { return 1.39 }
-    if ui.str_eq(code, "aud") == 1 { return 1.53 }
-    if ui.str_eq(code, "chf") == 1 { return 0.88 }
-    if ui.str_eq(code, "sgd") == 1 { return 1.34 }
-    if ui.str_eq(code, "twd") == 1 { return 32.4 }
-    if ui.str_eq(code, "inr") == 1 { return 84.4 }
-    if ui.str_eq(code, "btc") == 1 { return 0.0000105 }
-    if ui.str_eq(code, "eth") == 1 { return 0.00031 }
+pub const FX_TTL_SECS: i64 = 3600
+const FX_FIAT_CNT: i64 = 26
+const FX_TOTAL_CNT: i64 = 28
+
+pub fn fx_api_url() -> str { "https://open.er-api.com/v6/latest/USD" }
+pub fn fx_ttl_secs() -> i64 { FX_TTL_SECS }
+pub fn fx_count() -> i64 { FX_FIAT_CNT }
+
+pub fn fx_code(idx: i64) -> str {
+    if idx == 0 { return "USD" }
+    if idx == 1 { return "CNY" }
+    if idx == 2 { return "EUR" }
+    if idx == 3 { return "GBP" }
+    if idx == 4 { return "JPY" }
+    if idx == 5 { return "HKD" }
+    if idx == 6 { return "KRW" }
+    if idx == 7 { return "CAD" }
+    if idx == 8 { return "AUD" }
+    if idx == 9 { return "CHF" }
+    if idx == 10 { return "SGD" }
+    if idx == 11 { return "TWD" }
+    if idx == 12 { return "INR" }
+    if idx == 13 { return "THB" }
+    if idx == 14 { return "MYR" }
+    if idx == 15 { return "VND" }
+    if idx == 16 { return "NZD" }
+    if idx == 17 { return "MXN" }
+    if idx == 18 { return "BRL" }
+    if idx == 19 { return "SEK" }
+    if idx == 20 { return "NOK" }
+    if idx == 21 { return "RUB" }
+    if idx == 22 { return "AED" }
+    if idx == 23 { return "SAR" }
+    if idx == 24 { return "PHP" }
+    if idx == 25 { return "TRY" }
+    if idx == 26 { return "BTC" }
+    if idx == 27 { return "ETH" }
+    ""
+}
+
+pub fn fx_name(idx: i64) -> str {
+    if idx == 0 { return "US Dollar · 美元" }
+    if idx == 1 { return "Chinese Yuan · 人民币" }
+    if idx == 2 { return "Euro · 欧元" }
+    if idx == 3 { return "British Pound · 英镑" }
+    if idx == 4 { return "Japanese Yen · 日元" }
+    if idx == 5 { return "Hong Kong Dollar · 港币" }
+    if idx == 6 { return "South Korean Won · 韩元" }
+    if idx == 7 { return "Canadian Dollar · 加元" }
+    if idx == 8 { return "Australian Dollar · 澳元" }
+    if idx == 9 { return "Swiss Franc · 瑞士法郎" }
+    if idx == 10 { return "Singapore Dollar · 新加坡元" }
+    if idx == 11 { return "New Taiwan Dollar · 新台币" }
+    if idx == 12 { return "Indian Rupee · 印度卢比" }
+    if idx == 13 { return "Thai Baht · 泰铢" }
+    if idx == 14 { return "Malaysian Ringgit · 林吉特" }
+    if idx == 15 { return "Vietnamese Dong · 越南盾" }
+    if idx == 16 { return "New Zealand Dollar · 纽币" }
+    if idx == 17 { return "Mexican Peso · 墨西哥比索" }
+    if idx == 18 { return "Brazilian Real · 巴西雷亚尔" }
+    if idx == 19 { return "Swedish Krona · 瑞典克朗" }
+    if idx == 20 { return "Norwegian Krone · 挪威克朗" }
+    if idx == 21 { return "Russian Ruble · 俄罗斯卢布" }
+    if idx == 22 { return "UAE Dirham · 阿联酋迪拉姆" }
+    if idx == 23 { return "Saudi Riyal · 沙特里亚尔" }
+    if idx == 24 { return "Philippine Peso · 菲律宾比索" }
+    if idx == 25 { return "Turkish Lira · 土耳其里拉" }
+    if idx == 26 { return "Bitcoin · 比特币" }
+    if idx == 27 { return "Ethereum · 以太坊" }
+    ""
+}
+
+fn fx_fallback_rate_usd(idx: i64) -> f64 {
+    if idx == 0 { return 1.0 }
+    if idx == 1 { return 7.25 }
+    if idx == 2 { return 0.92 }
+    if idx == 3 { return 0.79 }
+    if idx == 4 { return 154.5 }
+    if idx == 5 { return 7.78 }
+    if idx == 6 { return 1390.0 }
+    if idx == 7 { return 1.39 }
+    if idx == 8 { return 1.53 }
+    if idx == 9 { return 0.88 }
+    if idx == 10 { return 1.34 }
+    if idx == 11 { return 32.4 }
+    if idx == 12 { return 84.4 }
+    if idx == 13 { return 34.2 }
+    if idx == 14 { return 4.35 }
+    if idx == 15 { return 25400.0 }
+    if idx == 16 { return 1.72 }
+    if idx == 17 { return 20.1 }
+    if idx == 18 { return 5.80 }
+    if idx == 19 { return 10.7 }
+    if idx == 20 { return 11.0 }
+    if idx == 21 { return 96.0 }
+    if idx == 22 { return 3.6725 }
+    if idx == 23 { return 3.75 }
+    if idx == 24 { return 58.5 }
+    if idx == 25 { return 34.5 }
+    if idx == 26 { return 0.0000105 }
+    if idx == 27 { return 0.00031 }
     0.0
+}
+
+pub fn fx_rate_usd(ctx: i64, idx: i64) -> f64 {
+    if idx < 0 || idx >= FX_TOTAL_CNT { return 0.0 }
+    if idx == 0 { return 1.0 }
+    let micro = ui.arr_get(ctx, 20 + idx)
+    if micro > 0 { return (micro as f64) / 1000000.0 }
+    fx_fallback_rate_usd(idx)
+}
+
+pub fn fx_is_live(ctx: i64) -> i64 { ui.arr_get(ctx, 16) }
+pub fn fx_fetched_at(ctx: i64) -> i64 { ui.arr_get(ctx, 17) }
+pub fn fx_provider_at(ctx: i64) -> i64 { ui.arr_get(ctx, 18) }
+pub fn fx_base_idx(ctx: i64) -> i64 {
+    let b = ui.arr_get(ctx, 19)
+    if b >= 0 && b < FX_FIAT_CNT { return b }
+    1
+}
+pub fn fx_set_base_idx(ctx: i64, idx: i64) {
+    if idx >= 0 && idx < FX_FIAT_CNT { ui.arr_set(ctx, 19, idx) }
+}
+pub fn fx_code_to_idx(code_in: str) -> i64 {
+    let c = ui.str_lower(trim_str(code_in))
+    if ui.str_eq(c, "usd") == 1 || ui.str_eq(c, "usdt") == 1 || ui.str_eq(c, "dollar") == 1 || ui.str_eq(c, "dollars") == 1 || ui.str_eq(c, "$") == 1 || ui.str_eq(c, "us$") == 1 || ui.str_eq(c, "美元") == 1 || ui.str_eq(c, "美金") == 1 || ui.str_eq(c, "美刀") == 1 || ui.str_eq(c, "刀") == 1 { return 0 }
+    if ui.str_eq(c, "cny") == 1 || ui.str_eq(c, "rmb") == 1 || ui.str_eq(c, "cnh") == 1 || ui.str_eq(c, "yuan") == 1 || ui.str_eq(c, "¥") == 1 || ui.str_eq(c, "￥") == 1 || ui.str_eq(c, "人民币") == 1 || ui.str_eq(c, "软妹币") == 1 { return 1 }
+    if ui.str_eq(c, "eur") == 1 || ui.str_eq(c, "euro") == 1 || ui.str_eq(c, "euros") == 1 || ui.str_eq(c, "€") == 1 || ui.str_eq(c, "欧元") == 1 || ui.str_eq(c, "欧") == 1 { return 2 }
+    if ui.str_eq(c, "gbp") == 1 || ui.str_eq(c, "pound") == 1 || ui.str_eq(c, "pounds") == 1 || ui.str_eq(c, "£") == 1 || ui.str_eq(c, "英镑") == 1 || ui.str_eq(c, "镑") == 1 { return 3 }
+    if ui.str_eq(c, "jpy") == 1 || ui.str_eq(c, "yen") == 1 || ui.str_eq(c, "日元") == 1 || ui.str_eq(c, "日币") == 1 { return 4 }
+    if ui.str_eq(c, "hkd") == 1 || ui.str_eq(c, "hk$") == 1 || ui.str_eq(c, "港币") == 1 || ui.str_eq(c, "港元") == 1 { return 5 }
+    if ui.str_eq(c, "krw") == 1 || ui.str_eq(c, "₩") == 1 || ui.str_eq(c, "韩元") == 1 || ui.str_eq(c, "韩币") == 1 { return 6 }
+    if ui.str_eq(c, "cad") == 1 || ui.str_eq(c, "ca$") == 1 || ui.str_eq(c, "加元") == 1 || ui.str_eq(c, "加币") == 1 { return 7 }
+    if ui.str_eq(c, "aud") == 1 || ui.str_eq(c, "au$") == 1 || ui.str_eq(c, "澳元") == 1 || ui.str_eq(c, "澳币") == 1 { return 8 }
+    if ui.str_eq(c, "chf") == 1 || ui.str_eq(c, "瑞郎") == 1 || ui.str_eq(c, "瑞士法郎") == 1 { return 9 }
+    if ui.str_eq(c, "sgd") == 1 || ui.str_eq(c, "s$") == 1 || ui.str_eq(c, "新币") == 1 || ui.str_eq(c, "新加坡元") == 1 { return 10 }
+    if ui.str_eq(c, "twd") == 1 || ui.str_eq(c, "nt$") == 1 || ui.str_eq(c, "台币") == 1 || ui.str_eq(c, "新台币") == 1 { return 11 }
+    if ui.str_eq(c, "inr") == 1 || ui.str_eq(c, "₹") == 1 || ui.str_eq(c, "卢比") == 1 || ui.str_eq(c, "印度卢比") == 1 { return 12 }
+    if ui.str_eq(c, "thb") == 1 || ui.str_eq(c, "฿") == 1 || ui.str_eq(c, "泰铢") == 1 { return 13 }
+    if ui.str_eq(c, "myr") == 1 || ui.str_eq(c, "马币") == 1 || ui.str_eq(c, "林吉特") == 1 { return 14 }
+    if ui.str_eq(c, "vnd") == 1 || ui.str_eq(c, "越南盾") == 1 { return 15 }
+    if ui.str_eq(c, "nzd") == 1 || ui.str_eq(c, "纽币") == 1 || ui.str_eq(c, "新西兰元") == 1 { return 16 }
+    if ui.str_eq(c, "mxn") == 1 { return 17 }
+    if ui.str_eq(c, "brl") == 1 { return 18 }
+    if ui.str_eq(c, "sek") == 1 { return 19 }
+    if ui.str_eq(c, "nok") == 1 { return 20 }
+    if ui.str_eq(c, "rub") == 1 || ui.str_eq(c, "卢布") == 1 { return 21 }
+    if ui.str_eq(c, "aed") == 1 || ui.str_eq(c, "迪拉姆") == 1 { return 22 }
+    if ui.str_eq(c, "sar") == 1 { return 23 }
+    if ui.str_eq(c, "php") == 1 { return 24 }
+    if ui.str_eq(c, "try") == 1 { return 25 }
+    if ui.str_eq(c, "btc") == 1 || ui.str_eq(c, "比特币") == 1 { return 26 }
+    if ui.str_eq(c, "eth") == 1 || ui.str_eq(c, "以太坊") == 1 { return 27 }
+    return -1
+}
+
+fn fx_code_to_idx_with_yuan(code_in: str) -> i64 {
+    let idx = fx_code_to_idx(code_in)
+    if idx >= 0 { return idx }
+    let c = trim_str(code_in)
+    if ui.str_eq(c, "元") == 1 || ui.str_eq(c, "块") == 1 { return 1 }
+    return -1
+}
+
+pub fn fx_set_base_code(ctx: i64, code: str) {
+    let idx = fx_code_to_idx(code)
+    if idx >= 0 && idx < FX_FIAT_CNT { ui.arr_set(ctx, 19, idx) }
+}
+
+fn json_find_num_after(s: str, key_pat: str, start_pos: i64) -> f64 {
+    let n = str.len(s)
+    let kn = str.len(key_pat)
+    var i = start_pos
+    while i + kn < n {
+        var ok: i64 = 1
+        var j: i64 = 0
+        while j < kn {
+            if str.byte_at(s, i + j) != str.byte_at(key_pat, j) { ok = 0; break }
+            j += 1
+        }
+        if ok == 1 {
+            var p = i + kn
+            while p < n && (is_space(str.byte_at(s, p)) == 1 || str.byte_at(s, p) == 58) { p += 1 }
+            let ns = p
+            while p < n && (is_digit(str.byte_at(s, p)) == 1 || str.byte_at(s, p) == 46) { p += 1 }
+            if p > ns { return parse_simple_f64(ui.str_slice(s, ns, p)) }
+            return 0.0
+        }
+        i += 1
+    }
+    0.0
+}
+
+fn json_find_i64_after(s: str, key_pat: str) -> i64 {
+    let pos = find_kw_pos(s, key_pat)
+    if pos < 0 { return 0 }
+    let n = str.len(s)
+    var p = pos + str.len(key_pat)
+    while p < n && (is_space(str.byte_at(s, p)) == 1 || str.byte_at(s, p) == 58) { p += 1 }
+    let ns = p
+    while p < n && is_digit(str.byte_at(s, p)) == 1 { p += 1 }
+    if p <= ns { return 0 }
+    parse_dec_slice(s, ns, p)
+}
+
+pub fn fx_parse_and_load_json(ctx: i64, json_body: str, fetched_unix: i64) -> i64 {
+    let rates_pos = find_kw_pos(json_body, "\"rates\"")
+    if rates_pos < 0 { return 0 }
+    var loaded: i64 = 0
+    var idx: i64 = 0
+    while idx < FX_FIAT_CNT {
+        let code = fx_code(idx)
+        let pat = ui.str_concat("\"", ui.str_concat(code, "\""))
+        let rv = json_find_num_after(json_body, pat, rates_pos)
+        if rv > 0.0 {
+            let micro = r_round(rv * 1000000.0) as i64
+            if micro > 0 {
+                ui.arr_set(ctx, 20 + idx, micro)
+                loaded += 1
+            }
+        }
+        idx += 1
+    }
+    if loaded < 5 { return 0 }
+    let prov = json_find_i64_after(json_body, "\"time_last_update_unix\"")
+    ui.arr_set(ctx, 16, 1)
+    ui.arr_set(ctx, 17, fetched_unix)
+    ui.arr_set(ctx, 18, if prov > 0 { prov } else { fetched_unix })
+    loaded
+}
+
+pub fn fx_serialize_cache(ctx: i64) -> str {
+    ui.fmt_begin()
+    var first: i64 = 1
+    var idx: i64 = 0
+    while idx < FX_FIAT_CNT {
+        let micro = ui.arr_get(ctx, 20 + idx)
+        if micro > 0 {
+            if first == 0 { ui.fmt_byte(124) }
+            ui.fmt_str(fx_code(idx)); ui.fmt_byte(61); ui.fmt_i64(micro)
+            first = 0
+        }
+        idx += 1
+    }
+    ui.fmt_end()
+}
+
+pub fn fx_load_cache(ctx: i64, blob: str, fetched_at: i64, provider_at: i64) -> i64 {
+    let n = str.len(blob)
+    if n < 5 || fetched_at <= 0 { return 0 }
+    var loaded: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        var sep = i
+        while sep < n && str.byte_at(blob, sep) != 124 { sep += 1 }
+        var eq = i
+        while eq < sep && str.byte_at(blob, eq) != 61 { eq += 1 }
+        if eq > i && eq + 1 < sep {
+            let code = ui.str_slice(blob, i, eq)
+            let idx = fx_code_to_idx(code)
+            let micro = parse_dec_slice(blob, eq + 1, sep)
+            if idx >= 0 && idx < FX_FIAT_CNT && micro > 0 {
+                ui.arr_set(ctx, 20 + idx, micro)
+                loaded += 1
+            }
+        }
+        i = sep + 1
+    }
+    if loaded >= 5 {
+        ui.arr_set(ctx, 16, 1)
+        ui.arr_set(ctx, 17, fetched_at)
+        ui.arr_set(ctx, 18, if provider_at > 0 { provider_at } else { fetched_at })
+        return loaded
+    }
+    0
+}
+
+pub fn fx_age_str(now_s: i64, ts: i64) -> str {
+    if ts <= 0 { return "never" }
+    let d = if now_s > ts { now_s - ts } else { 0 }
+    if d < 60 { return "just now" }
+    ui.fmt_begin()
+    if d < 3600 { ui.fmt_i64(d / 60); ui.fmt_str("m ago") }
+    else if d < 86400 { ui.fmt_i64(d / 3600); ui.fmt_str("h ago") }
+    else { ui.fmt_i64(d / 86400); ui.fmt_str("d ago") }
+    ui.fmt_end()
+}
+
+pub fn fx_status_pill(ctx: i64) -> str {
+    if fx_is_live(ctx) == 1 && fx_fetched_at(ctx) > 0 {
+        epoch_to_ymd_hms(fx_fetched_at(ctx), ctx)
+        ui.fmt_begin()
+        ui.fmt_str("FX · ")
+        fmt_2d(ui.arr_get(ctx, 9)); ui.fmt_byte(45); fmt_2d(ui.arr_get(ctx, 10)); ui.fmt_byte(32)
+        fmt_2d(ui.arr_get(ctx, 11)); ui.fmt_byte(58); fmt_2d(ui.arr_get(ctx, 12)); ui.fmt_str(" UTC")
+        return ui.fmt_end()
+    }
+    "FX · Offline Ref"
+}
+
+pub fn fmt_fx_num(v_in: f64, dst_idx: i64) -> str {
+    var v = v_in
+    if math.abs(v) < 0.0000001 { return "0" }
+    if dst_idx >= 26 { return fmt_num(v) }
+    // Preserve clean integer rendering (e.g. 725 CNY) when exact
+    if math.abs(v - r_round(v)) < 0.0001 && math.abs(v) < 100000000000.0 {
+        return ui.str_from_i64(r_round(v) as i64)
+    }
+    let neg = if v < 0.0 { 1 } else { 0 }
+    if neg == 1 { v = 0.0 - v }
+    if v < 1.0 {
+        let sc4 = r_round(v * 10000.0) as i64
+        let ip4 = sc4 / 10000
+        let fp4 = sc4 % 10000
+        ui.fmt_begin()
+        if neg == 1 { ui.fmt_byte(45) }
+        ui.fmt_i64(ip4); ui.fmt_byte(46)
+        ui.fmt_byte(48 + ((fp4 / 1000) % 10))
+        ui.fmt_byte(48 + ((fp4 / 100) % 10))
+        ui.fmt_byte(48 + ((fp4 / 10) % 10))
+        ui.fmt_byte(48 + (fp4 % 10))
+        return ui.fmt_end()
+    }
+    let sc2 = r_round(v * 100.0) as i64
+    let ip2 = sc2 / 100
+    let fp2 = sc2 % 100
+    ui.fmt_begin()
+    if neg == 1 { ui.fmt_byte(45) }
+    ui.fmt_i64(ip2); ui.fmt_byte(46)
+    ui.fmt_byte(48 + ((fp2 / 10) % 10))
+    ui.fmt_byte(48 + (fp2 % 10))
+    ui.fmt_end()
+}
+
+fn strip_commas(s: str) -> str {
+    let n = str.len(s)
+    ui.fmt_begin()
+    var i: i64 = 0
+    while i < n {
+        let ch = str.byte_at(s, i)
+        if ch != 44 { ui.fmt_byte(ch) }
+        i += 1
+    }
+    ui.fmt_end()
+}
+
+fn parse_fx_amount(ctx: i64, num_raw: str) -> f64 {
+    let clean = strip_commas(trim_str(num_raw))
+    if str.len(clean) == 0 { ui.arr_set(ctx, 1, 1); return 0.0 }
+    ui.arr_set(ctx, 0, 0); ui.arr_set(ctx, 1, 0); ui.arr_set(ctx, 2, 1)
+    let v = parse_expr(ctx, clean)
+    skip_ws(ctx, clean)
+    if ui.arr_get(ctx, 0) != str.len(clean) { ui.arr_set(ctx, 1, 1); return 0.0 }
+    v
+}
+
+// Parse "<amount><ccy>" OR "<ccy><amount>" OR bare "<ccy>" (= 1). Stores src_idx in ctx[14], returns 1 if valid & puts amount in amt_out (via parse_fx_amount).
+fn split_num_and_ccy(ctx: i64, part_in: str, allow_bare: i64) -> f64 {
+    let s = trim_str(part_in)
+    let n = str.len(s)
+    ui.arr_set(ctx, 14, -1)
+    if n == 0 { return 0.0 }
+
+    // Case A: Bare currency token ("美元", "usd", "欧元", "人民币") -> amount = 1.0
+    if allow_bare == 1 {
+        let bidx = fx_code_to_idx(s)
+        if bidx >= 0 {
+            ui.arr_set(ctx, 14, bidx)
+            return 1.0
+        }
+    }
+
+    // Case B: Leading number + trailing currency ("100 usd", "100美元", "1,200$", "100元")
+    var p: i64 = 0
+    if p < n && str.byte_at(s, p) == 45 { p += 1 }
+    let d0 = p
+    while p < n && (is_digit(str.byte_at(s, p)) == 1 || str.byte_at(s, p) == 46 || str.byte_at(s, p) == 44) { p += 1 }
+    if p > d0 && p < n {
+        let num_s = ui.str_slice(s, 0, p)
+        let ccy_s = trim_str(ui.str_slice(s, p, n))
+        let idx = fx_code_to_idx_with_yuan(ccy_s)
+        if idx >= 0 {
+            let amt = parse_fx_amount(ctx, num_s)
+            if ui.arr_get(ctx, 1) == 0 {
+                ui.arr_set(ctx, 14, idx)
+                return amt
+            }
+        }
+    }
+
+    // Case C: Leading currency symbol/code + trailing number ("$100", "$ 19.99", "€50", "¥100", "usd 100", "美元100")
+    var q: i64 = n
+    while q > 0 && (is_digit(str.byte_at(s, q - 1)) == 1 || str.byte_at(s, q - 1) == 46 || str.byte_at(s, q - 1) == 44) { q -= 1 }
+    if q > 0 && q < n {
+        if q > 1 && str.byte_at(s, q - 1) == 45 { q -= 1 }
+        let ccy_s = trim_str(ui.str_slice(s, 0, q))
+        let num_s = trim_str(ui.str_slice(s, q, n))
+        let idx = fx_code_to_idx(ccy_s)
+        if idx >= 0 {
+            let amt = parse_fx_amount(ctx, num_s)
+            if ui.arr_get(ctx, 1) == 0 {
+                ui.arr_set(ctx, 14, idx)
+                return amt
+            }
+        }
+    }
+    0.0
+}
+
+fn find_fx_sep(ql: str, ctx: i64) -> i64 {
+    // Stores separator byte length in ctx[15], returns position or -1
+    var pos = find_kw_pos(ql, " to ")
+    if pos > 0 { ui.arr_set(ctx, 15, 4); return pos }
+    pos = find_kw_pos(ql, " in ")
+    if pos > 0 { ui.arr_set(ctx, 15, 4); return pos }
+    pos = find_kw_pos(ql, " -> ")
+    if pos > 0 { ui.arr_set(ctx, 15, 4); return pos }
+    pos = find_kw_pos(ql, "->")
+    if pos > 0 { ui.arr_set(ctx, 15, 2); return pos }
+    pos = find_kw_pos(ql, "等于多少")
+    if pos > 0 { ui.arr_set(ctx, 15, 12); return pos }
+    pos = find_kw_pos(ql, "换算成")
+    if pos > 0 { ui.arr_set(ctx, 15, 9); return pos }
+    pos = find_kw_pos(ql, "换算")
+    if pos > 0 { ui.arr_set(ctx, 15, 6); return pos }
+    pos = find_kw_pos(ql, "兑换")
+    if pos > 0 { ui.arr_set(ctx, 15, 6); return pos }
+    pos = find_kw_pos(ql, "换成")
+    if pos > 0 { ui.arr_set(ctx, 15, 6); return pos }
+    pos = find_kw_pos(ql, "转成")
+    if pos > 0 { ui.arr_set(ctx, 15, 6); return pos }
+    pos = find_kw_pos(ql, "等于")
+    if pos > 0 { ui.arr_set(ctx, 15, 6); return pos }
+    pos = find_kw_pos(ql, "换")
+    if pos > 0 { ui.arr_set(ctx, 15, 3); return pos }
+    pos = find_kw_pos(ql, "转")
+    if pos > 0 { ui.arr_set(ctx, 15, 3); return pos }
+    pos = find_kw_pos(ql, "兑")
+    if pos > 0 { ui.arr_set(ctx, 15, 3); return pos }
+    pos = find_kw_pos(ql, "到")
+    if pos > 0 { ui.arr_set(ctx, 15, 3); return pos }
+    return -1
 }
 
 fn eval_currency_str(ctx: i64, q_in: str) -> str {
     let ql = ui.str_lower(trim_str(q_in))
     let n = str.len(ql)
-    if n < 7 { return "" }
-    var sep = find_kw_pos(ql, " to ")
-    var sep_len: i64 = 4
-    if sep < 0 { sep = find_kw_pos(ql, " in "); sep_len = 4 }
-    if sep <= 1 { return "" }
-    let lhs = trim_str(ui.str_slice(ql, 0, sep))
-    let dst = trim_str(ui.str_slice(ql, sep + sep_len, n))
-    let r_dst = currency_usd_rate(dst)
-    if r_dst <= 0.0 { return "" }
-    // Parse leading number + source currency code
-    let ln = str.len(lhs)
-    var p: i64 = 0
-    while p < ln && (is_digit(str.byte_at(lhs, p)) == 1 || str.byte_at(lhs, p) == 46 || str.byte_at(lhs, p) == 45) { p += 1 }
-    if p == 0 { return "" }
-    let num_s = ui.str_slice(lhs, 0, p)
-    let src = trim_str(ui.str_slice(lhs, p, ln))
-    let r_src = currency_usd_rate(src)
-    if r_src <= 0.0 { return "" }
-    ui.arr_set(ctx, 0, 0); ui.arr_set(ctx, 1, 0); ui.arr_set(ctx, 2, 1)
-    let amt = parse_expr(ctx, num_s)
-    if ui.arr_get(ctx, 1) != 0 { return "" }
+    if n < 2 { return "" }
+
+    var amt = 0.0
+    var src_idx: i64 = -1
+    var dst_idx: i64 = -1
+
+    // 1. Explicit target conversion ("100 usd to cny", "100美元换人民币", "$50转日元")
+    let sep = find_fx_sep(ql, ctx)
+    if sep > 0 {
+        let slen = ui.arr_get(ctx, 15)
+        let lhs = trim_str(ui.str_slice(ql, 0, sep))
+        let rhs = trim_str(ui.str_slice(ql, sep + slen, n))
+        dst_idx = fx_code_to_idx_with_yuan(rhs)
+        if dst_idx >= 0 {
+            amt = split_num_and_ccy(ctx, lhs, 1)
+            src_idx = ui.arr_get(ctx, 14)
+        }
+    }
+
+    // 2. Implicit default target ("$100", "100 usd", "100美元", "美元", "€99", "¥100", "100人民币")
+    if src_idx < 0 || dst_idx < 0 {
+        amt = split_num_and_ccy(ctx, ql, 1)
+        src_idx = ui.arr_get(ctx, 14)
+        if src_idx < 0 { return "" }
+        let base_i = fx_base_idx(ctx)
+        dst_idx = if src_idx == base_i { if base_i == 0 { 1 } else { 0 } } else { base_i }
+    }
+
+    let r_src = fx_rate_usd(ctx, src_idx)
+    let r_dst = fx_rate_usd(ctx, dst_idx)
+    if r_src <= 0.0 || r_dst <= 0.0 { return "" }
     let out_v = (amt / r_src) * r_dst
-    let out_s = fmt_num(out_v)
-    let du = ui.str_upper(dst)
+    let out_s = fmt_fx_num(out_v, dst_idx)
+    let du = fx_code(dst_idx)
     ui.fmt_begin()
     ui.fmt_str(out_s); ui.fmt_str(" "); ui.fmt_str(du)
     ui.fmt_end()
@@ -1181,10 +1626,19 @@ pub fn eval_detail(ctx: i64, q: str, now_s: i64) -> str {
     let cu = eval_currency_str(ctx, q)
     if str.len(cu) > 0 {
         let qt = trim_str(q)
+        let fts = fx_fetched_at(ctx)
+        let pts = fx_provider_at(ctx)
+        let f_iso = if fts > 0 { fmt_utc_iso(ctx, fts) } else { "Not synced" }
+        let p_iso = if pts > 0 { fmt_utc_iso(ctx, pts) } else { "Offline reference" }
+        let age = if fts > 0 { fx_age_str(now_s, fts) } else { "offline" }
+        let src_s = if fx_is_live(ctx) == 1 { "open.er-api.com (Live Cached)" } else { "Offline Reference (Not Synced)" }
         ui.fmt_begin()
-        ui.fmt_str("Currency Converter\nInput:   "); ui.fmt_str(qt)
-        ui.fmt_str("\nResult:  "); ui.fmt_str(cu)
-        ui.fmt_str("\n\nSupports USD, CNY, EUR, GBP, JPY, HKD, KRW, CAD, AUD, CHF, SGD, TWD, INR, BTC, ETH.")
+        ui.fmt_str("Currency Converter\nInput:     "); ui.fmt_str(qt)
+        ui.fmt_str("\nResult:    "); ui.fmt_str(cu)
+        ui.fmt_str("\nSource:    "); ui.fmt_str(src_s)
+        ui.fmt_str("\nCached At: "); ui.fmt_str(f_iso); ui.fmt_str(" ("); ui.fmt_str(age); ui.fmt_str(")")
+        ui.fmt_str("\nProvider:  "); ui.fmt_str(p_iso)
+        ui.fmt_str("\n\nExamples: $100 · 100美元 · 美元 · 100 usd to cny · €50 · 5000日元 · ¥100")
         return ui.fmt_end()
     }
     let ur = eval_units_str(q)

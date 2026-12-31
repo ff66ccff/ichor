@@ -49,6 +49,7 @@ pub const RC_EV_PREF_COMPACT: i64 = 122
 pub const RC_EV_PREF_CLR: i64     = 123
 pub const RC_EV_MNU_QUIT: i64     = 124
 pub const RC_EV_MNU_PREFS: i64    = 125
+pub const RC_EV_FX_RESP: i64      = 126
 
 // Navigation Stack View IDs
 pub const VIEW_ROOT: i64          = 0
@@ -77,6 +78,7 @@ pub const VIEW_SCHEDULE: i64      = 22
 pub const VIEW_FORM_EVENT: i64    = 23
 pub const VIEW_FORM_EXT: i64      = 24
 pub const VIEW_FORM_AI_CFG: i64   = 25
+pub const VIEW_FX_RATES: i64      = 26
 
 // Root Item Kinds
 const IK_SECTION: i64  = 0
@@ -120,6 +122,7 @@ const CMD_AI_CHAT: i64     = 27
 const CMD_SCHEDULE: i64    = 28
 const CMD_CREATE_EVENT: i64 = 29
 const CMD_CREATE_EXT: i64  = 30
+const CMD_FX_RATES: i64    = 31
 
 // ===========================================================================
 // State Slot Indices (allocated via ui.state_new in build_app — 100% Wasm32-safe!)
@@ -248,6 +251,8 @@ pub const ST_SCHED_CNT: i64     = 110
 pub const ST_AI_ROLE: i64       = 111
 pub const ST_AI_MSG: i64        = 112
 pub const ST_AI_CNT: i64        = 113
+pub const ST_FX_BOOT: i64       = 114
+pub const ST_FX_SILENT: i64     = 115
 
 // String State Slots
 const SSTR_LAST_OSCL: i64   = 0
@@ -271,6 +276,7 @@ const ACT_CONFETTI: i64      = 11
 const ACT_HIDE_HUD: i64      = 12
 const ACT_AI_CONFIG: i64     = 13
 const ACT_AI_CLEAR: i64      = 14
+const ACT_FX_REFRESH: i64    = 15
 
 // ===========================================================================
 // Helpers: Toast HUD, Keycaps, Filtering & View Switching
@@ -416,7 +422,7 @@ fn reg_cmd(name: str, sub: str, keys: str, icon: str, col: i64, act: i64, alias_
 
 fn view_uses_layout(v: i64) -> i64 {
     // 0 = single list, 1 = split list+detail, 2 = 8-col grid, 3 = form/prefs
-    if v == VIEW_CLIPBOARD || v == VIEW_SNIPPETS || v == VIEW_FILE_SEARCH || v == VIEW_STORE || v == VIEW_DEV_TOOLS || v == VIEW_NOTES || v == VIEW_FOCUS || v == VIEW_OUTPUT || v == VIEW_AI_CHAT {
+    if v == VIEW_CLIPBOARD || v == VIEW_SNIPPETS || v == VIEW_FILE_SEARCH || v == VIEW_STORE || v == VIEW_DEV_TOOLS || v == VIEW_NOTES || v == VIEW_FOCUS || v == VIEW_OUTPUT || v == VIEW_AI_CHAT || v == VIEW_FX_RATES {
         return 1
     }
     if v == VIEW_EMOJI { return 2 }
@@ -525,6 +531,9 @@ fn configure_header_for_view(v: i64) {
     } else if v == VIEW_SCHEDULE {
         ui.set_placeholder(search, "Search upcoming meetings & schedule...")
         ui.set_visible(flt, 0)
+    } else if v == VIEW_FX_RATES {
+        ui.set_placeholder(search, "Filter currencies (USD, 美元, 欧元, 日元, HKD)...")
+        ui.set_visible(flt, 0)
     } else {
         ui.set_placeholder(search, "Fill form below and press Submit...")
         ui.set_visible(flt, 0)
@@ -543,8 +552,8 @@ fn apply_pane_visibility(v: i64) {
     let use_mono = if v == VIEW_CLIPBOARD || v == VIEW_DEV_TOOLS || v == VIEW_OUTPUT || v == VIEW_SNIPPETS { 1 } else { 0 }
     ui.set_mono(ui.state_get(ST_DET_BODY), use_mono)
 
-    // Show extra quick buttons in split detail only for DevTools / Focus / Notes / AI Chat
-    let show_tb = if v == VIEW_DEV_TOOLS || v == VIEW_FOCUS || v == VIEW_NOTES || v == VIEW_AI_CHAT { 1 } else { 0 }
+    // Show extra quick buttons in split detail only for DevTools / Focus / Notes / AI Chat / FX Rates
+    let show_tb = if v == VIEW_DEV_TOOLS || v == VIEW_FOCUS || v == VIEW_NOTES || v == VIEW_AI_CHAT || v == VIEW_FX_RATES { 1 } else { 0 }
     ui.set_visible(ui.state_get(ST_DET_TOOLS), show_tb)
     if v == VIEW_DEV_TOOLS {
         ui.set_text(ui.state_get(ST_TOOL_B1), "Run Transform")
@@ -562,6 +571,11 @@ fn apply_pane_visibility(v: i64) {
         ui.set_text(ui.state_get(ST_TOOL_B1), "Send Prompt")
         ui.set_text(ui.state_get(ST_TOOL_B2), "Configure AI")
         ui.set_text(ui.state_get(ST_TOOL_B3), "Copy Reply")
+    } else if v == VIEW_FX_RATES {
+        let base_c = calc.fx_code(calc.fx_base_idx(ui.state_get(ST_CCTX)))
+        ui.set_text(ui.state_get(ST_TOOL_B1), "Refresh Live")
+        ui.set_text(ui.state_get(ST_TOOL_B2), ui.str_concat("Base: ", base_c))
+        ui.set_text(ui.state_get(ST_TOOL_B3), "Copy Rate")
     }
 
     // Configure Form / Prefs controls
@@ -782,7 +796,7 @@ fn rebuild_root(q: str) {
         let ck = calc.eval_kind(cctx, q, now_s)
         if ck != CALC_KIND_NONE {
             let val = calc.eval_value(cctx, q, now_s)
-            let klbl = calc.eval_kind_label(ck)
+            let klbl = if ck == CALC_KIND_CURRENCY { calc.fx_status_pill(cctx) } else { calc.eval_kind_label(ck) }
             let rgb = calc.eval_color_rgb(cctx, q)
             row_push(lw, NUI_RITEM_CALC, IK_CALC, ck, "", val, q, klbl, "", rgb)
         }
@@ -1499,6 +1513,46 @@ fn rebuild_schedule(q: str) {
     set_footer("My Schedule", "Join Meeting")
 }
 
+fn fx_refresh_live(silent: i64) {
+    ui.state_set(ST_FX_SILENT, silent)
+    ui.state_set(ST_FX_BOOT, 2)
+    ui.set_loading(ui.state_get(ST_WIN), 1)
+    ui.http_get_async(calc.fx_api_url(), RC_EV_FX_RESP)
+}
+
+fn rebuild_fx_rates(q: str) {
+    let lw = ui.state_get(ST_SPLIT_LIST)
+    let cctx = ui.state_get(ST_CCTX)
+    let base_i = calc.fx_base_idx(cctx)
+    let base_c = calc.fx_code(base_i)
+    let r_base = calc.fx_rate_usd(cctx, base_i)
+    let ql = ui.str_lower(q)
+    let hdr = if calc.fx_is_live(cctx) == 1 {
+        ui.str_concat("Live Exchange Rates · Base ", base_c)
+    } else {
+        ui.str_concat("Offline Reference Rates · Base ", base_c)
+    }
+    row_push(lw, NUI_RITEM_SECTION, IK_SECTION, 0, "", hdr, "", "", "", -1)
+    let cnt = calc.fx_count()
+    var i: i64 = 0
+    while i < cnt {
+        let code = calc.fx_code(i)
+        let nm = calc.fx_name(i)
+        if str.len(ql) == 0 || tools.fuzzy_match(ql, code) > 0 || tools.fuzzy_match(ql, nm) > 0 {
+            let r_cur = calc.fx_rate_usd(cctx, i)
+            let tgt_i = if i == base_i { if base_i == 0 { 1 } else { 0 } } else { base_i }
+            let r_tgt = calc.fx_rate_usd(cctx, tgt_i)
+            let conv = if r_cur > 0.0 { r_tgt / r_cur } else { 0.0 }
+            let acc = ui.str_concat(calc.fmt_fx_num(conv, tgt_i), ui.str_concat(" ", calc.fx_code(tgt_i)))
+            let col = if i == 0 { 0x3B82F6 } else if i == 1 { 0xD94E5C } else if i == 2 { 0x5E6AD2 } else if i == 4 { 0xD9822B } else if i == 5 { 0x1D9A7C } else { 0x464B58 }
+            row_push(lw, NUI_RITEM_ROW, IK_CMD, i, code, nm, "", acc, "", col)
+        }
+        i += 1
+    }
+    let _ = r_base
+    set_footer("Exchange Rates", "Copy Conversion")
+}
+
 fn rebuild_active_view() {
     let v = ui.state_get(ST_CUR_VIEW)
     if view_uses_layout(v) == 3 { return }
@@ -1523,6 +1577,7 @@ fn rebuild_active_view() {
     else if v == VIEW_OUTPUT { rebuild_output() }
     else if v == VIEW_AI_CHAT { rebuild_ai_chat() }
     else if v == VIEW_SCHEDULE { rebuild_schedule(q) }
+    else if v == VIEW_FX_RATES { rebuild_fx_rates(q) }
 
     let sel = ui.state_get(ST_ROW_SEL)
     if sel >= 0 {
@@ -1745,6 +1800,54 @@ fn update_selection_detail() {
             ui.str_state_set(SSTR_CUR_VAL, msg)
             ui.set_text(meta, ui.str_concat("Endpoint: ", ui.str_concat(ep, ui.str_concat("  •  ", tools.text_stats(msg)))))
         }
+    } else if v == VIEW_FX_RATES {
+        let cctx = ui.state_get(ST_CCTX)
+        let now_s = ui.now_unix()
+        let code = calc.fx_code(idx)
+        let nm = calc.fx_name(idx)
+        let base_i = calc.fx_base_idx(cctx)
+        let tgt_i = if idx == base_i { if base_i == 0 { 1 } else { 0 } } else { base_i }
+        let tgt_c = calc.fx_code(tgt_i)
+        let r_src = calc.fx_rate_usd(cctx, idx)
+        let r_tgt = calc.fx_rate_usd(cctx, tgt_i)
+        let rate1 = if r_src > 0.0 { r_tgt / r_src } else { 0.0 }
+        let rev1 = if r_tgt > 0.0 { r_src / r_tgt } else { 0.0 }
+        let is_live = calc.fx_is_live(cctx)
+        let fts = calc.fx_fetched_at(cctx)
+        let pts = calc.fx_provider_at(cctx)
+        let f_iso = if fts > 0 { calc.fmt_utc_iso(cctx, fts) } else { "Not yet synced" }
+        let p_iso = if pts > 0 { calc.fmt_utc_iso(cctx, pts) } else { "Offline reference" }
+        let age_s = if fts > 0 { calc.fx_age_str(now_s, fts) } else { "offline" }
+        let src_s = store.load_fx_source()
+        let prov_lbl = if is_live == 1 { if str.len(src_s) > 0 { src_s } else { "open.er-api.com" } } else { "Offline Reference" }
+        let s1 = calc.fmt_fx_num(rate1, tgt_i)
+        let s10 = calc.fmt_fx_num(rate1 * 10.0, tgt_i)
+        let s100 = calc.fmt_fx_num(rate1 * 100.0, tgt_i)
+        let s1000 = calc.fmt_fx_num(rate1 * 1000.0, tgt_i)
+        let srev = calc.fmt_fx_num(rev1, idx)
+        ui.set_text(ttl, nm)
+        ui.set_text(bdg, if is_live == 1 { "Live FX" } else { "Offline" })
+        ui.set_text(ui.state_get(ST_TOOL_B2), ui.str_concat("Base: ", calc.fx_code(base_i)))
+        ui.fmt_begin()
+        ui.fmt_str("1 "); ui.fmt_str(code); ui.fmt_str(" = "); ui.fmt_str(s1); ui.fmt_str(" "); ui.fmt_str(tgt_c)
+        ui.fmt_str("   ·   10 "); ui.fmt_str(code); ui.fmt_str(" = "); ui.fmt_str(s10); ui.fmt_str(" "); ui.fmt_str(tgt_c)
+        ui.fmt_str("\n100 "); ui.fmt_str(code); ui.fmt_str(" = "); ui.fmt_str(s100); ui.fmt_str(" "); ui.fmt_str(tgt_c)
+        ui.fmt_str("   ·   1,000 "); ui.fmt_str(code); ui.fmt_str(" = "); ui.fmt_str(s1000); ui.fmt_str(" "); ui.fmt_str(tgt_c)
+        ui.fmt_str("\nReverse: 1 "); ui.fmt_str(tgt_c); ui.fmt_str(" = "); ui.fmt_str(srev); ui.fmt_str(" "); ui.fmt_str(code)
+        ui.fmt_str("\n\nCache:    "); ui.fmt_str(if is_live == 1 { "Live (TTL 60m) · " } else { "Offline Fallback · " }); ui.fmt_str(prov_lbl)
+        ui.fmt_str("\nCached:   "); ui.fmt_str(f_iso); ui.fmt_str(" ("); ui.fmt_str(age_s); ui.fmt_str(")")
+        ui.fmt_str("\nProvider: "); ui.fmt_str(p_iso)
+        ui.fmt_str("\n\nTry: $100 · 100美元 · 美元 · 5000日元 · ¥100")
+        let btxt = ui.fmt_end()
+        ui.state_set(ST_IN_SUPPRESS, 1)
+        ui.set_text(body, btxt)
+        ui.state_set(ST_IN_SUPPRESS, 0)
+        ui.str_state_set(SSTR_CUR_VAL, ui.str_concat(s1, ui.str_concat(" ", tgt_c)))
+        if is_live == 1 && fts > 0 {
+            ui.set_text(meta, ui.str_concat("Cached: ", ui.str_concat(f_iso, ui.str_concat(" (", ui.str_concat(age_s, ui.str_concat(")  •  ", prov_lbl))))))
+        } else {
+            ui.set_text(meta, "Offline reference rates  •  Click Refresh Live to sync")
+        }
     }
 }
 
@@ -1775,6 +1878,7 @@ fn execute_builtin_cmd(act: i64) {
     if act == CMD_SCHEDULE { push_view(VIEW_SCHEDULE); return }
     if act == CMD_CREATE_EVENT { push_view(VIEW_FORM_EVENT); return }
     if act == CMD_CREATE_EXT { push_view(VIEW_FORM_EXT); return }
+    if act == CMD_FX_RATES { push_view(VIEW_FX_RATES); return }
     if act == CMD_CONFETTI {
         ui.trigger_confetti(ui.state_get(ST_WIN))
         show_toast(1, "Confetti!")
@@ -1941,6 +2045,9 @@ fn execute_selected(secondary: i64) {
         ui.state_set(ST_TMR_RUN, 1)
         update_focus_detail()
         show_toast(1, ui.str_concat("Started ", ui.str_concat(ui.str_from_i64(idx / 60), "m Focus session")))
+    } else if v == VIEW_FX_RATES {
+        let cv = ui.str_state_get(SSTR_CUR_VAL)
+        if str.len(cv) > 0 { copy_and_notify(cv, ui.str_concat("Copied Rate: ", cv)) }
     } else if v == VIEW_SCRIPTS {
         execute_script_idx(idx)
     } else if v == VIEW_STORE {
@@ -2213,8 +2320,16 @@ fn rebuild_action_panel() {
         pop_push(al, ACT_AI_CLEAR, "@broom", "Clear AI Chat History", "", 0xF87171, fq)
     } else if v == VIEW_EMOJI {
         pop_push(al, ACT_RUN_SECONDARY, "@hash", "Copy Unicode Codepoint", "⌘ ↵", 0x6366F1, fq)
+    } else if v == VIEW_FX_RATES {
+        pop_push(al, ACT_FX_REFRESH, "@globe", "Refresh Live Exchange Rates", "", 0x3B82F6, fq)
     } else {
         pop_push(al, ACT_COPY_VAL, "@copy", "Copy Primary Value", "⌘ ⇧ C", 0x9CA3AF, fq)
+        if v == VIEW_ROOT {
+            let sel = ui.state_get(ST_ROW_SEL)
+            if sel >= 0 && ui.arr_get(ui.state_get(ST_ROW_KIND), sel) == IK_CALC && ui.arr_get(ui.state_get(ST_ROW_IDX), sel) == CALC_KIND_CURRENCY {
+                pop_push(al, ACT_FX_REFRESH, "@globe", "Refresh Live Exchange Rates", "", 0x3B82F6, fq)
+            }
+        }
     }
     pop_push(al, ACT_TOGGLE_THEME, "@theme", "Toggle Dark / Light Mode", "", 0x6366F1, fq)
     pop_push(al, ACT_CONFETTI, "@party", "Trigger Confetti", "", 0xFB7185, fq)
@@ -2291,6 +2406,8 @@ fn run_popover_action(idx: i64) {
         store.save_ai_chat(ui.state_get(ST_AI_ROLE), ui.state_get(ST_AI_MSG), 0)
         show_toast(1, "Cleared AI Chat history")
         rebuild_active_view()
+    } else if aid == ACT_FX_REFRESH {
+        fx_refresh_live(0)
     } else if aid == ACT_TOGGLE_THEME { toggle_theme() }
     else if aid == ACT_CONFETTI { ui.trigger_confetti(ui.state_get(ST_WIN)); show_toast(1, "Confetti!") }
     else if aid == ACT_OPEN_PREFS { push_view(VIEW_PREFS) }
@@ -2324,8 +2441,46 @@ pub fn on_event(ev_id: i64, wid: i64, val: i64) {
         return
     }
 
-    // 1-Second Real OS Timer: Pomodoro + Toast Auto-Dismiss + Live OS Clipboard Watcher
+    // Async Live Exchange Rate HTTP Response (Native + Web Wasm32!)
+    if ev_id == RC_EV_FX_RESP {
+        ui.set_loading(ui.state_get(ST_WIN), 0)
+        let silent = ui.state_get(ST_FX_SILENT)
+        let body = ui.http_last_resp()
+        let cctx = ui.state_get(ST_CCTX)
+        let parsed = calc.fx_parse_and_load_json(cctx, body, ui.now_unix())
+        if parsed > 0 {
+            ui.state_set(ST_FX_BOOT, 1)
+            store.save_fx_cache(calc.fx_serialize_cache(cctx), calc.fx_fetched_at(cctx), calc.fx_provider_at(cctx), "open.er-api.com")
+            rebuild_active_view()
+            if silent == 0 {
+                show_toast(0, ui.str_concat("Live FX updated (", ui.str_concat(ui.str_from_i64(parsed), " currencies)")))
+            }
+        } else {
+            ui.state_set(ST_FX_BOOT, 3)
+            if silent == 0 {
+                show_toast(2, "FX sync failed — using cached/offline rates")
+            }
+        }
+        return
+    }
+
+    // 1-Second Real OS Timer: Pomodoro + Toast Auto-Dismiss + Live FX TTL Refresh + OS Clipboard Watcher
     if ev_id == RC_EV_TICK {
+        let fxb = ui.state_get(ST_FX_BOOT)
+        if ui.is_headless() == 0 && (fxb == 0 || fxb == 1) {
+            let cctx = ui.state_get(ST_CCTX)
+            let fts = calc.fx_fetched_at(cctx)
+            let age = ui.now_unix() - fts
+            let stale = if fts <= 0 || age >= calc.fx_ttl_secs() { 1 } else { 0 }
+            if fxb == 0 {
+                ui.state_set(ST_FX_BOOT, 1)
+                if calc.fx_is_live(cctx) == 0 || stale == 1 {
+                    fx_refresh_live(1)
+                }
+            } else if calc.fx_is_live(cctx) == 1 && stale == 1 {
+                fx_refresh_live(1)
+            }
+        }
         let tt = ui.state_get(ST_TOAST_TICKS)
         if tt > 0 {
             if tt == 1 { clear_toast() }
@@ -2530,12 +2685,26 @@ pub fn on_event(ev_id: i64, wid: i64, val: i64) {
             let q = ui.get_text(ui.state_get(ST_SEARCH))
             if str.len(q) > 0 { ai_send_prompt(q) }
             else { show_toast(3, "Type a prompt in the search bar above") }
+        } else if v == VIEW_FX_RATES {
+            fx_refresh_live(0)
         }
         return
     }
     if ev_id == RC_EV_TOOL_BTN2 {
         let v = ui.state_get(ST_CUR_VIEW)
         if v == VIEW_AI_CHAT { push_view(VIEW_FORM_AI_CFG); return }
+        if v == VIEW_FX_RATES {
+            let cctx = ui.state_get(ST_CCTX)
+            let cur_b = calc.fx_base_idx(cctx)
+            let next_b = if cur_b == 1 { 0 } else if cur_b == 0 { 2 } else if cur_b == 2 { 4 } else if cur_b == 4 { 5 } else if cur_b == 5 { 3 } else { 1 }
+            calc.fx_set_base_idx(cctx, next_b)
+            let bc = calc.fx_code(next_b)
+            store.pref_set_str("fx_base", bc)
+            ui.set_text(ui.state_get(ST_TOOL_B2), ui.str_concat("Base: ", bc))
+            rebuild_active_view()
+            show_toast(1, ui.str_concat("Default FX base currency: ", bc))
+            return
+        }
         if v == VIEW_DEV_TOOLS {
             let mode = ui.state_get(ST_DEV_MODE)
             let smp = dev_sample_input(mode)
@@ -2568,6 +2737,9 @@ pub fn on_event(ev_id: i64, wid: i64, val: i64) {
             ui.state_set(ST_TMR_TOT, ui.state_get(ST_TMR_TOT) + 300)
             update_focus_detail()
             show_toast(1, "Added 5 minutes")
+        } else if v == VIEW_FX_RATES {
+            let cv = ui.str_state_get(SSTR_CUR_VAL)
+            copy_and_notify(if str.len(cv) > 0 { cv } else { ui.get_text(ui.state_get(ST_DET_BODY)) }, ui.str_concat("Copied Rate: ", cv))
         } else {
             copy_and_notify(ui.get_text(ui.state_get(ST_DET_BODY)), "Copied to clipboard")
         }
@@ -2624,7 +2796,15 @@ pub fn build_app() -> i64 {
     while ss <= 6 { let _ = ui.str_state_new(""); ss += 1 }
 
     ui.state_set(ST_WIN, win)
-    ui.state_set(ST_CCTX, calc.new_ctx())
+    let cctx = calc.new_ctx()
+    calc.fx_set_base_code(cctx, store.pref_get_str("fx_base", "CNY"))
+    let fx_blob = store.load_fx_rates()
+    let fx_ts = store.load_fx_fetched_at()
+    let fx_pts = store.load_fx_provider_at()
+    if str.len(fx_blob) > 0 && fx_ts > 0 {
+        let _ = calc.fx_load_cache(cctx, fx_blob, fx_ts, fx_pts)
+    }
+    ui.state_set(ST_CCTX, cctx)
     ui.state_set(ST_TCTX, tools.new_ctx())
     ui.state_set(ST_EMOJI_H, emoji.new_catalog())
     ui.state_set(ST_EMOJI_OUT, ui.arr_new(128))
@@ -2721,6 +2901,7 @@ pub fn build_app() -> i64 {
     reg_cmd("System Commands", "Lock, Sleep, Volume, Trash, IP, DNS", "system lock sleep volume mute trash ip", "@sliders", 0x464B58, CMD_SYSTEM, "sy")
     reg_cmd("Kill Process", "Search & terminate running OS processes", "kill process pid activity monitor ps", "@kill", 0xD94E5C, CMD_KILL_PROC, "kp")
     reg_cmd("Calculator History", "Browse persisted calculation results", "calculator history math results", "@calc", 0x1D9A7C, CMD_CALC_HIST, "ch")
+    reg_cmd("Exchange Rates", "Live FX rates, timestamped cache & converter", "fx currency exchange rate usd cny rmb 汇率 美元 人民币", "@globe", 0x3B82F6, CMD_FX_RATES, "fx")
     reg_cmd("Focus Timer", "Pomodoro countdown synced to menu bar", "focus timer pomodoro break work", "@timer", 0xD9822B, CMD_FOCUS, "fc")
     reg_cmd("Confetti", "Launch particle confetti celebration", "confetti celebrate party animation", "@party", 0xD94E5C, CMD_CONFETTI, "cf")
     reg_cmd("Create Snippet", "Add new persistent dynamic snippet", "create new snippet add", "@plus", 0x1D9A7C, CMD_CREATE_SNIP, "")

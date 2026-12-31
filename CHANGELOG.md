@@ -4,6 +4,38 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.20.0] - 2027-01-01
+
+### Summary — **IchorCast**: Real-Time Exchange Rates (`open.er-api.com`), Timestamped Persistent Cache & Natural Chinese/Symbol Currency Conversion
+
+Added end-to-end live foreign exchange rates with persisted update timestamps and natural bilingual currency parsing across macOS AppKit, Linux GTK3, Windows 11 Win32, and WebAssembly (Native Browser DOM):
+
+- **Cross-Platform Async Live FX Fetch ([`std/nui.ichor`](std/nui.ichor), [`std/nui.wasm32.ichor`](std/nui.wasm32.ichor), [`ui/web_pack.ichor`](ui/web_pack.ichor))**:
+  - Added portable `NUI_EV_HTTP`, `ui.http_get_async(url, ev_id)`, `ui.http_last_resp()`, and `ui.is_headless()` across Native and Wasm32 (`WOP_HTTP_GET = 34` backed by non-blocking browser `fetch()` on Web; `curl` on macOS/Linux; `curl.exe` on Windows 11).
+  - Fetches real-time USD-base exchange rates directly from `https://open.er-api.com/v6/latest/USD` (CORS-open, zero API key) covering **26 world fiat currencies** (`USD`, `CNY`, `EUR`, `GBP`, `JPY`, `HKD`, `KRW`, `CAD`, `AUD`, `CHF`, `SGD`, `TWD`, `INR`, `THB`, `MYR`, `VND`, `NZD`, `MXN`, `BRL`, `SEK`, `NOK`, `RUB`, `AED`, `SAR`, `PHP`, `TRY`) plus `BTC`/`ETH`.
+- **Timestamped Persistent Cache with 60-Minute TTL & Honest Offline Fallback ([`raycast/store.ichor`](raycast/store.ichor), [`raycast/calc.ichor`](raycast/calc.ichor), [`raycast/app.ichor`](raycast/app.ichor))**:
+  - Persists serialized fixed-point micro-rates (`fx:rates`), local cache timestamp (`fx:fetched_at`), upstream provider update timestamp (`fx:provider_at`), source (`fx:source`), and user default target currency (`pref:fx_base`, defaulting to `CNY`) in SQLite3 WAL (`~/.ichorcast/ichorcast.db`), Windows UTF-8 KV (`%USERPROFILE%\.ichorcast\kv.dat`), and Web `localStorage` (`ichorcast:fx:*`).
+  - Hydrates immediately on launch from persisted cache, auto-refreshes asynchronously on startup and after the 60-minute TTL (`FX_TTL_SECS = 3600`) when non-headless, and displays honest `"FX · MM-DD HH:MM UTC"` live timestamps vs `"FX · Offline Ref"` when unsynced (never misrepresenting static fallback rates as live).
+- **Natural Bilingual Currency Parsing & Dedicated `Exchange Rates` Split View ([`raycast/calc.ichor`](raycast/calc.ichor), [`raycast/app.ichor`](raycast/app.ichor), [`ui/backend_macos.ichor`](ui/backend_macos.ichor))**:
+  - Supports natural inputs directly in the root search bar: `$100`, `100美元`, `美元` (implicit `1 USD`), `100 usd`, `100美元换人民币`, `100 usd to cny`, `€50`, `5000日元`, `¥100`, and `100人民币` (automatically reverses to `USD` when the input currency matches the default target `CNY`).
+  - Dynamically sizes the macOS Hero Calculator Card timestamp pill (`lp_pill`) so `"FX · MM-DD HH:MM UTC"` renders without truncation.
+  - Added the dedicated **`Exchange Rates`** split view (`fx` alias) showing all 26 live currency rows, quick multi-amount conversion table, exact `Cached` / `Provider` UTC timestamps + relative age, `Refresh Live` / `Base: CNY` / `Copy Rate` toolbar controls, and `⌘K` `Refresh Live Exchange Rates`.
+- **Verification**:
+  - Added `15` new assertions in [`tests/raycast_test.ichor`](tests/raycast_test.ichor) covering `open.er-api.com` JSON parsing, `fx:fetched_at`/`fx:provider_at` persistence & reload into a fresh context, natural Chinese/symbol/reverse queries, status pill UTC formatting, and the `Exchange Rates` split view (`VIEW_FX_RATES`).
+  - Verified on macOS ARM64 (`hq`: real AppKit + SQLite WAL double-run + `codesign -v`), Windows 11 x64 (`xiaomi-gpu`: real Win32 + headless double-run + `curl.exe` live FX + cross-host bit-identical SHA-256 vs macOS build), and Web Wasm32 (`Node 94821` + headless Chromium Playwright live `open.er-api.com` fetch, `localStorage` timestamp verification, offline-reload cache hydration, and `0` console/page errors).
+
+### Verified Cross-Host Bit-Identical `IchorCast v0.20.0` Binaries
+
+```text
+982f0f3dbf34ca79ef0e4154af0bc1b9dc96ac72bea61a88bdb55811a3f1432d  ichorcast-0.20.0-darwin-arm64      (974,951 B)
+40a0b86b838791b026656a0fd27ec00f50cf8fc3568e2d1e84f0cdf7a0f7390b  ichorcast-0.20.0-linux-x64         (998,496 B)
+65ceaf439afc252a4124bbc768d08d83c256fb95aaa51abbd21ee91400873fa7  ichorcast-0.20.0-linux-arm64       (986,184 B)
+e8d5d3ba56a70021272ac7c76b12c35da8a9f0f9434388949fa7e15ab6627b37  ichorcast-0.20.0-windows-x64.exe (1,174,016 B)
+9c87ab83f9c6859b5be1456d1b943b47f86098cc8a1a2cc0c600775388741b90  ichorcast.wasm                     (160,481 B)
+```
+
+---
+
 ## [0.19.1] - 2027-01-01
 
 ### Summary — `std.nui`: One Layout Pass per Event, and Compact Mode No Longer Crashes IchorCast on macOS
