@@ -92,6 +92,7 @@ const OK_GEN: i64    = 15
 const OK_MAP: i64    = 16
 const OK_SET: i64    = 17
 const OK_ABUF: i64   = 18
+const OK_TA: i64     = 19
 
 // Property Descriptor Attribute Bits
 const PA_W: i64 = 1   // writable
@@ -287,6 +288,31 @@ const NF_PROM_THR_VAL: i64 = 378
 const NF_AGEN_CONT_FUL: i64 = 379
 const NF_AGEN_CONT_REJ: i64 = 380
 const NF_HOST_CALL: i64 = 381
+const NF_DSP_CALL: i64 = 382
+const NF_TA_CTOR: i64 = 383
+const NF_TA_FROM: i64 = 384
+const NF_TA_OF: i64 = 385
+const NF_TA_SET: i64 = 386
+const NF_TA_FILL: i64 = 387
+const NF_TA_SUBARRAY: i64 = 388
+const NF_TA_SLICE: i64 = 389
+const NF_TA_COPYWITHIN: i64 = 390
+const NF_TA_MAP: i64 = 391
+const NF_TA_FILTER: i64 = 392
+const NF_TA_EVERY: i64 = 393
+const NF_TA_SOME: i64 = 394
+const NF_TA_FOREACH: i64 = 395
+const NF_TA_REDUCE: i64 = 396
+const NF_TA_FIND: i64 = 397
+const NF_TA_INDEXOF: i64 = 398
+const NF_TA_INCLUDES: i64 = 399
+const NF_TA_JOIN: i64 = 400
+const NF_TA_REVERSE: i64 = 401
+const NF_TA_AT: i64 = 402
+const NF_TA_FINDINDEX: i64 = 403
+const NF_TA_SORT: i64 = 404
+const NF_TA_REDUCERIGHT: i64 = 405
+const NF_TA_GETTER: i64 = 406
 
 pub struct VmVal {
     tag: i64,
@@ -327,6 +353,11 @@ static mut HP_HT_PID: Vec = 0 // >=0 = pid, -2 = tombstone
 
 // Shared Array.prototype.values native function (avoids per-call make_native_fn!)
 static mut OID_ARR_VALUES_FN: i64 = -1
+
+// Dense native TypedArray backing store (zero per-element property allocations!)
+static mut TA_DATA: Vec[f64] = 0
+static mut OID_TA_PROTOS: Vec = 0
+static mut OID_TA_CTORS: Vec = 0
 
 // Per-function AST metadata cache (0=unscanned, bit0=uses_args_or_eval, bit1=has_decls)
 static mut FN_META_GEN: i64 = 1
@@ -535,6 +566,23 @@ static mut RAW_SEP: str = ""
 static mut ARR_THIS_KEY: str = ""
 static mut OID_TA_PROTO: i64 = -1
 
+// Uniform Partitioned Radix-2 FFT Convolver Arenas (zero extra latency, O(N log N))
+static mut CV_B: Vec = 0
+static mut CV_K: Vec = 0
+static mut CV_HEAD: Vec = 0
+static mut CV_HOFF: Vec = 0
+static mut CV_HNZ_OFF: Vec = 0
+static mut CV_XOFF: Vec = 0
+static mut CV_XNZ_OFF: Vec = 0
+static mut CV_OVOFF: Vec = 0
+static mut CV_H_RE: Vec[f64] = 0
+static mut CV_H_IM: Vec[f64] = 0
+static mut CV_H_NZ: Vec = 0
+static mut CV_X_RE: Vec[f64] = 0
+static mut CV_X_IM: Vec[f64] = 0
+static mut CV_X_NZ: Vec = 0
+static mut CV_OV: Vec[f64] = 0
+
 // Value Constructors
 fn v_undef() -> VmVal { VmVal { tag: VT_UNDEF, num: 0.0, s: "", id: 0 } }
 fn v_null() -> VmVal  { VmVal { tag: VT_NULL, num: 0.0, s: "", id: 0 } }
@@ -664,6 +712,11 @@ fn collect_own_keys_ordered(oid: i64, enum_only: i64) -> StrVec {
         let u = js_stdlib.utf8_to_u16(HO_PRIM_S.get(oid))
         var i: i64 = 0
         while i < u.len() { idx_vals.push(i); i += 1 }
+    }
+    if HO_KIND[oid] == OK_TA {
+        let tl = HO_AUX[oid]
+        var i: i64 = 0
+        while i < tl { idx_vals.push(i); i += 1 }
     }
     var p = HO_PHEAD[oid]
     while p >= 0 {
@@ -923,6 +976,10 @@ fn delete_own_prop(oid: i64, key: str) -> i64 {
         if idx >= 0 && idx < js_stdlib.utf8_to_u16(HO_PRIM_S.get(oid)).len() { return 0 }
     }
     if HO_KIND[oid] == OK_ARR && str.eq(key, "length") == 1 { return 0 }
+    if HO_KIND[oid] == OK_TA {
+        let idx = parse_arr_idx(key)
+        if idx >= 0 && idx < HO_AUX[oid] { return 0 }
+    }
     var prev: i64 = -1
     var p = HO_PHEAD[oid]
     while p >= 0 {
@@ -966,6 +1023,10 @@ fn obj_has_own(oid: i64, key: str) -> i64 {
         if str.eq(key, "length") == 1 { return 1 }
         let idx = parse_arr_idx(key)
         if idx >= 0 && idx < js_stdlib.utf8_to_u16(HO_PRIM_S.get(oid)).len() { return 1 }
+    }
+    if HO_KIND[oid] == OK_TA {
+        let idx = parse_arr_idx(key)
+        if idx >= 0 && idx < HO_AUX[oid] { return 1 }
     }
     if find_own_prop(oid, key) >= 0 { return 1 }
     0
@@ -1013,6 +1074,13 @@ fn obj_get(oid: i64, key: str, receiver: VmVal) -> VmVal {
         }
         if HO_KIND[cur] == OK_ARR && str.eq(key, "length") == 1 {
             return v_num(HO_AUX[cur] as f64)
+        }
+        if HO_KIND[cur] == OK_TA {
+            let idx = parse_arr_idx(key)
+            if idx >= 0 {
+                if idx < HO_AUX[cur] { return v_num(TA_DATA[HO_ENV[cur] + idx]) }
+                return v_undef()
+            }
         }
         if HO_KIND[cur] == OK_STR {
             if str.eq(key, "length") == 1 {
@@ -1069,6 +1137,17 @@ fn obj_set(oid: i64, key: str, val: VmVal, strict: i64) -> i64 {
         }
         if u32 < HO_AUX[oid] { arr_truncate(oid, u32) } else { HO_AUX[oid] = u32 }
         return 1
+    }
+    if HO_KIND[oid] == OK_TA {
+        let idx = parse_arr_idx(key)
+        if idx >= 0 {
+            let nv = to_number(val)
+            if VM_FLOW == FL_THROW { return 0 }
+            if idx < HO_AUX[oid] {
+                TA_DATA[HO_ENV[oid] + idx] = ta_clamp(HO_PRIM_I[oid], nv)
+            }
+            return 1
+        }
     }
     // Check own property first
     let own = find_own_prop(oid, key)
@@ -2127,13 +2206,13 @@ fn bind_pattern(pat: i64, val: VmVal, eid: i64, is_decl: i64) {
                 var ki: i64 = 0
                 while ki < ks.len() && VM_FLOW == FL_NONE {
                     let pk = ks.get(ki)
-                    if excl.contains(pk) == 0 { obj_def_data(ro, pk, obj_get(oid, pk, v_obj(oid)), PA_ALL) }
+                    if excl.has(pk) == 0 { obj_def_data(ro, pk, obj_get(oid, pk, v_obj(oid)), PA_ALL) }
                     ki += 1
                 }
                 var p = HO_PHEAD[oid]
                 while p >= 0 && VM_FLOW == FL_NONE {
                     let pk = HP_KEY.get(p)
-                    if is_sym_key(pk) == 1 && (HP_ATTR[p] & PA_E) != 0 && excl.contains(pk) == 0 {
+                    if is_sym_key(pk) == 1 && (HP_ATTR[p] & PA_E) != 0 && excl.has(pk) == 0 {
                         obj_def_data(ro, pk, obj_get(oid, pk, v_obj(oid)), PA_ALL)
                     }
                     p = HP_NEXT[p]
@@ -2146,7 +2225,7 @@ fn bind_pattern(pat: i64, val: VmVal, eid: i64, is_decl: i64) {
                 let kv = eval_expr(js_ast.nb(pr), eid); if VM_FLOW != FL_NONE { return }
                 pk = to_prop_key(kv); if VM_FLOW != FL_NONE { return }
             }
-            excl.insert(pk, 1)
+            excl.set(pk, 1)
             let pv = obj_get(oid, pk, v_obj(oid))
             if VM_FLOW != FL_NONE { return }
             bind_pattern(js_ast.nc(pr), pv, eid, is_decl)
@@ -2877,7 +2956,7 @@ fn eval_stmt(id: i64, eid: i64) -> VmVal {
                     var ki: i64 = 0
                     while ki < ks.len() {
                         let pk = ks.get(ki)
-                        if seen.contains(pk) == 0 { seen.insert(pk, 1); vals_s.push(pk) }
+                        if seen.has(pk) == 0 { seen.set(pk, 1); vals_s.push(pk) }
                         ki += 1
                     }
                     // Also mark non-enumerable keys as seen so shadowed proto props are skipped
@@ -2885,7 +2964,7 @@ fn eval_stmt(id: i64, eid: i64) -> VmVal {
                         var p = HO_PHEAD[cur]
                         while p >= 0 {
                             let pk = HP_KEY.get(p)
-                            if is_internal_key(pk) == 0 && seen.contains(pk) == 0 { seen.insert(pk, 1) }
+                            if is_internal_key(pk) == 0 && seen.has(pk) == 0 { seen.set(pk, 1) }
                             p = HP_NEXT[p]
                         }
                     }
@@ -3854,6 +3933,15 @@ fn eval_expr(id: i64, eid: i64) -> VmVal {
                 var key = js_ast.nstr(lhs)
                 if js_ast.nc(lhs) == 1 {
                     let kv = eval_expr(js_ast.nb(lhs), eid); if VM_FLOW != FL_NONE { return v_undef() }
+                    if ov.tag == VT_OBJ && HO_KIND[ov.id] == OK_TA && kv.tag == VT_NUM {
+                        let rv = eval_expr(rhs, eid); if VM_FLOW != FL_NONE { return v_undef() }
+                        let nv = to_number(rv); if VM_FLOW != FL_NONE { return v_undef() }
+                        let idx = kv.num as i64
+                        if (idx as f64) == kv.num && idx >= 0 && idx < HO_AUX[ov.id] {
+                            TA_DATA[HO_ENV[ov.id] + idx] = ta_clamp(HO_PRIM_I[ov.id], nv)
+                        }
+                        return rv
+                    }
                     key = to_prop_key(kv); if VM_FLOW != FL_NONE { return v_undef() }
                 }
                 let rv = eval_expr(rhs, eid); if VM_FLOW != FL_NONE { return v_undef() }
@@ -3967,6 +4055,13 @@ fn eval_expr(id: i64, eid: i64) -> VmVal {
         var key = js_ast.nstr(id)
         if js_ast.nc(id) == 1 {
             let kv = eval_expr(js_ast.nb(id), eid); if VM_FLOW != FL_NONE { return v_undef() }
+            if ov.tag == VT_OBJ && HO_KIND[ov.id] == OK_TA && kv.tag == VT_NUM {
+                let idx = kv.num as i64
+                if (idx as f64) == kv.num && idx >= 0 && idx < HO_AUX[ov.id] {
+                    return v_num(TA_DATA[HO_ENV[ov.id] + idx])
+                }
+                return v_undef()
+            }
             key = to_prop_key(kv); if VM_FLOW != FL_NONE { return v_undef() }
         } else if str.len(key) > 0 && str.byte_at(key, 0) == 35 {
             if ov.tag != VT_OBJ { return throw_err(1, str.concat("Cannot read private member ", key)) }
@@ -4283,9 +4378,9 @@ fn j_read_val(depth: i64) -> VmVal {
             let val = j_read_val(depth + 1); if JP_JERR == 1 { return v_undef() }
             let rtag = str.concat(str.from_i64(o), str.concat(RAW_SEP, key))
             if str.len(JP_LAST_RAW) > 0 {
-                JP_RAW_MAP.insert(rtag, JP_RAW_SRC.len() + 1); JP_RAW_SRC.push(JP_LAST_RAW)
+                JP_RAW_MAP.set(rtag, JP_RAW_SRC.len() + 1); JP_RAW_SRC.push(JP_LAST_RAW)
             } else {
-                JP_RAW_MAP.insert(rtag, 0)
+                JP_RAW_MAP.set(rtag, 0)
             }
             obj_def_data(o, key, val, PA_ALL)
             j_ws()
@@ -4305,9 +4400,9 @@ fn j_read_val(depth: i64) -> VmVal {
             let ks = str.from_i64(idx)
             let rtag = str.concat(str.from_i64(arr), str.concat(RAW_SEP, ks))
             if str.len(JP_LAST_RAW) > 0 {
-                JP_RAW_MAP.insert(rtag, JP_RAW_SRC.len() + 1); JP_RAW_SRC.push(JP_LAST_RAW)
+                JP_RAW_MAP.set(rtag, JP_RAW_SRC.len() + 1); JP_RAW_SRC.push(JP_LAST_RAW)
             } else {
-                JP_RAW_MAP.insert(rtag, 0)
+                JP_RAW_MAP.set(rtag, 0)
             }
             let _ = obj_set(arr, ks, val, 0); idx += 1
             j_ws()
@@ -4406,8 +4501,8 @@ fn json_revive(holder: i64, name: str, reviver: VmVal) -> VmVal {
         }
     } else {
         let rtag = str.concat(str.from_i64(holder), str.concat(RAW_SEP, name))
-        if JP_RAW_MAP.contains(rtag) == 1 {
-            let ri = JP_RAW_MAP.get_or(rtag, 0)
+        if JP_RAW_MAP.has(rtag) == 1 {
+            let ri = JP_RAW_MAP.get(rtag)
             if ri > 0 { obj_def_data(ctx, "source", v_str(JP_RAW_SRC.get(ri - 1)), PA_ALL) }
         }
     }
@@ -6264,6 +6359,8 @@ fn dispatch_native(nfid: i64, fn_oid: i64, this_arg: VmVal, at: Vec, an: Vec[f64
         if ok == OK_ARGS   { return v_str("[object Arguments]") }
         if ok == OK_SYM    { return v_str("[object Symbol]") }
         if ok == OK_BIGINT { return v_str("[object BigInt]") }
+        if ok == OK_ABUF   { return v_str("[object ArrayBuffer]") }
+        if ok == OK_TA     { return v_str(str.concat("[object ", str.concat(ta_name(HO_PRIM_I[oid]), "]"))) }
         return v_str("[object Object]")
     }
     if nfid == NF_OBJ_P_VALOF { let oid = to_object(this_arg); if VM_FLOW == FL_THROW { return v_undef() }; return v_obj(oid) }
@@ -6583,7 +6680,7 @@ fn dispatch_native(nfid: i64, fn_oid: i64, this_arg: VmVal, at: Vec, an: Vec[f64
             let root = alloc_obj(OK_OBJ, OID_OBJ_PROTO)
             if str.len(root_raw) > 0 {
                 let rtag = str.concat(str.from_i64(root), RAW_SEP)
-                JP_RAW_MAP.insert(rtag, JP_RAW_SRC.len() + 1); JP_RAW_SRC.push(root_raw)
+                JP_RAW_MAP.set(rtag, JP_RAW_SRC.len() + 1); JP_RAW_SRC.push(root_raw)
             }
             obj_def_data(root, "", v, PA_ALL)
             return json_revive(root, "", a1)
@@ -6634,7 +6731,7 @@ fn dispatch_native(nfid: i64, fn_oid: i64, this_arg: VmVal, at: Vec, an: Vec[f64
                     else if ev.tag == VT_OBJ && (HO_KIND[ev.id] == OK_STR || HO_KIND[ev.id] == OK_NUM) {
                         item = to_string_val(ev); if VM_FLOW == FL_THROW { return v_undef() }; ok = 1
                     }
-                    if ok == 1 && seen.contains(item) == 0 { seen.insert(item, 1); plist.push(item) }
+                    if ok == 1 && seen.has(item) == 0 { seen.set(item, 1); plist.push(item) }
                     i += 1
                 }
             }
@@ -6839,8 +6936,8 @@ fn dispatch_native(nfid: i64, fn_oid: i64, this_arg: VmVal, at: Vec, an: Vec[f64
     }
     if nfid == NF_SYM_FOR {
         let k = to_string_val(a0); if VM_FLOW == FL_THROW { return v_undef() }
-        if SYM_REG.contains(k) == 1 { return v_sym(SYM_REG.get_or(k, 0)) }
-        let sid = alloc_sym(k); SYM_REG.insert(k, sid); return v_sym(sid)
+        if SYM_REG.has(k) == 1 { return v_sym(SYM_REG.get(k)) }
+        let sid = alloc_sym(k); SYM_REG.set(k, sid); return v_sym(sid)
     }
     if nfid == NF_SYM_TOSTR {
         if this_arg.tag == VT_SYM { return v_str(str.concat("Symbol(", str.concat(this_arg.s, ")"))) }
@@ -7567,16 +7664,40 @@ fn dispatch_native(nfid: i64, fn_oid: i64, this_arg: VmVal, at: Vec, an: Vec[f64
         if bl_f < 0.0 || bl_f > 2147483647.0 { return throw_err(3, "Invalid array buffer length") }
         let ab = alloc_obj(OK_ABUF, OID_ABUF_PROTO)
         HO_AUX[ab] = bl_f as i64
-        obj_def_data(ab, "byteLength", v_num(bl_f), PA_NONE)
+        HO_ENV[ab] = -1
+        HO_PRIM_I[ab] = 0
+        HO_CLS_AST[ab] = 0
         return v_obj(ab)
     }
-    if nfid == NF_ABUF_ISVIEW { return v_bool(0) }
-    if nfid == NF_ABUF_ISVIEW + 1 { // TypedArray.prototype get byteLength / length / byteOffset
+    if nfid == NF_ABUF_ISVIEW {
+        if a0.tag == VT_OBJ && HO_KIND[a0.id] == OK_TA { return v_bool(1) }
+        return v_bool(0)
+    }
+    if nfid == NF_TA_GETTER { // TypedArray / ArrayBuffer prototype getters
         if this_arg.tag != VT_OBJ { return throw_err(1, "TypedArray getter requires object") }
+        let oid = this_arg.id
         let kind = HO_AUX[fn_oid]
-        if kind == 0 { return v_num(HO_AUX[this_arg.id] as f64) } // byteLength / length
-        if kind == 1 { return v_num(0.0) } // byteOffset
-        let ab = alloc_obj(OK_ABUF, OID_ABUF_PROTO); HO_AUX[ab] = HO_AUX[this_arg.id]; return v_obj(ab)
+        if HO_KIND[oid] == OK_ABUF {
+            if HO_PRIM_I[oid] == 1 { return v_num(0.0) }
+            return v_num(HO_AUX[oid] as f64)
+        }
+        if HO_KIND[oid] == OK_TA {
+            let ab = HO_CLS_ENV[oid]
+            let det = if ab >= 0 && HO_PRIM_I[ab] == 1 { 1 } else { 0 }
+            if kind == 0 { return v_num(if det == 1 { 0.0 } else { HO_AUX[oid] as f64 }) } // length
+            if kind == 3 { return v_num(if det == 1 { 0.0 } else { (HO_AUX[oid] * HO_CLS_AST[oid]) as f64 }) } // byteLength
+            if kind == 1 { return v_num(if det == 1 { 0.0 } else { HO_HOME_OBJ[oid] as f64 }) } // byteOffset
+            return v_obj(ta_ensure_ab(oid)) // buffer
+        }
+        if kind == 0 || kind == 3 { return v_num(HO_AUX[oid] as f64) }
+        if kind == 1 { return v_num(0.0) }
+        let ab = alloc_obj(OK_ABUF, OID_ABUF_PROTO); HO_AUX[ab] = HO_AUX[oid]; HO_ENV[ab] = -1; return v_obj(ab)
+    }
+    if nfid >= NF_TA_CTOR && nfid <= NF_TA_REDUCERIGHT {
+        return dispatch_ta_native(nfid, fn_oid, this_arg, at, an, asv, ai, is_new)
+    }
+    if nfid == NF_DSP_CALL {
+        return dispatch_dsp_native(at, an, asv, ai)
     }
     // Built-in Iterator.next() for String, Array, Map & Set iterators
     if nfid == NF_ITER_NEXT {
@@ -7609,6 +7730,25 @@ fn dispatch_native(nfid: i64, fn_oid: i64, this_arg: VmVal, at: Vec, an: Vec[f64
             return v_obj(res)
         }
         let tgt = HO_ENV[it]
+        if HO_KIND[tgt] == OK_TA {
+            let tlen = HO_AUX[tgt]
+            if idx >= tlen {
+                obj_def_data(res, "value", v_undef(), PA_ALL); obj_def_data(res, "done", v_bool(1), PA_ALL); return v_obj(res)
+            }
+            HO_PRIM_I[it] = idx + 1
+            if kind == 2 {
+                obj_def_data(res, "value", v_num(TA_DATA[HO_ENV[tgt] + idx]), PA_ALL)
+            } else if kind == 3 {
+                obj_def_data(res, "value", v_num(idx as f64), PA_ALL)
+            } else {
+                let pair = new_array(2)
+                obj_def_data(pair, "0", v_num(idx as f64), PA_ALL)
+                obj_def_data(pair, "1", v_num(TA_DATA[HO_ENV[tgt] + idx]), PA_ALL)
+                obj_def_data(res, "value", v_obj(pair), PA_ALL)
+            }
+            obj_def_data(res, "done", v_bool(0), PA_ALL)
+            return v_obj(res)
+        }
         let tlen = js_stdlib.js_to_integer_or_inf(to_number(obj_get(tgt, "length", v_obj(tgt)))) as i64
         if idx >= tlen {
             obj_def_data(res, "value", v_undef(), PA_ALL); obj_def_data(res, "done", v_bool(1), PA_ALL); return v_obj(res)
@@ -7626,6 +7766,1387 @@ fn dispatch_native(nfid: i64, fn_oid: i64, this_arg: VmVal, at: Vec, an: Vec[f64
         }
         obj_def_data(res, "done", v_bool(0), PA_ALL)
         return v_obj(res)
+    }
+    v_undef()
+}
+
+// ===========================================================================
+// Native Dense TypedArray Engine & Pure-Ichor WebAudio DSP Kernels
+// ===========================================================================
+fn ta_bpe(k: i64) -> i64 {
+    if k == 0 || k == 1 || k == 2 { return 1 }
+    if k == 3 || k == 4 { return 2 }
+    if k == 5 || k == 6 || k == 7 { return 4 }
+    8
+}
+
+fn ta_name(k: i64) -> str {
+    if k == 0 { return "Int8Array" }
+    if k == 1 { return "Uint8Array" }
+    if k == 2 { return "Uint8ClampedArray" }
+    if k == 3 { return "Int16Array" }
+    if k == 4 { return "Uint16Array" }
+    if k == 5 { return "Int32Array" }
+    if k == 6 { return "Uint32Array" }
+    if k == 7 { return "Float32Array" }
+    if k == 8 { return "Float64Array" }
+    if k == 9 { return "BigInt64Array" }
+    "BigUint64Array"
+}
+
+fn ta_clamp(k: i64, x: f64) -> f64 {
+    if k == 7 { return js_stdlib.m_fround(x) }
+    if k == 8 { return x }
+    if k == 2 {
+        if js_stdlib.js_is_nan(x) == 1 || x <= 0.0 { return 0.0 }
+        if x >= 255.0 { return 255.0 }
+        let f = js_stdlib.m_floor(x)
+        let diff = x - f
+        if diff < 0.5 { return f }
+        if diff > 0.5 { return f + 1.0 }
+        if (((f as i64) & 1) == 0) { return f }
+        return f + 1.0
+    }
+    if k == 1 { return (js_stdlib.js_to_uint32(x) & 255) as f64 }
+    if k == 0 {
+        let b = js_stdlib.js_to_int32(x) & 255
+        return (if b >= 128 { b - 256 } else { b }) as f64
+    }
+    if k == 4 { return (js_stdlib.js_to_uint32(x) & 65535) as f64 }
+    if k == 3 {
+        let b = js_stdlib.js_to_int32(x) & 65535
+        return (if b >= 32768 { b - 65536 } else { b }) as f64
+    }
+    if k == 5 { return js_stdlib.js_to_int32(x) as f64 }
+    if k == 6 { return js_stdlib.js_to_uint32(x) as f64 }
+    x
+}
+
+fn alloc_ta(k: i64, len: i64, ab_oid: i64, data_off: i64, byte_off: i64) -> i64 {
+    var off = data_off
+    if off < 0 {
+        off = TA_DATA.len()
+        var i: i64 = 0
+        while i < len { TA_DATA.push(0.0); i += 1 }
+    }
+    let proto = if k >= 0 && k < OID_TA_PROTOS.len() { OID_TA_PROTOS[k] } else { OID_TA_PROTO }
+    let oid = alloc_obj(OK_TA, proto)
+    HO_ENV[oid] = off
+    HO_AUX[oid] = len
+    HO_PRIM_I[oid] = k
+    HO_CLS_AST[oid] = ta_bpe(k)
+    HO_CLS_ENV[oid] = ab_oid
+    HO_HOME_OBJ[oid] = byte_off
+    oid
+}
+
+fn ta_ensure_ab(oid: i64) -> i64 {
+    if HO_CLS_ENV[oid] >= 0 { return HO_CLS_ENV[oid] }
+    let ab = alloc_obj(OK_ABUF, OID_ABUF_PROTO)
+    HO_AUX[ab] = HO_AUX[oid] * HO_CLS_AST[oid]
+    HO_ENV[ab] = HO_ENV[oid]
+    HO_CLS_AST[ab] = HO_CLS_AST[oid]
+    HO_PRIM_I[ab] = 0
+    HO_CLS_ENV[oid] = ab
+    ab
+}
+
+fn dispatch_ta_native(nfid: i64, fn_oid: i64, this_arg: VmVal, at: Vec, an: Vec[f64], asv: StrVec, ai: Vec, is_new: i64) -> VmVal {
+    let a0 = arg_at(at, an, asv, ai, 0)
+    let a1 = arg_at(at, an, asv, ai, 1)
+    let a2 = arg_at(at, an, asv, ai, 2)
+    if nfid == NF_TA_CTOR {
+        if is_new == 0 { return throw_err(1, "TypedArray constructor requires 'new'") }
+        let k = HO_AUX[fn_oid]
+        let bpe = ta_bpe(k)
+        if at.len() == 0 || a0.tag == VT_UNDEF || a0.tag == VT_NULL {
+            return v_obj(alloc_ta(k, 0, -1, -1, 0))
+        }
+        if a0.tag == VT_NUM || a0.tag == VT_BOOL || a0.tag == VT_STR {
+            let nf = js_stdlib.js_to_integer_or_inf(to_number(a0))
+            if VM_FLOW == FL_THROW { return v_undef() }
+            if nf < 0.0 || nf > 67108864.0 { return throw_err(3, "Invalid typed array length") }
+            return v_obj(alloc_ta(k, nf as i64, -1, -1, 0))
+        }
+        if a0.tag == VT_OBJ && HO_KIND[a0.id] == OK_ABUF {
+            let ab = a0.id
+            if HO_PRIM_I[ab] == 1 { return throw_err(1, "Cannot construct TypedArray on detached ArrayBuffer") }
+            let ab_bl = HO_AUX[ab]
+            let bo = if at.len() >= 2 && a1.tag != VT_UNDEF { js_stdlib.js_to_integer_or_inf(to_number(a1)) as i64 } else { 0 }
+            if VM_FLOW == FL_THROW { return v_undef() }
+            if bo < 0 || (bo % bpe) != 0 || bo > ab_bl { return throw_err(3, "Invalid byteOffset") }
+            var ln: i64 = 0
+            if at.len() >= 3 && a2.tag != VT_UNDEF {
+                ln = js_stdlib.js_to_integer_or_inf(to_number(a2)) as i64
+                if VM_FLOW == FL_THROW { return v_undef() }
+                if ln < 0 || bo + ln * bpe > ab_bl { return throw_err(3, "Invalid typed array length") }
+            } else {
+                if ((ab_bl - bo) % bpe) != 0 { return throw_err(3, "Byte length not multiple of element size") }
+                ln = (ab_bl - bo) / bpe
+            }
+            if HO_ENV[ab] < 0 {
+                let total_els = ab_bl / bpe
+                let off = TA_DATA.len()
+                var i: i64 = 0
+                while i < total_els { TA_DATA.push(0.0); i += 1 }
+                HO_ENV[ab] = off
+                HO_CLS_AST[ab] = bpe
+            }
+            if HO_CLS_AST[ab] == bpe {
+                return v_obj(alloc_ta(k, ln, ab, HO_ENV[ab] + (bo / bpe), bo))
+            }
+            return v_obj(alloc_ta(k, ln, ab, -1, bo))
+        }
+        if a0.tag == VT_OBJ && HO_KIND[a0.id] == OK_TA {
+            let src = a0.id
+            let ln = HO_AUX[src]
+            let dst = alloc_ta(k, ln, -1, -1, 0)
+            let soff = HO_ENV[src]; let doff = HO_ENV[dst]
+            var i: i64 = 0
+            while i < ln {
+                TA_DATA[doff + i] = ta_clamp(k, TA_DATA[soff + i])
+                i += 1
+            }
+            return v_obj(dst)
+        }
+        if a0.tag == VT_OBJ {
+            let lv = obj_get(a0.id, "length", a0)
+            if VM_FLOW == FL_THROW { return v_undef() }
+            if lv.tag != VT_UNDEF {
+                let ln = js_stdlib.js_to_integer_or_inf(to_number(lv)) as i64
+                if VM_FLOW == FL_THROW { return v_undef() }
+                let cln = if ln < 0 { 0 } else { ln }
+                let dst = alloc_ta(k, cln, -1, -1, 0)
+                let doff = HO_ENV[dst]
+                var i: i64 = 0
+                while i < cln && VM_FLOW == FL_NONE {
+                    let ev = obj_get(a0.id, str.from_i64(i), a0)
+                    if VM_FLOW == FL_THROW { return v_undef() }
+                    let nv = to_number(ev)
+                    if VM_FLOW == FL_THROW { return v_undef() }
+                    TA_DATA[doff + i] = ta_clamp(k, nv)
+                    i += 1
+                }
+                return v_obj(dst)
+            }
+        }
+        return v_obj(alloc_ta(k, 0, -1, -1, 0))
+    }
+    if nfid == NF_TA_FROM {
+        let k = if this_arg.tag == VT_OBJ { HO_AUX[this_arg.id] } else { 7 }
+        let map_fn = if at.len() >= 2 && a1.tag != VT_UNDEF { a1 } else { v_undef() }
+        if map_fn.tag != VT_UNDEF && is_callable(map_fn) == 0 { return throw_err(1, "mapFn is not callable") }
+        let this_m = a2
+        var vals: Vec[f64] = Vec.with_capacity(16)
+        if a0.tag == VT_OBJ && HO_KIND[a0.id] == OK_TA {
+            let sln = HO_AUX[a0.id]; let soff = HO_ENV[a0.id]
+            var i: i64 = 0
+            while i < sln { vals.push(TA_DATA[soff + i]); i += 1 }
+        } else if a0.tag == VT_OBJ {
+            let lv = obj_get(a0.id, "length", a0)
+            if VM_FLOW == FL_THROW { return v_undef() }
+            if lv.tag != VT_UNDEF {
+                let sln = js_stdlib.js_to_integer_or_inf(to_number(lv)) as i64
+                var i: i64 = 0
+                while i < sln && VM_FLOW == FL_NONE {
+                    let ev = obj_get(a0.id, str.from_i64(i), a0)
+                    if VM_FLOW == FL_THROW { return v_undef() }
+                    if map_fn.tag != VT_UNDEF {
+                        var ct = Vec.with_capacity(2); var cn: Vec[f64] = Vec.with_capacity(2); var cs = StrVec.with_capacity(2); var ci = Vec.with_capacity(2)
+                        ct.push(ev.tag); cn.push(ev.num); cs.push(ev.s); ci.push(ev.id)
+                        ct.push(VT_NUM); cn.push(i as f64); cs.push(""); ci.push(0)
+                        let mv = call_callable(map_fn, this_m, ct, cn, cs, ci, 0)
+                        if VM_FLOW == FL_THROW { return v_undef() }
+                        vals.push(to_number(mv))
+                    } else {
+                        vals.push(to_number(ev))
+                    }
+                    i += 1
+                }
+                let dst = alloc_ta(k, vals.len(), -1, -1, 0)
+                let doff = HO_ENV[dst]
+                var j: i64 = 0
+                while j < vals.len() { TA_DATA[doff + j] = ta_clamp(k, vals[j]); j += 1 }
+                return v_obj(dst)
+            }
+            // Iterable fallback
+            let it_fn = prop_get_val(a0, sym_key(SYM_ITER))
+            if is_callable(it_fn) == 1 {
+                var et = Vec.with_capacity(0); var en: Vec[f64] = Vec.with_capacity(0); var es = StrVec.with_capacity(0); var ei = Vec.with_capacity(0)
+                let ito = call_callable(it_fn, a0, et, en, es, ei, 0)
+                if VM_FLOW == FL_THROW { return v_undef() }
+                if ito.tag == VT_OBJ {
+                    let nxf = obj_get(ito.id, "next", ito)
+                    var idx: i64 = 0
+                    while VM_FLOW == FL_NONE && idx < 1000000 {
+                        let st = call_callable(nxf, ito, et, en, es, ei, 0)
+                        if VM_FLOW == FL_THROW || st.tag != VT_OBJ { break }
+                        if to_boolean(obj_get(st.id, "done", st)) == 1 { break }
+                        let ev = obj_get(st.id, "value", st)
+                        if map_fn.tag != VT_UNDEF {
+                            var ct = Vec.with_capacity(2); var cn: Vec[f64] = Vec.with_capacity(2); var cs = StrVec.with_capacity(2); var ci = Vec.with_capacity(2)
+                            ct.push(ev.tag); cn.push(ev.num); cs.push(ev.s); ci.push(ev.id)
+                            ct.push(VT_NUM); cn.push(idx as f64); cs.push(""); ci.push(0)
+                            let mv = call_callable(map_fn, this_m, ct, cn, cs, ci, 0)
+                            if VM_FLOW == FL_THROW { return v_undef() }
+                            vals.push(to_number(mv))
+                        } else {
+                            vals.push(to_number(ev))
+                        }
+                        idx += 1
+                    }
+                }
+            }
+            let dst = alloc_ta(k, vals.len(), -1, -1, 0)
+            let doff = HO_ENV[dst]
+            var j: i64 = 0
+            while j < vals.len() { TA_DATA[doff + j] = ta_clamp(k, vals[j]); j += 1 }
+            return v_obj(dst)
+        }
+        let dst = alloc_ta(k, vals.len(), -1, -1, 0)
+        let doff = HO_ENV[dst]
+        var i: i64 = 0
+        while i < vals.len() {
+            var v = vals[i]
+            if map_fn.tag != VT_UNDEF {
+                var ct = Vec.with_capacity(2); var cn: Vec[f64] = Vec.with_capacity(2); var cs = StrVec.with_capacity(2); var ci = Vec.with_capacity(2)
+                ct.push(VT_NUM); cn.push(v); cs.push(""); ci.push(0)
+                ct.push(VT_NUM); cn.push(i as f64); cs.push(""); ci.push(0)
+                let mv = call_callable(map_fn, this_m, ct, cn, cs, ci, 0)
+                if VM_FLOW == FL_THROW { return v_undef() }
+                v = to_number(mv)
+            }
+            TA_DATA[doff + i] = ta_clamp(k, v)
+            i += 1
+        }
+        return v_obj(dst)
+    }
+    if nfid == NF_TA_OF {
+        let k = if this_arg.tag == VT_OBJ { HO_AUX[this_arg.id] } else { 7 }
+        let dst = alloc_ta(k, at.len(), -1, -1, 0)
+        let doff = HO_ENV[dst]
+        var i: i64 = 0
+        while i < at.len() && VM_FLOW == FL_NONE {
+            let nv = to_number(arg_at(at, an, asv, ai, i))
+            if VM_FLOW == FL_THROW { return v_undef() }
+            TA_DATA[doff + i] = ta_clamp(k, nv)
+            i += 1
+        }
+        return v_obj(dst)
+    }
+    // Instance methods require OK_TA receiver
+    if this_arg.tag != VT_OBJ || HO_KIND[this_arg.id] != OK_TA {
+        return throw_err(1, "Method requires a TypedArray receiver")
+    }
+    let oid = this_arg.id
+    let k = HO_PRIM_I[oid]; let ln = HO_AUX[oid]; let off = HO_ENV[oid]; let bpe = HO_CLS_AST[oid]
+    if nfid == NF_TA_SET {
+        let dst_off = if at.len() >= 2 && a1.tag != VT_UNDEF { js_stdlib.js_to_integer_or_inf(to_number(a1)) as i64 } else { 0 }
+        if VM_FLOW == FL_THROW { return v_undef() }
+        if dst_off < 0 { return throw_err(3, "offset is out of bounds") }
+        if a0.tag == VT_OBJ && HO_KIND[a0.id] == OK_TA {
+            let sln = HO_AUX[a0.id]; let soff = HO_ENV[a0.id]
+            if dst_off + sln > ln { return throw_err(3, "offset is out of bounds") }
+            var tmp: Vec[f64] = Vec.with_capacity(sln)
+            var i: i64 = 0
+            while i < sln { tmp.push(TA_DATA[soff + i]); i += 1 }
+            i = 0
+            while i < sln { TA_DATA[off + dst_off + i] = ta_clamp(k, tmp[i]); i += 1 }
+            return v_undef()
+        }
+        let so = to_object(a0); if VM_FLOW == FL_THROW { return v_undef() }
+        let sln = js_stdlib.js_to_integer_or_inf(to_number(obj_get(so, "length", v_obj(so)))) as i64
+        if VM_FLOW == FL_THROW { return v_undef() }
+        if dst_off + sln > ln { return throw_err(3, "offset is out of bounds") }
+        var i: i64 = 0
+        while i < sln && VM_FLOW == FL_NONE {
+            let ev = obj_get(so, str.from_i64(i), v_obj(so))
+            if VM_FLOW == FL_THROW { return v_undef() }
+            let nv = to_number(ev); if VM_FLOW == FL_THROW { return v_undef() }
+            TA_DATA[off + dst_off + i] = ta_clamp(k, nv)
+            i += 1
+        }
+        return v_undef()
+    }
+    if nfid == NF_TA_FILL {
+        let fv = ta_clamp(k, to_number(a0)); if VM_FLOW == FL_THROW { return v_undef() }
+        var s: i64 = if at.len() >= 2 && a1.tag != VT_UNDEF { js_stdlib.js_to_integer_or_inf(to_number(a1)) as i64 } else { 0 }
+        var e: i64 = if at.len() >= 3 && a2.tag != VT_UNDEF { js_stdlib.js_to_integer_or_inf(to_number(a2)) as i64 } else { ln }
+        if s < 0 { s = ln + s }; if s < 0 { s = 0 }; if s > ln { s = ln }
+        if e < 0 { e = ln + e }; if e < 0 { e = 0 }; if e > ln { e = ln }
+        var i = s
+        while i < e { TA_DATA[off + i] = fv; i += 1 }
+        return this_arg
+    }
+    if nfid == NF_TA_SUBARRAY || nfid == NF_TA_SLICE {
+        var s: i64 = if at.len() >= 1 && a0.tag != VT_UNDEF { js_stdlib.js_to_integer_or_inf(to_number(a0)) as i64 } else { 0 }
+        var e: i64 = if at.len() >= 2 && a1.tag != VT_UNDEF { js_stdlib.js_to_integer_or_inf(to_number(a1)) as i64 } else { ln }
+        if s < 0 { s = ln + s }; if s < 0 { s = 0 }; if s > ln { s = ln }
+        if e < 0 { e = ln + e }; if e < 0 { e = 0 }; if e > ln { e = ln }
+        let nlen = if e > s { e - s } else { 0 }
+        if nfid == NF_TA_SUBARRAY {
+            let ab = ta_ensure_ab(oid)
+            return v_obj(alloc_ta(k, nlen, ab, off + s, HO_HOME_OBJ[oid] + s * bpe))
+        }
+        let dst = alloc_ta(k, nlen, -1, -1, 0)
+        let doff = HO_ENV[dst]
+        var i: i64 = 0
+        while i < nlen { TA_DATA[doff + i] = TA_DATA[off + s + i]; i += 1 }
+        return v_obj(dst)
+    }
+    if nfid == NF_TA_COPYWITHIN {
+        var tgt: i64 = js_stdlib.js_to_integer_or_inf(to_number(a0)) as i64
+        var s: i64 = if at.len() >= 2 && a1.tag != VT_UNDEF { js_stdlib.js_to_integer_or_inf(to_number(a1)) as i64 } else { 0 }
+        var e: i64 = if at.len() >= 3 && a2.tag != VT_UNDEF { js_stdlib.js_to_integer_or_inf(to_number(a2)) as i64 } else { ln }
+        if tgt < 0 { tgt = ln + tgt }; if tgt < 0 { tgt = 0 }; if tgt > ln { tgt = ln }
+        if s < 0 { s = ln + s }; if s < 0 { s = 0 }; if s > ln { s = ln }
+        if e < 0 { e = ln + e }; if e < 0 { e = 0 }; if e > ln { e = ln }
+        var cnt = e - s
+        if cnt > ln - tgt { cnt = ln - tgt }
+        if cnt > 0 {
+            var tmp: Vec[f64] = Vec.with_capacity(cnt)
+            var i: i64 = 0
+            while i < cnt { tmp.push(TA_DATA[off + s + i]); i += 1 }
+            i = 0
+            while i < cnt { TA_DATA[off + tgt + i] = tmp[i]; i += 1 }
+        }
+        return this_arg
+    }
+    if nfid == NF_TA_REVERSE {
+        var l: i64 = 0; var r = ln - 1
+        while l < r {
+            let t = TA_DATA[off + l]; TA_DATA[off + l] = TA_DATA[off + r]; TA_DATA[off + r] = t
+            l += 1; r -= 1
+        }
+        return this_arg
+    }
+    if nfid == NF_TA_AT {
+        var idx = js_stdlib.js_to_integer_or_inf(to_number(a0)) as i64
+        if idx < 0 { idx = ln + idx }
+        if idx < 0 || idx >= ln { return v_undef() }
+        return v_num(TA_DATA[off + idx])
+    }
+    if nfid == NF_TA_INDEXOF || nfid == NF_TA_INCLUDES {
+        if a0.tag != VT_NUM { return if nfid == NF_TA_INCLUDES { v_bool(0) } else { v_num(-1.0) } }
+        var from: i64 = if at.len() >= 2 && a1.tag != VT_UNDEF { js_stdlib.js_to_integer_or_inf(to_number(a1)) as i64 } else { 0 }
+        if from < 0 { from = ln + from }; if from < 0 { from = 0 }
+        let want = a0.num
+        let want_nan = js_stdlib.js_is_nan(want)
+        var i = from
+        while i < ln {
+            let v = TA_DATA[off + i]
+            if (nfid == NF_TA_INCLUDES && want_nan == 1 && js_stdlib.js_is_nan(v) == 1) || (want_nan == 0 && v == want) {
+                return if nfid == NF_TA_INCLUDES { v_bool(1) } else { v_num(i as f64) }
+            }
+            i += 1
+        }
+        return if nfid == NF_TA_INCLUDES { v_bool(0) } else { v_num(-1.0) }
+    }
+    if nfid == NF_TA_JOIN {
+        let sep = if at.len() >= 1 && a0.tag != VT_UNDEF { to_string_val(a0) } else { "," }
+        var sb = StringBuilder.with_capacity(ln * 6 + 4)
+        var i: i64 = 0
+        while i < ln {
+            if i > 0 { sb.push_str(sep) }
+            sb.push_str(to_string_val(v_num(TA_DATA[off + i])))
+            i += 1
+        }
+        return v_str(sb.finish())
+    }
+    if nfid == NF_TA_MAP || nfid == NF_TA_FILTER || nfid == NF_TA_EVERY || nfid == NF_TA_SOME || nfid == NF_TA_FOREACH || nfid == NF_TA_FIND || nfid == NF_TA_FINDINDEX {
+        if is_callable(a0) == 0 { return throw_err(1, "Callback is not a function") }
+        let ta_this = a1
+        if nfid == NF_TA_MAP {
+            let dst = alloc_ta(k, ln, -1, -1, 0); let doff = HO_ENV[dst]
+            var i: i64 = 0
+            while i < ln && VM_FLOW == FL_NONE {
+                var ct = Vec.with_capacity(3); var cn: Vec[f64] = Vec.with_capacity(3); var cs = StrVec.with_capacity(3); var ci = Vec.with_capacity(3)
+                ct.push(VT_NUM); cn.push(TA_DATA[off + i]); cs.push(""); ci.push(0)
+                ct.push(VT_NUM); cn.push(i as f64); cs.push(""); ci.push(0)
+                ct.push(VT_OBJ); cn.push(0.0); cs.push(""); ci.push(oid)
+                let rv = call_callable(a0, ta_this, ct, cn, cs, ci, 0)
+                if VM_FLOW == FL_THROW { return v_undef() }
+                TA_DATA[doff + i] = ta_clamp(k, to_number(rv))
+                i += 1
+            }
+            return v_obj(dst)
+        }
+        if nfid == NF_TA_FILTER {
+            var kept: Vec[f64] = Vec.with_capacity(16)
+            var i: i64 = 0
+            while i < ln && VM_FLOW == FL_NONE {
+                var ct = Vec.with_capacity(3); var cn: Vec[f64] = Vec.with_capacity(3); var cs = StrVec.with_capacity(3); var ci = Vec.with_capacity(3)
+                ct.push(VT_NUM); cn.push(TA_DATA[off + i]); cs.push(""); ci.push(0)
+                ct.push(VT_NUM); cn.push(i as f64); cs.push(""); ci.push(0)
+                ct.push(VT_OBJ); cn.push(0.0); cs.push(""); ci.push(oid)
+                let rv = call_callable(a0, ta_this, ct, cn, cs, ci, 0)
+                if VM_FLOW == FL_THROW { return v_undef() }
+                if to_boolean(rv) == 1 { kept.push(TA_DATA[off + i]) }
+                i += 1
+            }
+            let dst = alloc_ta(k, kept.len(), -1, -1, 0); let doff = HO_ENV[dst]
+            var j: i64 = 0; while j < kept.len() { TA_DATA[doff + j] = kept[j]; j += 1 }
+            return v_obj(dst)
+        }
+        var i: i64 = 0
+        while i < ln && VM_FLOW == FL_NONE {
+            var ct = Vec.with_capacity(3); var cn: Vec[f64] = Vec.with_capacity(3); var cs = StrVec.with_capacity(3); var ci = Vec.with_capacity(3)
+            ct.push(VT_NUM); cn.push(TA_DATA[off + i]); cs.push(""); ci.push(0)
+            ct.push(VT_NUM); cn.push(i as f64); cs.push(""); ci.push(0)
+            ct.push(VT_OBJ); cn.push(0.0); cs.push(""); ci.push(oid)
+            let rv = call_callable(a0, ta_this, ct, cn, cs, ci, 0)
+            if VM_FLOW == FL_THROW { return v_undef() }
+            let ok = to_boolean(rv)
+            if nfid == NF_TA_EVERY && ok == 0 { return v_bool(0) }
+            if nfid == NF_TA_SOME && ok == 1 { return v_bool(1) }
+            if nfid == NF_TA_FIND && ok == 1 { return v_num(TA_DATA[off + i]) }
+            if nfid == NF_TA_FINDINDEX && ok == 1 { return v_num(i as f64) }
+            i += 1
+        }
+        if nfid == NF_TA_EVERY { return v_bool(1) }
+        if nfid == NF_TA_SOME { return v_bool(0) }
+        if nfid == NF_TA_FINDINDEX { return v_num(-1.0) }
+        return v_undef()
+    }
+    if nfid == NF_TA_REDUCE || nfid == NF_TA_REDUCERIGHT {
+        if is_callable(a0) == 0 { return throw_err(1, "Callback is not a function") }
+        let is_r = if nfid == NF_TA_REDUCERIGHT { 1 } else { 0 }
+        var acc = v_undef()
+        var idx: i64 = if is_r == 1 { ln - 1 } else { 0 }
+        if at.len() >= 2 { acc = a1 }
+        else {
+            if ln == 0 { return throw_err(1, "Reduce of empty TypedArray with no initial value") }
+            acc = v_num(TA_DATA[off + idx])
+            idx = if is_r == 1 { idx - 1 } else { idx + 1 }
+        }
+        while (if is_r == 1 { idx >= 0 } else { idx < ln }) && VM_FLOW == FL_NONE {
+            var ct = Vec.with_capacity(4); var cn: Vec[f64] = Vec.with_capacity(4); var cs = StrVec.with_capacity(4); var ci = Vec.with_capacity(4)
+            ct.push(acc.tag); cn.push(acc.num); cs.push(acc.s); ci.push(acc.id)
+            ct.push(VT_NUM); cn.push(TA_DATA[off + idx]); cs.push(""); ci.push(0)
+            ct.push(VT_NUM); cn.push(idx as f64); cs.push(""); ci.push(0)
+            ct.push(VT_OBJ); cn.push(0.0); cs.push(""); ci.push(oid)
+            acc = call_callable(a0, v_undef(), ct, cn, cs, ci, 0)
+            if VM_FLOW == FL_THROW { return v_undef() }
+            idx = if is_r == 1 { idx - 1 } else { idx + 1 }
+        }
+        return acc
+    }
+    if nfid == NF_TA_SORT {
+        // Simple insertion/shell sort in-place on TA_DATA
+        var gap = ln / 2
+        while gap > 0 {
+            var i = gap
+            while i < ln {
+                let tmp = TA_DATA[off + i]; var j = i
+                while j >= gap && TA_DATA[off + j - gap] > tmp {
+                    TA_DATA[off + j] = TA_DATA[off + j - gap]; j -= gap
+                }
+                TA_DATA[off + j] = tmp; i += 1
+            }
+            gap = gap / 2
+        }
+        return this_arg
+    }
+    v_undef()
+}
+
+fn dsp_biquad_coeffs(tp: i64, freq_hz: f64, detune: f64, q: f64, gain_db: f64, sr: f64, c: Vec[f64]) {
+    let pi = 3.141592653589793
+    let f_eff = freq_hz * js_stdlib.m_pow(2.0, detune / 1200.0)
+    var nf = f_eff / (sr * 0.5)
+    if nf < 0.0 { nf = 0.0 } else if nf > 1.0 { nf = 1.0 }
+    var b0: f64 = 1.0; var b1: f64 = 0.0; var b2: f64 = 0.0
+    var a0: f64 = 1.0; var a1: f64 = 0.0; var a2: f64 = 0.0
+    if tp == 0 { // lowpass
+        if nf == 1.0 { b0 = 1.0 }
+        else if nf == 0.0 { b0 = 0.0 }
+        else {
+            let th = pi * nf
+            let alpha = js_stdlib.m_sin(th) / (2.0 * js_stdlib.m_pow(10.0, q / 20.0))
+            let cw = js_stdlib.m_cos(th)
+            let beta = (1.0 - cw) * 0.5
+            b0 = beta; b1 = 2.0 * beta; b2 = beta; a0 = 1.0 + alpha; a1 = -2.0 * cw; a2 = 1.0 - alpha
+        }
+    } else if tp == 1 { // highpass
+        if nf == 1.0 { b0 = 0.0 }
+        else if nf == 0.0 { b0 = 1.0 }
+        else {
+            let th = pi * nf
+            let alpha = js_stdlib.m_sin(th) / (2.0 * js_stdlib.m_pow(10.0, q / 20.0))
+            let cw = js_stdlib.m_cos(th)
+            let beta = (1.0 + cw) * 0.5
+            b0 = beta; b1 = -2.0 * beta; b2 = beta; a0 = 1.0 + alpha; a1 = -2.0 * cw; a2 = 1.0 - alpha
+        }
+    } else if tp == 2 { // bandpass
+        if nf <= 0.0 || nf >= 1.0 { b0 = 0.0 }
+        else if q <= 0.0 { b0 = 1.0 }
+        else {
+            let w0 = pi * nf; let alpha = js_stdlib.m_sin(w0) / (2.0 * q); let k = js_stdlib.m_cos(w0)
+            b0 = alpha; b1 = 0.0; b2 = 0.0 - alpha; a0 = 1.0 + alpha; a1 = -2.0 * k; a2 = 1.0 - alpha
+        }
+    } else if tp == 3 { // lowshelf
+        let A = js_stdlib.m_pow(10.0, gain_db / 40.0)
+        if nf == 1.0 { b0 = A * A }
+        else if nf == 0.0 { b0 = 1.0 }
+        else {
+            let w0 = pi * nf; let alpha = 0.5 * js_stdlib.m_sin(w0) * 1.4142135623730951
+            let k = js_stdlib.m_cos(w0); let k2 = 2.0 * js_stdlib.m_sqrt(A) * alpha
+            let ap1 = A + 1.0; let am1 = A - 1.0
+            b0 = A * (ap1 - am1 * k + k2); b1 = 2.0 * A * (am1 - ap1 * k); b2 = A * (ap1 - am1 * k - k2)
+            a0 = ap1 + am1 * k + k2; a1 = -2.0 * (am1 + ap1 * k); a2 = ap1 + am1 * k - k2
+        }
+    } else if tp == 4 { // highshelf
+        let A = js_stdlib.m_pow(10.0, gain_db / 40.0)
+        if nf == 1.0 { b0 = 1.0 }
+        else if nf <= 0.0 { b0 = A * A }
+        else {
+            let w0 = pi * nf; let alpha = 0.5 * js_stdlib.m_sin(w0) * 1.4142135623730951
+            let k = js_stdlib.m_cos(w0); let k2 = 2.0 * js_stdlib.m_sqrt(A) * alpha
+            let ap1 = A + 1.0; let am1 = A - 1.0
+            b0 = A * (ap1 + am1 * k + k2); b1 = -2.0 * A * (am1 + ap1 * k); b2 = A * (ap1 + am1 * k - k2)
+            a0 = ap1 - am1 * k + k2; a1 = 2.0 * (am1 - ap1 * k); a2 = ap1 - am1 * k - k2
+        }
+    } else if tp == 5 { // peaking
+        let A = js_stdlib.m_pow(10.0, gain_db / 40.0)
+        if nf <= 0.0 || nf >= 1.0 { b0 = 1.0 }
+        else if q <= 0.0 { b0 = A * A }
+        else {
+            let w0 = pi * nf; let alpha = js_stdlib.m_sin(w0) / (2.0 * q); let k = js_stdlib.m_cos(w0)
+            b0 = 1.0 + alpha * A; b1 = -2.0 * k; b2 = 1.0 - alpha * A
+            a0 = 1.0 + alpha / A; a1 = -2.0 * k; a2 = 1.0 - alpha / A
+        }
+    } else if tp == 6 { // notch
+        if nf <= 0.0 || nf >= 1.0 { b0 = 1.0 }
+        else if q <= 0.0 { b0 = 0.0 }
+        else {
+            let w0 = pi * nf; let alpha = js_stdlib.m_sin(w0) / (2.0 * q); let k = js_stdlib.m_cos(w0)
+            b0 = 1.0; b1 = -2.0 * k; b2 = 1.0; a0 = 1.0 + alpha; a1 = -2.0 * k; a2 = 1.0 - alpha
+        }
+    } else if tp == 7 { // allpass
+        if nf <= 0.0 || nf >= 1.0 { b0 = 1.0 }
+        else if q <= 0.0 { b0 = -1.0 }
+        else {
+            let w0 = pi * nf; let alpha = js_stdlib.m_sin(w0) / (2.0 * q); let k = js_stdlib.m_cos(w0)
+            b0 = 1.0 - alpha; b1 = -2.0 * k; b2 = 1.0 + alpha; a0 = 1.0 + alpha; a1 = -2.0 * k; a2 = 1.0 - alpha
+        }
+    }
+    let sc = if a0 != 0.0 { 1.0 / a0 } else { 1.0 }
+    c[0] = b0 * sc; c[1] = b1 * sc; c[2] = b2 * sc; c[3] = a1 * sc; c[4] = a2 * sc
+}
+
+fn dsp_fft_inplace(re: Vec[f64], im: Vec[f64], n: i64, inv: i64) {
+    let pi = 3.141592653589793
+    var j: i64 = 0
+    var i: i64 = 1
+    while i < n {
+        var bit = n >> 1
+        while (j & bit) != 0 { j = j ^ bit; bit = bit >> 1 }
+        j = j ^ bit
+        if i < j {
+            let tr = re[i]; re[i] = re[j]; re[j] = tr
+            let ti = im[i]; im[i] = im[j]; im[j] = ti
+        }
+        i += 1
+    }
+    var step: i64 = 2
+    while step <= n {
+        let half = step >> 1
+        let sgn = if inv == 1 { 2.0 * pi } else { 0.0 - 2.0 * pi }
+        let ang = sgn / (step as f64)
+        let wlr = js_stdlib.m_cos(ang); let wli = js_stdlib.m_sin(ang)
+        var b: i64 = 0
+        while b < n {
+            var wr: f64 = 1.0; var wi: f64 = 0.0
+            var m: i64 = 0
+            while m < half {
+                let u = b + m; let v = u + half
+                let ur = re[u]; let ui = im[u]
+                let vr = re[v] * wr - im[v] * wi; let vi = re[v] * wi + im[v] * wr
+                re[u] = ur + vr; im[u] = ui + vi
+                re[v] = ur - vr; im[v] = ui - vi
+                let nwr = wr * wlr - wi * wli; wi = wr * wli + wi * wlr; wr = nwr
+                m += 1
+            }
+            b += step
+        }
+        step = step << 1
+    }
+    if inv == 1 {
+        let inv_n = 1.0 / (n as f64)
+        i = 0
+        while i < n { re[i] = re[i] * inv_n; im[i] = im[i] * inv_n; i += 1 }
+    }
+}
+
+fn dispatch_dsp_native(at: Vec, an: Vec[f64], asv: StrVec, ai: Vec) -> VmVal {
+    if at.len() < 1 { return v_undef() }
+    let op = to_string_val(arg_at(at, an, asv, ai, 0))
+    let pi = 3.141592653589793
+    // detach_ab(ab) -> marks ArrayBuffer detached
+    if str.eq(op, "detach_ab") == 1 {
+        let abv = arg_at(at, an, asv, ai, 1)
+        if abv.tag == VT_OBJ && HO_KIND[abv.id] == OK_ABUF { HO_PRIM_I[abv.id] = 1; HO_AUX[abv.id] = 0 }
+        return v_undef()
+    }
+    if str.eq(op, "is_detached_ab") == 1 {
+        let abv = arg_at(at, an, asv, ai, 1)
+        if abv.tag == VT_OBJ && HO_KIND[abv.id] == OK_ABUF { return v_bool(HO_PRIM_I[abv.id]) }
+        if abv.tag == VT_OBJ && HO_KIND[abv.id] == OK_TA {
+            let ab = HO_CLS_ENV[abv.id]
+            return v_bool(if ab >= 0 && HO_PRIM_I[ab] == 1 { 1 } else { 0 })
+        }
+        return v_bool(0)
+    }
+    // mix(dstTA, srcTA, gain, dOff, sOff, count)
+    if str.eq(op, "mix") == 1 {
+        let d = arg_at(at, an, asv, ai, 1); let s = arg_at(at, an, asv, ai, 2)
+        if d.tag != VT_OBJ || s.tag != VT_OBJ || HO_KIND[d.id] != OK_TA || HO_KIND[s.id] != OK_TA { return v_undef() }
+        let g = to_number(arg_at(at, an, asv, ai, 3))
+        let doff = HO_ENV[d.id] + (to_number(arg_at(at, an, asv, ai, 4)) as i64)
+        let soff = HO_ENV[s.id] + (to_number(arg_at(at, an, asv, ai, 5)) as i64)
+        let cnt = to_number(arg_at(at, an, asv, ai, 6)) as i64
+        let dk = HO_PRIM_I[d.id]
+        var i: i64 = 0
+        while i < cnt {
+            TA_DATA[doff + i] = ta_clamp(dk, TA_DATA[doff + i] + TA_DATA[soff + i] * g)
+            i += 1
+        }
+        return v_undef()
+    }
+    // mul_arr(dstTA, paramTA, dOff, pOff, count)
+    if str.eq(op, "mul_arr") == 1 {
+        let d = arg_at(at, an, asv, ai, 1); let p = arg_at(at, an, asv, ai, 2)
+        if d.tag != VT_OBJ || p.tag != VT_OBJ || HO_KIND[d.id] != OK_TA || HO_KIND[p.id] != OK_TA { return v_undef() }
+        let doff = HO_ENV[d.id] + (to_number(arg_at(at, an, asv, ai, 3)) as i64)
+        let poff = HO_ENV[p.id] + (to_number(arg_at(at, an, asv, ai, 4)) as i64)
+        let cnt = to_number(arg_at(at, an, asv, ai, 5)) as i64
+        let dk = HO_PRIM_I[d.id]
+        var i: i64 = 0
+        while i < cnt {
+            TA_DATA[doff + i] = ta_clamp(dk, TA_DATA[doff + i] * TA_DATA[poff + i])
+            i += 1
+        }
+        return v_undef()
+    }
+    // biquad_run(inTA, outTA, tpCode, freqTA, detTA, qTA, gainTA, stTA, sr, isConst)
+    if str.eq(op, "biquad_run") == 1 {
+        let iv = arg_at(at, an, asv, ai, 1); let ov = arg_at(at, an, asv, ai, 2)
+        let tp = to_number(arg_at(at, an, asv, ai, 3)) as i64
+        let fv = arg_at(at, an, asv, ai, 4); let dv = arg_at(at, an, asv, ai, 5)
+        let qv = arg_at(at, an, asv, ai, 6); let gv = arg_at(at, an, asv, ai, 7)
+        let sv = arg_at(at, an, asv, ai, 8); let sr = to_number(arg_at(at, an, asv, ai, 9))
+        let is_c = to_number(arg_at(at, an, asv, ai, 10)) as i64
+        if iv.tag != VT_OBJ || ov.tag != VT_OBJ || sv.tag != VT_OBJ { return v_undef() }
+        let ioff = HO_ENV[iv.id]; let ooff = HO_ENV[ov.id]; let soff = HO_ENV[sv.id]
+        let foff = HO_ENV[fv.id]; let doff = HO_ENV[dv.id]; let qoff = HO_ENV[qv.id]; let goff = HO_ENV[gv.id]
+        let cnt = HO_AUX[iv.id]
+        var cf: Vec[f64] = Vec.with_capacity(5); cf.push(1.0); cf.push(0.0); cf.push(0.0); cf.push(0.0); cf.push(0.0)
+        var x1 = TA_DATA[soff]; var x2 = TA_DATA[soff + 1]; var y1 = TA_DATA[soff + 2]; var y2 = TA_DATA[soff + 3]
+        if is_c == 1 {
+            dsp_biquad_coeffs(tp, TA_DATA[foff], TA_DATA[doff], TA_DATA[qoff], TA_DATA[goff], sr, cf)
+            let b0 = cf[0]; let b1 = cf[1]; let b2 = cf[2]; let a1 = cf[3]; let a2 = cf[4]
+            var i: i64 = 0
+            while i < cnt {
+                let x0 = TA_DATA[ioff + i]
+                let y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+                TA_DATA[ooff + i] = js_stdlib.m_fround(y0)
+                x2 = x1; x1 = x0; y2 = y1; y1 = y0
+                i += 1
+            }
+        } else {
+            var i: i64 = 0
+            while i < cnt {
+                dsp_biquad_coeffs(tp, TA_DATA[foff + i], TA_DATA[doff + i], TA_DATA[qoff + i], TA_DATA[goff + i], sr, cf)
+                let x0 = TA_DATA[ioff + i]
+                let y0 = cf[0] * x0 + cf[1] * x1 + cf[2] * x2 - cf[3] * y1 - cf[4] * y2
+                TA_DATA[ooff + i] = js_stdlib.m_fround(y0)
+                x2 = x1; x1 = x0; y2 = y1; y1 = y0
+                i += 1
+            }
+        }
+        TA_DATA[soff] = x1; TA_DATA[soff + 1] = x2; TA_DATA[soff + 2] = y1; TA_DATA[soff + 3] = y2
+        return v_undef()
+    }
+    // biquad_resp(freqsTA, magTA, phaseTA, tp, freqHz, detune, q, gainDb, sr)
+    if str.eq(op, "biquad_resp") == 1 {
+        let fr = arg_at(at, an, asv, ai, 1); let mg = arg_at(at, an, asv, ai, 2); let ph = arg_at(at, an, asv, ai, 3)
+        let tp = to_number(arg_at(at, an, asv, ai, 4)) as i64
+        let fhz = to_number(arg_at(at, an, asv, ai, 5)); let det = to_number(arg_at(at, an, asv, ai, 6))
+        let q = to_number(arg_at(at, an, asv, ai, 7)); let gdb = to_number(arg_at(at, an, asv, ai, 8))
+        let sr = to_number(arg_at(at, an, asv, ai, 9))
+        var cf: Vec[f64] = Vec.with_capacity(5); cf.push(1.0); cf.push(0.0); cf.push(0.0); cf.push(0.0); cf.push(0.0)
+        dsp_biquad_coeffs(tp, fhz, det, q, gdb, sr, cf)
+        let b0 = cf[0]; let b1 = cf[1]; let b2 = cf[2]; let a1 = cf[3]; let a2 = cf[4]
+        let cnt = HO_AUX[fr.id]; let froff = HO_ENV[fr.id]; let moff = HO_ENV[mg.id]; let poff = HO_ENV[ph.id]
+        let nyq = sr * 0.5
+        var i: i64 = 0
+        while i < cnt {
+            let f = TA_DATA[froff + i]
+            if f < 0.0 || f > nyq || js_stdlib.js_is_nan(f) == 1 {
+                TA_DATA[moff + i] = js_stdlib.js_nan(); TA_DATA[poff + i] = js_stdlib.js_nan()
+            } else {
+                let w = 0.0 - pi * (f / nyq)
+                let c1 = js_stdlib.m_cos(w); let s1 = js_stdlib.m_sin(w)
+                let c2 = js_stdlib.m_cos(2.0 * w); let s2 = js_stdlib.m_sin(2.0 * w)
+                let nr = b0 + b1 * c1 + b2 * c2; let ni = b1 * s1 + b2 * s2
+                let dr = 1.0 + a1 * c1 + a2 * c2; let di = a1 * s1 + a2 * s2
+                let den = dr * dr + di * di
+                let hr = (nr * dr + ni * di) / den; let hi = (ni * dr - nr * di) / den
+                TA_DATA[moff + i] = js_stdlib.m_fround(js_stdlib.m_sqrt(hr * hr + hi * hi))
+                TA_DATA[poff + i] = js_stdlib.m_fround(js_stdlib.m_atan2(hi, hr))
+            }
+            i += 1
+        }
+        return v_undef()
+    }
+    // iir_run(inTA, outTA, ffTA, fbTA, xHistTA, yHistTA)
+    if str.eq(op, "iir_run") == 1 {
+        let iv = arg_at(at, an, asv, ai, 1); let ov = arg_at(at, an, asv, ai, 2)
+        let ffv = arg_at(at, an, asv, ai, 3); let fbv = arg_at(at, an, asv, ai, 4)
+        let xhv = arg_at(at, an, asv, ai, 5); let yhv = arg_at(at, an, asv, ai, 6)
+        let ioff = HO_ENV[iv.id]; let ooff = HO_ENV[ov.id]; let cnt = HO_AUX[iv.id]
+        let ffoff = HO_ENV[ffv.id]; let ffl = HO_AUX[ffv.id]
+        let fboff = HO_ENV[fbv.id]; let fbl = HO_AUX[fbv.id]
+        let xoff = HO_ENV[xhv.id]; let yoff = HO_ENV[yhv.id]
+        let fb0 = TA_DATA[fboff]
+        let inv0 = if fb0 != 0.0 { 1.0 / fb0 } else { 1.0 }
+        var i: i64 = 0
+        while i < cnt {
+            let x0 = TA_DATA[ioff + i]
+            var acc = TA_DATA[ffoff] * x0
+            var k: i64 = 1
+            while k < ffl { acc += TA_DATA[ffoff + k] * TA_DATA[xoff + k - 1]; k += 1 }
+            k = 1
+            while k < fbl { acc -= TA_DATA[fboff + k] * TA_DATA[yoff + k - 1]; k += 1 }
+            let y0 = acc * inv0
+            TA_DATA[ooff + i] = js_stdlib.m_fround(y0)
+            k = ffl - 2
+            while k >= 1 { TA_DATA[xoff + k] = TA_DATA[xoff + k - 1]; k -= 1 }
+            if ffl > 1 { TA_DATA[xoff] = x0 }
+            k = fbl - 2
+            while k >= 1 { TA_DATA[yoff + k] = TA_DATA[yoff + k - 1]; k -= 1 }
+            if fbl > 1 { TA_DATA[yoff] = y0 }
+            i += 1
+        }
+        return v_undef()
+    }
+    // iir_resp(freqsTA, magTA, phaseTA, ffTA, fbTA, sr)
+    if str.eq(op, "iir_resp") == 1 {
+        let fr = arg_at(at, an, asv, ai, 1); let mg = arg_at(at, an, asv, ai, 2); let ph = arg_at(at, an, asv, ai, 3)
+        let ffv = arg_at(at, an, asv, ai, 4); let fbv = arg_at(at, an, asv, ai, 5); let sr = to_number(arg_at(at, an, asv, ai, 6))
+        let cnt = HO_AUX[fr.id]; let froff = HO_ENV[fr.id]; let moff = HO_ENV[mg.id]; let poff = HO_ENV[ph.id]
+        let ffoff = HO_ENV[ffv.id]; let ffl = HO_AUX[ffv.id]; let fboff = HO_ENV[fbv.id]; let fbl = HO_AUX[fbv.id]
+        let nyq = sr * 0.5
+        var i: i64 = 0
+        while i < cnt {
+            let f = TA_DATA[froff + i]
+            if f < 0.0 || f > nyq || js_stdlib.js_is_nan(f) == 1 {
+                TA_DATA[moff + i] = js_stdlib.js_nan(); TA_DATA[poff + i] = js_stdlib.js_nan()
+            } else {
+                let w = 0.0 - pi * (f / nyq)
+                let cw = js_stdlib.m_cos(w); let sw = js_stdlib.m_sin(w)
+                var nr: f64 = 0.0; var ni: f64 = 0.0
+                var zr: f64 = 1.0; var zi: f64 = 0.0
+                var k: i64 = 0
+                while k < ffl {
+                    let c = TA_DATA[ffoff + k]; nr += c * zr; ni += c * zi
+                    let nzr = zr * cw - zi * sw; zi = zr * sw + zi * cw; zr = nzr; k += 1
+                }
+                var dr: f64 = 0.0; var di: f64 = 0.0; zr = 1.0; zi = 0.0; k = 0
+                while k < fbl {
+                    let c = TA_DATA[fboff + k]; dr += c * zr; di += c * zi
+                    let nzr = zr * cw - zi * sw; zi = zr * sw + zi * cw; zr = nzr; k += 1
+                }
+                let den = dr * dr + di * di
+                let hr = (nr * dr + ni * di) / den; let hi = (ni * dr - nr * di) / den
+                TA_DATA[moff + i] = js_stdlib.m_fround(js_stdlib.m_sqrt(hr * hr + hi * hi))
+                TA_DATA[poff + i] = js_stdlib.m_fround(js_stdlib.m_atan2(hi, hr))
+            }
+            i += 1
+        }
+        return v_undef()
+    }
+    // delay_run(inTA, outTA, dtTA, ringTA, wpos, sr, maxDelay, minDelay) -> returns new wpos
+    if str.eq(op, "delay_run") == 1 {
+        let iv = arg_at(at, an, asv, ai, 1); let ov = arg_at(at, an, asv, ai, 2)
+        let dtv = arg_at(at, an, asv, ai, 3); let rv = arg_at(at, an, asv, ai, 4)
+        var wpos = to_number(arg_at(at, an, asv, ai, 5)) as i64
+        let sr = to_number(arg_at(at, an, asv, ai, 6))
+        let max_d = to_number(arg_at(at, an, asv, ai, 7))
+        let min_d = to_number(arg_at(at, an, asv, ai, 8))
+        let ioff = HO_ENV[iv.id]; let ooff = HO_ENV[ov.id]; let cnt = HO_AUX[iv.id]
+        let dtoff = HO_ENV[dtv.id]; let roff = HO_ENV[rv.id]; let rlen = HO_AUX[rv.id]
+        var i: i64 = 0
+        while i < cnt {
+            TA_DATA[roff + wpos] = TA_DATA[ioff + i]
+            var dt = TA_DATA[dtoff + i]
+            if dt < min_d { dt = min_d } else if dt > max_d { dt = max_d }
+            let ds = dt * sr
+            var rpos = (wpos as f64) - ds
+            while rpos < 0.0 { rpos += (rlen as f64) }
+            let i0 = (js_stdlib.m_floor(rpos) as i64) % rlen
+            let i1 = (i0 + 1) % rlen
+            let frac = rpos - js_stdlib.m_floor(rpos)
+            let v0 = TA_DATA[roff + i0]; let v1 = TA_DATA[roff + i1]
+            TA_DATA[ooff + i] = js_stdlib.m_fround(v0 + (v1 - v0) * frac)
+            wpos += 1
+            if wpos >= rlen { wpos = 0 }
+            i += 1
+        }
+        return v_num(wpos as f64)
+    }
+    // delay_read(outTA, dtTA, ringTA, wpos, sr, maxDelay, minDelay)
+    if str.eq(op, "delay_read") == 1 {
+        let ov = arg_at(at, an, asv, ai, 1); let dtv = arg_at(at, an, asv, ai, 2); let rv = arg_at(at, an, asv, ai, 3)
+        let wpos = to_number(arg_at(at, an, asv, ai, 4)) as i64
+        let sr = to_number(arg_at(at, an, asv, ai, 5))
+        let max_d = to_number(arg_at(at, an, asv, ai, 6))
+        let min_d = to_number(arg_at(at, an, asv, ai, 7))
+        let ooff = HO_ENV[ov.id]; let cnt = HO_AUX[ov.id]
+        let dtoff = HO_ENV[dtv.id]; let roff = HO_ENV[rv.id]; let rlen = HO_AUX[rv.id]
+        var i: i64 = 0
+        while i < cnt {
+            var dt = TA_DATA[dtoff + i]
+            if dt < min_d { dt = min_d } else if dt > max_d { dt = max_d }
+            let ds = dt * sr
+            var rpos = ((wpos + i) as f64) - ds
+            while rpos < 0.0 { rpos += (rlen as f64) }
+            while rpos >= (rlen as f64) { rpos -= (rlen as f64) }
+            let i0 = (js_stdlib.m_floor(rpos) as i64) % rlen
+            let i1 = (i0 + 1) % rlen
+            let frac = rpos - js_stdlib.m_floor(rpos)
+            let v0 = TA_DATA[roff + i0]; let v1 = TA_DATA[roff + i1]
+            TA_DATA[ooff + i] = js_stdlib.m_fround(v0 + (v1 - v0) * frac)
+            i += 1
+        }
+        return v_undef()
+    }
+    // delay_write(inTA, ringTA, wpos) -> returns new wpos
+    if str.eq(op, "delay_write") == 1 {
+        let iv = arg_at(at, an, asv, ai, 1); let rv = arg_at(at, an, asv, ai, 2)
+        var wpos = to_number(arg_at(at, an, asv, ai, 3)) as i64
+        let ioff = HO_ENV[iv.id]; let cnt = HO_AUX[iv.id]
+        let roff = HO_ENV[rv.id]; let rlen = HO_AUX[rv.id]
+        var i: i64 = 0
+        while i < cnt {
+            TA_DATA[roff + wpos] = TA_DATA[ioff + i]
+            wpos += 1
+            if wpos >= rlen { wpos = 0 }
+            i += 1
+        }
+        return v_num(wpos as f64)
+    }
+    // shaper_run(inTA, outTA, curveTA)
+    if str.eq(op, "shaper_run") == 1 {
+        let iv = arg_at(at, an, asv, ai, 1); let ov = arg_at(at, an, asv, ai, 2); let cv = arg_at(at, an, asv, ai, 3)
+        let ioff = HO_ENV[iv.id]; let ooff = HO_ENV[ov.id]; let cnt = HO_AUX[iv.id]
+        let coff = HO_ENV[cv.id]; let clen = HO_AUX[cv.id]
+        let n1 = (clen - 1) as f64
+        var i: i64 = 0
+        while i < cnt {
+            let x = TA_DATA[ioff + i]
+            let v = n1 * 0.5 * (x + 1.0)
+            var y: f64 = 0.0
+            if v <= 0.0 { y = TA_DATA[coff] }
+            else if v >= n1 { y = TA_DATA[coff + clen - 1] }
+            else {
+                let k = js_stdlib.m_floor(v) as i64
+                let f = v - (k as f64)
+                y = (1.0 - f) * TA_DATA[coff + k] + f * TA_DATA[coff + k + 1]
+            }
+            TA_DATA[ooff + i] = js_stdlib.m_fround(y)
+            i += 1
+        }
+        return v_undef()
+    }
+    // conv_fft_prep(irTA, scale, qSize) -> returns convolver partition id
+    if str.eq(op, "conv_fft_prep") == 1 {
+        let irv = arg_at(at, an, asv, ai, 1)
+        let sc = to_number(arg_at(at, an, asv, ai, 2))
+        let req_b = to_number(arg_at(at, an, asv, ai, 3)) as i64
+        let iroff = HO_ENV[irv.id]; let irlen = HO_AUX[irv.id]
+        var B: i64 = 128
+        while B < req_b { B = B << 1 }
+        let N = B * 2
+        let half1 = B + 1
+        var K = (irlen + B - 1) / B
+        if K < 1 { K = 1 }
+        let cid = CV_B.len()
+        let hoff = CV_H_RE.len()
+        let hnz_off = CV_H_NZ.len()
+        let xoff = CV_X_RE.len()
+        let xnz_off = CV_X_NZ.len()
+        let ovoff = CV_OV.len()
+        CV_B.push(B); CV_K.push(K); CV_HEAD.push(0)
+        CV_HOFF.push(hoff); CV_HNZ_OFF.push(hnz_off)
+        CV_XOFF.push(xoff); CV_XNZ_OFF.push(xnz_off); CV_OVOFF.push(ovoff)
+        var re: Vec[f64] = Vec.with_capacity(N); var im: Vec[f64] = Vec.with_capacity(N)
+        var z: i64 = 0
+        while z < N { re.push(0.0); im.push(0.0); z += 1 }
+        var p: i64 = 0
+        while p < K {
+            var nz: i64 = 0
+            var i: i64 = 0
+            let base = p * B
+            while i < B {
+                var v: f64 = 0.0
+                if base + i < irlen { v = TA_DATA[iroff + base + i] * sc }
+                if v != 0.0 { nz = 1 }
+                re[i] = v; im[i] = 0.0
+                i += 1
+            }
+            while i < N { re[i] = 0.0; im[i] = 0.0; i += 1 }
+            CV_H_NZ.push(nz)
+            if nz == 1 { dsp_fft_inplace(re, im, N, 0) }
+            var f: i64 = 0
+            while f < half1 {
+                CV_H_RE.push(if nz == 1 { re[f] } else { 0.0 })
+                CV_H_IM.push(if nz == 1 { im[f] } else { 0.0 })
+                f += 1
+            }
+            CV_X_NZ.push(0)
+            f = 0
+            while f < half1 { CV_X_RE.push(0.0); CV_X_IM.push(0.0); f += 1 }
+            p += 1
+        }
+        var oi: i64 = 0
+        while oi < B { CV_OV.push(0.0); oi += 1 }
+        return v_num(cid as f64)
+    }
+    // conv_fft_step(cid, inTA, outTA) -> overlap-add partitioned FFT convolution for 1 quantum!
+    if str.eq(op, "conv_fft_step") == 1 {
+        let cid = to_number(arg_at(at, an, asv, ai, 1)) as i64
+        let iv = arg_at(at, an, asv, ai, 2); let ov = arg_at(at, an, asv, ai, 3)
+        let ioff = HO_ENV[iv.id]; let ilen = HO_AUX[iv.id]
+        let ooff = HO_ENV[ov.id]; let olen = HO_AUX[ov.id]
+        let B = CV_B[cid]; let K = CV_K[cid]; let head = CV_HEAD[cid]
+        let N = B * 2; let half1 = B + 1
+        let hoff = CV_HOFF[cid]; let hnz_off = CV_HNZ_OFF[cid]
+        let xoff = CV_XOFF[cid]; let xnz_off = CV_XNZ_OFF[cid]
+        let ovoff = CV_OVOFF[cid]
+        var has_nz: i64 = 0
+        var i: i64 = 0
+        let lim = if ilen < B { ilen } else { B }
+        while i < lim { if TA_DATA[ioff + i] != 0.0 { has_nz = 1; break }; i += 1 }
+        CV_X_NZ[xnz_off + head] = has_nz
+        if has_nz == 1 {
+            var xre: Vec[f64] = Vec.with_capacity(N); var xim: Vec[f64] = Vec.with_capacity(N)
+            i = 0
+            while i < lim { xre.push(TA_DATA[ioff + i]); xim.push(0.0); i += 1 }
+            while i < N { xre.push(0.0); xim.push(0.0); i += 1 }
+            dsp_fft_inplace(xre, xim, N, 0)
+            let xb = xoff + head * half1
+            var f: i64 = 0
+            while f < half1 { CV_X_RE[xb + f] = xre[f]; CV_X_IM[xb + f] = xim[f]; f += 1 }
+        }
+        var yre: Vec[f64] = Vec.with_capacity(N); var yim: Vec[f64] = Vec.with_capacity(N)
+        i = 0; while i < N { yre.push(0.0); yim.push(0.0); i += 1 }
+        var any: i64 = 0
+        var p: i64 = 0
+        while p < K {
+            if CV_H_NZ[hnz_off + p] == 1 {
+                var slot = head - p
+                if slot < 0 { slot += K }
+                if CV_X_NZ[xnz_off + slot] == 1 {
+                    any = 1
+                    let hb = hoff + p * half1
+                    let xb = xoff + slot * half1
+                    var f: i64 = 0
+                    while f < half1 {
+                        let xr = CV_X_RE[xb + f]; let xi = CV_X_IM[xb + f]
+                        let hr = CV_H_RE[hb + f]; let hi = CV_H_IM[hb + f]
+                        yre[f] = yre[f] + xr * hr - xi * hi
+                        yim[f] = yim[f] + xr * hi + xi * hr
+                        f += 1
+                    }
+                }
+            }
+            p += 1
+        }
+        let olim = if olen < B { olen } else { B }
+        if any == 1 {
+            var f: i64 = 1
+            while f < B {
+                yre[N - f] = yre[f]
+                yim[N - f] = 0.0 - yim[f]
+                f += 1
+            }
+            dsp_fft_inplace(yre, yim, N, 1)
+            i = 0
+            while i < olim {
+                var v_out = yre[i] + CV_OV[ovoff + i]
+                if js_stdlib.m_abs(v_out) < 1.0e-9 { v_out = 0.0 }
+                TA_DATA[ooff + i] = js_stdlib.m_fround(TA_DATA[ooff + i] + v_out)
+                i += 1
+            }
+            i = 0
+            while i < B { CV_OV[ovoff + i] = yre[B + i]; i += 1 }
+        } else {
+            i = 0
+            while i < olim {
+                let ov_v = CV_OV[ovoff + i]
+                if js_stdlib.m_abs(ov_v) >= 1.0e-9 { TA_DATA[ooff + i] = js_stdlib.m_fround(TA_DATA[ooff + i] + ov_v) }
+                i += 1
+            }
+            i = 0
+            while i < B { CV_OV[ovoff + i] = 0.0; i += 1 }
+        }
+        var nh = head + 1
+        if nh >= K { nh = 0 }
+        CV_HEAD[cid] = nh
+        return v_undef()
+    }
+    // conv_run(inTA, irTA, outTA, scale, startOut)
+    if str.eq(op, "conv_run") == 1 {
+        let iv = arg_at(at, an, asv, ai, 1); let irv = arg_at(at, an, asv, ai, 2); let ov = arg_at(at, an, asv, ai, 3)
+        let sc = to_number(arg_at(at, an, asv, ai, 4))
+        let start_out = if at.len() >= 6 { to_number(arg_at(at, an, asv, ai, 5)) as i64 } else { 0 }
+        let ioff = HO_ENV[iv.id]; let ilen = HO_AUX[iv.id]
+        let iroff = HO_ENV[irv.id]; let irlen = HO_AUX[irv.id]
+        let ooff = HO_ENV[ov.id]; let olen = HO_AUX[ov.id]
+        var nz_idx = Vec.with_capacity(64); var nz_val: Vec[f64] = Vec.with_capacity(64)
+        var k: i64 = 0
+        while k < irlen {
+            let v = TA_DATA[iroff + k]
+            if v != 0.0 { nz_idx.push(k); nz_val.push(v * sc) }
+            k += 1
+        }
+        let nnz = nz_idx.len()
+        var n: i64 = 0
+        while n < olen {
+            let in_n = start_out + n
+            var acc: f64 = 0.0
+            var j: i64 = 0
+            while j < nnz {
+                let d = nz_idx[j]
+                if d <= in_n && (in_n - d) < ilen { acc += TA_DATA[ioff + in_n - d] * nz_val[j] }
+                j += 1
+            }
+            TA_DATA[ooff + n] = js_stdlib.m_fround(TA_DATA[ooff + n] + acc)
+            n += 1
+        }
+        return v_undef()
+    }
+    // pw_norm(realTA, imagTA)
+    if str.eq(op, "pw_norm") == 1 {
+        let rv = arg_at(at, an, asv, ai, 1); let iv = arg_at(at, an, asv, ai, 2)
+        let roff = HO_ENV[rv.id]; let ioff = HO_ENV[iv.id]; let plen = HO_AUX[rv.id]
+        var peak: f64 = 0.0
+        var s: i64 = 0
+        while s < 256 {
+            let th = 2.0 * pi * (s as f64) / 256.0
+            var v: f64 = 0.0
+            var k: i64 = 1
+            while k < plen {
+                let ak = TA_DATA[roff + k]; let bk = TA_DATA[ioff + k]
+                if ak != 0.0 { v += ak * js_stdlib.m_cos(th * (k as f64)) }
+                if bk != 0.0 { v += bk * js_stdlib.m_sin(th * (k as f64)) }
+                k += 1
+            }
+            let av = js_stdlib.m_abs(v)
+            if av > peak { peak = av }
+            s += 1
+        }
+        if peak > 0.0 {
+            let sc = 1.0 / peak
+            var k: i64 = 1
+            while k < plen {
+                TA_DATA[roff + k] = js_stdlib.m_fround(TA_DATA[roff + k] * sc)
+                TA_DATA[ioff + k] = js_stdlib.m_fround(TA_DATA[ioff + k] * sc)
+                k += 1
+            }
+        }
+        return v_undef()
+    }
+    // stereo_pan_run(in0, in1, out0, out1, panTA, isStereo)
+    if str.eq(op, "stereo_pan_run") == 1 {
+        let i0v = arg_at(at, an, asv, ai, 1); let i1v = arg_at(at, an, asv, ai, 2)
+        let o0v = arg_at(at, an, asv, ai, 3); let o1v = arg_at(at, an, asv, ai, 4)
+        let pv = arg_at(at, an, asv, ai, 5); let is_st = to_number(arg_at(at, an, asv, ai, 6)) as i64
+        let i0off = HO_ENV[i0v.id]; let i1off = HO_ENV[i1v.id]
+        let o0off = HO_ENV[o0v.id]; let o1off = HO_ENV[o1v.id]; let poff = HO_ENV[pv.id]
+        let cnt = HO_AUX[o0v.id]
+        let hp = pi * 0.5
+        if is_st == 0 {
+            var i: i64 = 0
+            while i < cnt {
+                let x = (TA_DATA[poff + i] + 1.0) * 0.5
+                let m = TA_DATA[i0off + i]
+                TA_DATA[o0off + i] = js_stdlib.m_fround(m * js_stdlib.m_cos(x * hp))
+                TA_DATA[o1off + i] = js_stdlib.m_fround(m * js_stdlib.m_sin(x * hp))
+                i += 1
+            }
+        } else {
+            var i: i64 = 0
+            while i < cnt {
+                let p = TA_DATA[poff + i]
+                let x = if p <= 0.0 { p + 1.0 } else { p }
+                let gl = js_stdlib.m_cos(x * hp); let gr = js_stdlib.m_sin(x * hp)
+                let l = TA_DATA[i0off + i]; let r = TA_DATA[i1off + i]
+                if p <= 0.0 {
+                    TA_DATA[o0off + i] = js_stdlib.m_fround(l + r * gl)
+                    TA_DATA[o1off + i] = js_stdlib.m_fround(r * gr)
+                } else {
+                    TA_DATA[o0off + i] = js_stdlib.m_fround(l * gl)
+                    TA_DATA[o1off + i] = js_stdlib.m_fround(r + l * gr)
+                }
+                i += 1
+            }
+        }
+        return v_undef()
+    }
+    // panner_run(in0, in1, out0, out1, paramsObjTA, cfgTA, isStereo)
+    //   paramsObjTA: packed 15*cnt floats [px,py,pz,ox,oy,oz,lx,ly,lz,lfx,lfy,lfz,lux,luy,luz]
+    //   cfgTA: [distModel(0=lin,1=inv,2=exp), panModel(0=eq,1=hrtf), refD, maxD, roll, cIn, cOut, cGain]
+    if str.eq(op, "panner_run") == 1 {
+        let i0v = arg_at(at, an, asv, ai, 1); let i1v = arg_at(at, an, asv, ai, 2)
+        let o0v = arg_at(at, an, asv, ai, 3); let o1v = arg_at(at, an, asv, ai, 4)
+        let ppv = arg_at(at, an, asv, ai, 5); let cfv = arg_at(at, an, asv, ai, 6)
+        let is_st = to_number(arg_at(at, an, asv, ai, 7)) as i64
+        let i0off = HO_ENV[i0v.id]; let i1off = HO_ENV[i1v.id]
+        let o0off = HO_ENV[o0v.id]; let o1off = HO_ENV[o1v.id]
+        let ppoff = HO_ENV[ppv.id]; let cfoff = HO_ENV[cfv.id]
+        let cnt = HO_AUX[o0v.id]
+        let dm = TA_DATA[cfoff] as i64; let pm = TA_DATA[cfoff + 1] as i64
+        let ref_d = TA_DATA[cfoff + 2]; let max_d = TA_DATA[cfoff + 3]; let roll = TA_DATA[cfoff + 4]
+        let c_in = TA_DATA[cfoff + 5]; let c_out = TA_DATA[cfoff + 6]; let c_gn = TA_DATA[cfoff + 7]
+        let hp = pi * 0.5
+        var i: i64 = 0
+        while i < cnt {
+            let px = TA_DATA[ppoff + i]; let py = TA_DATA[ppoff + cnt + i]; let pz = TA_DATA[ppoff + 2 * cnt + i]
+            let ox = TA_DATA[ppoff + 3 * cnt + i]; let oy = TA_DATA[ppoff + 4 * cnt + i]; let oz = TA_DATA[ppoff + 5 * cnt + i]
+            let lx = TA_DATA[ppoff + 6 * cnt + i]; let ly = TA_DATA[ppoff + 7 * cnt + i]; let lz = TA_DATA[ppoff + 8 * cnt + i]
+            var fx = TA_DATA[ppoff + 9 * cnt + i]; var fy = TA_DATA[ppoff + 10 * cnt + i]; var fz = TA_DATA[ppoff + 11 * cnt + i]
+            let ux = TA_DATA[ppoff + 12 * cnt + i]; let uy = TA_DATA[ppoff + 13 * cnt + i]; let uz = TA_DATA[ppoff + 14 * cnt + i]
+            let dx = px - lx; let dy = py - ly; let dz = pz - lz
+            let dist = js_stdlib.m_sqrt(dx * dx + dy * dy + dz * dz)
+            var dg: f64 = 1.0
+            if dm == 0 { // linear
+                let r_eff = if roll > 1.0 { 1.0 } else { roll }
+                var cd = dist
+                if cd < ref_d { cd = ref_d }
+                if cd > max_d { cd = max_d }
+                let span = max_d - ref_d
+                dg = if span <= 0.0 { 1.0 } else { 1.0 - r_eff * (cd - ref_d) / span }
+                if dg < 0.0 { dg = 0.0 }
+            } else if dm == 1 { // inverse
+                let cd = if dist < ref_d { ref_d } else { dist }
+                let den = ref_d + roll * (cd - ref_d)
+                dg = if ref_d <= 0.0 || den <= 0.0 { 1.0 } else { ref_d / den }
+            } else { // exponential
+                let cd = if dist < ref_d { ref_d } else { dist }
+                dg = if ref_d <= 0.0 || cd <= 0.0 { 1.0 } else { js_stdlib.m_pow(cd / ref_d, 0.0 - roll) }
+            }
+            if js_stdlib.js_is_finite(dg) == 0 { dg = 0.0 }
+            var cg: f64 = 1.0
+            if dist > 0.0 && (c_in < 360.0 || c_out < 360.0) {
+                let ol = js_stdlib.m_sqrt(ox * ox + oy * oy + oz * oz)
+                if ol > 0.0 {
+                    var dot = (0.0 - (dx * ox + dy * oy + dz * oz)) / (dist * ol)
+                    if dot < -1.0 { dot = -1.0 } else if dot > 1.0 { dot = 1.0 }
+                    let ang = js_stdlib.m_acos(dot) * 360.0 / pi
+                    if ang <= c_in { cg = 1.0 }
+                    else if ang >= c_out { cg = c_gn }
+                    else { cg = 1.0 + (c_gn - 1.0) * (ang - c_in) / (c_out - c_in) }
+                }
+            }
+            var az: f64 = 0.0
+            var elev_g: f64 = 1.0
+            if dist > 0.0 {
+                let fl = js_stdlib.m_sqrt(fx * fx + fy * fy + fz * fz)
+                if fl > 0.0 { fx = fx / fl; fy = fy / fl; fz = fz / fl }
+                var rx = fy * uz - fz * uy; var ry = fz * ux - fx * uz; var rz = fx * uy - fy * ux
+                let rl = js_stdlib.m_sqrt(rx * rx + ry * ry + rz * rz)
+                if rl > 0.0 { rx = rx / rl; ry = ry / rl; rz = rz / rl }
+                let upx = ry * fz - rz * fy; let upy = rz * fx - rx * fz; let upz = rx * fy - ry * fx
+                let xp = dx * rx + dy * ry + dz * rz
+                let yp = dx * upx + dy * upy + dz * upz
+                let zp = dx * fx + dy * fy + dz * fz
+                let horiz = js_stdlib.m_sqrt(xp * xp + zp * zp)
+                if horiz > 1e-12 {
+                    az = js_stdlib.m_atan2(xp, zp) * 180.0 / pi
+                    if az < -90.0 { az = -180.0 - az } else if az > 90.0 { az = 180.0 - az }
+                }
+                if pm == 1 { // HRTF elevation cue
+                    let el = js_stdlib.m_atan2(yp, horiz)
+                    elev_g = 0.85 + 0.15 * js_stdlib.m_sin(el)
+                }
+            }
+            let tot = dg * cg * elev_g
+            if is_st == 0 {
+                let x = (az + 90.0) / 180.0
+                let m = TA_DATA[i0off + i] * tot
+                TA_DATA[o0off + i] = js_stdlib.m_fround(m * js_stdlib.m_cos(x * hp))
+                TA_DATA[o1off + i] = js_stdlib.m_fround(m * js_stdlib.m_sin(x * hp))
+            } else {
+                let x = if az <= 0.0 { (az + 90.0) / 90.0 } else { az / 90.0 }
+                let gl = js_stdlib.m_cos(x * hp); let gr = js_stdlib.m_sin(x * hp)
+                let l = TA_DATA[i0off + i] * tot; let r = TA_DATA[i1off + i] * tot
+                if az <= 0.0 {
+                    TA_DATA[o0off + i] = js_stdlib.m_fround(l + r * gl)
+                    TA_DATA[o1off + i] = js_stdlib.m_fround(r * gr)
+                } else {
+                    TA_DATA[o0off + i] = js_stdlib.m_fround(l * gl)
+                    TA_DATA[o1off + i] = js_stdlib.m_fround(r + l * gr)
+                }
+            }
+            i += 1
+        }
+        return v_undef()
+    }
+    // bufsrc_run(srcTA, outTA, pos, effRate, s0, s1, loop, lStart, lEnd) -> returns new pos (or -1e18 if finished)
+    if str.eq(op, "bufsrc_run") == 1 {
+        let sv = arg_at(at, an, asv, ai, 1); let ov = arg_at(at, an, asv, ai, 2)
+        var pos = to_number(arg_at(at, an, asv, ai, 3))
+        let rate = to_number(arg_at(at, an, asv, ai, 4))
+        let s0 = to_number(arg_at(at, an, asv, ai, 5)) as i64
+        let s1 = to_number(arg_at(at, an, asv, ai, 6)) as i64
+        let is_loop = to_number(arg_at(at, an, asv, ai, 7)) as i64
+        let l_start = to_number(arg_at(at, an, asv, ai, 8))
+        let l_end = to_number(arg_at(at, an, asv, ai, 9))
+        let soff = HO_ENV[sv.id]; let slen = HO_AUX[sv.id]; let ooff = HO_ENV[ov.id]
+        let l_span = l_end - l_start
+        var finished: i64 = 0
+        var i = s0
+        while i < s1 {
+            if is_loop == 1 && l_span > 0.0 {
+                if rate >= 0.0 && pos >= l_end {
+                    let k = js_stdlib.m_floor((pos - l_start) / l_span)
+                    pos = pos - k * l_span
+                } else if rate < 0.0 && pos < l_start {
+                    let k = js_stdlib.m_floor((l_end - 1.0 - pos) / l_span)
+                    pos = pos + k * l_span
+                    if pos < l_start { pos += l_span }
+                }
+            }
+            if pos < 0.0 { finished = 1; break }
+            if pos >= (slen as f64) {
+                if rate < 0.0 {
+                    TA_DATA[ooff + i] = 0.0
+                    pos += rate
+                    i += 1
+                    continue
+                }
+                finished = 1; break
+            }
+            let i0 = js_stdlib.m_floor(pos) as i64
+            let frac = pos - (i0 as f64)
+            var i1 = i0 + 1
+            if i1 >= slen { i1 = if is_loop == 1 { js_stdlib.m_floor(l_start) as i64 } else { slen - 1 } }
+            let v0 = TA_DATA[soff + i0]; let v1 = TA_DATA[soff + i1]
+            TA_DATA[ooff + i] = js_stdlib.m_fround(v0 + (v1 - v0) * frac)
+            pos += rate
+            i += 1
+        }
+        return v_num(if finished == 1 { -1.0e18 } else { pos })
+    }
+    // fft_run(inTA, outDbTA, smoothTA, N, smooth)
+    if str.eq(op, "fft_run") == 1 {
+        let iv = arg_at(at, an, asv, ai, 1); let ov = arg_at(at, an, asv, ai, 2); let smv = arg_at(at, an, asv, ai, 3)
+        let n = to_number(arg_at(at, an, asv, ai, 4)) as i64
+        let sm = to_number(arg_at(at, an, asv, ai, 5))
+        let ioff = HO_ENV[iv.id]; let ilen = HO_AUX[iv.id]
+        let ooff = HO_ENV[ov.id]; let olen = HO_AUX[ov.id]
+        let smoff = HO_ENV[smv.id]
+        let bins = if olen < (n >> 1) { olen } else { n >> 1 }
+        let start = if ilen > n { ilen - n } else { 0 }
+        var re: Vec[f64] = Vec.with_capacity(n); var im: Vec[f64] = Vec.with_capacity(n)
+        var i: i64 = 0
+        let inv_n = 1.0 / (n as f64)
+        while i < n {
+            let x = if start + i < ilen { TA_DATA[ioff + start + i] } else { 0.0 }
+            let ang = 2.0 * pi * (i as f64) * inv_n
+            let w = 0.42 - 0.5 * js_stdlib.m_cos(ang) + 0.08 * js_stdlib.m_cos(2.0 * ang)
+            re.push(x * w); im.push(0.0)
+            i += 1
+        }
+        var j: i64 = 0; i = 1
+        while i < n {
+            var bit = n >> 1
+            while (j & bit) != 0 { j = j ^ bit; bit = bit >> 1 }
+            j = j ^ bit
+            if i < j {
+                let tr = re[i]; re[i] = re[j]; re[j] = tr
+                let ti = im[i]; im[i] = im[j]; im[j] = ti
+            }
+            i += 1
+        }
+        var step: i64 = 2
+        while step <= n {
+            let half = step >> 1
+            let ang = (0.0 - 2.0 * pi) / (step as f64)
+            let wlr = js_stdlib.m_cos(ang); let wli = js_stdlib.m_sin(ang)
+            var b: i64 = 0
+            while b < n {
+                var wr: f64 = 1.0; var wi: f64 = 0.0
+                var m: i64 = 0
+                while m < half {
+                    let u = b + m; let v = u + half
+                    let ur = re[u]; let ui = im[u]
+                    let vr = re[v] * wr - im[v] * wi; let vi = re[v] * wi + im[v] * wr
+                    re[u] = ur + vr; im[u] = ui + vi
+                    re[v] = ur - vr; im[v] = ui - vi
+                    let nwr = wr * wlr - wi * wli; wi = wr * wli + wi * wlr; wr = nwr
+                    m += 1
+                }
+                b += step
+            }
+            step = step << 1
+        }
+        var k: i64 = 0
+        while k < bins {
+            let mag = js_stdlib.m_sqrt(re[k] * re[k] + im[k] * im[k]) * inv_n
+            let prev = TA_DATA[smoff + k]
+            let cur = sm * prev + (1.0 - sm) * mag
+            TA_DATA[smoff + k] = cur
+            TA_DATA[ooff + k] = if cur > 0.0 { js_stdlib.m_fround(20.0 * js_stdlib.m_log10(cur)) } else { js_stdlib.js_neg_inf() }
+            k += 1
+        }
+        return v_undef()
+    }
+    // osc_run(outTA, tpCode, freqTA, detTA, phase, sr, s0, s1, realTA, imagTA) -> returns new phase
+    if str.eq(op, "osc_run") == 1 {
+        let ov = arg_at(at, an, asv, ai, 1)
+        let tp = to_number(arg_at(at, an, asv, ai, 2)) as i64
+        let fv = arg_at(at, an, asv, ai, 3); let dv = arg_at(at, an, asv, ai, 4)
+        var ph = to_number(arg_at(at, an, asv, ai, 5))
+        let sr = to_number(arg_at(at, an, asv, ai, 6))
+        let s0 = to_number(arg_at(at, an, asv, ai, 7)) as i64
+        let s1 = to_number(arg_at(at, an, asv, ai, 8)) as i64
+        let rv = arg_at(at, an, asv, ai, 9); let imv = arg_at(at, an, asv, ai, 10)
+        let ooff = HO_ENV[ov.id]; let foff = HO_ENV[fv.id]; let doff = HO_ENV[dv.id]
+        let nyq = sr * 0.5
+        let has_pw = if rv.tag == VT_OBJ && HO_KIND[rv.id] == OK_TA && imv.tag == VT_OBJ && HO_KIND[imv.id] == OK_TA { 1 } else { 0 }
+        let roff = if has_pw == 1 { HO_ENV[rv.id] } else { 0 }
+        let imoff = if has_pw == 1 { HO_ENV[imv.id] } else { 0 }
+        let plen = if has_pw == 1 { HO_AUX[rv.id] } else { 0 }
+        var i = s0
+        while i < s1 {
+            let fr = TA_DATA[foff + i] * js_stdlib.m_pow(2.0, TA_DATA[doff + i] / 1200.0)
+            let afr = js_stdlib.m_abs(fr)
+            var y: f64 = 0.0
+            if afr < nyq {
+                if tp == 0 { y = js_stdlib.m_sin(2.0 * pi * ph) }
+                else if tp == 1 { y = if ph < 0.5 { 1.0 } else { -1.0 } }
+                else if tp == 2 { y = 2.0 * ph - 1.0 }
+                else if tp == 3 { y = if ph < 0.25 { 4.0 * ph } else if ph < 0.75 { 2.0 - 4.0 * ph } else { 4.0 * ph - 4.0 } }
+                else if tp == 4 && has_pw == 1 {
+                    let th = 2.0 * pi * ph
+                    var k: i64 = 1
+                    while k < plen && (afr * (k as f64)) < nyq {
+                        let ak = TA_DATA[roff + k]; let bk = TA_DATA[imoff + k]
+                        if ak != 0.0 { y += ak * js_stdlib.m_cos(th * (k as f64)) }
+                        if bk != 0.0 { y += bk * js_stdlib.m_sin(th * (k as f64)) }
+                        k += 1
+                    }
+                }
+            }
+            TA_DATA[ooff + i] = js_stdlib.m_fround(y)
+            ph += fr / sr
+            ph = ph - js_stdlib.m_floor(ph)
+            i += 1
+        }
+        return v_num(ph)
     }
     v_undef()
 }
@@ -7685,6 +9206,11 @@ pub fn reset_realm() {
         CE_VT = Vec.with_capacity(128); CE_VN = Vec.with_capacity(128); CE_VS = StrVec.with_capacity(128); CE_VI = Vec.with_capacity(128)
         CE_DEL = Vec.with_capacity(128); CE_NEXT = Vec.with_capacity(128)
         JP_RAW_MAP = StrMap.with_capacity(64); JP_RAW_SRC = StrVec.with_capacity(64)
+        TA_DATA = Vec.with_capacity(65536); OID_TA_PROTOS = Vec.with_capacity(16); OID_TA_CTORS = Vec.with_capacity(16)
+        CV_B = Vec.with_capacity(16); CV_K = Vec.with_capacity(16); CV_HEAD = Vec.with_capacity(16)
+        CV_HOFF = Vec.with_capacity(16); CV_HNZ_OFF = Vec.with_capacity(16); CV_XOFF = Vec.with_capacity(16); CV_XNZ_OFF = Vec.with_capacity(16); CV_OVOFF = Vec.with_capacity(16)
+        CV_H_RE = Vec.with_capacity(1024); CV_H_IM = Vec.with_capacity(1024); CV_H_NZ = Vec.with_capacity(64)
+        CV_X_RE = Vec.with_capacity(1024); CV_X_IM = Vec.with_capacity(1024); CV_X_NZ = Vec.with_capacity(64); CV_OV = Vec.with_capacity(256)
         VM_PRINTS = StrVec.with_capacity(32)
         VM_READY = 1
     } else {
@@ -7708,6 +9234,9 @@ pub fn reset_realm() {
         COL_HEAD.clear(); COL_TAIL.clear(); COL_SIZE.clear()
         CE_KT.clear(); CE_KN.clear(); CE_KS.clear(); CE_KI.clear(); CE_VT.clear(); CE_VN.clear(); CE_VS.clear(); CE_VI.clear(); CE_DEL.clear(); CE_NEXT.clear()
         JP_RAW_MAP.clear(); JP_RAW_SRC.clear()
+        TA_DATA.clear(); OID_TA_PROTOS.clear(); OID_TA_CTORS.clear()
+        CV_B.clear(); CV_K.clear(); CV_HEAD.clear(); CV_HOFF.clear(); CV_HNZ_OFF.clear(); CV_XOFF.clear(); CV_XNZ_OFF.clear(); CV_OVOFF.clear()
+        CV_H_RE.clear(); CV_H_IM.clear(); CV_H_NZ.clear(); CV_X_RE.clear(); CV_X_IM.clear(); CV_X_NZ.clear(); CV_OV.clear()
         VM_PRINTS.clear()
     }
     clear_flow()
@@ -8119,17 +9648,38 @@ pub fn reset_realm() {
     reg_m(abuf_ctor, "isView", NF_ABUF_ISVIEW, 1)
     obj_def_data(OID_GLOBAL, "ArrayBuffer", v_obj(abuf_ctor), PA_WC)
 
-    // Lightweight TypedArray constructors (with TypedArray.prototype accessors for propertyHelper.js!)
+    // Native Dense TypedArray constructors & %TypedArray%.prototype!
     OID_TA_PROTO = alloc_obj(OK_OBJ, OID_ARR_PROTO)
-    let ta_bl_g = make_native_fn(NF_ABUF_ISVIEW + 1, "get byteLength", 0, 0); HO_AUX[ta_bl_g] = 0
-    let ta_ln_g = make_native_fn(NF_ABUF_ISVIEW + 1, "get length", 0, 0); HO_AUX[ta_ln_g] = 0
-    let ta_bo_g = make_native_fn(NF_ABUF_ISVIEW + 1, "get byteOffset", 0, 0); HO_AUX[ta_bo_g] = 1
-    let ta_bf_g = make_native_fn(NF_ABUF_ISVIEW + 1, "get buffer", 0, 0); HO_AUX[ta_bf_g] = 2
+    let ta_bl_g = make_native_fn(NF_TA_GETTER, "get byteLength", 0, 0); HO_AUX[ta_bl_g] = 3
+    let ta_ln_g = make_native_fn(NF_TA_GETTER, "get length", 0, 0); HO_AUX[ta_ln_g] = 0
+    let ta_bo_g = make_native_fn(NF_TA_GETTER, "get byteOffset", 0, 0); HO_AUX[ta_bo_g] = 1
+    let ta_bf_g = make_native_fn(NF_TA_GETTER, "get buffer", 0, 0); HO_AUX[ta_bf_g] = 2
     let _ = add_prop_slot(OID_TA_PROTO, "byteLength", v_undef(), PA_C | PA_ACC, ta_bl_g, -1)
     let _ = add_prop_slot(OID_TA_PROTO, "length", v_undef(), PA_C | PA_ACC, ta_ln_g, -1)
     let _ = add_prop_slot(OID_TA_PROTO, "byteOffset", v_undef(), PA_C | PA_ACC, ta_bo_g, -1)
     let _ = add_prop_slot(OID_TA_PROTO, "buffer", v_undef(), PA_C | PA_ACC, ta_bf_g, -1)
     let _ = add_prop_slot(OID_ABUF_PROTO, "byteLength", v_undef(), PA_C | PA_ACC, ta_bl_g, -1)
+    reg_m(OID_TA_PROTO, "set", NF_TA_SET, 1)
+    reg_m(OID_TA_PROTO, "fill", NF_TA_FILL, 1)
+    reg_m(OID_TA_PROTO, "subarray", NF_TA_SUBARRAY, 2)
+    reg_m(OID_TA_PROTO, "slice", NF_TA_SLICE, 2)
+    reg_m(OID_TA_PROTO, "copyWithin", NF_TA_COPYWITHIN, 2)
+    reg_m(OID_TA_PROTO, "map", NF_TA_MAP, 1)
+    reg_m(OID_TA_PROTO, "filter", NF_TA_FILTER, 1)
+    reg_m(OID_TA_PROTO, "every", NF_TA_EVERY, 1)
+    reg_m(OID_TA_PROTO, "some", NF_TA_SOME, 1)
+    reg_m(OID_TA_PROTO, "forEach", NF_TA_FOREACH, 1)
+    reg_m(OID_TA_PROTO, "reduce", NF_TA_REDUCE, 1)
+    reg_m(OID_TA_PROTO, "reduceRight", NF_TA_REDUCERIGHT, 1)
+    reg_m(OID_TA_PROTO, "find", NF_TA_FIND, 1)
+    reg_m(OID_TA_PROTO, "findIndex", NF_TA_FINDINDEX, 1)
+    reg_m(OID_TA_PROTO, "indexOf", NF_TA_INDEXOF, 1)
+    reg_m(OID_TA_PROTO, "includes", NF_TA_INCLUDES, 1)
+    reg_m(OID_TA_PROTO, "join", NF_TA_JOIN, 1)
+    reg_m(OID_TA_PROTO, "toString", NF_TA_JOIN, 0)
+    reg_m(OID_TA_PROTO, "reverse", NF_TA_REVERSE, 0)
+    reg_m(OID_TA_PROTO, "sort", NF_TA_SORT, 1)
+    reg_m(OID_TA_PROTO, "at", NF_TA_AT, 1)
     var ta_names = StrVec.with_capacity(12)
     ta_names.push("Int8Array"); ta_names.push("Uint8Array"); ta_names.push("Uint8ClampedArray")
     ta_names.push("Int16Array"); ta_names.push("Uint16Array"); ta_names.push("Int32Array"); ta_names.push("Uint32Array")
@@ -8137,20 +9687,35 @@ pub fn reset_realm() {
     var tai: i64 = 0
     while tai < ta_names.len() {
         let tnm = ta_names.get(tai)
+        let bpe = ta_bpe(tai)
         let tp = alloc_obj(OK_OBJ, OID_TA_PROTO)
-        let tc = make_native_fn(NF_ARR_CTOR, tnm, 3, 1)
+        let tc = make_native_fn(NF_TA_CTOR, tnm, 3, 1)
+        HO_AUX[tc] = tai
+        obj_def_data(tc, "BYTES_PER_ELEMENT", v_num(bpe as f64), PA_NONE)
+        obj_def_data(tp, "BYTES_PER_ELEMENT", v_num(bpe as f64), PA_NONE)
+        reg_m(tc, "from", NF_TA_FROM, 1)
+        reg_m(tc, "of", NF_TA_OF, 0)
         obj_def_data(tc, "prototype", v_obj(tp), PA_NONE)
         obj_def_data(tp, "constructor", v_obj(tc), PA_WC)
         obj_def_data(OID_GLOBAL, tnm, v_obj(tc), PA_WC)
+        OID_TA_PROTOS.push(tp)
+        OID_TA_CTORS.push(tc)
         tai += 1
     }
     let host_fn = make_native_fn(NF_HOST_CALL, "__ichor_host", 4, 0)
     obj_def_data(OID_GLOBAL, "__ichor_host", v_obj(host_fn), PA_WC)
+    let dsp_fn = make_native_fn(NF_DSP_CALL, "__ichor_dsp", 11, 0)
+    obj_def_data(OID_GLOBAL, "__ichor_dsp", v_obj(dsp_fn), PA_WC)
+}
+
+pub fn has_pending_web_work() -> i64 {
+    let v = obj_get(OID_GLOBAL, "__ichor_has_work", v_obj(OID_GLOBAL))
+    to_boolean(v)
 }
 
 pub fn reset_web_realm(wpt_root: str, cur_dir: str, cur_url: str) -> i64 {
     reset_realm()
-    VM_MAX_STEPS = 1200000
+    VM_MAX_STEPS = 400000000
     web_media.set_host_context(wpt_root, cur_dir, cur_url)
     exec_script(web_media.web_platform_prelude(), 0)
 }

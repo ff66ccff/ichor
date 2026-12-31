@@ -90,19 +90,25 @@ Honest remaining gaps in `test262`: cross-realm `$262.createRealm()`, ES module 
 | **Headless Google Chrome Differential Rendering** | — | **`example.com`: `94.59%` exact (`98.09%` sim, MAE 4.87)** · **`ichorlang.org` (live Wasm32): `88.53%` sim** · **`httpbin.org/html`: `83.37%` sim** | — |
 | **Offline Standards Suite (`ichor-browser test-standards`)** | 12 / 12 (`100%`) | **`12 / 12 (100%)`** | CI-enforced on Ubuntu & macOS |
 
-### 2.4 Official Chrome / Chromium WPT Media, WebVTT, Web Audio & CJK Typography Suites (`v0.8.3` → `v0.8.4`)
+### 2.4 Official Chrome / Chromium WPT Media, WebVTT, Web Audio & CJK Typography Suites (`v0.8.3` → `v0.8.5`)
 
-Executed **blind across ALL 1,353 unmodified upstream files** in 6 official Chromium `external/wpt` directories via `ichor-browser run-wpt-chrome` (ES2025 `js_vm.ichor` + Pure-Ichor DOM/CSSOM/Media/WebVTT/WebAudio host, gated by mandatory pass+fail canary assertions, **0 / 1,353 crashes**):
+Executed **blind across ALL 1,353 unmodified upstream files** in 6 official Chromium `external/wpt` directories via `ichor-browser run-wpt-chrome` (ES2025 `js_vm.ichor` + native dense TypedArrays + Pure-Ichor DSP/FFT kernels + DOM/CSSOM/Media/WebVTT/WebAudio/AudioWorklet host, gated by mandatory pass+fail canary assertions, **0 / 1,353 crashes**, **0 hangs**):
 
-| Official Chrome/WPT Suite (Full Unmodified Directory) | `v0.8.3` Files (Before) | `v0.8.4` Files (After) | `v0.8.3` Subtests | `v0.8.4` Subtests (After) |
-|---|---:|---:|---:|---:|
-| **`html/semantics/embedded-content/media-elements`** (322 files) | 51 / 322 (`15.8%`) | **`128 / 322 (39.7%)`** | 138 / 299 (`46.1%`) | **`483 / 823 (58.6%)`** |
-| **`webvtt`** (74 files) | 2 / 74 (`2.7%`) | **`51 / 74 (68.9%)`** | 4 / 43 (`9.3%`) | **`107 / 195 (54.8%)`** |
-| **`webaudio`** (301 files) | 17 / 301 (`5.6%`) | **`40 / 301 (13.2%)`** | 84 / 107 (`78.5%`) | **`1,619 / 2,373 (68.2%)`** |
-| **`css/css-text`** (385 files) | 51 / 385 (`13.2%`) | **`194 / 385 (50.3%)`** | 275 / 758 (`36.2%`) | **`1,204 / 2,730 (44.1%)`** |
-| **`css/css-writing-modes`** (92 files) | 9 / 92 (`9.7%`) | **`21 / 92 (22.8%)`** | 10 / 80 (`12.5%`) | **`125 / 300 (41.6%)`** |
-| **`css/css-fonts`** (179 files) | 24 / 179 (`13.4%`) | **`41 / 179 (22.9%)`** | 195 / 348 (`56.0%`) | **`1,236 / 3,129 (39.5%)`** |
-| **Combined Total (6 Chrome WPT Suites)** | **154 / 1,353 (`11.4%`)** | **`475 / 1,353 (35.1%)`** | **706 / 1,635** | **`4,774 / 9,550 (50.0%)` (6.8×)** |
+| Official Chrome/WPT Suite (Full Unmodified Directory) | `v0.8.3` Files | `v0.8.4` Files | **`v0.8.5` Files (After)** | `v0.8.4` Subtests | **`v0.8.5` Subtests (After)** |
+|---|---:|---:|---:|---:|---:|
+| **`webaudio`** (301 files) | 17 / 301 (`5.6%`) | 40 / 301 (`13.2%`) | **`264 / 301 (87.7%)`** | 1,619 / 2,373 (`68.2%`) | **`4,476 / 4,631 (96.6%)`** |
+| **`webvtt`** (74 files) | 2 / 74 (`2.7%`) | 51 / 74 (`68.9%`) | **`51 / 74 (68.9%)`** | 107 / 195 (`54.8%`) | **`107 / 195 (54.8%)`** |
+| **`css/css-text`** (385 files) | 51 / 385 (`13.2%`) | 194 / 385 (`50.3%`) | **`193 / 385 (50.1%)`** | 1,204 / 2,730 (`44.1%`) | **`1,238 / 2,824 (43.8%)`** |
+| **`html/semantics/embedded-content/media-elements`** (322 files) | 51 / 322 (`15.8%`) | 128 / 322 (`39.7%`) | **`128 / 322 (39.7%)`** | 483 / 823 (`58.6%`) | **`484 / 828 (58.4%)`** |
+| **`css/css-writing-modes`** (92 files) | 9 / 92 (`9.7%`) | 21 / 92 (`22.8%`) | **`21 / 92 (22.8%)`** | 125 / 300 (`41.6%`) | **`127 / 302 (42.0%)`** |
+| **`css/css-fonts`** (179 files) | 24 / 179 (`13.4%`) | 41 / 179 (`22.9%`) | **`40 / 179 (22.3%)`** | 1,236 / 3,129 (`39.5%`) | **`2,464 / 5,133 (48.0%)`** |
+| **Combined Total (6 Chrome WPT Suites)** | **154 / 1,353 (`11.4%`)** | **475 / 1,353 (`35.1%`)** | **`697 / 1,353 (51.5%)`** | **4,774 / 9,550 (`50.0%`)** | **`8,896 / 13,913 (63.9%)`** |
+
+**`v0.8.5` Pure-Ichor Web Audio DSP & Conformance Highlights (`40/301 → 264/301` files, `1,619 → 4,476` subtests)**:
+- **Bit-Exact IEEE-754 `f32`/`Math.fround` + Native Dense TypedArrays (`OK_TA`)**: Native dense `TA_DATA` storage in `browser/js_vm.ichor` with `O(1)` fast paths, shared-buffer `.subarray()`, `ArrayBuffer` detachment & `SharedArrayBuffer` checks, and bit-exact IEEE-754 binary32 ties-to-even `Math.fround` in `browser/ieee754.ichor` / `browser/js_stdlib.ichor`.
+- **Native Pure-Ichor DSP & Uniform Partitioned Radix-2 FFT Kernels (`__ichor_dsp`)**: Direct `TA_DATA` kernels for all 8 W3C Biquad filter types (exact dB-Q & frequency response), arbitrary-order IIR filters, sub-sample linear-interpolated `DelayNode` with feedback-cycle support, `WaveShaperNode`, `StereoPannerNode`, full 3D `PannerNode` (linear/inverse/exponential distance, directional cones, listener frame, HRTF elevation), `AudioBufferSourceNode` (sub-sample scheduling, buffer-time duration scaling, negative/zero playbackRate, looping), `OscillatorNode` + `PeriodicWave` Fourier synthesis, `AnalyserNode` Blackman-windowed Radix-2 FFT, and zero-latency **Uniform Partitioned Overlap-Add Radix-2 FFT `ConvolverNode`** (passing `convolution-mono-mono.html` at `< -124.41 dB` deviation in milliseconds).
+- **Full Per-Quantum Cycle-Aware Graph, `AudioParam` & `AudioWorklet`**: W3C `speakers`/`discrete` up-mixing and down-mixing, delay-less cycle muting & cyclic `DelayNode` flushing, exact `AudioParam` `a-rate`/`k-rate` automation (`setValueAtTime`, `linearRampToValueAtTime`, `exponentialRampToValueAtTime`, `setTargetAtTime`, `setValueCurveAtTime`, `cancelScheduledValues`, `cancelAndHoldAtTime`, audio-rate modulation summing), real `AudioWorklet`/`AudioWorkletProcessor`/`AudioWorkletNode` with `MessagePort` & frozen buffers, `OfflineAudioContext` `suspend`/`resume`/`close`/incremental rendering, `AudioContext` `sinkId`/`setSinkId`/`playbackStats`/`getOutputTimestamp`.
+- **Honest Remaining WebAudio Gaps (37 / 301 files)**: Cross-origin iframe visibility permission-policy (`media-playback-while-not-visible-permission-policy/`, 6 files), live `<audio>`/`<video>` MediaElement & MediaStream real-time audio piping (6 files), Web `Worker` / `bfcache` navigation tests (2 files), sinc/cubic buffer resampling (`buffer-resampling.html` & `buffer-stitching-2` at mismatched sample rates), and a few subtle edge cases (e.g. `AudioWorklet` Wasm `Module` postMessage, non-COOP/COEP `SharedArrayBuffer` transfer, `no-dezippering` modulation).
 
 ### 2.5 Official Chromium `media/test/data`, Blink `images/resources` & WPT `media/` Binary Codec Verification (vs `ffmpeg` / `libjpeg` / `libwebp`)
 
