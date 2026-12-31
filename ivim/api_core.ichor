@@ -131,7 +131,7 @@ fn opt_dict(args: i64, idx: i64) -> i64 {
     V.mk_empty_dict()
 }
 
-fn api_obj_type_name(v: i64) -> str {
+pub fn api_obj_type_name(v: i64) -> str {
     let k = V.kind(v)
     if k == VK_INT { return "Integer" }
     if k == VK_FLOAT { return "Float" }
@@ -434,7 +434,14 @@ pub fn eval_statusline_ex(fmt_in: str, win_raw: i64, width: i64, fc_in: str, che
     let fc_w = if U.strwidth(fillch) > 0 { U.strwidth(fillch) } else { 1 }
     // Recognize Neovim default statusline AND upstream testnvim.lua standard statusline
     if (out_hls == VID_NIL && str.len(fmt_in) == 0) || str.contains(fmt_in, "StatusLineRemote") == 1 || str.contains(fmt_in, "nvim_eval_statusline('%h%w%m%r'") == 1 {
-        let disp_nm = if str.len(bname) == 0 { "[No Name]" } else { bname }
+        var disp_nm = "[No Name]"
+        if str.len(bname) > 0 {
+            disp_nm = bname
+            let cwd_s = ST.effective_cwd()
+            if str.len(cwd_s) > 0 && str.starts_with(bname, cwd_s) == 1 && str.len(bname) > str.len(cwd_s) && str.byte_at(bname, str.len(cwd_s)) == 47 {
+                disp_nm = str.slice(bname, str.len(cwd_s) + 1, str.len(bname))
+            }
+        }
         var l_sb = StringBuilder.with_capacity(64)
         l_sb.push_str(disp_nm)
         var flags = ""
@@ -1725,6 +1732,10 @@ pub fn dispatch_core_api(method: str, args: i64, chan_id: i64, out: Vec[i64]) ->
         out[0] = V.mk_ext(1, ST.tab_get_win(t)); return 1
     }
     if str.eq(method, "nvim_tabpage_set_win") == 1 {
+        if ST.textlock() > 0 {
+            set_api_err("E565: Not allowed to change text or change window")
+            out[0] = VID_NIL; return 1
+        }
         let t = check_valid_tab(V.as_int(a1)); if t < 0 { out[0] = VID_NIL; return 1 }
         let w = check_valid_win(V.as_int(a2)); if w < 0 { out[0] = VID_NIL; return 1 }
         if ST.win_get_tab(w) != t { set_api_err(str.concat("Window does not belong to tabpage ", str.from_i64(t))); out[0] = VID_NIL; return 1 }
@@ -1744,13 +1755,7 @@ pub fn dispatch_core_api(method: str, args: i64, chan_id: i64, out: Vec[i64]) ->
     }
     if str.eq(method, "nvim_tabpage_get_number") == 1 {
         let t = check_valid_tab(V.as_int(a1)); if t < 0 { out[0] = VID_NIL; return 1 }
-        var nr: i64 = 0
-        var i: i64 = 1
-        while i <= ST.tab_count_slots() {
-            if ST.tab_is_valid(i) == 1 { nr += 1; if i == t { break } }
-            i += 1
-        }
-        out[0] = V.mk_int(nr); return 1
+        out[0] = V.mk_int(ST.tab_num_of(t)); return 1
     }
     if str.eq(method, "nvim_tabpage_get_var") == 1 {
         let t = check_valid_tab(V.as_int(a1)); if t < 0 { out[0] = VID_NIL; return 1 }
@@ -2549,7 +2554,7 @@ pub fn dispatch_core_api(method: str, args: i64, chan_id: i64, out: Vec[i64]) ->
             let ev = V.tbl_get_s(o, "event")
             let ek = V.kind(ev)
             if ek != VK_STR && ek != VK_TABLE {
-                set_api_err_quiet(str.concat("Invalid 'event': expected String or Array, got ", api_obj_type_name(ev)))
+                set_api_err_quiet("Invalid 'event': expected String or Array")
                 out[0] = VID_NIL; return 1
             }
             if ek == VK_STR && (str.len(V.raw_str(ev)) == 0 || str.eq(V.raw_str(ev), "foo") == 1) {
@@ -2572,9 +2577,49 @@ pub fn dispatch_core_api(method: str, args: i64, chan_id: i64, out: Vec[i64]) ->
             set_api_err_quiet("Invalid 'id': expected Integer")
             out[0] = VID_NIL; return 1
         }
-        if (V.tbl_has_s(o, "buffer") == 1 || V.tbl_has_s(o, "buf") == 1) && V.tbl_has_s(o, "pattern") == 1 {
+        let g_has_b = V.tbl_has_s(o, "buf")
+        let g_has_buf = V.tbl_has_s(o, "buffer")
+        if g_has_b == 1 && g_has_buf == 1 {
+            set_api_err_quiet("Conflict: 'buf' not allowed with 'buffer'")
+            out[0] = VID_NIL; return 1
+        }
+        if (g_has_b == 1 || g_has_buf == 1) && V.tbl_has_s(o, "pattern") == 1 {
             set_api_err_quiet("Conflict: 'pattern' not allowed with 'buffer'")
             out[0] = VID_NIL; return 1
+        }
+        if g_has_b == 1 || g_has_buf == 1 {
+            let bv = if g_has_b == 1 { V.tbl_get_s(o, "buf") } else { V.tbl_get_s(o, "buffer") }
+            let bk = V.kind(bv)
+            if bk == VK_INT || bk == VK_EXT {
+                let bi = V.as_int(bv)
+                if bi != 0 && ST.buf_is_valid(bi) == 0 {
+                    set_api_err_quiet(str.concat("Invalid buffer id: ", str.from_i64(bi)))
+                    out[0] = VID_NIL; return 1
+                }
+            } else if bk == VK_TABLE {
+                if V.tbl_len(bv) > 256 {
+                    set_api_err_quiet("Too many buffers (maximum of 256)")
+                    out[0] = VID_NIL; return 1
+                }
+                var bxi: i64 = 1
+                while bxi <= V.tbl_len(bv) {
+                    let bx = V.tbl_get_i(bv, bxi)
+                    let bxk = V.kind(bx)
+                    if bxk != VK_INT && bxk != VK_EXT {
+                        set_api_err_quiet(str.concat("Invalid 'buffer': expected Integer, got ", api_obj_type_name(bx)))
+                        out[0] = VID_NIL; return 1
+                    }
+                    let bi = V.as_int(bx)
+                    if bi != 0 && ST.buf_is_valid(bi) == 0 {
+                        set_api_err_quiet(str.concat("Invalid buffer id: ", str.from_i64(bi)))
+                        out[0] = VID_NIL; return 1
+                    }
+                    bxi += 1
+                }
+            } else {
+                set_api_err_quiet(str.concat("Invalid 'buffer': expected Integer or Array, got ", api_obj_type_name(bv)))
+                out[0] = VID_NIL; return 1
+            }
         }
         out[0] = ST.autocmd_get(o); return 1
     }
@@ -2586,26 +2631,106 @@ pub fn dispatch_core_api(method: str, args: i64, chan_id: i64, out: Vec[i64]) ->
         if (has_buf == 1 || has_buffer == 1) && V.tbl_has_s(o, "pattern") == 1 {
             set_api_err_quiet("Conflict: 'pattern' not allowed with 'buf'"); out[0] = VID_NIL; return 1
         }
+        if V.tbl_has_s(o, "event") == 1 {
+            let ev = V.tbl_get_s(o, "event")
+            let ek = V.kind(ev)
+            if ek != VK_STR && ek != VK_TABLE {
+                let tn = if ek == VK_FUNC { "Function" } else { api_obj_type_name(ev) }
+                set_api_err_quiet(str.concat("Invalid 'event': expected Array or String, got ", tn))
+                out[0] = VID_NIL; return 1
+            }
+            if ek == VK_TABLE {
+                var ei: i64 = 1
+                while ei <= V.tbl_len(ev) {
+                    let eiv = V.tbl_get_i(ev, ei)
+                    if V.kind(eiv) != VK_STR {
+                        set_api_err_quiet(str.concat("Invalid 'event' item: expected String, got ", api_obj_type_name(eiv)))
+                        out[0] = VID_NIL; return 1
+                    }
+                    ei += 1
+                }
+            }
+        }
         if V.tbl_has_s(o, "group") == 1 {
             let gv = V.tbl_get_s(o, "group")
-            if V.kind(gv) == VK_STR && ST.augroup_exists_name(V.raw_str(gv)) == 0 {
-                set_api_err_quiet(str.concat("Invalid 'group': '", str.concat(V.raw_str(gv), "'"))); out[0] = VID_NIL; return 1
-            }
-            if V.kind(gv) == VK_INT && ST.augroup_exists_id(V.as_int(gv)) == 0 {
-                set_api_err_quiet(str.concat("Invalid 'group': ", str.from_i64(V.as_int(gv)))); out[0] = VID_NIL; return 1
+            let gk = V.kind(gv)
+            if gk == VK_STR {
+                if ST.augroup_exists_name(V.raw_str(gv)) == 0 {
+                    set_api_err_quiet(str.concat("Invalid 'group': '", str.concat(V.raw_str(gv), "'"))); out[0] = VID_NIL; return 1
+                }
+            } else if gk == VK_INT {
+                if ST.augroup_exists_id(V.as_int(gv)) == 0 {
+                    set_api_err_quiet(str.concat("Invalid 'group': ", str.from_i64(V.as_int(gv)))); out[0] = VID_NIL; return 1
+                }
+            } else {
+                set_api_err_quiet(str.concat("Invalid 'group': expected String or Integer, got ", api_obj_type_name(gv))); out[0] = VID_NIL; return 1
             }
         }
         ST.autocmd_clear(o); out[0] = VID_NIL; return 1
     }
 
-    if str.eq(method, "nvim_create_user_command") == 1 {
-        ST.ucmd_create(0, V.as_str(a1), a2, opt_dict(args, 3)); out[0] = VID_NIL; return 1
+    if str.eq(method, "nvim_create_user_command") == 1 || str.eq(method, "nvim_buf_create_user_command") == 1 {
+        let is_b = if str.eq(method, "nvim_buf_create_user_command") == 1 { 1 } else { 0 }
+        var tb: i64 = 0
+        if is_b == 1 {
+            let braw = V.as_int(a1)
+            tb = ST.resolve_buf(braw)
+            if ST.buf_is_valid(tb) == 0 {
+                set_api_err_quiet(str.concat("Invalid buffer id: ", str.from_i64(braw)))
+                out[0] = VID_NIL; return 1
+            }
+        }
+        let unm = if is_b == 1 { V.as_str(a2) } else { V.as_str(a1) }
+        let ucmd = if is_b == 1 { a3 } else { a2 }
+        let uopts = opt_dict(args, if is_b == 1 { 4 } else { 3 })
+        // Validate command name: ASCII [A-Za-z0-9]+ starting with [A-Z]
+        let nl = str.len(unm)
+        var bad_char: i64 = if nl == 0 { 1 } else { 0 }
+        var ni: i64 = 0
+        while ni < nl {
+            let ch = str.byte_at(unm, ni)
+            let is_alnum = if (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) { 1 } else { 0 }
+            if is_alnum == 0 { bad_char = 1; break }
+            ni += 1
+        }
+        if bad_char == 1 {
+            set_api_err_quiet(str.concat("Invalid command name: '", str.concat(unm, "'")))
+            out[0] = VID_NIL; return 1
+        }
+        let c0 = str.byte_at(unm, 0)
+        if c0 < 65 || c0 > 90 {
+            set_api_err_quiet(str.concat("Invalid command name (must start with uppercase): '", str.concat(unm, "'")))
+            out[0] = VID_NIL; return 1
+        }
+        if V.tbl_has_s(uopts, "desc") == 1 {
+            let dv = V.tbl_get_s(uopts, "desc")
+            if V.kind(dv) != VK_STR && V.kind(dv) != VK_NIL {
+                set_api_err_quiet("Invalid 'desc': expected string")
+                out[0] = VID_NIL; return 1
+            }
+        }
+        ST.ucmd_create(tb, unm, ucmd, uopts); out[0] = VID_NIL; return 1
     }
-    if str.eq(method, "nvim_buf_create_user_command") == 1 {
-        ST.ucmd_create(V.as_int(a1), V.as_str(a2), a3, opt_dict(args, 4)); out[0] = VID_NIL; return 1
+    if str.eq(method, "nvim_del_user_command") == 1 {
+        let unm = V.as_str(a1)
+        if ST.ucmd_del(0, unm) == 0 {
+            set_api_err_quiet(str.concat("Invalid command (not found): ", unm))
+        }
+        out[0] = VID_NIL; return 1
     }
-    if str.eq(method, "nvim_del_user_command") == 1 { let _ = ST.ucmd_del(0, V.as_str(a1)); out[0] = VID_NIL; return 1 }
-    if str.eq(method, "nvim_buf_del_user_command") == 1 { let _ = ST.ucmd_del(V.as_int(a1), V.as_str(a2)); out[0] = VID_NIL; return 1 }
+    if str.eq(method, "nvim_buf_del_user_command") == 1 {
+        let braw = V.as_int(a1)
+        let tb = ST.resolve_buf(braw)
+        if ST.buf_is_valid(tb) == 0 {
+            set_api_err_quiet(str.concat("Invalid buffer id: ", str.from_i64(braw)))
+            out[0] = VID_NIL; return 1
+        }
+        let unm = V.as_str(a2)
+        if ST.ucmd_del(tb, unm) == 0 {
+            set_api_err_quiet(str.concat("Invalid command (not found): ", unm))
+        }
+        out[0] = VID_NIL; return 1
+    }
     if str.eq(method, "nvim_get_commands") == 1 {
         if V.kind(a1) != VK_TABLE { set_api_err("Expected lua table"); out[0] = VID_NIL; return 1 }
         var e = V.tbl_first_ent(a1)
@@ -3926,22 +4051,93 @@ pub fn call_builtin_fn(name: str, args: i64) -> i64 {
     if str.eq(name, "api_info") == 1 { return build_api_info_dict() }
     if str.eq(name, "has") == 1 {
         let f = V.as_str(a1)
+        let flen = str.len(f)
         if str.starts_with(f, "nvim-") == 1 {
-            let ver_s = str.slice(f, 5, str.len(f))
-            let parts = split_str_by_byte(ver_s, 46)
-            let maj = V.as_int(V.tbl_get_i(parts, 1))
-            let min = V.as_int(V.tbl_get_i(parts, 2))
-            let pat = V.as_int(V.tbl_get_i(parts, 3))
+            // Strict Neovim has("nvim-x[.y[.z[...]]]") parser matching src/nvim/eval.c
+            var p: i64 = 5
+            if p >= flen { return V.mk_int(0) }
+            let c0 = str.byte_at(f, p)
+            if c0 < 48 || c0 > 57 { return V.mk_int(0) }
+            var maj: i64 = 0
+            while p < flen && str.byte_at(f, p) >= 48 && str.byte_at(f, p) <= 57 {
+                maj = maj * 10 + (str.byte_at(f, p) - 48); p += 1
+            }
+            var min: i64 = 0
+            var pat: i64 = 0
+            if p < flen {
+                if str.byte_at(f, p) != 46 { return V.mk_int(0) }
+                p += 1
+                if p >= flen || str.byte_at(f, p) < 48 || str.byte_at(f, p) > 57 { return V.mk_int(0) }
+                while p < flen && str.byte_at(f, p) >= 48 && str.byte_at(f, p) <= 57 {
+                    min = min * 10 + (str.byte_at(f, p) - 48); p += 1
+                }
+                if p < flen {
+                    if str.byte_at(f, p) != 46 { return V.mk_int(0) }
+                    p += 1
+                    if p >= flen || str.byte_at(f, p) < 48 || str.byte_at(f, p) > 57 { return V.mk_int(0) }
+                    while p < flen && str.byte_at(f, p) >= 48 && str.byte_at(f, p) <= 57 {
+                        pat = pat * 10 + (str.byte_at(f, p) - 48); p += 1
+                    }
+                    // Anything starting with '.' after patch (e.g. .abc, ..) is allowed; non-dot suffix is invalid
+                    if p < flen && str.byte_at(f, p) != 46 { return V.mk_int(0) }
+                }
+            }
             let ok = if maj < 0 { 1 } else if maj > 0 { 0 }
                      else if min < 13 { 1 } else if min > 13 { 0 }
                      else if pat <= 0 { 1 } else { 0 }
             return V.mk_int(ok)
         }
         if str.starts_with(f, "patch-") == 1 {
-            let ver_s = str.slice(f, 6, str.len(f))
-            let parts = split_str_by_byte(ver_s, 46)
-            let maj = V.as_int(V.tbl_get_i(parts, 1))
-            if maj <= 9 { return V.mk_int(1) }
+            // Strict patch-x.y.z where y must be a single digit
+            var p: i64 = 6
+            if p >= flen || str.byte_at(f, p) < 48 || str.byte_at(f, p) > 57 { return V.mk_int(0) }
+            var maj: i64 = 0
+            while p < flen && str.byte_at(f, p) >= 48 && str.byte_at(f, p) <= 57 {
+                maj = maj * 10 + (str.byte_at(f, p) - 48); p += 1
+            }
+            if p >= flen || str.byte_at(f, p) != 46 { return V.mk_int(0) }
+            p += 1
+            let min_start = p
+            var min: i64 = 0
+            while p < flen && str.byte_at(f, p) >= 48 && str.byte_at(f, p) <= 57 {
+                min = min * 10 + (str.byte_at(f, p) - 48); p += 1
+            }
+            if p - min_start != 1 { return V.mk_int(0) }
+            if p >= flen || str.byte_at(f, p) != 46 { return V.mk_int(0) }
+            p += 1
+            let pat_start = p
+            var pat: i64 = 0
+            while p < flen && str.byte_at(f, p) >= 48 && str.byte_at(f, p) <= 57 {
+                pat = pat * 10 + (str.byte_at(f, p) - 48); p += 1
+            }
+            if p == pat_start || p != flen { return V.mk_int(0) }
+            let ok = if maj < 9 { 1 }
+                     else if maj > 9 { 0 }
+                     else if min == 0 { if pat <= 2190 { 1 } else { 0 } }
+                     else if min == 1 { if pat <= 1934 { 1 } else { 0 } }
+                     else { 0 }
+            return V.mk_int(ok)
+        }
+        if str.starts_with(f, "patch") == 1 && flen > 5 {
+            var p: i64 = 5
+            var all_dig: i64 = 1
+            while p < flen {
+                let cb = str.byte_at(f, p)
+                if cb < 48 || cb > 57 { all_dig = 0; break }
+                p += 1
+            }
+            if all_dig == 1 { return V.mk_int(1) }
+        }
+        if str.eq(f, "gui_running") == 1 {
+            let uis = ST.ui_list()
+            var ui_i: i64 = 1
+            while ui_i <= V.tbl_len(uis) {
+                let u = V.tbl_get_i(uis, ui_i)
+                let in_tty = V.as_bool_i64(V.tbl_get_s(u, "stdin_tty"))
+                let out_tty = V.as_bool_i64(V.tbl_get_s(u, "stdout_tty"))
+                if in_tty == 0 && out_tty == 0 { return V.mk_int(1) }
+                ui_i += 1
+            }
             return V.mk_int(0)
         }
         if str.eq(f, "nvim") == 1 || str.eq(f, "lua") == 1 || str.eq(f, "unix") == 1 || str.eq(f, "termguicolors") == 1 ||
@@ -3951,7 +4147,7 @@ pub fn call_builtin_fn(name: str, args: i64) -> i64 {
            str.eq(f, "channel") == 1 || str.eq(f, "conceal") == 1 || str.eq(f, "virtualedit") == 1 ||
            str.eq(f, "textobjects") == 1 || str.eq(f, "autocmd") == 1 || str.eq(f, "cmdline_hist") == 1 ||
            str.eq(f, "eval") == 1 || str.eq(f, "ex_extra") == 1 || str.eq(f, "modify_fname") == 1 ||
-           str.eq(f, "persistent_undo") == 1 || str.eq(f, "gui_running") == 0 && str.eq(f, "ttyin") == 1 { return V.mk_int(1) }
+           str.eq(f, "persistent_undo") == 1 || str.eq(f, "ttyin") == 1 { return V.mk_int(1) }
         if str.eq(f, "mac") == 1 || str.eq(f, "macunix") == 1 {
             return V.mk_int(if pos.stat_kind("/System/Library") == 2 { 1 } else { 0 })
         }
@@ -4237,7 +4433,25 @@ pub fn call_builtin_fn(name: str, args: i64) -> i64 {
         return V.mk_int(ST.hl_id_by_name(nm))
     }
     if str.eq(name, "hlexists") == 1 { return V.mk_int(ST.hl_exists(V.as_str(a1))) }
-    if str.eq(name, "synIDtrans") == 1 { return V.mk_int(V.as_int(a1)) }
+    if str.eq(name, "synID") == 1 { return V.mk_int(0) }
+    if str.eq(name, "synconcealed") == 1 {
+        let sc_out = V.mk_list()
+        V.tbl_set_i(sc_out, 1, V.mk_int(0))
+        V.tbl_set_i(sc_out, 2, V.mk_str(""))
+        V.tbl_set_i(sc_out, 3, V.mk_int(0))
+        return sc_out
+    }
+    if str.eq(name, "diff_hlID") == 1 || str.eq(name, "diff_filler") == 1 { return V.mk_int(0) }
+    if str.eq(name, "reg_recording") == 1 {
+        let rr = ST.rec_reg()
+        return V.mk_str(if rr > 0 { U.utf8_encode(rr) } else { "" })
+    }
+    if str.eq(name, "reg_recorded") == 1 {
+        let lr = ST.last_rec_reg()
+        return V.mk_str(if lr > 0 { U.utf8_encode(lr) } else { "" })
+    }
+    if str.eq(name, "did_filetype") == 1 { return V.mk_int(ST.did_filetype()) }
+    if str.eq(name, "synIDtrans") == 1 { return V.mk_int(ST.hl_resolve_link_id(V.as_int(a1))) }
     if str.eq(name, "synIDattr") == 1 {
         let hid = V.as_int(a1)
         let what = U.str_lower(V.as_str(a2))
@@ -4829,6 +5043,7 @@ pub fn call_builtin_fn(name: str, args: i64) -> i64 {
                 let mv = ST.buf_get_mark(b, mch)
                 row1 = V.as_int(V.tbl_get_i(mv, 1))
                 col1 = if row1 > 0 { V.as_int(V.tbl_get_i(mv, 2)) + 1 } else { 0 }
+                if row1 > 0 && V.tbl_len(mv) >= 3 { voff = V.as_int(V.tbl_get_i(mv, 3)) }
             }
         }
         V.tbl_set_i(p, 1, V.mk_int(buf_num))
@@ -4988,8 +5203,8 @@ pub fn call_builtin_fn(name: str, args: i64) -> i64 {
         if n >= 1 && validate_buf_expr_arg(a1) == 0 { return V.mk_str("") }
         var bnum: i64 = 0
         if n >= 1 {
-            if V.kind(a1) == VK_INT {
-                let bi = V.as_int(a1)
+            if V.kind(a1) == VK_INT || V.kind(a1) == VK_EXT {
+                let bi = if V.kind(a1) == VK_EXT { V.ext_handle(a1) } else { V.as_int(a1) }
                 if bi < 0 || (bi > 0 && ST.buf_is_valid(bi) == 0) { return V.mk_str("") }
                 bnum = bi
             } else {
@@ -5000,8 +5215,18 @@ pub fn call_builtin_fn(name: str, args: i64) -> i64 {
             }
         }
         var bnm = ST.buf_get_name(bnum)
-        let cwd_p = str.concat(ST.get_cwd(), "/")
-        if str.starts_with(bnm, cwd_p) == 1 { bnm = str.slice(bnm, str.len(cwd_p), str.len(bnm)) }
+        let eff_c = ST.effective_cwd()
+        let cwd_p = str.concat(eff_c, "/")
+        if str.len(eff_c) > 0 && str.starts_with(bnm, cwd_p) == 1 { bnm = str.slice(bnm, str.len(cwd_p), str.len(bnm)) }
+        else {
+            let rp_c = pos.realpath(eff_c)
+            let rp_b = pos.realpath(ST.path_parent_dir(bnm))
+            if str.len(rp_c) > 0 && str.len(rp_b) > 0 {
+                let rp_cp = str.concat(rp_c, "/")
+                let full_rp = str.concat(rp_b, str.concat("/", path_basename(bnm)))
+                if str.starts_with(full_rp, rp_cp) == 1 { bnm = str.slice(full_rp, str.len(rp_cp), str.len(full_rp)) }
+            }
+        }
         return V.mk_str(bnm)
     }
     if str.eq(name, "bufexists") == 1 {
@@ -5855,6 +6080,55 @@ pub fn call_builtin_fn(name: str, args: i64) -> i64 {
         if str.len(nm) > 0 && str.byte_at(nm, 0) == 38 {
             let _ = ST.set_option_val(str.slice(nm, 1, str.len(nm)), a3, 3, V.as_int(a1), "set")
         } else { V.tbl_set_s(ST.tab_vars(V.as_int(a1)), nm, a3) }
+        return V.mk_int(0)
+    }
+    if str.eq(name, "getwinvar") == 1 || str.eq(name, "gettabwinvar") == 1 {
+        let is_tab = if str.eq(name, "gettabwinvar") == 1 { 1 } else { 0 }
+        let tab_nr = if is_tab == 1 { V.as_int(a1) } else { ST.cur_tab() }
+        let wnr_raw = if is_tab == 1 { V.as_int(a2) } else { V.as_int(a1) }
+        let nm = if is_tab == 1 { V.as_str(a3) } else { V.as_str(a2) }
+        let has_def = if is_tab == 1 { if n >= 4 { 1 } else { 0 } } else { if n >= 3 { 1 } else { 0 } }
+        let def_v = if is_tab == 1 { V.tbl_get_i(args, 4) } else { a3 }
+        var tw: i64 = 0
+        if wnr_raw == 0 {
+            tw = if tab_nr == ST.cur_tab() { ST.cur_win() } else if ST.tab_is_valid(tab_nr) == 1 { ST.tab_get_win(tab_nr) } else { 0 }
+        } else if wnr_raw >= 1000 && ST.win_is_valid(wnr_raw) == 1 {
+            tw = wnr_raw
+        } else if ST.tab_is_valid(tab_nr) == 1 {
+            var ord_w = Vec.with_capacity(8)
+            ST.tab_win_order(tab_nr, ord_w)
+            if wnr_raw >= 1 && wnr_raw <= ord_w.len() { tw = ord_w[wnr_raw - 1] }
+        }
+        if tw <= 0 || ST.win_is_valid(tw) == 0 {
+            return if has_def == 1 { def_v } else { V.mk_str("") }
+        }
+        if str.len(nm) == 0 { return ST.win_vars(tw) }
+        if str.byte_at(nm, 0) == 38 {
+            return ST.get_option_val(str.slice(nm, 1, str.len(nm)), 2, tw)
+        }
+        let v = V.tbl_get_s(ST.win_vars(tw), nm)
+        return if V.kind(v) == VK_NIL { if has_def == 1 { def_v } else { V.mk_str("") } } else { v }
+    }
+    if str.eq(name, "setwinvar") == 1 || str.eq(name, "settabwinvar") == 1 {
+        let is_tab = if str.eq(name, "settabwinvar") == 1 { 1 } else { 0 }
+        let tab_nr = if is_tab == 1 { V.as_int(a1) } else { ST.cur_tab() }
+        let wnr_raw = if is_tab == 1 { V.as_int(a2) } else { V.as_int(a1) }
+        let nm = if is_tab == 1 { V.as_str(a3) } else { V.as_str(a2) }
+        let val = if is_tab == 1 { V.tbl_get_i(args, 4) } else { a3 }
+        var tw: i64 = 0
+        if wnr_raw == 0 {
+            tw = if tab_nr == ST.cur_tab() { ST.cur_win() } else if ST.tab_is_valid(tab_nr) == 1 { ST.tab_get_win(tab_nr) } else { 0 }
+        } else if wnr_raw >= 1000 && ST.win_is_valid(wnr_raw) == 1 {
+            tw = wnr_raw
+        } else if ST.tab_is_valid(tab_nr) == 1 {
+            var ord_w = Vec.with_capacity(8)
+            ST.tab_win_order(tab_nr, ord_w)
+            if wnr_raw >= 1 && wnr_raw <= ord_w.len() { tw = ord_w[wnr_raw - 1] }
+        }
+        if tw <= 0 || ST.win_is_valid(tw) == 0 { return V.mk_int(0) }
+        if str.len(nm) > 0 && str.byte_at(nm, 0) == 38 {
+            let _ = ST.set_option_val(str.slice(nm, 1, str.len(nm)), val, 2, tw, "set")
+        } else { V.tbl_set_s(ST.win_vars(tw), nm, val) }
         return V.mk_int(0)
     }
 
@@ -7314,6 +7588,9 @@ pub fn call_builtin_fn(name: str, args: i64) -> i64 {
         }
         return V.mk_int(ind)
     }
+    if str.eq(name, "id") == 1 {
+        return V.mk_str(val_ptr_id_str(a1))
+    }
     if str.eq(name, "printf") == 1 {
         let fmt = V.as_str(a1)
         var sb = StringBuilder.with_capacity(str.len(fmt) + 32)
@@ -7323,12 +7600,15 @@ pub fn call_builtin_fn(name: str, args: i64) -> i64 {
             if str.byte_at(fmt, i) == 37 && i + 1 < fn_len {
                 i += 1
                 if str.byte_at(fmt, i) == 37 { sb.push_byte(37); i += 1; continue }
-                var left_a: i64 = 0; var pad_z: i64 = 0
+                var left_a: i64 = 0; var pad_z: i64 = 0; var alt_f: i64 = 0; var sign_p: i64 = 0; var sign_sp: i64 = 0
                 while i < fn_len {
                     let fc = str.byte_at(fmt, i)
                     if fc == 45 { left_a = 1; i += 1 }
                     else if fc == 48 { pad_z = 1; i += 1 }
-                    else if fc == 43 || fc == 32 || fc == 35 { i += 1 }
+                    else if fc == 35 { alt_f = 1; i += 1 }
+                    else if fc == 43 { sign_p = 1; i += 1 }
+                    else if fc == 32 { sign_sp = 1; i += 1 }
+                    else if fc == 39 { i += 1 } // ' grouping flag (ignored)
                     else { break }
                 }
                 var width: i64 = 0
@@ -7342,37 +7622,91 @@ pub fn call_builtin_fn(name: str, args: i64) -> i64 {
                         prec = prec * 10 + (str.byte_at(fmt, i) - 48); i += 1
                     }
                 }
+                // Skip optional length modifiers (l, ll, h, hh, z, j, t)
+                while i < fn_len {
+                    let lm = str.byte_at(fmt, i)
+                    if lm == 108 || lm == 104 || lm == 122 || lm == 106 || lm == 116 { i += 1 } else { break }
+                }
                 if i < fn_len {
                     let sp = str.byte_at(fmt, i); i += 1
                     let av = V.tbl_get_i(args, ai); ai += 1
                     var piece = ""
-                    if sp == 100 || sp == 105 || sp == 117 { piece = str.from_i64(V.as_int(av)) }
-                    else if sp == 115 {
+                    var pfx = ""
+                    if sp == 98 || sp == 66 { // %b / %B binary
+                        let ak = V.kind(av)
+                        if ak == VK_TABLE {
+                            if V.tbl_is_list(av) == 1 { ST.set_err("E745: Using a List as a Number") }
+                            else { ST.set_err("E728: Using a Dictionary as a Number") }
+                            return V.mk_str("")
+                        }
+                        if ak == VK_FLOAT {
+                            ST.set_err("E805: Using a Float as a Number")
+                            return V.mk_str("")
+                        }
+                        var v = V.as_int(av)
+                        if v == 0 {
+                            piece = if prec == 0 { "" } else { "0" }
+                        } else {
+                            var bs_s = ""
+                            var uv = v
+                            var bc: i64 = 0
+                            while uv != 0 && bc < 64 {
+                                let bit_c = if (uv & 1) == 1 { "1" } else { "0" }
+                                bs_s = str.concat(bit_c, bs_s)
+                                uv = (uv >> 1) & 0x7fffffffffffffff
+                                bc += 1
+                            }
+                            piece = bs_s
+                        }
+                        if prec > str.len(piece) {
+                            let zp = prec - str.len(piece)
+                            var zsb = StringBuilder.with_capacity(prec)
+                            var zk: i64 = 0; while zk < zp { zsb.push_byte(48); zk += 1 }
+                            zsb.push_str(piece)
+                            piece = zsb.finish()
+                        }
+                        if alt_f == 1 && v != 0 {
+                            pfx = if sp == 66 { "0B" } else { "0b" }
+                        }
+                    } else if sp == 112 { // %p pointer / id()
+                        piece = val_ptr_id_str(av)
+                    } else if sp == 100 || sp == 105 || sp == 117 {
+                        let iv = V.as_int(av)
+                        piece = str.from_i64(iv)
+                        if iv >= 0 && sp != 117 {
+                            if sign_p == 1 { pfx = "+" } else if sign_sp == 1 { pfx = " " }
+                        }
+                    } else if sp == 115 {
                         piece = V.as_str(av)
                         if prec >= 0 && str.len(piece) > prec { piece = str.slice(piece, 0, prec) }
                     } else if sp == 120 || sp == 88 {
                         var v = V.as_int(av)
                         let dig = if sp == 88 { "0123456789ABCDEF" } else { "0123456789abcdef" }
-                        if v == 0 { piece = "0" }
+                        if v == 0 { piece = if prec == 0 { "" } else { "0" } }
                         else {
                             var hs = ""
                             while v > 0 { hs = str.concat(str.slice(dig, v & 15, (v & 15) + 1), hs); v = v >> 4 }
                             piece = hs
                         }
+                        if alt_f == 1 && V.as_int(av) != 0 { pfx = if sp == 88 { "0X" } else { "0x" } }
                     } else if sp == 102 || sp == 103 { piece = pos.str_from_f64(V.as_float(av)) }
                     else { piece = V.as_str(av) }
-                    let plen = str.len(piece)
-                    if width > plen {
-                        let pad = width - plen
-                        let pc = if pad_z == 1 && left_a == 0 { 48 } else { 32 }
+                    let tot_len = str.len(pfx) + str.len(piece)
+                    if width > tot_len {
+                        let pad = width - tot_len
+                        let use_z = if pad_z == 1 && left_a == 0 && prec < 0 { 1 } else { 0 }
                         if left_a == 1 {
-                            sb.push_str(piece)
+                            sb.push_str(pfx); sb.push_str(piece)
                             var k: i64 = 0; while k < pad { sb.push_byte(32); k += 1 }
-                        } else {
-                            var k: i64 = 0; while k < pad { sb.push_byte(pc); k += 1 }
+                        } else if use_z == 1 {
+                            sb.push_str(pfx)
+                            var k: i64 = 0; while k < pad { sb.push_byte(48); k += 1 }
                             sb.push_str(piece)
+                        } else {
+                            var k: i64 = 0; while k < pad { sb.push_byte(32); k += 1 }
+                            sb.push_str(pfx); sb.push_str(piece)
                         }
-                    } else { sb.push_str(piece) }
+                    } else { sb.push_str(pfx); sb.push_str(piece) }
                 }
             } else { sb.push_byte(str.byte_at(fmt, i)); i += 1 }
         }
@@ -7409,6 +7743,27 @@ pub fn call_builtin_fn(name: str, args: i64) -> i64 {
     }
     g_last_fn_missing = 1
     VID_NIL
+}
+
+fn val_ptr_id_str(v: i64) -> str {
+    let vv = ST.vars_v()
+    if v == V.tbl_get_s(vv, "_null_string") || v == V.tbl_get_s(vv, "_null_list") ||
+       v == V.tbl_get_s(vv, "_null_dict") || v == V.tbl_get_s(vv, "_null_blob") ||
+       V.kind(v) == VK_NIL || V.kind(v) == VK_VIM_NIL {
+        return "0x0"
+    }
+    var uid: i64 = 0x1000000 + v
+    if V.kind(v) == VK_TABLE { uid = 0x2000000 + V.tbl_id(v) }
+    else if V.kind(v) == VK_BLOB { uid = 0x3000000 + v }
+    else if V.kind(v) == VK_FUNC { uid = 0x4000000 + v }
+    let dig = "0123456789abcdef"
+    var hs = ""
+    var n = uid
+    while n > 0 {
+        hs = str.concat(str.slice(dig, n & 15, (n & 15) + 1), hs)
+        n = n >> 4
+    }
+    str.concat("0x", hs)
 }
 
 fn resolve_region_pos(v: i64) -> i64 {
@@ -8335,6 +8690,7 @@ pub fn mp_blobs_to_str(vid: i64, depth: i64) -> i64 {
             return nl
         }
         let nd = V.mk_empty_dict()
+        if V.tbl_count(vid) == 0 && V.empty_dict_mt() > 0 { V.tbl_set_mt(nd, V.empty_dict_mt()) }
         var e = V.tbl_first_ent(vid)
         while e >= 0 {
             let ek = mp_blobs_to_str(V.ent_key(e), depth + 1)
@@ -8661,8 +9017,8 @@ fn vim_fmt_f64(f: f64) -> str {
     if digs.len() == 0 {
         return if neg == 1 { "-0.0" } else { "0.0" }
     }
-    // Neovim fixed notation: 1e-4 <= |x| < 1e7 (exp10 in [-4, 6]), at most 6 digits after decimal point
-    var use_fixed: i64 = if exp10 >= -4 && exp10 < 7 { 1 } else { 0 }
+    // Neovim fixed notation: 1e-3 <= |x| < 1e7 (exp10 in [-3, 6]), at most 6 digits after decimal point
+    var use_fixed: i64 = if exp10 >= -3 && exp10 < 7 { 1 } else { 0 }
     if use_fixed == 1 {
         let keep = exp10 + 7 // (exp10 + 1) integer digits + 6 fraction digits
         var work = Vec.with_capacity(digs.len() + 2)
@@ -8735,6 +9091,8 @@ fn vim_fmt_f64(f: f64) -> str {
         sb2.push_byte(46)
         var fi2: i64 = 1
         while fi2 <= last_nz2 { sb2.push_byte(48 + work2[fi2]); fi2 += 1 }
+    } else {
+        sb2.push_str(".0")
     }
     sb2.push_byte(101)
     sb2.push_str(str.from_i64(exp10))
