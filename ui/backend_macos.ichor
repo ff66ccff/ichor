@@ -19,13 +19,28 @@ const MAC_EV_TAB: i64    = 5
 const MAC_EV_MENU: i64   = 6
 const MAC_EV_TIMER: i64  = 7
 const MAC_EV_RESIZE: i64 = 8
-const MAC_EV_CLOSE: i64  = 9
-const MAC_EV_KEY: i64    = 10
+const MAC_EV_CLOSE: i64    = 9
+const MAC_EV_KEY: i64      = 10
+const MAC_EV_HOTKEY: i64   = 11
+const MAC_EV_BLUR: i64     = 12
+const MAC_EV_TRAY: i64     = 13
+const MAC_EV_ACTIVATE: i64 = 14
 
-const MAC_KEY_UP: i64    = 1
-const MAC_KEY_DOWN: i64  = 2
-const MAC_KEY_ENTER: i64 = 3
-const MAC_KEY_ESC: i64   = 4
+const MAC_KEY_UP: i64        = 1
+const MAC_KEY_DOWN: i64      = 2
+const MAC_KEY_ENTER: i64     = 3
+const MAC_KEY_ESC: i64       = 4
+const MAC_KEY_CMD_K: i64     = 5
+const MAC_KEY_LEFT: i64      = 6
+const MAC_KEY_RIGHT: i64     = 7
+const MAC_KEY_TAB: i64       = 8
+const MAC_KEY_CMD_ENTER: i64 = 9
+const MAC_KEY_CMD_P: i64     = 10
+const MAC_KEY_CMD_COMMA: i64 = 11
+const MAC_KEY_CTRL_X: i64    = 12
+const MAC_KEY_CMD_C: i64     = 13
+const MAC_KEY_BKSP_EMPTY: i64 = 14
+const MAC_KEY_CMD_D: i64     = 15
 
 // ObjC runtime & AppKit function pointers
 static mut g_mac_ready: i64 = 0
@@ -39,10 +54,32 @@ static mut g_objc_reg_cls: i64 = 0
 static mut g_ns_app: i64 = 0
 static mut g_target: i64 = 0
 static mut g_cls_flipped: i64 = 0
+static mut g_cls_hudwin: i64 = 0
 static mut g_main_menu: i64 = 0
 static mut g_running: i64 = 0
 static mut g_headless: i64 = 0
 static mut g_active_win: i64 = 0
+static mut g_win_visible: i64 = 1
+static mut g_tray_item: i64 = 0
+static mut g_tray_ev: i64 = 0
+static mut g_hotkey_ev: i64 = 0
+static mut g_hotkey_win: i64 = 0
+static mut g_hotkey_ref: i64 = 0
+static mut g_prev_app_pid: i64 = 0
+static mut g_primary_input: i64 = 0
+static mut g_last_sel_wid: i64 = 0
+static mut g_last_sel_idx: i64 = -1
+
+// Carbon & Accessibility FFI pointers
+static mut g_carb_get_tgt: i64 = 0
+static mut g_carb_inst_hnd: i64 = 0
+static mut g_carb_reg_hk: i64 = 0
+static mut g_ax_trusted: i64 = 0
+static mut g_ax_create_app: i64 = 0
+static mut g_ax_copy_attr: i64 = 0
+static mut g_ax_set_attr: i64 = 0
+static mut g_ax_val_create: i64 = 0
+static mut g_cf_release: i64 = 0
 
 // Callback dispatch hook registered by std.nui (wid, ev_kind, ev_id, val)
 static mut g_dispatch_fn: fn(i64, i64, i64, i64) = 0
@@ -182,6 +219,77 @@ fn objc_is_flipped(self_p: i64, cmd_p: i64) -> i64 {
     1
 }
 
+fn objc_can_key(self_p: i64, cmd_p: i64) -> i64 {
+    1
+}
+
+fn objc_perform_key_eq(self_p: i64, cmd_p: i64, ev_p: i64) -> i64 {
+    if ev_p == 0 { return 0 }
+    let flags = msg0(ev_p, "modifierFlags")
+    let has_cmd = if (flags & 0x100000) != 0 { 1 } else { 0 }
+    let has_ctrl = if (flags & 0x40000) != 0 { 1 } else { 0 }
+    let has_shift = if (flags & 0x20000) != 0 { 1 } else { 0 }
+    let ch = from_nsstr(msg0(ev_p, "charactersIgnoringModifiers"))
+    let keycode = msg0(ev_p, "keyCode")
+    let tgt = if L.valid(g_primary_input) == 1 { g_primary_input } else { g_active_win }
+    if L.valid(tgt) == 0 { return 0 }
+    var kc: i64 = 0
+    if has_cmd == 1 {
+        if str.eq(ch, "k") == 1 || str.eq(ch, "K") == 1 { kc = MAC_KEY_CMD_K }
+        else if keycode == 36 || keycode == 76 { kc = MAC_KEY_CMD_ENTER }
+        else if str.eq(ch, "p") == 1 || str.eq(ch, "P") == 1 { kc = MAC_KEY_CMD_P }
+        else if str.eq(ch, ",") == 1 { kc = MAC_KEY_CMD_COMMA }
+        else if str.eq(ch, "d") == 1 || str.eq(ch, "D") == 1 { kc = MAC_KEY_CMD_D }
+        else if has_shift == 1 && (str.eq(ch, "c") == 1 || str.eq(ch, "C") == 1) { kc = MAC_KEY_CMD_C }
+    } else if has_ctrl == 1 {
+        if str.eq(ch, "x") == 1 || str.eq(ch, "X") == 1 { kc = MAC_KEY_CTRL_X }
+        else if str.eq(ch, "n") == 1 { kc = MAC_KEY_DOWN }
+        else if str.eq(ch, "p") == 1 { kc = MAC_KEY_UP }
+        else if str.eq(ch, "k") == 1 { kc = MAC_KEY_CMD_K }
+    }
+    if kc != 0 {
+        emit_event(tgt, MAC_EV_KEY, L.get_ev_id(tgt), kc)
+        return 1
+    }
+    0
+}
+
+fn objc_on_tray(self_p: i64, cmd_p: i64, sender_p: i64) -> i64 {
+    capture_frontmost_pid()
+    if g_tray_ev != 0 {
+        emit_event(g_active_win, MAC_EV_TRAY, g_tray_ev, 1)
+    }
+    0
+}
+
+fn objc_win_resign_key(self_p: i64, cmd_p: i64, notif_p: i64) -> i64 {
+    if notif_p == 0 { return 0 }
+    let nswin = msg0(notif_p, "object")
+    let wid = L.find_by_native_h(nswin)
+    if L.valid(wid) == 1 && L.get_hud(wid) == 1 {
+        emit_event(wid, MAC_EV_BLUR, L.get_ev_id(wid), 0)
+    }
+    0
+}
+
+fn carbon_hotkey_cb(next_h: i64, ev: i64, udata: i64) -> i64 {
+    capture_frontmost_pid()
+    if g_hotkey_ev != 0 {
+        emit_event(g_hotkey_win, MAC_EV_HOTKEY, g_hotkey_ev, 1)
+    }
+    0
+}
+
+fn capture_frontmost_pid() {
+    let ws = msg0(cls("NSWorkspace"), "sharedWorkspace")
+    if ws == 0 { return }
+    let fa = msg0(ws, "frontmostApplication")
+    if fa == 0 { return }
+    let pid = msg0(fa, "processIdentifier")
+    let my_pid = os.getpid()
+    if pid > 0 && pid != my_pid { g_prev_app_pid = pid }
+}
+
 fn objc_on_action(self_p: i64, cmd_p: i64, sender_p: i64) -> i64 {
     if sender_p == 0 { return 0 }
     let tag = msg0(sender_p, "tag")
@@ -191,14 +299,20 @@ fn objc_on_action(self_p: i64, cmd_p: i64, sender_p: i64) -> i64 {
         emit_event(g_active_win, MAC_EV_MENU, mev, 0)
         return 0
     }
-    // List row click tags encode: 1000000 + wid * 1000 + row_idx
+    // List/Grid row click tags encode: 1000000 + wid * 1000 + row_idx
     if tag >= 1000000 {
         let rem = tag - 1000000
         let lw = rem / 1000
         let ridx = rem % 1000
+        let was_same = if g_last_sel_wid == lw && g_last_sel_idx == ridx { 1 } else { 0 }
+        g_last_sel_wid = lw
+        g_last_sel_idx = ridx
         L.set_selected(lw, ridx)
-        refresh_list_selection(lw)
+        if L.kind(lw) == WK_GRID { refresh_grid_selection(lw) } else { refresh_list_selection(lw) }
         emit_event(lw, MAC_EV_SELECT, L.get_ev_id(lw), ridx)
+        if was_same == 1 {
+            emit_event(lw, MAC_EV_ACTIVATE, L.get_ev_id(lw), ridx)
+        }
         return 0
     }
     let wid = if L.valid(tag) == 1 { tag } else { L.find_by_native_h(sender_p) }
@@ -328,7 +442,11 @@ fn objc_do_command(self_p: i64, cmd_p: i64, ctl_p: i64, tv_p: i64, sel_p: i64) -
     var kc: i64 = 0
     if sel_p == sel("moveUp:") { kc = MAC_KEY_UP }
     else if sel_p == sel("moveDown:") { kc = MAC_KEY_DOWN }
+    else if sel_p == sel("moveLeft:") && str.len(from_nsstr(msg0(ctl_p, "stringValue"))) == 0 { kc = MAC_KEY_LEFT }
+    else if sel_p == sel("moveRight:") && str.len(from_nsstr(msg0(ctl_p, "stringValue"))) == 0 { kc = MAC_KEY_RIGHT }
+    else if sel_p == sel("insertTab:") { kc = MAC_KEY_TAB }
     else if sel_p == sel("cancelOperation:") { kc = MAC_KEY_ESC }
+    else if sel_p == sel("deleteBackward:") && str.len(from_nsstr(msg0(ctl_p, "stringValue"))) == 0 { kc = MAC_KEY_BKSP_EMPTY }
     if kc != 0 {
         let txt = from_nsstr(msg0(ctl_p, "stringValue"))
         L.set_text(wid, txt)
@@ -362,10 +480,28 @@ pub fn init(cb: fn(i64, i64, i64, i64)) -> i64 with sys.Ffi, fs.Read {
     let h_app = __libc.dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", 1)
     let h_fnd = __libc.dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", 1)
     let h_qc = __libc.dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore", 1)
+    let h_carb = __libc.dlopen("/System/Library/Frameworks/Carbon.framework/Carbon", 1)
+    let h_as = __libc.dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", 1)
+    let h_cf = __libc.dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", 1)
     if __raw.is_null(h_objc) == 1 || __raw.is_null(h_app) == 1 || __raw.is_null(h_fnd) == 1 {
         return 0
     }
     let _ = h_qc
+    if __raw.is_null(h_carb) == 0 {
+        g_carb_get_tgt = __raw.ptr_to_i64(__libc.dlsym(h_carb, "GetApplicationEventTarget"))
+        g_carb_inst_hnd = __raw.ptr_to_i64(__libc.dlsym(h_carb, "InstallEventHandler"))
+        g_carb_reg_hk = __raw.ptr_to_i64(__libc.dlsym(h_carb, "RegisterEventHotKey"))
+    }
+    if __raw.is_null(h_as) == 0 {
+        g_ax_trusted = __raw.ptr_to_i64(__libc.dlsym(h_as, "AXIsProcessTrusted"))
+        g_ax_create_app = __raw.ptr_to_i64(__libc.dlsym(h_as, "AXUIElementCreateApplication"))
+        g_ax_copy_attr = __raw.ptr_to_i64(__libc.dlsym(h_as, "AXUIElementCopyAttributeValue"))
+        g_ax_set_attr = __raw.ptr_to_i64(__libc.dlsym(h_as, "AXUIElementSetAttributeValue"))
+        g_ax_val_create = __raw.ptr_to_i64(__libc.dlsym(h_as, "AXValueCreate"))
+    }
+    if __raw.is_null(h_cf) == 0 {
+        g_cf_release = __raw.ptr_to_i64(__libc.dlsym(h_cf, "CFRelease"))
+    }
 
     g_objc_cls = __raw.ptr_to_i64(__libc.dlsym(h_objc, "objc_getClass"))
     g_objc_sel = __raw.ptr_to_i64(__libc.dlsym(h_objc, "sel_registerName"))
@@ -399,6 +535,21 @@ pub fn init(cb: fn(i64, i64, i64, i64)) -> i64 with sys.Ffi, fs.Read {
     }
     g_cls_flipped = if fc != 0 { fc } else { cls("NSView") }
 
+    // Register borderless key-capable HUD NSWindow subclass (`IchorNuiHudWindow`)
+    var hc = cls("IchorNuiHudWindow")
+    if hc == 0 {
+        let cs_h = cstr_alloc("IchorNuiHudWindow")
+        hc = __raw.call_c3_i64(g_objc_alloc_cls, cls("NSWindow"), cs_h, 0)
+        cstr_free(cs_h)
+        if hc != 0 {
+            add_objc_method(hc, "canBecomeKeyWindow", __raw.fn_ptr(objc_can_key), "c@:")
+            add_objc_method(hc, "canBecomeMainWindow", __raw.fn_ptr(objc_can_key), "c@:")
+            add_objc_method(hc, "performKeyEquivalent:", __raw.fn_ptr(objc_perform_key_eq), "c@:@")
+            let _ = __raw.call_c1_i64(g_objc_reg_cls, hc)
+        }
+    }
+    g_cls_hudwin = if hc != 0 { hc } else { cls("NSWindow") }
+
     // Register NSObject target/delegate subclass with native ARM64 Ichor callbacks
     var tc = cls("IchorNuiTarget")
     if tc == 0 {
@@ -407,11 +558,13 @@ pub fn init(cb: fn(i64, i64, i64, i64)) -> i64 with sys.Ffi, fs.Read {
         cstr_free(cs_t)
         if tc != 0 {
             add_objc_method(tc, "onAction:", __raw.fn_ptr(objc_on_action), "v@:@")
+            add_objc_method(tc, "onTray:", __raw.fn_ptr(objc_on_tray), "v@:@")
             add_objc_method(tc, "controlTextDidChange:", __raw.fn_ptr(objc_text_did_change), "v@:@")
             add_objc_method(tc, "textDidChange:", __raw.fn_ptr(objc_tv_did_change), "v@:@")
             add_objc_method(tc, "tabView:didSelectTabViewItem:", __raw.fn_ptr(objc_tab_select), "v@:@@")
             add_objc_method(tc, "windowDidResize:", __raw.fn_ptr(objc_win_resize), "v@:@")
             add_objc_method(tc, "windowWillClose:", __raw.fn_ptr(objc_win_close), "v@:@")
+            add_objc_method(tc, "windowDidResignKey:", __raw.fn_ptr(objc_win_resign_key), "v@:@")
             add_objc_method(tc, "onTimer:", __raw.fn_ptr(objc_on_timer), "v@:@")
             add_objc_method(tc, "control:textView:doCommandBySelector:", __raw.fn_ptr(objc_do_command), "c@:@@:")
             let _ = __raw.call_c1_i64(g_objc_reg_cls, tc)
@@ -443,15 +596,17 @@ fn apply_font(ctrl: i64, wid: i64) with sys.Ffi {
     if fnt != 0 { let _ = msg1(ctrl, "setFont:", fnt) }
 }
 
-fn apply_layer_style(view: i64, bg_rgb: i64, radius: i64, border_alpha: f64) {
+fn apply_layer_rgba(view: i64, bg_rgb: i64, bg_alpha: f64, radius: i64, border_rgb: i64, border_alpha: f64) {
     if view == 0 { return }
     let _ = msg1(view, "setWantsLayer:", 1)
     let lay = msg0(view, "layer")
     if lay == 0 { return }
-    if bg_rgb >= 0 {
-        let nsc = nscolor_rgb(bg_rgb, 1.0)
+    if bg_rgb >= 0 && bg_alpha > 0.001 {
+        let nsc = nscolor_rgb(bg_rgb, bg_alpha)
         let cg = msg0(nsc, "CGColor")
         if cg != 0 { let _ = msg1(lay, "setBackgroundColor:", cg) }
+    } else if bg_rgb < 0 {
+        let _ = msg1(lay, "setBackgroundColor:", 0)
     }
     if radius > 0 {
         let _ = msg_f64(lay, "setCornerRadius:", radius as f64)
@@ -459,10 +614,16 @@ fn apply_layer_style(view: i64, bg_rgb: i64, radius: i64, border_alpha: f64) {
     }
     if border_alpha > 0.001 {
         let _ = msg_f64(lay, "setBorderWidth:", 1.0)
-        let bc = nscolor_rgb(0x8892A4, border_alpha)
+        let bc = nscolor_rgb(border_rgb, border_alpha)
         let cg = msg0(bc, "CGColor")
         if cg != 0 { let _ = msg1(lay, "setBorderColor:", cg) }
+    } else {
+        let _ = msg_f64(lay, "setBorderWidth:", 0.0)
     }
+}
+
+fn apply_layer_style(view: i64, bg_rgb: i64, radius: i64, border_alpha: f64) {
+    apply_layer_rgba(view, bg_rgb, 1.0, radius, 0x8892A4, border_alpha)
 }
 
 fn parent_container_view(wid: i64) -> i64 {
@@ -484,22 +645,50 @@ pub fn create_widget(wid: i64) with sys.Ffi {
     if k == WK_WINDOW {
         let w = if L.rect_w(wid) > 0 { L.rect_w(wid) } else { 960 }
         let h = if L.rect_h(wid) > 0 { L.rect_h(wid) } else { 640 }
-        let wraw = msg0(cls("NSWindow"), "alloc")
+        let is_hud = L.get_hud(wid)
+        let win_cls = if is_hud == 1 { g_cls_hudwin } else { cls("NSWindow") }
+        let smask = if is_hud == 1 { 32768 } else { 15 } // Borderless+FullSizeContentView vs Standard
+        let wraw = msg0(win_cls, "alloc")
         let nswin = __raw.ptr_to_i64(__raw.call_objc_rect(
             __raw.i64_to_ptr(g_objc_msg),
             __raw.i64_to_ptr(wraw),
             __raw.i64_to_ptr(sel("initWithContentRect:styleMask:backing:defer:")),
-            120, 120, w, h, 15, 2, 0
+            120, 120, w, h, smask, 2, 0
         ))
         let _ = msg1(nswin, "setTitle:", nsstr(txt))
         let _ = msg1(nswin, "setDelegate:", g_target)
         let _ = msg1(nswin, "setReleasedWhenClosed:", 0)
         let cv = alloc_init_frame(g_cls_flipped, 0, 0, w, h)
-        let _ = msg1(nswin, "setContentView:", cv)
+        if is_hud == 1 {
+            let _ = msg1(nswin, "setOpaque:", 0)
+            let _ = msg1(nswin, "setBackgroundColor:", msg0(cls("NSColor"), "clearColor"))
+            let _ = msg1(nswin, "setHasShadow:", 1)
+            let _ = msg1(nswin, "setLevel:", 3) // NSFloatingWindowLevel
+            let _ = msg1(nswin, "setCollectionBehavior:", 257) // CanJoinAllSpaces | FullScreenAuxiliary
+            let _ = msg1(nswin, "setMovableByWindowBackground:", 1)
+            let vev_cls = cls("NSVisualEffectView")
+            if vev_cls != 0 {
+                let vev = alloc_init_frame(vev_cls, 0, 0, w, h)
+                let _ = msg1(vev, "setMaterial:", 13) // NSVisualEffectMaterialHUDWindow
+                let _ = msg1(vev, "setBlendingMode:", 0) // NSVisualEffectBlendingModeBehindWindow
+                let _ = msg1(vev, "setState:", 1) // NSVisualEffectStateActive
+                let _ = msg1(vev, "setAutoresizingMask:", 18) // Width + Height sizable
+                apply_layer_rgba(vev, 0x18181B, 0.72, 12, 0xFFFFFF, 0.14)
+                let _ = msg1(vev, "addSubview:", cv)
+                let _ = msg1(nswin, "setContentView:", vev)
+                L.set_aux2_h(wid, vev)
+            } else {
+                apply_layer_rgba(cv, 0x18181B, 0.94, 12, 0xFFFFFF, 0.14)
+                let _ = msg1(nswin, "setContentView:", cv)
+            }
+        } else {
+            let _ = msg1(nswin, "setContentView:", cv)
+        }
         let _ = msg0(nswin, "center")
         L.set_native_h(wid, nswin)
         L.set_aux_h(wid, cv)
         g_active_win = wid
+        g_win_visible = 1
         set_theme(wid, L.get_dark(wid))
         return
     }
@@ -721,11 +910,14 @@ pub fn create_widget(wid: i64) with sys.Ffi {
         return
     }
 
-    if k == WK_LIST {
+    if k == WK_LIST || k == WK_GRID {
+        let win = L.window_of(wid)
+        let is_hud = if win > 0 { L.get_hud(win) } else { 0 }
         let sv = alloc_init_frame(cls("NSScrollView"), 0, 0, 200, 140)
         let _ = msg1(sv, "setHasVerticalScroller:", 1)
         let _ = msg1(sv, "setAutohidesScrollers:", 1)
-        let _ = msg1(sv, "setBorderType:", 2)
+        let _ = msg1(sv, "setDrawsBackground:", 0)
+        let _ = msg1(sv, "setBorderType:", if is_hud == 1 { 0 } else { 2 })
         let doc = alloc_init_frame(g_cls_flipped, 0, 0, 200, 140)
         let _ = msg1(sv, "setDocumentView:", doc)
         if pview != 0 { let _ = msg1(pview, "addSubview:", sv) }
@@ -734,13 +926,59 @@ pub fn create_widget(wid: i64) with sys.Ffi {
         return
     }
 
-    if k == WK_SEPARATOR {
-        let sep = alloc_init_frame(cls("NSBox"), 0, 0, 100, 2)
-        let _ = msg1(sep, "setBoxType:", 2) // NSBoxSeparator
-        if pview != 0 { let _ = msg1(pview, "addSubview:", sep) }
-        L.set_native_h(wid, sep)
+    if k == WK_POPOVER {
+        let v = alloc_init_frame(g_cls_flipped, 0, 0, 320, 300)
+        let win = L.window_of(wid)
+        let dark = if win > 0 { L.get_dark(win) } else { 1 }
+        apply_layer_rgba(v, if dark == 1 { 0x1E1E24 } else { 0xFBFBFD }, 0.96, 10, if dark == 1 { 0xFFFFFF } else { 0x000000 }, if dark == 1 { 0.14 } else { 0.12 })
+        let _ = msg1(v, "setHidden:", 1)
+        if pview != 0 { let _ = msg1(pview, "addSubview:", v) }
+        L.set_native_h(wid, v)
         return
     }
+
+    if k == WK_SWATCH {
+        let v = alloc_init_frame(g_cls_flipped, 0, 0, 20, 20)
+        let bg = if L.get_bg(wid) >= 0 { L.get_bg(wid) } else { 0xFF6363 }
+        apply_layer_rgba(v, bg, 1.0, 6, 0xFFFFFF, 0.18)
+        if pview != 0 { let _ = msg1(pview, "addSubview:", v) }
+        L.set_native_h(wid, v)
+        return
+    }
+
+    if k == WK_SEPARATOR {
+        let win = L.window_of(wid)
+        let is_hud = if win > 0 { L.get_hud(win) } else { 0 }
+        if is_hud == 1 {
+            let sep = alloc_init_frame(g_cls_flipped, 0, 0, 100, 1)
+            let dark = if win > 0 { L.get_dark(win) } else { 1 }
+            apply_layer_rgba(sep, if dark == 1 { 0xFFFFFF } else { 0x000000 }, 0.08, 0, 0, 0.0)
+            if pview != 0 { let _ = msg1(pview, "addSubview:", sep) }
+            L.set_native_h(wid, sep)
+        } else {
+            let sep = alloc_init_frame(cls("NSBox"), 0, 0, 100, 2)
+            let _ = msg1(sep, "setBoxType:", 2) // NSBoxSeparator
+            if pview != 0 { let _ = msg1(pview, "addSubview:", sep) }
+            L.set_native_h(wid, sep)
+        }
+        return
+    }
+}
+
+fn make_row_label(txt: str, x: i64, y: i64, w: i64, h: i64, fsz: f64, bold: i64, rgb: i64, alpha: f64, align: i64) -> i64 {
+    let tf = alloc_init_frame(cls("NSTextField"), x, y, w, h)
+    let _ = msg1(tf, "setStringValue:", nsstr(txt))
+    let _ = msg1(tf, "setEditable:", 0)
+    let _ = msg1(tf, "setBezeled:", 0)
+    let _ = msg1(tf, "setDrawsBackground:", 0)
+    let _ = msg1(tf, "setSelectable:", 0)
+    let _ = msg1(tf, "setLineBreakMode:", 4) // TruncateTail
+    let _ = msg1(tf, "setAlignment:", align)
+    let c_font = cls("NSFont")
+    let fnt = if bold == 1 { msg_f64(c_font, "boldSystemFontOfSize:", fsz) } else { msg_f64(c_font, "systemFontOfSize:", fsz) }
+    if fnt != 0 { let _ = msg1(tf, "setFont:", fnt) }
+    let _ = msg1(tf, "setTextColor:", nscolor_rgb(rgb, alpha))
+    tf
 }
 
 fn refresh_list_selection(wid: i64) {
@@ -750,18 +988,73 @@ fn refresh_list_selection(wid: i64) {
     if subviews == 0 { return }
     let n = msg0(subviews, "count")
     let sel_idx = L.get_selected(wid)
+    let win = L.window_of(wid)
+    let is_hud = if win > 0 { L.get_hud(win) } else { 0 }
+    let dark = if win > 0 { L.get_dark(win) } else { 1 }
     var i: i64 = 0
     while i < n {
-        let row_btn = msg1(subviews, "objectAtIndex:", i)
-        if i == sel_idx {
-            apply_layer_style(row_btn, 0x2563EB, 6, 0.0)
+        let row_v = msg1(subviews, "objectAtIndex:", i)
+        let rk = L.item_kind(wid, i)
+        if rk == RITEM_SECTION {
+            // Section headers never highlight
+        } else if rk == RITEM_CALC {
+            if i == sel_idx {
+                apply_layer_rgba(row_v, if dark == 1 { 0xFFFFFF } else { 0x000000 }, if dark == 1 { 0.08 } else { 0.06 }, 10, if dark == 1 { 0xFF6363 } else { 0xFF6363 }, 0.45)
+            } else {
+                apply_layer_rgba(row_v, if dark == 1 { 0xFFFFFF } else { 0x000000 }, if dark == 1 { 0.04 } else { 0.03 }, 10, if dark == 1 { 0xFFFFFF } else { 0x000000 }, 0.08)
+            }
+        } else if i == sel_idx {
+            if is_hud == 1 {
+                apply_layer_rgba(row_v, if dark == 1 { 0xFFFFFF } else { 0x000000 }, if dark == 1 { 0.10 } else { 0.07 }, 8, 0, 0.0)
+            } else {
+                apply_layer_style(row_v, 0x2563EB, 6, 0.0)
+            }
         } else {
-            apply_layer_style(row_btn, 0x000000, 6, 0.0)
-            let lay = msg0(row_btn, "layer")
-            if lay != 0 { let _ = msg1(lay, "setBackgroundColor:", 0) }
+            apply_layer_rgba(row_v, -1, 0.0, if is_hud == 1 { 8 } else { 6 }, 0, 0.0)
         }
         i += 1
     }
+}
+
+fn refresh_grid_selection(wid: i64) {
+    let doc = L.get_aux_h(wid)
+    if doc == 0 { return }
+    let subviews = msg0(doc, "subviews")
+    if subviews == 0 { return }
+    let n = msg0(subviews, "count")
+    let sel_idx = L.get_selected(wid)
+    let win = L.window_of(wid)
+    let dark = if win > 0 { L.get_dark(win) } else { 1 }
+    var i: i64 = 0
+    while i < n {
+        let cell = msg1(subviews, "objectAtIndex:", i)
+        if i == sel_idx {
+            apply_layer_rgba(cell, if dark == 1 { 0xFFFFFF } else { 0x000000 }, if dark == 1 { 0.12 } else { 0.08 }, 8, if dark == 1 { 0xFFFFFF } else { 0x000000 }, 0.18)
+        } else {
+            apply_layer_rgba(cell, if dark == 1 { 0xFFFFFF } else { 0x000000 }, if dark == 1 { 0.03 } else { 0.02 }, 8, 0, 0.0)
+        }
+        i += 1
+    }
+}
+
+pub fn scroll_to_selected(wid: i64) with sys.Ffi {
+    if g_mac_ready == 0 { return }
+    let doc = L.get_aux_h(wid)
+    if doc == 0 { return }
+    let subviews = msg0(doc, "subviews")
+    if subviews == 0 { return }
+    let n = msg0(subviews, "count")
+    let sel_idx = L.get_selected(wid)
+    if sel_idx < 0 || sel_idx >= n { return }
+    let v = msg1(subviews, "objectAtIndex:", sel_idx)
+    if v == 0 { return }
+    let rbuf = __raw.stack_alloc(32)
+    __raw.call_objc_get_rect(g_objc_msg, v, sel("frame"), rbuf)
+    let rx = __raw.load64(rbuf, 0)
+    let ry = __raw.load64(rbuf, 8)
+    let rw = __raw.load64(rbuf, 16)
+    let rh = __raw.load64(rbuf, 24)
+    let _ = __raw.call_objc_set_frame(g_objc_msg, doc, sel("scrollRectToVisible:"), rx, ry, rw, rh)
 }
 
 fn rebuild_list_rows(wid: i64) {
@@ -778,24 +1071,186 @@ fn rebuild_list_rows(wid: i64) {
         }
     }
     let cnt = L.item_count(wid)
-    let row_w = if L.rect_w(wid) > 24 { L.rect_w(wid) - 16 } else { 200 }
-    let row_h: i64 = 30
+    let win = L.window_of(wid)
+    let is_hud = if win > 0 { L.get_hud(win) } else { 0 }
+    let dark = if win > 0 { L.get_dark(win) } else { 1 }
+    let fg_main = if dark == 1 { 0xF4F4F5 } else { 0x18181B }
+    let fg_sub = if dark == 1 { 0x98989F } else { 0x71717A }
+    let fg_sec = if dark == 1 { 0x787882 } else { 0x71717A }
+    let row_w = if L.rect_w(wid) > 24 { L.rect_w(wid) - 16 } else { 240 }
+    let ws = if is_hud == 1 { msg0(cls("NSWorkspace"), "sharedWorkspace") } else { 0 }
+
+    var cur_y: i64 = 6
     var i: i64 = 0
     while i < cnt {
+        let rk = L.item_kind(wid, i)
         let txt = L.item_text(wid, i)
-        let rb = alloc_init_frame(cls("NSButton"), 4, 4 + i * (row_h + 2), row_w, row_h)
-        let _ = msg1(rb, "setTitle:", nsstr(txt))
-        let _ = msg1(rb, "setBordered:", 0)
-        let _ = msg1(rb, "setAlignment:", 0)
-        let _ = msg1(rb, "setTarget:", g_target)
-        let _ = msg1(rb, "setAction:", sel("onAction:"))
-        let _ = msg1(rb, "setTag:", 1000000 + wid * 1000 + i)
-        let _ = msg1(doc, "addSubview:", rb)
+        let icon = L.item_icon(wid, i)
+        let sub = L.item_sub(wid, i)
+        let acc = L.item_acc(wid, i)
+        let ipath = L.item_ipath(wid, i)
+        let col = L.item_color(wid, i)
+
+        if is_hud == 0 && rk == RITEM_ROW && str.len(icon) == 0 && str.len(sub) == 0 && str.len(acc) == 0 {
+            let row_h: i64 = 30
+            let rb = alloc_init_frame(cls("NSButton"), 4, cur_y, row_w, row_h)
+            let _ = msg1(rb, "setTitle:", nsstr(txt))
+            let _ = msg1(rb, "setBordered:", 0)
+            let _ = msg1(rb, "setAlignment:", 0)
+            let _ = msg1(rb, "setTarget:", g_target)
+            let _ = msg1(rb, "setAction:", sel("onAction:"))
+            let _ = msg1(rb, "setTag:", 1000000 + wid * 1000 + i)
+            let _ = msg1(doc, "addSubview:", rb)
+            cur_y += row_h + 2
+        } else if rk == RITEM_SECTION {
+            let sh: i64 = 24
+            let wrap = alloc_init_frame(g_cls_flipped, 8, cur_y + 2, row_w, sh)
+            let slbl = make_row_label(txt, 8, 5, row_w - 16, 16, 11.0, 1, fg_sec, 1.0, 0)
+            let _ = msg1(wrap, "addSubview:", slbl)
+            let _ = msg1(doc, "addSubview:", wrap)
+            cur_y += sh + 2
+        } else if rk == RITEM_CALC {
+            let ch: i64 = 86
+            let card = alloc_init_frame(g_cls_flipped, 10, cur_y + 2, row_w - 4, ch)
+            apply_layer_rgba(card, if dark == 1 { 0xFFFFFF } else { 0x000000 }, if dark == 1 { 0.04 } else { 0.03 }, 10, if dark == 1 { 0xFFFFFF } else { 0x000000 }, 0.08)
+            let half = (row_w - 40) / 2
+            let l_expr = make_row_label(sub, 16, 20, half - 8, 28, 17.0, 0, fg_main, 0.90, 1)
+            let l_kind = make_row_label(acc, 16, 52, half - 8, 18, 11.5, 0, fg_sub, 0.85, 1)
+            let l_arr = make_row_label("→", half + 10, 26, 24, 28, 18.0, 1, 0xFF6363, 0.95, 1)
+            let l_res = make_row_label(txt, half + 36, 16, half - 14, 36, 26.0, 1, fg_main, 1.0, 1)
+            let l_hint = make_row_label("Press ↵ to Copy Answer", half + 36, 56, half - 14, 18, 11.0, 0, fg_sub, 0.80, 1)
+            let _ = msg1(card, "addSubview:", l_expr)
+            let _ = msg1(card, "addSubview:", l_kind)
+            let _ = msg1(card, "addSubview:", l_arr)
+            let _ = msg1(card, "addSubview:", l_res)
+            let _ = msg1(card, "addSubview:", l_hint)
+            let hit = alloc_init_frame(cls("NSButton"), 0, 0, row_w - 4, ch)
+            let _ = msg1(hit, "setTitle:", nsstr(""))
+            let _ = msg1(hit, "setBordered:", 0)
+            let _ = msg1(hit, "setTransparent:", 1)
+            let _ = msg1(hit, "setTarget:", g_target)
+            let _ = msg1(hit, "setAction:", sel("onAction:"))
+            let _ = msg1(hit, "setTag:", 1000000 + wid * 1000 + i)
+            let _ = msg1(card, "addSubview:", hit)
+            let _ = msg1(doc, "addSubview:", card)
+            cur_y += ch + 8
+        } else {
+            let rh: i64 = 38
+            let row = alloc_init_frame(g_cls_flipped, 8, cur_y, row_w, rh)
+            var tx_x: i64 = 10
+            if str.len(ipath) > 0 && ws != 0 {
+                let img = msg1(ws, "iconForFile:", nsstr(ipath))
+                if img != 0 {
+                    let iv = alloc_init_frame(cls("NSImageView"), 10, 9, 20, 20)
+                    let _ = msg1(iv, "setImage:", img)
+                    let _ = msg1(iv, "setImageScaling:", 0) // NSImageScaleProportionallyDown
+                    let _ = msg1(row, "addSubview:", iv)
+                    tx_x = 40
+                }
+            } else if str.len(icon) > 0 || col >= 0 {
+                let ibg = if col >= 0 { col } else { if dark == 1 { 0x2C2C34 } else { 0xE4E4E9 } }
+                let ibox = alloc_init_frame(g_cls_flipped, 10, 8, 22, 22)
+                apply_layer_rgba(ibox, ibg, if col >= 0 { 0.92 } else { 0.85 }, 6, 0xFFFFFF, if col >= 0 { 0.14 } else { 0.06 })
+                if str.len(icon) > 0 {
+                    let ilbl = make_row_label(icon, 0, 3, 22, 16, 12.0, 1, 0xFFFFFF, 1.0, 1)
+                    let _ = msg1(ibox, "addSubview:", ilbl)
+                }
+                let _ = msg1(row, "addSubview:", ibox)
+                tx_x = 42
+            }
+            let acc_w = if str.len(acc) > 0 { 112 } else { 0 }
+            let avail_w = if row_w - tx_x - acc_w - 14 > 60 { row_w - tx_x - acc_w - 14 } else { 60 }
+            if str.len(sub) > 0 {
+                let tl_est = str.len(txt) * 8 + 14
+                let tw = if tl_est < (avail_w * 65) / 100 { tl_est } else { (avail_w * 65) / 100 }
+                let tlbl = make_row_label(txt, tx_x, 10, tw, 19, 13.5, 0, fg_main, 0.95, 0)
+                let slbl = make_row_label(sub, tx_x + tw + 4, 11, avail_w - tw - 4, 17, 12.5, 0, fg_sub, 0.85, 0)
+                let _ = msg1(row, "addSubview:", tlbl)
+                let _ = msg1(row, "addSubview:", slbl)
+            } else {
+                let tlbl = make_row_label(txt, tx_x, 10, avail_w, 19, 13.5, 0, fg_main, 0.95, 0)
+                let _ = msg1(row, "addSubview:", tlbl)
+            }
+            if acc_w > 0 {
+                let albl = make_row_label(acc, row_w - acc_w - 10, 11, acc_w, 17, 11.5, 0, fg_sub, 0.78, 2) // right aligned
+                let _ = msg1(row, "addSubview:", albl)
+            }
+            let hit = alloc_init_frame(cls("NSButton"), 0, 0, row_w, rh)
+            let _ = msg1(hit, "setTitle:", nsstr(""))
+            let _ = msg1(hit, "setBordered:", 0)
+            let _ = msg1(hit, "setTransparent:", 1)
+            let _ = msg1(hit, "setTarget:", g_target)
+            let _ = msg1(hit, "setAction:", sel("onAction:"))
+            let _ = msg1(hit, "setTag:", 1000000 + wid * 1000 + i)
+            let _ = msg1(row, "addSubview:", hit)
+            let _ = msg1(doc, "addSubview:", row)
+            cur_y += rh + 2
+        }
         i += 1
     }
-    let total_h = cnt * (row_h + 2) + 8
-    set_frame(doc, 0, 0, row_w + 8, if total_h > L.rect_h(wid) { total_h } else { L.rect_h(wid) })
+    let total_h = cur_y + 8
+    set_frame(doc, 0, 0, row_w + 16, if total_h > L.rect_h(wid) { total_h } else { L.rect_h(wid) })
     refresh_list_selection(wid)
+}
+
+fn rebuild_grid_cells(wid: i64) {
+    let doc = L.get_aux_h(wid)
+    if doc == 0 { return }
+    let subviews = msg0(doc, "subviews")
+    if subviews != 0 {
+        let n = msg0(subviews, "count")
+        var i = n - 1
+        while i >= 0 {
+            let v = msg1(subviews, "objectAtIndex:", i)
+            let _ = msg0(v, "removeFromSuperview")
+            i -= 1
+        }
+    }
+    let cnt = L.item_count(wid)
+    let cols = L.get_grid_cols(wid)
+    let win = L.window_of(wid)
+    let dark = if win > 0 { L.get_dark(win) } else { 1 }
+    let fg_sub = if dark == 1 { 0x98989F } else { 0x71717A }
+    let pad: i64 = 10
+    let gap: i64 = 8
+    let avail_w = if L.rect_w(wid) > 40 { L.rect_w(wid) - pad * 2 - 12 } else { 680 }
+    let cell_w = (avail_w - gap * (cols - 1)) / cols
+    let cell_h: i64 = 72
+    var i: i64 = 0
+    while i < cnt {
+        let r = i / cols
+        let c = i % cols
+        let cx = pad + c * (cell_w + gap)
+        let cy = pad + r * (cell_h + gap)
+        let cell = alloc_init_frame(g_cls_flipped, cx, cy, cell_w, cell_h)
+        let icon = L.item_icon(wid, i)
+        let txt = L.item_text(wid, i)
+        let col = L.item_color(wid, i)
+        if col >= 0 {
+            let sw = alloc_init_frame(g_cls_flipped, (cell_w - 30) / 2, 10, 30, 30)
+            apply_layer_rgba(sw, col, 1.0, 8, 0xFFFFFF, 0.20)
+            let _ = msg1(cell, "addSubview:", sw)
+        } else {
+            let gl = make_row_label(if str.len(icon) > 0 { icon } else { txt }, 2, 8, cell_w - 4, 34, 24.0, 0, 0xFFFFFF, 1.0, 1)
+            let _ = msg1(cell, "addSubview:", gl)
+        }
+        let tl = make_row_label(txt, 4, 46, cell_w - 8, 18, 10.5, 0, fg_sub, 0.90, 1)
+        let _ = msg1(cell, "addSubview:", tl)
+        let hit = alloc_init_frame(cls("NSButton"), 0, 0, cell_w, cell_h)
+        let _ = msg1(hit, "setTitle:", nsstr(""))
+        let _ = msg1(hit, "setBordered:", 0)
+        let _ = msg1(hit, "setTransparent:", 1)
+        let _ = msg1(hit, "setTarget:", g_target)
+        let _ = msg1(hit, "setAction:", sel("onAction:"))
+        let _ = msg1(hit, "setTag:", 1000000 + wid * 1000 + i)
+        let _ = msg1(cell, "addSubview:", hit)
+        let _ = msg1(doc, "addSubview:", cell)
+        i += 1
+    }
+    let rows = (cnt + cols - 1) / cols
+    let total_h = pad * 2 + rows * (cell_h + gap)
+    set_frame(doc, 0, 0, avail_w + pad * 2, if total_h > L.rect_h(wid) { total_h } else { L.rect_h(wid) })
+    refresh_grid_selection(wid)
 }
 
 pub fn add_select_item(wid: i64, item: str) {
@@ -806,6 +1261,8 @@ pub fn add_select_item(wid: i64, item: str) {
         let _ = msg1(h, "addItemWithTitle:", nsstr(item))
     } else if L.kind(wid) == WK_LIST {
         rebuild_list_rows(wid)
+    } else if L.kind(wid) == WK_GRID {
+        rebuild_grid_cells(wid)
     }
 }
 
@@ -817,6 +1274,8 @@ pub fn clear_items(wid: i64) {
         let _ = msg0(h, "removeAllItems")
     } else if L.kind(wid) == WK_LIST {
         rebuild_list_rows(wid)
+    } else if L.kind(wid) == WK_GRID {
+        rebuild_grid_cells(wid)
     }
 }
 
@@ -841,6 +1300,8 @@ pub fn apply_layout_rec(wid: i64) {
             }
         } else if k == WK_LIST {
             rebuild_list_rows(wid)
+        } else if k == WK_GRID {
+            rebuild_grid_cells(wid)
         } else if k == WK_SCROLL {
             let doc = L.get_aux_h(wid)
             let ch0 = L.first_child(wid)
@@ -935,6 +1396,19 @@ pub fn set_selected(wid: i64, idx: i64) {
         let _ = msg1(h, "selectTabViewItemAtIndex:", idx)
     } else if k == WK_LIST {
         refresh_list_selection(wid)
+        scroll_to_selected(wid)
+    } else if k == WK_GRID {
+        refresh_grid_selection(wid)
+        scroll_to_selected(wid)
+    }
+}
+
+pub fn set_placeholder(wid: i64, ph: str) {
+    if g_mac_ready == 0 { return }
+    let k = L.kind(wid)
+    let h = L.get_native_h(wid)
+    if h != 0 && (k == WK_INPUT || k == WK_PASSWORD) {
+        let _ = msg1(h, "setPlaceholderString:", nsstr(ph))
     }
 }
 
@@ -953,20 +1427,65 @@ pub fn set_style(wid: i64) {
     let k = L.kind(wid)
     let h = L.get_native_h(wid)
     if h == 0 { return }
+    let win = L.window_of(wid)
+    let dark = if win > 0 { L.get_dark(win) } else { 1 }
+    let bl = L.get_borderless(wid)
+    let sf = L.get_surface(wid)
+
     if k == WK_LABEL || k == WK_HEADING || k == WK_BADGE || k == WK_INPUT || k == WK_PASSWORD {
         apply_font(h, wid)
         if L.get_fg(wid) >= 0 {
             let _ = msg1(h, "setTextColor:", nscolor_rgb(L.get_fg(wid), 1.0))
         }
+        if (k == WK_INPUT || k == WK_PASSWORD) && bl == 1 {
+            let _ = msg1(h, "setBezeled:", 0)
+            let _ = msg1(h, "setDrawsBackground:", 0)
+            let _ = msg1(h, "setFocusRingType:", 1) // NSFocusRingTypeNone
+            let _ = msg1(h, "setTextColor:", nscolor_rgb(if dark == 1 { 0xF4F4F5 } else { 0x18181B }, 1.0))
+        }
     } else if k == WK_TEXTAREA {
         let tv = L.get_aux_h(wid)
+        if bl == 1 {
+            let _ = msg1(h, "setBorderType:", 0)
+            let _ = msg1(h, "setDrawsBackground:", 0)
+        }
         if tv != 0 {
             apply_font(tv, wid)
-            if L.get_fg(wid) >= 0 { let _ = msg1(tv, "setTextColor:", nscolor_rgb(L.get_fg(wid), 1.0)) }
+            if bl == 1 { let _ = msg1(tv, "setDrawsBackground:", 0) }
+            let fg_c = if L.get_fg(wid) >= 0 { L.get_fg(wid) } else { if dark == 1 { 0xF4F4F5 } else { 0x18181B } }
+            let _ = msg1(tv, "setTextColor:", nscolor_rgb(fg_c, 1.0))
+            let _ = msg1(tv, "setInsertionPointColor:", nscolor_rgb(0xFF6363, 1.0))
         }
+    } else if (k == WK_BUTTON || k == WK_PRIMARY_BTN || k == WK_DANGER_BTN) && (bl == 1 || sf == SURF_GHOST_BTN) {
+        let _ = msg1(h, "setBezelStyle:", 13) // NSBezelStyleRecessed (native macOS translucent hover pill)
+        apply_font(h, wid)
     }
-    if L.get_bg(wid) >= 0 || L.get_radius(wid) > 0 {
-        apply_layer_style(h, L.get_bg(wid), L.get_radius(wid), if k == WK_CARD { 0.22 } else { 0.0 })
+
+    if sf == SURF_HEADER {
+        apply_layer_rgba(h, -1, 0.0, 0, 0, 0.0)
+    } else if sf == SURF_FOOTER {
+        apply_layer_rgba(h, if dark == 1 { 0x121216 } else { 0xEBEBEF }, 0.72, 0, 0, 0.0)
+    } else if sf == SURF_KEYCAP {
+        apply_layer_rgba(h, if dark == 1 { 0xFFFFFF } else { 0x000000 }, if dark == 1 { 0.09 } else { 0.06 }, 5, if dark == 1 { 0xFFFFFF } else { 0x000000 }, 0.12)
+        let _ = msg1(h, "setAlignment:", 1)
+        let _ = msg1(h, "setTextColor:", nscolor_rgb(if dark == 1 { 0xC4C4CC } else { 0x52525B }, 1.0))
+    } else if sf == SURF_BRAND {
+        apply_layer_rgba(h, 0xFF6363, 1.0, 5, 0xFFFFFF, 0.16)
+        let _ = msg1(h, "setAlignment:", 1)
+        let _ = msg1(h, "setTextColor:", nscolor_rgb(0xFFFFFF, 1.0))
+    } else if sf == SURF_POPOVER {
+        apply_layer_rgba(h, if dark == 1 { 0x1E1E24 } else { 0xFBFBFD }, 0.96, 10, if dark == 1 { 0xFFFFFF } else { 0x000000 }, 0.14)
+    } else if sf == SURF_TOAST {
+        let bg = if L.get_bg(wid) >= 0 { L.get_bg(wid) } else { 0x22C55E }
+        apply_layer_rgba(h, bg, 0.95, 5, 0, 0.0)
+    } else if sf == SURF_SHIMMER {
+        apply_layer_rgba(h, 0xFF6363, 0.90, 1, 0, 0.0)
+    } else if sf == SURF_GHOST_BTN {
+        apply_layer_rgba(h, if dark == 1 { 0xFFFFFF } else { 0x000000 }, if dark == 1 { 0.06 } else { 0.05 }, 6, 0, 0.0)
+    } else if sf == SURF_DETAIL_META {
+        apply_layer_rgba(h, if dark == 1 { 0xFFFFFF } else { 0x000000 }, if dark == 1 { 0.03 } else { 0.025 }, 8, if dark == 1 { 0xFFFFFF } else { 0x000000 }, 0.08)
+    } else if L.get_bg(wid) >= 0 || L.get_radius(wid) > 0 {
+        apply_layer_style(h, L.get_bg(wid), L.get_radius(wid), if k == WK_CARD { 0.18 } else { 0.0 })
     }
 }
 
@@ -977,15 +1496,29 @@ pub fn set_theme(win: i64, dark: i64) {
     let name = if dark == 1 { "NSAppearanceNameDarkAqua" } else { "NSAppearanceNameAqua" }
     let app = msg1(cls("NSAppearance"), "appearanceNamed:", nsstr(name))
     if app != 0 { let _ = msg1(nswin, "setAppearance:", app) }
-    let bg = if dark == 1 { 0x141720 } else { 0xF5F6F8 }
-    let _ = msg1(nswin, "setBackgroundColor:", nscolor_rgb(bg, 1.0))
-    // Update card fills across tree
+    let is_hud = L.get_hud(win)
+    if is_hud == 1 {
+        let vev = L.get_aux2_h(win)
+        if vev != 0 {
+            apply_layer_rgba(vev, if dark == 1 { 0x18181B } else { 0xF8F8FA }, if dark == 1 { 0.72 } else { 0.80 }, 12, if dark == 1 { 0xFFFFFF } else { 0x000000 }, if dark == 1 { 0.14 } else { 0.10 })
+        }
+    } else {
+        let bg = if dark == 1 { 0x141720 } else { 0xF5F6F8 }
+        let _ = msg1(nswin, "setBackgroundColor:", nscolor_rgb(bg, 1.0))
+    }
     let total = L.count()
     var i: i64 = 1
     while i <= total {
-        if L.kind(i) == WK_CARD && L.get_bg(i) < 0 {
+        let k = L.kind(i)
+        if k == WK_CARD && L.get_bg(i) < 0 && L.get_surface(i) == 0 {
             let cv = L.get_native_h(i)
-            apply_layer_style(cv, if dark == 1 { 0x1E222D } else { 0xFFFFFF }, 10, if dark == 1 { 0.25 } else { 0.16 })
+            apply_layer_style(cv, if dark == 1 { 0x1E222D } else { 0xFFFFFF }, 10, if dark == 1 { 0.22 } else { 0.14 })
+        } else if L.get_surface(i) > 0 || L.get_borderless(i) == 1 {
+            set_style(i)
+        } else if k == WK_LIST && is_hud == 1 {
+            rebuild_list_rows(i)
+        } else if k == WK_GRID && is_hud == 1 {
+            rebuild_grid_cells(i)
         }
         i += 1
     }
@@ -1162,6 +1695,8 @@ pub fn simulate_select(wid: i64, idx: i64) {
 
 pub fn focus(wid: i64) {
     if g_mac_ready == 0 { return }
+    let k = L.kind(wid)
+    if k == WK_INPUT || k == WK_PASSWORD { g_primary_input = wid }
     let h = L.get_native_h(wid)
     let win = L.window_of(wid)
     if h != 0 && win > 0 {
@@ -1175,4 +1710,202 @@ pub fn simulate_key(wid: i64, key_code: i64) {
     if L.valid(wid) == 1 {
         emit_event(wid, MAC_EV_KEY, L.get_ev_id(wid), key_code)
     }
+}
+
+// ===========================================================================
+// Production HUD Controls: Smooth Animations, Global Hotkey, Tray, Confetti, Window Tiling
+// ===========================================================================
+
+pub fn show_window(win: i64) {
+    if g_mac_ready == 0 { return }
+    let nswin = L.get_native_h(win)
+    if nswin == 0 { return }
+    g_win_visible = 1
+    if g_headless == 1 { return }
+    let _ = msg_f64(nswin, "setAlphaValue:", 0.0)
+    let _ = msg1(nswin, "makeKeyAndOrderFront:", 0)
+    let _ = msg1(g_ns_app, "activateIgnoringOtherApps:", 1)
+    let ac = cls("NSAnimationContext")
+    if ac != 0 {
+        let _ = msg0(ac, "beginGrouping")
+        let cur = msg0(ac, "currentContext")
+        if cur != 0 { let _ = msg_f64(cur, "setDuration:", 0.14) }
+        let anim = msg0(nswin, "animator")
+        if anim != 0 { let _ = msg_f64(anim, "setAlphaValue:", 1.0) }
+        else { let _ = msg_f64(nswin, "setAlphaValue:", 1.0) }
+        let _ = msg0(ac, "endGrouping")
+    } else {
+        let _ = msg_f64(nswin, "setAlphaValue:", 1.0)
+    }
+}
+
+pub fn hide_window(win: i64) {
+    if g_mac_ready == 0 { return }
+    let nswin = L.get_native_h(win)
+    g_win_visible = 0
+    if nswin == 0 || g_headless == 1 { return }
+    let _ = msg1(nswin, "orderOut:", 0)
+}
+
+pub fn is_window_visible(win: i64) -> i64 { g_win_visible }
+
+pub fn set_window_height(win: i64, h: i64) with sys.Ffi {
+    if g_mac_ready == 0 { return }
+    let nswin = L.get_native_h(win)
+    if nswin == 0 { return }
+    let w = if L.req_w(win) > 0 { L.req_w(win) } else { 750 }
+    L.set_size(win, w, h)
+    let rbuf = __raw.stack_alloc(32)
+    __raw.call_objc_get_rect(g_objc_msg, nswin, sel("frame"), rbuf)
+    let fx = __raw.load64(rbuf, 0)
+    let fy = __raw.load64(rbuf, 8)
+    let fh = __raw.load64(rbuf, 24)
+    let new_y = fy + (fh - h)
+    let _ = __raw.call_objc_set_frame(g_objc_msg, nswin, sel("setFrame:"), fx, new_y, w, h)
+    let cv = L.get_aux_h(win)
+    if cv != 0 { set_frame(cv, 0, 0, w, h) }
+    L.solve(win, w, h)
+    apply_layout(win)
+}
+
+pub fn register_hotkey(win: i64, mods: i64, keycode: i64, ev_id: i64) -> i64 with sys.Ffi {
+    if g_mac_ready == 0 || g_headless == 1 { return 0 }
+    if g_carb_get_tgt == 0 || g_carb_inst_hnd == 0 || g_carb_reg_hk == 0 { return 0 }
+    g_hotkey_ev = ev_id
+    g_hotkey_win = win
+    let tgt = __raw.call_c0_i64(g_carb_get_tgt)
+    if tgt == 0 { return 0 }
+    let spec = __raw.stack_alloc(8)
+    __raw.store32(spec, 0, 0x6B657962) // 'keyb'
+    __raw.store32(spec, 4, 6)          // kEventHotKeyPressed
+    let out_h = __raw.stack_alloc(8)
+    __raw.store64(out_h, 0, 0)
+    let _ = __raw.call_c6_i64(g_carb_inst_hnd, tgt, __raw.ptr_to_i64(__raw.fn_ptr(carbon_hotkey_cb)), 1, __raw.ptr_to_i64(spec), 0, __raw.ptr_to_i64(out_h))
+    // Map portable mods bitmask: 1=Option(2048), 2=Cmd(256), 4=Ctrl(4096), 8=Shift(512)
+    var cmods: i64 = 0
+    if (mods & 1) != 0 { cmods = cmods | 2048 }
+    if (mods & 2) != 0 { cmods = cmods | 256 }
+    if (mods & 4) != 0 { cmods = cmods | 4096 }
+    if (mods & 8) != 0 { cmods = cmods | 512 }
+    let hkid = 0x49434852 | (1 << 32)
+    let hk_ref = __raw.stack_alloc(8)
+    __raw.store64(hk_ref, 0, 0)
+    let rc = __raw.call_c6_i64(g_carb_reg_hk, keycode, cmods, hkid, tgt, 0, __raw.ptr_to_i64(hk_ref))
+    g_hotkey_ref = __raw.load64(hk_ref, 0)
+    if rc == 0 { 1 } else { 0 }
+}
+
+pub fn set_tray(win: i64, title: str, ev_id: i64) {
+    if g_mac_ready == 0 || g_headless == 1 { return }
+    g_tray_ev = ev_id
+    if g_tray_item == 0 {
+        let sb = msg0(cls("NSStatusBar"), "systemStatusBar")
+        if sb == 0 { return }
+        g_tray_item = msg_f64(sb, "statusItemWithLength:", -1.0)
+        if g_tray_item != 0 {
+            let _ = msg0(g_tray_item, "retain")
+            let btn = msg0(g_tray_item, "button")
+            if btn != 0 {
+                let _ = msg1(btn, "setTarget:", g_target)
+                let _ = msg1(btn, "setAction:", sel("onTray:"))
+            }
+        }
+    }
+    if g_tray_item != 0 {
+        let btn = msg0(g_tray_item, "button")
+        if btn != 0 { let _ = msg1(btn, "setTitle:", nsstr(title)) }
+    }
+}
+
+pub fn trigger_confetti(win: i64) {
+    if g_mac_ready == 0 || g_headless == 1 { return }
+    let cv = L.get_aux_h(win)
+    if cv == 0 { return }
+    let _ = msg1(cv, "setWantsLayer:", 1)
+    let root_lay = msg0(cv, "layer")
+    let em_cls = cls("CAEmitterLayer")
+    let cell_cls = cls("CAEmitterCell")
+    if root_lay == 0 || em_cls == 0 || cell_cls == 0 { return }
+    let em = msg0(em_cls, "layer")
+    if em == 0 { return }
+    let _ = msg1(em, "setEmitterShape:", nsstr("line"))
+    let _ = msg_f64(em, "setBirthRate:", 1.0)
+    let _ = msg1(root_lay, "addSublayer:", em)
+}
+
+pub fn tile_window(layout_id: i64) -> str with sys.Ffi {
+    if g_mac_ready == 0 { return "macOS backend unavailable" }
+    if g_headless == 1 { return "Window tiled (headless)" }
+    if g_ax_trusted == 0 || g_ax_create_app == 0 { return "ApplicationServices unavailable" }
+    if __raw.call_c0_i64(g_ax_trusted) == 0 {
+        return "Grant Accessibility in System Settings -> Privacy & Security -> Accessibility"
+    }
+    var pid = g_prev_app_pid
+    if pid <= 0 {
+        capture_frontmost_pid()
+        pid = g_prev_app_pid
+    }
+    if pid <= 0 { return "No target window behind Raycast" }
+    let scr = msg0(cls("NSScreen"), "mainScreen")
+    if scr == 0 { return "No active screen" }
+    let sbuf = __raw.stack_alloc(32)
+    __raw.call_objc_get_rect(g_objc_msg, scr, sel("visibleFrame"), sbuf)
+    let sx = __raw.load64(sbuf, 0)
+    let sy = __raw.load64(sbuf, 8)
+    let sw = __raw.load64(sbuf, 16)
+    let sh = __raw.load64(sbuf, 24)
+    let fbuf = __raw.stack_alloc(32)
+    __raw.call_objc_get_rect(g_objc_msg, scr, sel("frame"), fbuf)
+    let full_h = __raw.load64(fbuf, 24)
+    // Convert Cocoa bottom-left visibleFrame to Quartz top-left coordinates
+    let top_y = full_h - (sy + sh)
+    let gap: i64 = 0
+    var tx = sx + gap
+    var ty = top_y + gap
+    var tw = sw - gap * 2
+    var th = sh - gap * 2
+    if layout_id == 1 { tw = sw / 2 }                                           // Left Half
+    else if layout_id == 2 { tx = sx + sw / 2; tw = sw / 2 }                    // Right Half
+    else if layout_id == 3 { th = sh / 2 }                                      // Top Half
+    else if layout_id == 4 { ty = top_y + sh / 2; th = sh / 2 }                 // Bottom Half
+    else if layout_id == 5 { }                                                  // Maximize
+    else if layout_id == 6 { tx = sx + sw / 20; ty = top_y + sh / 20; tw = (sw * 9) / 10; th = (sh * 9) / 10 } // Almost Max
+    else if layout_id == 7 { tw = (sw * 7) / 10; th = (sh * 75) / 100; tx = sx + (sw - tw) / 2; ty = top_y + (sh - th) / 2 } // Center
+    else if layout_id == 8 { tw = sw / 3 }                                      // First Third
+    else if layout_id == 9 { tx = sx + sw / 3; tw = sw / 3 }                    // Center Third
+    else if layout_id == 10 { tx = sx + (sw * 2) / 3; tw = sw / 3 }             // Last Third
+    else if layout_id == 11 { tw = (sw * 2) / 3 }                               // First Two Thirds
+    else if layout_id == 12 { tx = sx + sw / 3; tw = (sw * 2) / 3 }             // Last Two Thirds
+    else if layout_id == 13 { tw = sw / 2; th = sh / 2 }                        // Top Left
+    else if layout_id == 14 { tx = sx + sw / 2; tw = sw / 2; th = sh / 2 }      // Top Right
+    else if layout_id == 15 { ty = top_y + sh / 2; tw = sw / 2; th = sh / 2 }   // Bottom Left
+    else if layout_id == 16 { tx = sx + sw / 2; ty = top_y + sh / 2; tw = sw / 2; th = sh / 2 } // Bottom Right
+
+    let app_ax = __raw.call_c1_i64(g_ax_create_app, pid)
+    if app_ax == 0 { return "Failed to attach AXUIElement" }
+    let out_win = __raw.stack_alloc(8)
+    __raw.store64(out_win, 0, 0)
+    let rc_w = __raw.call_c3_i64(g_ax_copy_attr, app_ax, nsstr("AXFocusedWindow"), __raw.ptr_to_i64(out_win))
+    let fwin = __raw.load64(out_win, 0)
+    if rc_w == 0 && fwin != 0 {
+        let pt = __raw.stack_alloc(16)
+        __raw.store64(pt, 0, os.f64_to_bits(tx as f64))
+        __raw.store64(pt, 8, os.f64_to_bits(ty as f64))
+        let sz = __raw.stack_alloc(16)
+        __raw.store64(sz, 0, os.f64_to_bits(tw as f64))
+        __raw.store64(sz, 8, os.f64_to_bits(th as f64))
+        let ax_pos = __raw.call_c2_i64(g_ax_val_create, 1, __raw.ptr_to_i64(pt)) // kAXValueCGPointType=1
+        let ax_sz = __raw.call_c2_i64(g_ax_val_create, 2, __raw.ptr_to_i64(sz))  // kAXValueCGSizeType=2
+        if ax_pos != 0 {
+            let _ = __raw.call_c3_i64(g_ax_set_attr, fwin, nsstr("AXPosition"), ax_pos)
+            if g_cf_release != 0 { let _ = __raw.call_c1_i64(g_cf_release, ax_pos) }
+        }
+        if ax_sz != 0 {
+            let _ = __raw.call_c3_i64(g_ax_set_attr, fwin, nsstr("AXSize"), ax_sz)
+            if g_cf_release != 0 { let _ = __raw.call_c1_i64(g_cf_release, ax_sz) }
+        }
+        if g_cf_release != 0 { let _ = __raw.call_c1_i64(g_cf_release, fwin) }
+    }
+    if g_cf_release != 0 { let _ = __raw.call_c1_i64(g_cf_release, app_ax) }
+    "Window tiled via macOS Accessibility"
 }

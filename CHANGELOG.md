@@ -4,6 +4,24 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.14.0] - 2026-12-31
+
+### Summary — Production 1:1 Raycast Floating Glass HUD, Persistence, OS Integrations & 3-Tier Plugin Runtime (`std.nui` HUD Upgrade)
+
+Upgraded `std.nui` and **Ichor Raycast** from an early tabbed prototype (`v0.11.0`) into a production `750×475` borderless frosted-glass floating HUD launcher & extension platform compiling unchanged to macOS ARM64, Linux x64/ARM64, Windows 11 x64, and Web Wasm32 (zero Electron, zero Node.js, zero LLVM/Clang/MSVC):
+
+- **`std.nui` Floating Glass HUD, Animations, Global Hotkeys & Native Integrations ([`ui/layout.ichor`](ui/layout.ichor), [`std/nui.ichor`](std/nui.ichor), [`std/nui.wasm32.ichor`](std/nui.wasm32.ichor), [`ui/backend_macos.ichor`](ui/backend_macos.ichor), [`ui/backend_linux.ichor`](ui/backend_linux.ichor), [`ui/backend_windows.ichor`](ui/backend_windows.ichor), [`ui/web_pack.ichor`](ui/web_pack.ichor))**:
+  - Added borderless floating HUD window (`ui.hud_window`): `IchorNuiHudWindow` + `NSVisualEffectView` (`HUDWindow` vibrancy) + `NSAnimationContext` fade + Carbon `RegisterEventHotKey` (`⌥Space`) + `NSStatusBar` menu bar tray + `NSWorkspace iconForFile:` real `.app` icons + `AXUIElement` 16-layout window tiling + `CAEmitterLayer` confetti on macOS; Windows 11 DWM rounded corners + Acrylic (`DWMSBT_TRANSIENTWINDOW`) + `RegisterHotKey` + `SetWindowPos` window tiling on Win32; undecorated keep-above HUD + EWMH window tiling on GTK3; `backdrop-filter: blur(36px)` glass HUD + spring CSS animations + live desktop workspace window tiling + `<canvas>` confetti + bidirectional `localStorage` KV sync on Web Wasm32.
+  - Added `WK_GRID` (8-column keyboard-navigable grid), `WK_POPOVER` (bottom-right floating `⌘K` action menu), `WK_SWATCH`, rich composite list rows (icons/subtitles/accessories/section headers/92px Hero Calculator card), automatic dead-item compaction in `ui/layout.ichor`, and persistent KV store backed by SQLite3 WAL (`~/.ichor-raycast/raycast.db`) on macOS/Linux, file KV on Windows, and `localStorage` on Web.
+  - Expanded `discover_apps_ex` to scan up to 512 real apps across macOS (`~/Applications` + system dirs), Linux (`~/.local/share/applications` + system `.desktop`), and Windows Start Menu `.lnk`/`.exe`, plus real Spotlight `mdfind`/FS file search, `ps`/kill process manager, and OS system actions.
+- **1:1 Raycast Floating HUD UI, Features & 3-Tier Plugin Architecture ([`raycast/app.ichor`](raycast/app.ichor), [`raycast/calc.ichor`](raycast/calc.ichor), [`raycast/tools.ichor`](raycast/tools.ichor), [`raycast/emoji.ichor`](raycast/emoji.ichor), [`raycast/store.ichor`](raycast/store.ichor), [`raycast/plugins.ichor`](raycast/plugins.ichor))**:
+  - Replaced tabbed desktop window with exact 3-zone Raycast Navigation Stack (56px borderless search header + filter dropdown → List / 42:58 Split Detail / 8-Column Grid / Form body → 40px action footer + animated Toast + floating `⌘K` Action Panel Popover).
+  - Added Currency Converter (15 currencies), World Clock (`time in tokyo`), JWT Decoder, 108-item 8-Column Emoji & Symbols Grid, 16-layout Window Management, Spotlight File Search, Kill Process, System Commands + Confetti, Multi-Note auto-saved Floating Notes, persisted Calculator History, Create Snippet / Quicklink / Script Command forms, and Raycast Preferences (`⌘,`).
+  - Added 3-tier plugin runtime: Official `@raycast.schemaVersion 1` Script Commands (`~/.ichor-raycast/scripts/`), embedded sandboxed pure-Ichor `@raycast/api` JS Extension VM (`~/.ichor-raycast/extensions/`), and in-app Raycast Store with 8 live extensions (GitHub, World Clock, Color Palette Grid, HTTP Status Codes, Hacker News, Git Workflows, Lorem & Mock Data, Localhost & Ports).
+- **Cross-Platform Verification**: Verified real non-headless macOS AppKit (`mica`), real GTK3 + full `tests/run_all.ichor` + Chromium Playwright visual screenshot audit (0 errors, `localStorage` verified) (`xiaomi-gpu` WSL2), real non-headless & headless Windows 11 Win32 (`xiaomi-gpu` `win-run`), and Pure-Ichor Wasm32 VM (`checksum=94821`).
+
+---
+
 ## [0.13.0] - 2026-12-31
 
 ### Summary — Multi-Threaded Deterministic Self-Hosting (`2.44×–2.82×` Faster, Sub-Second ARM64), Runtime-Dispatched AVX-512 Compute Kernels, Sound Outer-Row Spectral Vectorization & `195 B` Standard Static ELF64 (0% LLVM, Zero Benchmark Cheats)

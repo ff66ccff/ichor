@@ -1,22 +1,22 @@
-# Ichor Raycast — 100% Pure-Ichor Cross-Platform Native Launcher & Productivity Suite
+# Ichor Raycast — 100% Pure-Ichor Production Floating HUD Launcher & Extension Platform
 
-**A full-featured Raycast launcher & developer productivity application written 100% in pure `.ichor` on top of [`std.nui`](NUI.md) — compiling unchanged with zero Electron, zero Chromium, zero Node.js, zero LLVM, zero Clang, and zero MSVC to native macOS AppKit, Linux GTK3, Windows Win32, AND WebAssembly (Native Browser DOM).**
+**A production cross-platform Raycast floating HUD launcher, productivity suite, and 3-tier extension runtime written 100% in pure `.ichor` on top of [`std.nui`](NUI.md) — compiling unchanged with zero Electron, zero Chromium, zero Node.js, zero LLVM, zero Clang, and zero MSVC to native macOS AppKit, Linux GTK3, Windows 11 Win32, AND WebAssembly (Native Browser DOM).**
 
-Live WebAssembly demo: **[ichorlang.org/raycast.html](https://ichorlang.org/raycast.html)**
+Live WebAssembly app: **[ichorlang.org/raycast.html](https://ichorlang.org/raycast.html)**
 
 ---
 
-## Feature Suite (100% Pure `.ichor`, Zero External Libraries)
+## 1:1 Raycast Architecture & Capabilities (`v0.14.0`)
 
-| Module | File | Capabilities |
+| Layer | Files | Production Capabilities |
 |---|---|---|
-| **Root Command Palette & App Launcher** | [`raycast/app.ichor`](../raycast/app.ichor), [`raycast/main.ichor`](../raycast/main.ichor) | Spotlight search bar with live fuzzy ranking (exact / prefix / word-boundary / acronym / streak), full keyboard navigation (`↑` / `↓` / `↵` / `Esc` / `⌘K` or `Ctrl+K`), category filters (`All`, `Apps`, `Commands`, `Snippets`, `Quicklinks`, `System`), split live preview & action panel, native OS menu bar, Dark/Light native appearance toggle, and real OS application discovery (`ui.discover_apps` scanning macOS `/Applications` + `/System/Applications`, Linux `/usr/share/applications/*.desktop`, Windows system apps, and Web apps on Wasm32). |
-| **Smart Calculator & Converters** | [`raycast/calc.ichor`](../raycast/calc.ichor) | Recursive-descent math engine (`+ - * / % ^`, parentheses, `sqrt`, `abs`, `sin`, `cos`, `tan`, `ln`, `log`, `exp`, `floor`, `ceil`, `round`, `pi`, `tau`, `e`), natural percentages (`20% of 450`, `150 + 15%`, `200 - 25%`), Unit Converter (Length, Mass, Temperature, Digital Data, Time — e.g. `100 c to f`, `5 km to mi`, `2 kib to b`), Base Converter (`255 to hex`, `42 to bin`, `0xff`, `0b101010`, `64 to oct`), Hex Color Inspector (`#2563eb` → RGB, HSL, luminance, WCAG text contrast hint, complementary color), and Unix Timestamp ↔ UTC ISO-8601 Date Converter (`now`, `1700000000`, `2026-12-31`). |
-| **Clipboard History Manager** | [`raycast/app.ichor`](../raycast/app.ichor) | Searchable clipboard history with deduplication, one-line list preview + full multi-line viewer, live word/line/char stats + UTC timestamp, Pin/Unpin (pinned items stay at top and survive Clear Unpinned), Capture live OS clipboard, Copy Back, Delete, and automatic 1-second desktop clipboard watcher (`NSPasteboard` / `GtkClipboard` / Win32 `CF_UNICODETEXT`). |
-| **Dynamic Snippets Manager** | [`raycast/tools.ichor`](../raycast/tools.ichor), [`raycast/app.ichor`](../raycast/app.ichor) | Pre-loaded developer snippets (`!date`, `!dt`, `!uuid`, `!pr`, `!sign`, `!clip`, `!sql`) plus inline create/delete with live expansion of Raycast dynamic placeholders: `{date}`, `{time}`, `{datetime}`, `{unix}`, `{uuid}`, `{clipboard}`, and `{platform}`. |
-| **Developer Tools Workbench** | [`raycast/tools.ichor`](../raycast/tools.ichor) | 11 built-in tools: RFC 4122 UUID v4 generator, configurable cryptographic Password Generator (length slider 8–48 + `A-Z`/`0-9`/`!@#` toggles), JSON Pretty-Print & Validator (balanced `{}`/`[]` nesting & string checks), JSON Minifier, RFC 4648 Base64 Encode/Decode, RFC 3986 URL Encode/Decode, Hash Suite (pure-Ichor FIPS 180-4 SHA-256 + IEEE CRC-32 + 64-bit FNV-1a), 6-format Case Converter (`camelCase`, `PascalCase`, `snake_case`, `kebab-case`, `UPPER_SNAKE`, `Title Case`), and Smart Inspector. |
-| **Quicklinks & Web Search** | [`raycast/tools.ichor`](../raycast/tools.ichor), [`raycast/app.ichor`](../raycast/app.ichor) | 8 pre-loaded quicklinks (Google, GitHub, MDN, Stack Overflow, Wikipedia, YouTube, Hacker News, Ichor Portal), custom quicklink creation, live `{query}` RFC 3986 URL interpolation, dynamic launcher fallback search, and native browser launch (`open` / `xdg-open` / `cmd /c start` / `window.open`). |
-| **Focus Timer & Floating Notes** | [`raycast/app.ichor`](../raycast/app.ichor) | Real OS timer-driven Pomodoro countdown (`25m Focus`, `5m Break`, `15m Long`, Start/Pause/Reset, progress bar, completed session counter) alongside a Floating Notes scratchpad with live word/line/char stats, one-click UTC timestamp insertion, and clipboard integration. |
+| **750 × 475 Borderless Frosted-Glass Floating HUD** | [`ui/backend_macos.ichor`](../ui/backend_macos.ichor), [`ui/backend_linux.ichor`](../ui/backend_linux.ichor), [`ui/backend_windows.ichor`](../ui/backend_windows.ichor), [`ui/web_pack.ichor`](../ui/web_pack.ichor) | Exact 3-zone Raycast Navigation Stack (56px borderless transparent search header + animated loading shimmer → dynamic List / 42:58 Split Detail / 8-Column Grid / Form body → 40px action footer with coral emblem, animated Toast HUD, `↵` primary action & `⌘K` Actions button). Native `NSVisualEffectView` (`HUDWindow` vibrancy + `IchorNuiHudWindow` + `NSAnimationContext` fade) on macOS, Windows 11 DWM Rounded Corners + Acrylic (`DWMSBT_TRANSIENTWINDOW`) on Win32, undecorated keep-above HUD on GTK3, and `backdrop-filter: blur(36px)` + spring animations + live demo desktop window tiling on Web Wasm32. |
+| **Global Hotkey, Menu Bar Tray & Animations** | [`std/nui.ichor`](../std/nui.ichor), [`std/nui.wasm32.ichor`](../std/nui.wasm32.ichor) | Global `⌥Space` / `Alt+Space` toggle via macOS Carbon `RegisterEventHotKey` (no Accessibility required), Win32 `RegisterHotKey`, and browser global listener; macOS `NSStatusBar` menu bar item with live Pomodoro countdown; configurable Hide-on-Blur; compact (390px) vs standard (475px) HUD height; floating `320px` bottom-right **`⌘K` Action Panel Popover** with live action search; real particle **Confetti** (`CAEmitterLayer` / HTML5 `<canvas>`). |
+| **Real Persistence (SQLite WAL / File KV / `localStorage`)** | [`raycast/store.ichor`](../raycast/store.ichor), [`std/nui.ichor`](../std/nui.ichor), [`std/nui.wasm32.ichor`](../std/nui.wasm32.ichor) | Atomic SQLite3 WAL persistence (`~/.ichor-raycast/raycast.db`) on macOS & Linux, persistent UTF-8 KV file (`%USERPROFILE%\.ichor-raycast\kv.dat`) on Windows, and bidirectional `window.localStorage` (`ichor_rc:*`) on Web Wasm32 — persisting Clipboard History, Snippets, Quicklinks, Multi-Note Floating Notes, Calculator History, Frecency counts, Preferences, Installed Extensions, and per-extension `LocalStorage`. |
+| **Apps, Window Management, File Search & System Commands** | [`raycast/app.ichor`](../raycast/app.ichor), [`std/nui.ichor`](../std/nui.ichor) | Up to 512 real OS apps scanned from macOS (`/Applications`, `/System/Applications`, `Utilities`, `~/Applications`) with **real `.app` icons** via `NSWorkspace iconForFile:`, Linux `.desktop` entries, and Windows Start Menu `.lnk`/`.exe` + utilities; **16 Raycast Window Management layouts** (macOS `AXUIElement`, Windows `SetWindowPos`, Linux EWMH, Web live workspace window); fast local **File Search** (`mdfind` Spotlight / `find` / `dir`); **System Commands** (Lock, Sleep, Volume, Mute, Hidden Files, Empty Trash, Local IP, Flush DNS, Confetti) & live **Kill Process** (`ps` / `kill`). |
+| **Smart Calculator, Currency, World Clock & Converters** | [`raycast/calc.ichor`](../raycast/calc.ichor) | Inline 2-column Hero Calculator Card right inside Root Search: math (`+ - * / % ^`, trig/log/exp/sqrt), natural percentages (`20% of 450`, `150 + 15%`), 15-currency converter (`100 usd to cny`, `EUR`, `GBP`, `JPY`, `BTC`, `ETH`), World Clock (`time in tokyo`), Unit Converter (Length, Mass, Temp, Data, Time), Base Converter (`255 to hex`, `42 to bin`), Hex Color Inspector with live swatch (`#ff6363`), Unix ↔ ISO-8601 Timestamps, and persisted Calculator History. |
+| **Clipboard, Snippets, 8-Col Emoji Grid, Quicklinks, Dev Tools, Notes & Focus** | [`raycast/emoji.ichor`](../raycast/emoji.ichor), [`raycast/tools.ichor`](../raycast/tools.ichor), [`raycast/app.ichor`](../raycast/app.ichor) | Split 42/58 **Clipboard History** with type filters (Pinned/Links/Colors/JSON), live 1s OS watcher & metadata card; **Snippets** with `{date}/{time}/{datetime}/{unix}/{uuid}/{clipboard}/{platform}` + Create Snippet Form; **108-item 8-Column Emoji & Symbols Grid** with category filter & Unicode codepoints; **Quicklinks** + Create Form; **11 Developer Tools** (UUID v4, CSPRNG Password, JSON Pretty/Minify/Validate, Base64, URL Codec, NIST-verified SHA-256 / CRC-32 / FNV-1a, 6-format Case Converter, **JWT Decoder**); auto-saved multi-note **Floating Notes**; **Focus Pomodoro** synced to menu bar. |
+| **3-Tier Plugin System: Script Commands + Embedded `@raycast/api` JS VM + Store** | [`raycast/plugins.ichor`](../raycast/plugins.ichor) | **Tier 1**: Official Raycast Script Commands (`@raycast.schemaVersion 1`, `@raycast.title`, `@raycast.mode` = `fullOutput`/`compact`/`silent`, `@raycast.argument1`) loaded from `~/.ichor-raycast/scripts/` + Create Script Command form + 5 built-in scripts. **Tier 2**: Sandboxed pure-Ichor `@raycast/api` JS Extension VM (`Raycast.addSection`, `addItem`, `addGridItem`, `setDetail`, `showToast`, `storageGet`/`storageSet`, `uuid`, `unix`, `tzTime`) loading `~/.ichor-raycast/extensions/<slug>/{package.json,index.js}` + in-app **Raycast Store** shipping 8 live extensions (**GitHub**, **World Clock**, **Color Palette Grid**, **HTTP Status Codes**, **Hacker News**, **Git Workflows**, **Lorem & Mock Data**, **Localhost & Ports**). |
 
 ---
 
@@ -33,7 +33,7 @@ PATH=/nonexistent ./build/ichor build --target linux-x64   raycast/main.ichor -o
 PATH=/nonexistent ./build/ichor build --target linux-arm64 raycast/main.ichor -o build/raycast-linux-arm64
 PATH=/nonexistent ./build/ichor build --target windows-x64 raycast/main.ichor -o build/raycast-windows-x64.exe
 
-# 3. Package exact same source to WebAssembly (Native Browser DOM + zero JS frameworks):
+# 3. Package exact same source to WebAssembly (Native Browser DOM + localStorage + zero JS frameworks):
 PATH=/nonexistent ./build/ichor build ui/web_pack.ichor -o build/nui_pack
 ./build/nui_pack raycast/main.ichor build/raycast.wasm build/raycast.html "Raycast — 100% Pure Ichor Native Launcher"
 
@@ -45,18 +45,18 @@ PATH=/nonexistent ./build/ichor build ui/web_pack.ichor -o build/nui_pack
 
 ---
 
-## Measured Cross-Platform Footprint & Verification
+## Measured Cross-Platform Footprint & Verification (`v0.14.0`)
 
-| Platform | Binary Size | Cold Compile (`PATH=/nonexistent`) | Measured E2E Runtime & Memory | Verification |
-|---|---:|---:|---|---|
-| **macOS ARM64 (`hq`, AppKit)** | **258.6 KiB** (`264,759 B`, ad-hoc signed Mach-O) | **65.4 ms** | `0.78 s`, **40.4 MiB** peak footprint (real Cocoa + `122` `.app` bundles indexed) | **PASS** (real non-headless AppKit + `codesign -dv`) |
-| **Linux x86-64 (`xiaomi-gpu` WSL2, GTK3)** | **233.9 KiB** (`239,552 B`, ELF64) | **63.1 ms** | `0.21 s`, **27.7 MiB** RSS (real X11/GTK3 + `207` `.desktop` files indexed) | **PASS** (real GTK3 under `xvfb-run` + full 11/11 `run_all`) |
-| **Linux ARM64 (GTK3)** | **257.9 KiB** (`264,104 B`, ELF64) | **72.5 ms** | Native ELF64 ARM64 | **PASS** (CI `ubuntu-24.04-arm` full 11/11 `run_all`) |
-| **Windows 11 x86-64 (`xiaomi-gpu`, Win32)** | **214.5 KiB** (`219,648 B`, PE32+ `.exe`) | **62.3 ms** | Native Win32 `HWND` + `WndProc` (0% MSVC) | **PASS** (real non-headless & headless Win32) |
-| **Web Wasm32 (Chromium Native DOM)** | **62.7 KiB** (`64,248 B` `.wasm`) | **15.6 ms** | 4 MiB linear memory, 0 JS frameworks | **PASS** (Pure-Ichor Wasm32 VM `94821` + V8 `94821` + Chromium Playwright 11/11 flows, 0 errors) |
+| Platform | Binary Size | Verification |
+|---|---:|---|
+| **macOS ARM64 (`mica`, AppKit)** | **807 KiB** (ad-hoc signed Mach-O) | **PASS** (real non-headless AppKit HUD + SQLite WAL persistence double-run + `codesign -dv`) |
+| **Linux x86-64 (`xiaomi-gpu` WSL2, GTK3)** | **820 KiB** (ELF64) | **PASS** (real GTK3 under `xvfb-run` + SQLite WAL persistence + full `tests/run_all.ichor`) |
+| **Linux ARM64 (GTK3)** | **771 KiB** (ELF64) | **PASS** (cross-compiled + GitHub Actions `ubuntu-24.04-arm`) |
+| **Windows 11 x86-64 (`xiaomi-gpu`, Win32)** | **961 KiB** (PE32+ `.exe`) | **PASS** (real non-headless & headless Win32 DWM HUD + persistent KV double-run) |
+| **Web Wasm32 (Chromium Native DOM)** | **123 KiB** (`.wasm`) | **PASS** (Pure-Ichor Wasm32 VM `94821` + Chromium Playwright E2E + visual screenshot audit, 0 errors, `localStorage` verified) |
 
-## Honest Current Scope & Limitations
+## Honest Scope Notes
 
-- **Global system-wide hotkey (`⌥Space`) & window tiling**: Because `std.nui` focuses on portable cross-platform native windows without requesting macOS Accessibility / Input Monitoring privileges, Raycast runs as a standard native desktop window (with `⌘K` / `Ctrl+K` / `↑` / `↓` / `↵` / `Esc` inside the command bar) rather than registering a global OS hotkey daemon or manipulating other apps' windows.
-- **Session persistence**: Clipboard history, newly created snippets, and custom quicklinks live in memory for the current session (built-in defaults reload cleanly on restart).
-- **Web sandbox**: In `--target wasm32`, `ui.launch_app` and `ui.open_url` open URLs via `window.open(..., '_blank', 'noopener')` and `ui.discover_apps` indexes built-in web applications rather than local OS binaries.
+- **Proprietary SaaS & Node/React Store binaries**: Commercial Raycast's closed-source Cloud Sync / Pro AI subscription servers and arbitrary unbundled npm/React TypeScript extensions from `raycast.com/store` require Raycast's private cloud and Node.js/React runtimes; Ichor Raycast instead runs 100% locally with zero Node.js/Electron via its official `@raycast.schemaVersion 1` Script Commands runner and embedded pure-Ichor `@raycast/api` JS Extension VM.
+- **macOS Window Management permission**: Moving other applications' windows via `AXUIElement` requires granting Accessibility permission in *System Settings → Privacy & Security → Accessibility* (the app detects missing permission and reports an actionable toast). Global `⌥Space` hotkey uses Carbon `RegisterEventHotKey` and works without Accessibility.
+- **Web sandbox**: In `--target wasm32`, Window Management tiles an interactive workspace window behind the translucent HUD, persistence uses `window.localStorage`, and app/URL actions open via `window.open`.
