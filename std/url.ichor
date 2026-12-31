@@ -109,6 +109,19 @@ pub fn percent_decode(s: str) -> str {
 }
 
 pub fn normalize_path(path: str) -> str {
+    normalize_url_path(path, 0)
+}
+
+// A drive is a complete letter-colon segment, not a prefix such as "C:docs".
+fn starts_drive(path: str, pos: i64) -> i64 {
+    let n = str.len(path)
+    if pos + 2 > n || str.byte_at(path, pos + 1) != 58 { return 0 }
+    let c = str.byte_at(path, pos)
+    let letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+    letter && (pos + 2 == n || str.byte_at(path, pos + 2) == 47)
+}
+
+fn normalize_url_path(path: str, is_file: i64) -> str {
     let n = str.len(path)
     if n == 0 { return "/" }
     var segs = StrVec.with_capacity(16)
@@ -120,7 +133,12 @@ pub fn normalize_path(path: str) -> str {
         let seg = str.slice(path, start, i)
         let parent = str.eq(seg, "..")
         if parent == 1 || str.eq(seg, ".") == 1 {
-            if parent == 1 && segs.len() > 0 { let _ = segs.pop() }
+            if parent == 1 && segs.len() > 0 {
+                // A file URL cannot climb above its drive root.
+                if is_file == 0 || segs.len() > 1 || starts_drive(segs.get(0), 0) == 0 {
+                    let _ = segs.pop()
+                }
+            }
             // A final dot segment denotes a directory, just like a trailing slash.
             if i == n { segs.push("") }
         } else {
@@ -301,12 +319,12 @@ fn path_end(s: str, start: i64) -> i64 {
 }
 
 // Keep the original authority spelling, including explicit default ports.
-fn normalize_authority_path(s: str, auth_start: i64) -> str {
+fn normalize_authority_path(s: str, auth_start: i64, is_file: i64) -> str {
     if str.contains(s, "/.") == 0 { return s }
     let path_start = authority_end(s, auth_start)
     let end_pos = path_end(s, path_start)
     if path_start == end_pos { return s }
-    let path = normalize_path(str.slice(s, path_start, end_pos))
+    let path = normalize_url_path(str.slice(s, path_start, end_pos), is_file)
     let suffix = str.slice(s, end_pos, str.len(s))
     str.concat(str.slice(s, 0, path_start), str.concat(path, suffix))
 }
@@ -325,7 +343,8 @@ pub fn resolve(base_str: str, rel_in: str) -> str {
         let c = str.byte_at(rel, i)
         if c == 58 && i > 0 {
             if starts_authority(rel, i + 1) == 1 {
-                return normalize_authority_path(rel, i + 3)
+                let is_file = i == 4 && str.eq(lower_ascii(str.slice(rel, 0, i)), "file") == 1
+                return normalize_authority_path(rel, i + 3, is_file)
             }
             return rel
         }
@@ -335,15 +354,16 @@ pub fn resolve(base_str: str, rel_in: str) -> str {
         i += 1
     }
     let b = parse(base_str)
+    let is_file = str.eq(b.scheme, "file")
     if starts_authority(rel, 0) == 1 {
-        return str.concat(b.scheme, str.concat(":", normalize_authority_path(rel, 2)))
+        return str.concat(b.scheme, str.concat(":", normalize_authority_path(rel, 2, is_file)))
     }
     if str.byte_at(rel, 0) == 35 {
         return str.concat(origin(b), str.concat(request_target(b), rel))
     }
     var prefix = origin(b)
     var bp = b.path
-    if str.eq(b.scheme, "file") == 1 {
+    if is_file == 1 {
         // File URLs keep the authority and query in Url.path. Only merge the path
         // between them, so a query slash cannot change the base directory.
         let start = if starts_authority(b.raw, str.len(b.scheme) + 1) == 1 { authority_end(bp, 0) } else { 0 }
@@ -356,9 +376,15 @@ pub fn resolve(base_str: str, rel_in: str) -> str {
     let split_pos = path_end(rel, 0)
     let rpath = str.slice(rel, 0, split_pos)
     let rsuf = str.slice(rel, split_pos, rn)
-    var full_path = ""
+    let has_drive = is_file == 1 && starts_drive(bp, 1) == 1 && str.byte_at(bp, 0) == 47
+    var merged = rpath
     if str.len(rpath) > 0 && str.byte_at(rpath, 0) == 47 {
-        full_path = normalize_path(rpath)
+        // A rooted reference inherits the drive unless it supplies its own.
+        if has_drive && starts_drive(rpath, 1) == 0 {
+            merged = str.concat(str.slice(bp, 0, 3), rpath)
+        }
+    } else if has_drive && str.len(bp) == 3 {
+        merged = str.concat(bp, str.concat("/", rpath))
     } else {
         var last_sl: i64 = -1
         let bpn = str.len(bp)
@@ -368,8 +394,9 @@ pub fn resolve(base_str: str, rel_in: str) -> str {
             i += 1
         }
         let dir = str.slice(bp, 0, last_sl + 1)
-        full_path = normalize_path(str.concat(dir, rpath))
+        merged = str.concat(dir, rpath)
     }
+    let full_path = normalize_url_path(merged, is_file)
     str.concat(prefix, str.concat(full_path, rsuf))
 }
 
