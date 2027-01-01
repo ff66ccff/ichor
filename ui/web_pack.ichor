@@ -5,7 +5,31 @@
 // zero virtual DOM, zero `innerHTML`, zero Electron!).
 //
 // Usage:
-//   ./build/nui_pack <app.ichor> <out.wasm> <out.html> [wasm_href]
+//   ./build/nui_pack <app.ichor> <out.wasm> <out.html> [title]
+
+use std.url as url
+
+// sys.exec uses the host shell. Keep each file name in a single argument.
+fn host_os() -> i64 with sys.Ffi { __raw.target_os() }
+
+fn file_arg(path: str, windows: bool) -> str {
+    var sb = StringBuilder.with_capacity(str.len(path) + 2)
+    let quote = if windows { 34 } else { 39 }
+    sb.push_byte(quote)
+    for i in 0..str.len(path) {
+        let c = str.byte_at(path, i)
+        if windows {
+            // cmd can expand %variables% and delayed !variables! even inside quotes.
+            if c == 34 || c == 37 || c == 33 || c == 10 || c == 13 { return "" }
+        } else if c == 39 {
+            sb.push_str("'\\''")
+            continue
+        }
+        sb.push_byte(c)
+    }
+    sb.push_byte(quote)
+    sb.finish()
+}
 
 fn base_name(p: str) -> str {
     var i = str.len(p) - 1
@@ -17,12 +41,44 @@ fn base_name(p: str) -> str {
     p
 }
 
+// The generated host and Wasm live together. A file name is one URL segment.
+pub fn wasm_href(path: str) -> str {
+    url.percent_encode(base_name(path))
+}
+
+fn title_text(s: str) -> str {
+    var sb = StringBuilder.with_capacity(str.len(s))
+    for i in 0..str.len(s) {
+        let c = str.byte_at(s, i)
+        if c == 38 { sb.push_str("&amp;") }
+        else if c == 60 { sb.push_str("&lt;") }
+        else if c == 62 { sb.push_str("&gt;") }
+        else { sb.push_byte(c) }
+    }
+    sb.finish()
+}
+
+// Direct callers can also supply a URL with a path, query or fragment.
+fn script_url(s: str) -> str {
+    var sb = StringBuilder.with_capacity(str.len(s))
+    for i in 0..str.len(s) {
+        let c = str.byte_at(s, i)
+        if c == 39 { sb.push_str("\\'") }
+        else if c == 92 { sb.push_str("\\\\") }
+        else if c == 60 { sb.push_str("\\x3c") }
+        else if c == 10 { sb.push_str("\\n") }
+        else if c == 13 { sb.push_str("\\r") }
+        else { sb.push_byte(c) }
+    }
+    sb.finish()
+}
+
 pub fn emit_host_html(wasm_href: str, page_title: str) -> str {
     var sb = StringBuilder.with_capacity(8192)
     sb.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
     sb.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n")
     sb.push_str("<link rel=\"icon\" href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0' stop-color='%237882EE'/%3E%3Cstop offset='1' stop-color='%234A55C4'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cpath d='M16 7l9 5-9 5-9-5 9-5zm0 13l9-5v3l-9 5-9-5v-3l9 5z' fill='%23fff'/%3E%3C/svg%3E\">\n")
-    sb.push_str("<title>"); sb.push_str(page_title); sb.push_str("</title>\n<style>\n")
+    sb.push_str("<title>"); sb.push_str(title_text(page_title)); sb.push_str("</title>\n<style>\n")
     sb.push_str(":root{color-scheme:dark light;--bg:#141720;--card:#1e222d;--fg:#eceff4;--muted:#9aa4b8;--bd:#2e3440;--accent:#2563eb;--danger:#dc2626;--inp:#0f1219;--btn:#262c3a;}\n")
     sb.push_str("body.nui-light{--bg:#f5f6f8;--card:#ffffff;--fg:#1a1d24;--muted:#5c6578;--bd:#d8dde6;--inp:#ffffff;--btn:#e8ebf0;}\n")
     sb.push_str("*{box-sizing:border-box;}html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:14px;}\n")
@@ -171,7 +227,7 @@ pub fn emit_host_html(wasm_href: str, page_title: str) -> str {
     sb.push_str(".nui-hud .nui-card{background:transparent;border:none;border-radius:0;padding:8px 12px;gap:6px;}\n")
     sb.push_str("#rc-confetti{position:fixed;inset:0;pointer-events:none;z-index:99;}\n")
     sb.push_str("</style>\n</head>\n<body>\n<div id=\"nui-root\"></div>\n<canvas id=\"rc-confetti\"></canvas>\n<script type=\"module\">\n")
-    sb.push_str("const resp = await fetch('"); sb.push_str(wasm_href); sb.push_str("');\n")
+    sb.push_str("const resp = await fetch('"); sb.push_str(script_url(wasm_href)); sb.push_str("');\n")
     sb.push_str("const { instance } = await WebAssembly.instantiate(await resp.arrayBuffer());\n")
     sb.push_str("const w = instance.exports;\n")
     sb.push_str("const dec = new TextDecoder(), enc = new TextEncoder();\n")
@@ -645,17 +701,29 @@ pub fn main() -> i64 {
     let out_html = sys.arg(3)
     let title = if sys.argc() >= 5 { sys.arg(4) } else { "Ichor NUI — Pure Native & Wasm32 App" }
 
+    let windows = host_os() == 3
+    let src_arg = file_arg(src, windows)
+    let wasm_arg = file_arg(out_wasm, windows)
+    if str.len(src_arg) == 0 || str.len(wasm_arg) == 0 {
+        eprintln("nui_pack: unsupported shell character in Windows source or Wasm path")
+        return 1
+    }
     var compiler = "./build/ichor"
-    if sys.exec("test -x ./build/ichor") != 0 {
+    if windows {
+        compiler = "build\\ichor.exe"
+        if sys.exec("if exist build\\ichor.exe (exit /b 0) else (exit /b 1)") != 0 {
+            compiler = "build\\ichor_stage0.exe"
+        }
+    } else if sys.exec("test -x ./build/ichor") != 0 {
         compiler = "./build/ichor_stage0"
     }
-    let cmd = str.concat(compiler, str.concat(" build --target wasm32 ", str.concat(src, str.concat(" -o ", out_wasm))))
+    let cmd = str.concat(compiler, str.concat(" build --target wasm32 ", str.concat(src_arg, str.concat(" -o ", wasm_arg))))
     let rc = sys.exec(cmd)
     if rc != 0 {
         eprintln(str.concat("nui_pack: failed to compile Wasm32 target: ", src))
         return 1
     }
-    let html = emit_host_html(base_name(out_wasm), title)
+    let html = emit_host_html(wasm_href(out_wasm), title)
     if fs.write_text(out_html, html) == 0 {
         eprintln(str.concat("nui_pack: failed to write ", out_html))
         return 1
