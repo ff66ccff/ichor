@@ -70,6 +70,34 @@ impl HttpResponse {
         str.slice(s, st, en)
     }
 
+    // A combined field or repeated fields must all name the same byte count.
+    // -1 means absent, -2 means invalid (including a previous conflict).
+    fn content_length(value: str, previous: i64) -> i64 {
+        var length = previous
+        var pos: i64 = 0
+        let n = str.len(value)
+        loop {
+            var end = pos
+            while end < n && str.byte_at(value, end) != 44 { end += 1 }
+            let part = HttpResponse.trim_str(str.slice(value, pos, end))
+            if str.len(part) == 0 { return -2 }
+            var size: i64 = 0
+            var i: i64 = 0
+            while i < str.len(part) {
+                let digit = str.byte_at(part, i) - 48
+                if digit < 0 || digit > 9 { return -2 }
+                if size > 922337203685477580 || (size == 922337203685477580 && digit > 7) { return -2 }
+                size = size * 10 + digit
+                i += 1
+            }
+            if length != -1 && length != size { return -2 }
+            length = size
+            if end == n { break }
+            pos = end + 1
+        }
+        length
+    }
+
     fn parse_hex_i64(s: str) -> i64 {
         var v: i64 = 0
         var i: i64 = 0
@@ -205,7 +233,6 @@ impl HttpResponse {
             }
             if hdr_end < 0 { return HttpResponse.err_resp("malformed HTTP response (missing CRLFCRLF)") }
             let hdr_blk = HttpResponse.bytes_to_str(raw_bytes, 0, hdr_end)
-            var body_b = raw_bytes.slice(hdr_end + 4, rlen)
 
             var hkeys = StrVec.with_capacity(16)
             var hvals = StrVec.with_capacity(16)
@@ -262,18 +289,36 @@ impl HttpResponse {
                 }
             }
 
+            var length: i64 = -1
+            var has_transfer_encoding: i64 = 0
             var is_chunked: i64 = 0
             var enc_type = ""
             i = 0
             while i < hkeys.len() {
-                if str.eq(hkeys.get(i), "transfer-encoding") == 1 && str.contains(HttpResponse.to_lower(hvals.get(i)), "chunked") == 1 {
-                    is_chunked = 1
+                if str.eq(hkeys.get(i), "transfer-encoding") == 1 {
+                    has_transfer_encoding = 1
+                    if str.contains(HttpResponse.to_lower(hvals.get(i)), "chunked") == 1 { is_chunked = 1 }
+                }
+                if str.eq(hkeys.get(i), "content-length") == 1 {
+                    length = HttpResponse.content_length(hvals.get(i), length)
                 }
                 if str.eq(hkeys.get(i), "content-encoding") == 1 {
                     enc_type = HttpResponse.to_lower(hvals.get(i))
                 }
                 i += 1
             }
+            // Frame wire bytes before decoding. Transfer-Encoding takes precedence.
+            let start = hdr_end + 4
+            var body_end = rlen
+            if str.eq(cur_method, "HEAD") == 1 || (status >= 100 && status < 200) || status == 204 || status == 304 ||
+                (str.eq(cur_method, "CONNECT") == 1 && status >= 200 && status < 300) {
+                body_end = start
+            } else if has_transfer_encoding == 0 {
+                if length == -2 { return HttpResponse.err_resp("invalid HTTP Content-Length") }
+                if length > rlen - start { return HttpResponse.err_resp("incomplete HTTP response body") }
+                if length >= 0 { body_end = start + length }
+            }
+            var body_b = raw_bytes.slice(start, body_end)
             if is_chunked == 1 { body_b = HttpResponse.decode_chunked_bytes(body_b) }
             if str.contains(enc_type, "gzip") == 1 && body_b.len() >= 18 {
                 let dec = compress.gzip_decompress(body_b)

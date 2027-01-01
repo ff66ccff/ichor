@@ -1,0 +1,91 @@
+use std.http
+use std.thread
+
+fn wire(path: str) -> str {
+    if str.eq(path, "/short") == 1 { return "200 OK\r\nContent-Length: 4\r\n\r\nabc" }
+    if str.eq(path, "/extra") == 1 { return "200 OK\r\ncOnTeNt-LeNgTh: 3\r\n\r\nabcXYZ" }
+    if str.eq(path, "/empty") == 1 { return "200 OK\r\nContent-Length: 0\r\n\r\nextra" }
+    if str.eq(path, "/close") == 1 { return "200 OK\r\n\r\nabc" }
+    if str.eq(path, "/same") == 1 {
+        return "200 OK\r\nContent-Length: 03,\t3 \r\nContent-Length: 3\r\n\r\nabc"
+    }
+    if str.eq(path, "/different") == 1 {
+        return "200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nabc"
+    }
+    if str.eq(path, "/list") == 1 { return "200 OK\r\nContent-Length: 3, 2\r\n\r\nabc" }
+    if str.eq(path, "/missing") == 1 { return "200 OK\r\nContent-Length:\r\n\r\nabc" }
+    if str.eq(path, "/suffix") == 1 { return "200 OK\r\nContent-Length: 3x\r\n\r\nabc" }
+    if str.eq(path, "/negative") == 1 { return "200 OK\r\nContent-Length: -1\r\n\r\nabc" }
+    if str.eq(path, "/overflow") == 1 {
+        return "200 OK\r\nContent-Length: 18446744073709551619\r\n\r\nabc"
+    }
+    if str.eq(path, "/chunked") == 1 {
+        return "200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+    }
+    if str.eq(path, "/trailing") == 1 { return "200 OK\r\nContent-Length: 3,\r\n\r\nabc" }
+    if str.eq(path, "/multibyte") == 1 { return "200 OK\r\nContent-Length: 3\r\n\r\n雪!" }
+    if str.eq(path, "/no-content") == 1 { return "204 No Content\r\n\r\nextra" }
+    if str.eq(path, "/tunnel") == 1 { return "200 OK\r\nContent-Length: 100\r\n\r\n" }
+    if str.eq(path, "/cached") == 1 { return "304 Not Modified\r\nContent-Length: 123\r\n\r\n" }
+    if str.eq(path, "/head") == 1 { return "200 OK\r\nContent-Length: 123\r\n\r\n" }
+    "200 OK\r\nContent-Length: 3\r\n\r\nabc"
+}
+
+fn serve(listener: i64) -> i64 {
+    let fd = net.tcp_accept(listener)
+    assert fd >= 0
+    let req = http.read_request(fd)
+    let reply = str.concat("HTTP/1.1 ", wire(req.path))
+    assert net.tcp_send_str(fd, reply) == str.len(reply)
+    let _ = net.tcp_close(fd)
+    1
+}
+
+fn expect(method: str, path: str, status: i64, body: str) -> i64 {
+    let listener = net.tcp_listen("127.0.0.1", 0)
+    assert listener >= 0
+    let port = net.tcp_local_port(listener)
+    assert port > 0
+    let worker = thread.spawn(serve, listener)
+    let base = str.concat("http://127.0.0.1:", str.from_i64(port))
+    let resp = http.request(method, str.concat(base, path), "", "")
+    assert thread.join(worker) == 1
+    let _ = net.tcp_close(listener)
+    assert resp.status_code() == status
+    if status == 0 { assert str.len(resp.error()) > 0 }
+    assert str.eq(resp.text(), body) == 1
+    let bytes = resp.body_bytes()
+    assert bytes.len() == str.len(body)
+    1
+}
+
+test "HTTP reports an incomplete fixed-length body" {
+    assert expect("GET", "/short", 0, "") == 1
+}
+
+test "HTTP exposes only the declared bytes" {
+    assert expect("GET", "/extra", 200, "abc") == 1
+    assert expect("GET", "/multibyte", 200, "雪") == 1
+    assert expect("GET", "/empty", 200, "") == 1
+}
+
+test "HTTP requires matching decimal lengths" {
+    assert expect("GET", "/same", 200, "abc") == 1
+    assert expect("GET", "/different", 0, "") == 1
+    assert expect("GET", "/list", 0, "") == 1
+    assert expect("GET", "/missing", 0, "") == 1
+    assert expect("GET", "/suffix", 0, "") == 1
+    assert expect("GET", "/trailing", 0, "") == 1
+    assert expect("GET", "/negative", 0, "") == 1
+    assert expect("GET", "/overflow", 0, "") == 1
+}
+
+test "HTTP keeps transfer coding and bodyless responses independent of length" {
+    assert expect("GET", "/chunked", 200, "abc") == 1
+    assert expect("HEAD", "/head", 200, "") == 1
+    assert expect("GET", "/no-content", 204, "") == 1
+    assert expect("CONNECT", "/tunnel", 200, "") == 1
+    assert expect("GET", "/cached", 304, "") == 1
+    assert expect("GET", "/exact", 200, "abc") == 1
+    assert expect("GET", "/close", 200, "abc") == 1
+}
