@@ -210,6 +210,21 @@ fn has_opaque_path(s: str, scheme: str) -> i64 {
     start >= str.len(s) || str.byte_at(s, start) != 47
 }
 
+// A port must be entirely decimal. Bound each step before a long input can wrap.
+fn parse_port(auth: str, start: i64, n: i64, fallback: i64) -> i64 {
+    if start >= n { return fallback }
+    var port: i64 = 0
+    var i = start
+    while i < n {
+        let c = str.byte_at(auth, i)
+        if c < 48 || c > 57 { return fallback }
+        port = port * 10 + (c - 48)
+        if port > 65535 { return fallback }
+        i += 1
+    }
+    port
+}
+
 fn parse_url(raw_in: str, resolving: i64) -> Url {
     var s = trim_ws(raw_in)
     let n = str.len(s)
@@ -263,8 +278,7 @@ fn parse_url(raw_in: str, resolving: i64) -> Url {
         }
         host = lower_ascii(str.slice(auth, 1, rb))
         if rb + 2 < hn && str.byte_at(auth, rb + 1) == 58 {
-            let pv = str.to_i64(str.slice(auth, rb + 2, hn))
-            if pv > 0 && pv <= 65535 { port = pv }
+            port = parse_port(auth, rb + 2, hn, port)
         }
     } else {
         var pcol: i64 = -1
@@ -275,8 +289,7 @@ fn parse_url(raw_in: str, resolving: i64) -> Url {
         }
         if pcol >= 0 {
             host = lower_ascii(str.slice(auth, 0, pcol))
-            let pv = str.to_i64(str.slice(auth, pcol + 1, hn))
-            if pv > 0 && pv <= 65535 { port = pv }
+            port = parse_port(auth, pcol + 1, hn, port)
         } else {
             host = lower_ascii(auth)
         }
@@ -293,11 +306,26 @@ fn parse_url(raw_in: str, resolving: i64) -> Url {
     Url { scheme: scheme, userinfo: userinfo, host: host, port: port, path: path, query: query, fragment: frag, raw: s }
 }
 
+// For schemes without a default, Url.port uses zero for both absent and
+// explicit zero. Check only the authority, never the path, query or fragment.
+fn has_zero_port(u: Url) -> i64 {
+    let start = str.len(u.scheme) + 1
+    if str.len(u.host) == 0 || starts_authority(u.raw, start) == 0 { return 0 }
+    let n = str.len(u.raw)
+    var pos = start + 2 + str.len(u.userinfo)
+    if pos < n && str.byte_at(u.raw, pos) == 64 { pos += 1 }
+    if pos < n && str.byte_at(u.raw, pos) == 91 { pos += 2 }
+    pos += str.len(u.host)
+    if pos >= n || str.byte_at(u.raw, pos) != 58 { return 0 }
+    parse_port(u.raw, pos + 1, authority_end(u.raw, pos + 1), -1) == 0
+}
+
 // parse keeps IP literals unbracketed for the socket layer. Restore the
 // brackets when serializing so a subsequent parse can distinguish the port.
 fn format_authority(u: Url, include_scheme: i64) -> str {
     let brackets = str.contains(u.host, ":") == 1
-    let show_port = u.port > 0 && u.port != default_port(u.scheme)
+    let def = default_port(u.scheme)
+    let show_port = u.port >= 0 && (u.port != def || (def == 0 && has_zero_port(u)))
     if include_scheme == 0 && !brackets && !show_port { return u.host }
     var sb = StringBuilder.with_capacity(str.len(u.host) + str.len(u.scheme) + 12)
     if include_scheme == 1 {
