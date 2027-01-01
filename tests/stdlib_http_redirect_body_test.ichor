@@ -1,0 +1,113 @@
+use std.http
+use std.thread
+
+fn exchange(listener: i64, status: str) -> HttpRequest {
+    let fd = net.tcp_accept(listener)
+    assert fd >= 0
+    let req = http.read_request(fd)
+    let head = str.concat("HTTP/1.1 ", status)
+    let reply = str.concat(head, "\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    assert net.tcp_send_str(fd, reply) == str.len(reply)
+    let _ = net.tcp_close(fd)
+    req
+}
+
+fn follow(method: str, body: str, headers: str, serve: fn(i64) -> i64) -> i64 {
+    let listener = net.tcp_listen("127.0.0.1", 0)
+    assert listener >= 0
+    let port = net.tcp_local_port(listener)
+    assert port > 0
+    let worker = thread.spawn(serve, listener)
+    let target = str.concat("http://127.0.0.1:", str.from_i64(port))
+    let response = http.request(method, target, headers, body)
+    assert response.status_code() == 200
+    assert thread.join(worker) == 1
+    net.tcp_close(listener)
+}
+
+fn content_headers() -> str {
+    "cOnTeNt-TyPe: text/plain\r\nX-Content-Type: keep\r\nContent-Language: en\r\nAccept: text/plain\r\nContent-Location: /old"
+}
+
+fn check_get(req: HttpRequest) -> i64 {
+    assert str.eq(req.path, "/next") == 1
+    assert str.eq(req.method, "GET") == 1
+    assert str.len(req.body) == 0
+    assert str.len(req.header("Content-Length")) == 0
+    assert str.len(req.header("Content-Type")) == 0
+    assert str.len(req.header("Content-Language")) == 0
+    assert str.len(req.header("Content-Location")) == 0
+    assert str.eq(req.header("X-Content-Type"), "keep") == 1
+    assert str.eq(req.header("Accept"), "text/plain") == 1
+    1
+}
+
+fn check_post(listener: i64, status: str, replay: i64) -> i64 {
+    let first = exchange(listener, status)
+    let next = exchange(listener, "200 OK")
+    assert str.eq(first.method, "POST") == 1
+    assert str.eq(first.body, "payload") == 1
+    assert str.eq(first.header("Content-Type"), "text/plain") == 1
+    if replay == 0 { return check_get(next) }
+    assert str.eq(next.method, "POST") == 1
+    assert str.eq(next.body, "payload") == 1
+    assert str.eq(next.header("Content-Length"), "7") == 1
+    assert str.eq(next.header("Content-Type"), "text/plain") == 1
+    assert str.eq(next.header("Content-Language"), "en") == 1
+    1
+}
+
+test "303 keeps HEAD as HEAD" {
+    let _ = follow("HEAD", "", "Accept: text/plain", |listener: i64| -> i64 {
+        let first = exchange(listener, "303 See Other")
+        let next = exchange(listener, "200 OK")
+        assert str.eq(first.method, "HEAD") == 1
+        assert str.eq(next.method, "HEAD") == 1
+        assert str.eq(next.header("Accept"), "text/plain") == 1
+        1
+    })
+}
+
+test "301 and 302 discard POST content headers along with the body" {
+    let _ = follow("POST", "payload", content_headers(), |listener: i64| -> i64 {
+        check_post(listener, "301 Moved Permanently", 0)
+    })
+    let _ = follow("POST", "payload", content_headers(), |listener: i64| -> i64 {
+        check_post(listener, "302 Found", 0)
+    })
+}
+
+test "303 drops PUT content headers for all subsequent hops" {
+    let _ = follow("PUT", "payload", content_headers(), |listener: i64| -> i64 {
+        let first = exchange(listener, "303 See Other")
+        let second = exchange(listener, "307 Temporary Redirect")
+        let last = exchange(listener, "200 OK")
+        assert str.eq(first.method, "PUT") == 1
+        assert str.eq(first.body, "payload") == 1
+        assert check_get(second) == 1
+        check_get(last)
+    })
+}
+
+test "303 removes explicit zero length but keeps unrelated header values" {
+    let headers = "Content-Length: 0\r\nX-Note: Content-Type: keep\r\nContent-Encoding: identity"
+    let _ = follow("POST", "", headers, |listener: i64| -> i64 {
+        let first = exchange(listener, "303 See Other")
+        let next = exchange(listener, "200 OK")
+        assert str.eq(first.header("Content-Length"), "0") == 1
+        assert str.eq(next.method, "GET") == 1
+        assert str.len(next.header("Content-Length")) == 0
+        assert str.len(next.header("Content-Encoding")) == 0
+        assert str.eq(next.header("X-Note"), "Content-Type: keep") == 1
+        1
+    })
+}
+
+test "307 and 308 replay the POST body and content headers" {
+    let _ = follow("POST", "payload", content_headers(), |listener: i64| -> i64 {
+        check_post(listener, "307 Temporary Redirect", 1)
+    })
+    let _ = follow("POST", "payload", content_headers(), |listener: i64| -> i64 {
+        check_post(listener, "308 Permanent Redirect", 1)
+    })
+}

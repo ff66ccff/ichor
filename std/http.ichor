@@ -124,10 +124,43 @@ impl HttpResponse {
         ""
     }
 
+    // When a redirect drops the body, discard its metadata and framing too.
+    // Copy other lines verbatim, including repeated fields and their ordering.
+    fn without_body_headers(headers: str) -> str {
+        let n = str.len(headers)
+        if n == 0 { return "" }
+        var out = StringBuilder.with_capacity(n)
+        var start: i64 = 0
+        while start < n {
+            var end = start
+            var colon = n
+            while end < n && str.byte_at(headers, end) != 10 {
+                if colon == n && str.byte_at(headers, end) == 58 { colon = end }
+                end += 1
+            }
+            if end < n { end += 1 }
+            var drop_field: i64 = 0
+            if colon < n {
+                let name = HttpResponse.to_lower(HttpResponse.trim_str(str.slice(headers, start, colon)))
+                if str.eq(name, "content-length") == 1 || str.eq(name, "content-type") == 1 ||
+                str.eq(name, "content-encoding") == 1 || str.eq(name, "content-language") == 1 ||
+                str.eq(name, "content-location") == 1 || str.eq(name, "content-range") == 1 ||
+                str.eq(name, "transfer-encoding") == 1 || str.eq(name, "trailer") == 1 ||
+                str.eq(name, "expect") == 1 {
+                    drop_field = 1
+                }
+            }
+            if drop_field == 0 { out.push_str(str.slice(headers, start, end)) }
+            start = end
+        }
+        out.finish()
+    }
+
     pub fn request_opts(method_in: str, raw_url_in: str, extra_headers: str, body_in: str, verify_tls: i64, max_redirects: i64) -> HttpResponse with net.Connect {
         var cur_url = raw_url_in
         var cur_method = method_in
         var cur_body = body_in
+        var cur_headers = extra_headers
         var hops: i64 = 0
         loop {
             let u = url.parse(cur_url)
@@ -140,20 +173,20 @@ impl HttpResponse {
             let path = url.request_target(u)
             let host_hdr = url.host_header(u)
 
-            var req = StringBuilder.with_capacity(256 + str.len(extra_headers) + str.len(cur_body))
+            var req = StringBuilder.with_capacity(256 + str.len(cur_headers) + str.len(cur_body))
             req.push_str(cur_method); req.push_str(" "); req.push_str(path); req.push_str(" HTTP/1.1\r\n")
             req.push_str("Host: "); req.push_str(host_hdr); req.push_str("\r\n")
             req.push_str("User-Agent: ichor-http/0.5\r\n")
-            if str.contains(HttpResponse.to_lower(extra_headers), "accept-encoding:") == 0 {
+            if str.contains(HttpResponse.to_lower(cur_headers), "accept-encoding:") == 0 {
                 req.push_str("Accept-Encoding: gzip, deflate\r\n")
             }
             req.push_str("Connection: close\r\n")
             if str.len(cur_body) > 0 {
                 req.push_str("Content-Length: "); req.push_i64(str.len(cur_body)); req.push_str("\r\n")
             }
-            if str.len(extra_headers) > 0 {
-                req.push_str(extra_headers)
-                if str.byte_at(extra_headers, str.len(extra_headers) - 1) != 10 { req.push_str("\r\n") }
+            if str.len(cur_headers) > 0 {
+                req.push_str(cur_headers)
+                if str.byte_at(cur_headers, str.len(cur_headers) - 1) != 10 { req.push_str("\r\n") }
             }
             req.push_str("\r\n")
             if str.len(cur_body) > 0 { req.push_str(cur_body) }
@@ -254,8 +287,9 @@ impl HttpResponse {
                 if str.len(loc) > 0 {
                     cur_url = url.resolve(cur_url, loc)
                     if status == 303 || (status == 301 || status == 302) && str.eq(cur_method, "POST") == 1 {
-                        cur_method = "GET"
+                        if str.eq(cur_method, "HEAD") == 0 { cur_method = "GET" }
                         cur_body = ""
+                        cur_headers = HttpResponse.without_body_headers(cur_headers)
                     }
                     hops += 1
                     continue
