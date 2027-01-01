@@ -1,0 +1,121 @@
+use std.http
+use std.thread
+
+fn reply_once(listener: i64, status: str, chunks: str) -> i64 {
+    let fd = net.tcp_accept(listener)
+    assert fd >= 0
+    let _ = http.read_request(fd)
+    let head = str.concat("HTTP/1.1 ", str.concat(status, "\r\nTransfer-Encoding: chunked\r\n\r\n"))
+    let reply = str.concat(head, chunks)
+    let sent = net.tcp_send_str(fd, reply)
+    let _ = net.tcp_close(fd)
+    let _ = net.tcp_close(listener)
+    if sent == str.len(reply) { 1 } else { 0 }
+}
+
+fn fetch_chunks(verb: str, serve: fn(i64) -> i64) -> HttpResponse {
+    let listener = net.tcp_listen("127.0.0.1", 0)
+    assert listener >= 0
+    let port = net.tcp_local_port(listener)
+    assert port > 0
+    let worker = thread.spawn(serve, listener)
+    let url = str.concat("http://127.0.0.1:", str.from_i64(port))
+    let response = http.request(verb, url, "", "")
+    assert thread.join(worker) == 1
+    response
+}
+
+fn expect_chunk_error(serve: fn(i64) -> i64) -> i64 {
+    let response = fetch_chunks("GET", serve)
+    assert str.len(response.error()) > 0
+    assert response.status_code() == 0
+    assert str.len(response.text()) == 0
+    assert response.body_bytes().len() == 0
+    1
+}
+
+test "a short chunk never exposes an earlier valid prefix" {
+    let _ = expect_chunk_error(|listener: i64| -> i64 {
+        reply_once(listener, "200 OK", "2\r\nok\r\n5\r\nxy")
+    })
+}
+
+test "an ordinary chunked response cannot omit the body" {
+    let _ = expect_chunk_error(|listener: i64| -> i64 {
+        reply_once(listener, "200 OK", "")
+    })
+}
+
+test "a bare LF cannot end the chunk size" {
+    let _ = expect_chunk_error(|listener: i64| -> i64 {
+        reply_once(listener, "200 OK", "1\nx\r\n0\r\n\r\n")
+    })
+}
+
+test "chunk data requires its own CRLF" {
+    let _ = expect_chunk_error(|listener: i64| -> i64 {
+        reply_once(listener, "200 OK", "3\r\nabc0\r\n\r\n")
+    })
+}
+
+test "a complete data chunk still needs the last chunk" {
+    let _ = expect_chunk_error(|listener: i64| -> i64 {
+        reply_once(listener, "200 OK", "3\r\nabc\r\n")
+    })
+}
+
+test "trailers must end with an empty line" {
+    let _ = expect_chunk_error(|listener: i64| -> i64 {
+        reply_once(listener, "200 OK", "0\r\nX-End: yes\r\n")
+    })
+}
+
+test "a hex prefix does not excuse a malformed size" {
+    let _ = expect_chunk_error(|listener: i64| -> i64 {
+        reply_once(listener, "200 OK", "3x\r\nabc\r\n0\r\n\r\n")
+    })
+}
+
+test "a size larger than the integer range cannot wrap to zero" {
+    let _ = expect_chunk_error(|listener: i64| -> i64 {
+        reply_once(listener, "200 OK", "10000000000000000\r\n\r\n")
+    })
+}
+
+test "a missing size is not a zero chunk" {
+    let _ = expect_chunk_error(|listener: i64| -> i64 {
+        reply_once(listener, "200 OK", "\r\n\r\n")
+    })
+}
+
+test "chunk extensions and trailers stay out of the decoded body" {
+    let response = fetch_chunks("GET", |listener: i64| -> i64 {
+        let data = "A;part=1\r\n0123456789\r\n0a ;part=2\r\nabcdefgh\r\n\r\n"
+        reply_once(listener, "200 OK", str.concat(data, "00;end\r\nX-End: yes\r\n\r\n"))
+    })
+    assert response.status_code() == 200
+    assert str.eq(response.text(), "0123456789abcdefgh\r\n") == 1
+    assert response.body_bytes().len() == 20
+}
+
+test "last chunk alone is a valid empty response" {
+    let response = fetch_chunks("GET", |listener: i64| -> i64 {
+        reply_once(listener, "200 OK", "0\r\n\r\n")
+    })
+    assert response.status_code() == 200
+    assert str.len(response.error()) == 0
+    assert response.body_bytes().len() == 0
+}
+
+test "HEAD and 304 can advertise chunked encoding without sending chunks" {
+    let head = fetch_chunks("HEAD", |listener: i64| -> i64 {
+        reply_once(listener, "200 OK", "")
+    })
+    assert head.status_code() == 200
+    assert str.len(head.error()) == 0
+    let cached = fetch_chunks("GET", |listener: i64| -> i64 {
+        reply_once(listener, "304 Not Modified", "")
+    })
+    assert cached.status_code() == 304
+    assert str.len(cached.error()) == 0
+}

@@ -70,19 +70,39 @@ impl HttpResponse {
         str.slice(s, st, en)
     }
 
-    fn parse_hex_i64(s: str) -> i64 {
-        var v: i64 = 0
-        var i: i64 = 0
-        let n = str.len(s)
-        while i < n {
-            let c = str.byte_at(s, i)
-            if c >= 48 && c <= 57 { v = v * 16 + (c - 48) }
-            else if c >= 97 && c <= 102 { v = v * 16 + (c - 87) }
-            else if c >= 65 && c <= 70 { v = v * 16 + (c - 55) }
-            else { break }
+    fn chunk_line_end(raw: Bytes, start: i64) -> i64 {
+        let n = raw.len()
+        var i = start
+        while i + 1 < n {
+            let c = raw[i] & 255
+            if c == 13 && (raw[i + 1] & 255) == 10 { return i }
+            if c == 13 || c == 10 { return -1 }
             i += 1
         }
-        v
+        return -1
+    }
+
+    fn chunk_size(raw: Bytes, start: i64, end: i64) -> i64 {
+        var size: i64 = 0
+        var i = start
+        // A chunk cannot exceed the entire message. Bound each shift before it can overflow.
+        let limit = raw.len() / 16
+        while i < end {
+            let c = raw[i] & 255
+            if c == 59 || c == 32 || c == 9 { break }
+            if size > limit { return -1 }
+            if c >= 48 && c <= 57 { size = size * 16 + (c - 48) }
+            else if c >= 97 && c <= 102 { size = size * 16 + (c - 87) }
+            else if c >= 65 && c <= 70 { size = size * 16 + (c - 55) }
+            else { return -1 }
+            i += 1
+        }
+        if i == start { return -1 }
+        if i < end {
+            while i < end && ((raw[i] & 255) == 32 || (raw[i] & 255) == 9) { i += 1 }
+            if i >= end || (raw[i] & 255) != 59 { return -1 }
+        }
+        size
     }
 
     fn bytes_to_str(b: Bytes, off: i64, end: i64) -> str {
@@ -93,25 +113,30 @@ impl HttpResponse {
         sb.finish()
     }
 
-    fn decode_chunked_bytes(raw: Bytes) -> Bytes {
+    fn decode_chunked_bytes(raw: Bytes, out: Bytes) -> i64 {
         let n = raw.len()
         var pos: i64 = 0
-        var out = Bytes.with_capacity(n)
         while pos < n {
-            var eol = pos
-            while eol < n && (raw[eol] & 255) != 10 { eol += 1 }
-            let sz_line = HttpResponse.trim_str(HttpResponse.bytes_to_str(raw, pos, eol))
-            let csz = HttpResponse.parse_hex_i64(sz_line)
-            pos = eol + 1
-            if csz <= 0 { break }
-            let end = if pos + csz <= n { pos + csz } else { n }
-            var k = pos
-            while k < end { out.push(raw[k] & 255); k += 1 }
-            pos = end
-            if pos < n && (raw[pos] & 255) == 13 { pos += 1 }
-            if pos < n && (raw[pos] & 255) == 10 { pos += 1 }
+            let eol = HttpResponse.chunk_line_end(raw, pos)
+            if eol < 0 { return 0 }
+            let size = HttpResponse.chunk_size(raw, pos, eol)
+            pos = eol + 2
+            if size == 0 {
+                // The last chunk is followed by zero or more trailers and an empty line.
+                loop {
+                    let next = HttpResponse.chunk_line_end(raw, pos)
+                    if next < 0 { return 0 }
+                    if next == pos { return 1 }
+                    pos = next + 2
+                }
+            }
+            if size < 0 || size > n - pos - 2 { return 0 }
+            let end = pos + size
+            if (raw[end] & 255) != 13 || (raw[end + 1] & 255) != 10 { return 0 }
+            while pos < end { out.push(raw[pos] & 255); pos += 1 }
+            pos = end + 2
         }
-        out
+        0
     }
 
     pub fn header(self, name: str) -> str {
@@ -274,7 +299,14 @@ impl HttpResponse {
                 }
                 i += 1
             }
-            if is_chunked == 1 { body_b = HttpResponse.decode_chunked_bytes(body_b) }
+            // HEAD and 304 may describe the transfer coding without sending a body.
+            if is_chunked == 1 && str.eq(cur_method, "HEAD") == 0 && status >= 200 && status != 204 && status != 304 {
+                var decoded = Bytes.with_capacity(body_b.len())
+                if HttpResponse.decode_chunked_bytes(body_b, decoded) == 0 {
+                    return HttpResponse.err_resp("malformed or incomplete chunked HTTP response")
+                }
+                body_b = decoded
+            }
             if str.contains(enc_type, "gzip") == 1 && body_b.len() >= 18 {
                 let dec = compress.gzip_decompress(body_b)
                 if dec.len() > 0 { body_b = dec }
