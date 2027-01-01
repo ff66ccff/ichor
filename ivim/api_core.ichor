@@ -446,8 +446,9 @@ pub fn eval_statusline_ex(fmt_in: str, win_raw: i64, width: i64, fc_in: str, che
         var l_sb = StringBuilder.with_capacity(64)
         l_sb.push_str(disp_nm)
         var flags = ""
-        if str.eq(V.as_str(ST.get_option_val("buftype", 1, b)), "help") == 1 { flags = str.concat(flags, "[Help]") }
-        if ST.buf_is_modified(b) == 1 { flags = str.concat(flags, "[+]") }
+        let bt_stl = V.as_str(ST.get_option_val("buftype", 1, b))
+        if str.eq(bt_stl, "help") == 1 { flags = str.concat(flags, "[Help]") }
+        if ST.buf_is_modified(b) == 1 && str.eq(bt_stl, "nofile") == 0 && str.eq(bt_stl, "nowrite") == 0 && str.eq(bt_stl, "terminal") == 0 { flags = str.concat(flags, "[+]") }
         if V.as_bool_i64(ST.get_option_val("readonly", 1, b)) == 1 { flags = str.concat(flags, "[RO]") }
         if str.len(flags) > 0 { l_sb.push_byte(32); l_sb.push_str(flags) }
         let ls_def = l_sb.finish()
@@ -460,7 +461,9 @@ pub fn eval_statusline_ex(fmt_in: str, win_raw: i64, width: i64, fc_in: str, che
         let kmap_s = if V.tbl_has_s(bvars, "keymap_name") == 1 { V.as_str(V.tbl_get_s(bvars, "keymap_name")) } else { "" }
         if show_ruler == 0 && show_sc_stl == 0 && str.len(kmap_s) == 0 {
             if width > 0 && U.strwidth(ls_def) > width {
-                var skip_w = U.strwidth(ls_def) - (width - 1)
+                let eff_w = if width > 2 { width - 2 } else { 1 }
+                if eff_w <= 1 { return "<" }
+                var skip_w = U.strwidth(ls_def) - (eff_w - 1)
                 var ti: i64 = 0; let fl = str.len(ls_def)
                 while ti < fl && skip_w > 0 {
                     let nxt = U.char_next_off(ls_def, ti)
@@ -561,7 +564,10 @@ pub fn eval_statusline_ex(fmt_in: str, win_raw: i64, width: i64, fc_in: str, che
             else if sp == 102 { piece = if str.len(bname) == 0 { "[No Name]" } else { bname } }
             else if sp == 70 { piece = if str.len(bname) == 0 { "[No Name]" } else { bname } }
             else if sp == 116 { piece = short_nm }
-            else if sp == 109 { if ST.buf_is_modified(b) == 1 { piece = "[+]" } }
+            else if sp == 109 {
+                let bt_m = V.as_str(ST.get_option_val("buftype", 1, b))
+                if ST.buf_is_modified(b) == 1 && str.eq(bt_m, "nofile") == 0 && str.eq(bt_m, "nowrite") == 0 && str.eq(bt_m, "terminal") == 0 { piece = "[+]" }
+            }
             else if sp == 77 { piece = if ST.buf_is_modified(b) == 1 { "+" } else { "-" } }
             else if sp == 114 { if V.as_bool_i64(ST.get_option_val("readonly", 1, b)) == 1 { piece = "[RO]" } }
             else if sp == 82 { if V.as_bool_i64(ST.get_option_val("readonly", 1, b)) == 1 { piece = ",RO" } }
@@ -720,6 +726,67 @@ pub fn eval_statusline(fmt: str, win_raw: i64) -> str {
 }
 
 // Expands %f/%F/%t/%m/%r/%y/%n/%l/%L/%c/%v/%p/%P while preserving %#Group#, %*, %=, %@...@, %X, %T, %%!
+fn stl_truncate_group_keep_hl(inner_exp: str, max_w: i64) -> str {
+    if max_w <= 0 { return "" }
+    // Collect visible characters with their active %#Group# highlight
+    var chs = StrVec.with_capacity(32)
+    var ws = Vec.with_capacity(32)
+    var hls = StrVec.with_capacity(32)
+    var cur_hl = ""
+    let n = str.len(inner_exp)
+    var i: i64 = 0
+    var tot_w: i64 = 0
+    while i < n {
+        let c = str.byte_at(inner_exp, i)
+        if c == 37 && i + 1 < n {
+            let nx = str.byte_at(inner_exp, i + 1)
+            if nx == 35 || nx == 36 {
+                var j = i + 2
+                while j < n && str.byte_at(inner_exp, j) != nx { j += 1 }
+                cur_hl = str.slice(inner_exp, i + 2, j)
+                i = if j < n { j + 1 } else { n }
+                continue
+            }
+            if nx == 42 { cur_hl = ""; i += 2; continue }
+            if nx == 37 { chs.push("%"); ws.push(1); hls.push(cur_hl); tot_w += 1; i += 2; continue }
+        }
+        let ei = if c < 0x80 { i + 1 } else { U.vim_cluster_next_off(inner_exp, i) }
+        let s_ch = str.slice(inner_exp, i, ei)
+        let cw0 = U.strwidth(s_ch)
+        let cw = if cw0 <= 0 { 1 } else { cw0 }
+        chs.push(s_ch); ws.push(cw); hls.push(cur_hl)
+        tot_w += cw
+        i = ei
+    }
+    if tot_w <= max_w { return inner_exp }
+    // Truncate from left: drop chars until remaining width <= max_w - 1, then prepend '<' with first kept char's highlight!
+    var rem = tot_w
+    var drop: i64 = 0
+    while drop < ws.len() && rem > max_w - 1 {
+        rem -= ws[drop]
+        drop += 1
+    }
+    var out = StringBuilder.with_capacity(n + 16)
+    let lt_hl = if drop < hls.len() { hls.get(drop) } else { cur_hl }
+    var emitted_hl = ""
+    if str.len(lt_hl) > 0 {
+        out.push_str("%#"); out.push_str(lt_hl); out.push_byte(35)
+        emitted_hl = lt_hl
+    }
+    out.push_byte(60) // '<'
+    var k = drop
+    while k < chs.len() {
+        let khl = hls.get(k)
+        if str.eq(khl, emitted_hl) == 0 {
+            out.push_str("%#"); out.push_str(khl); out.push_byte(35)
+            emitted_hl = khl
+        }
+        out.push_str(chs.get(k))
+        k += 1
+    }
+    out.finish()
+}
+
 pub fn expand_stl_items_keep_hl(fmt: str, win_raw: i64) -> str {
     let w = ST.resolve_win(win_raw)
     let b = ST.win_get_buf(w)
@@ -733,8 +800,19 @@ pub fn expand_stl_items_keep_hl(fmt: str, win_raw: i64) -> str {
         if c == 37 && i + 1 < n {
             let start_i = i
             i += 1
-            while i < n && (str.byte_at(fmt, i) == 45 || str.byte_at(fmt, i) == 48 ||
-                  (str.byte_at(fmt, i) >= 49 && str.byte_at(fmt, i) <= 57) || str.byte_at(fmt, i) == 46) { i += 1 }
+            var num1: i64 = 0; var has_n1: i64 = 0
+            var num2: i64 = 0; var has_n2: i64 = 0
+            var in_dot: i64 = 0
+            while i < n {
+                let mb = str.byte_at(fmt, i)
+                if mb == 45 || mb == 48 && has_n1 == 0 && in_dot == 0 { i += 1 }
+                else if mb == 46 { in_dot = 1; i += 1 }
+                else if mb >= 48 && mb <= 57 {
+                    if in_dot == 1 { num2 = num2 * 10 + (mb - 48); has_n2 = 1 }
+                    else { num1 = num1 * 10 + (mb - 48); has_n1 = 1 }
+                    i += 1
+                } else { break }
+            }
             if i >= n { sb.push_str(str.slice(fmt, start_i, n)); break }
             let sp = str.byte_at(fmt, i); i += 1
             if sp == 35 || sp == 36 { // %#HlGroup# or %$HlGroup$ -> keep verbatim
@@ -747,7 +825,40 @@ pub fn expand_stl_items_keep_hl(fmt: str, win_raw: i64) -> str {
                 if i < n { i += 1 }
                 sb.push_str(str.slice(fmt, start_i, i)); continue
             }
-            if sp == 37 || sp == 61 || sp == 42 || sp == 60 || sp == 40 || sp == 41 || sp == 88 || sp == 84 {
+            if sp == 42 { // %1*..%9* -> %#User1#..%#User9#, %* / %0* -> %##
+                if has_n1 == 1 && num1 >= 1 && num1 <= 9 {
+                    sb.push_str("%#User"); sb.push_i64(num1); sb.push_byte(35)
+                } else {
+                    sb.push_str("%##")
+                }
+                continue
+            }
+            if sp == 40 { // %(...%) item group with optional %.maxw truncation!
+                var depth_g: i64 = 1
+                let g_start = i
+                var g_end = n
+                while i < n {
+                    if str.byte_at(fmt, i) == 37 && i + 1 < n {
+                        let nx_g = str.byte_at(fmt, i + 1)
+                        if nx_g == 40 { depth_g += 1; i += 2; continue }
+                        if nx_g == 41 {
+                            depth_g -= 1
+                            if depth_g == 0 { g_end = i; i += 2; break }
+                            i += 2; continue
+                        }
+                        if nx_g == 37 { i += 2; continue }
+                    }
+                    i += 1
+                }
+                let inner_exp = expand_stl_items_keep_hl(str.slice(fmt, g_start, g_end), w)
+                if has_n2 == 1 {
+                    sb.push_str(stl_truncate_group_keep_hl(inner_exp, num2))
+                } else {
+                    sb.push_str(inner_exp)
+                }
+                continue
+            }
+            if sp == 37 || sp == 61 || sp == 60 || sp == 41 || sp == 88 || sp == 84 {
                 sb.push_str(str.slice(fmt, start_i, i)); continue
             }
             if sp == 102 || sp == 70 { sb.push_str(if str.len(bname) == 0 { "[No Name]" } else { bname }) }
@@ -762,6 +873,7 @@ pub fn expand_stl_items_keep_hl(fmt: str, win_raw: i64) -> str {
             else if sp == 108 { sb.push_i64(ST.win_get_crow(w)) }
             else if sp == 76 { sb.push_i64(ST.buf_line_count(b)) }
             else if sp == 99 || sp == 118 { sb.push_i64(ST.win_get_ccol(w) + 1) }
+            else if sp == 83 { sb.push_str(ST.showcmd_str()) }
             else if sp == 112 || sp == 80 {
                 let tot = ST.buf_line_count(b)
                 let cur = ST.win_get_crow(w)
@@ -5192,16 +5304,24 @@ pub fn call_builtin_fn(name: str, args: i64) -> i64 {
     }
     if str.eq(name, "system") == 1 || str.eq(name, "systemlist") == 1 {
         var cmd = ""
+        var argv_sys = StrVec.with_capacity(8)
+        var is_list_cmd: i64 = 0
         if V.kind(a1) == VK_TABLE {
-            var sb = StringBuilder.with_capacity(64)
+            is_list_cmd = 1
             var i: i64 = 1
             while i <= V.tbl_len(a1) {
-                if i > 1 { sb.push_byte(32) }
-                sb.push_str(shell_escape(V.as_str(V.tbl_get_i(a1, i))))
+                argv_sys.push(V.as_str(V.tbl_get_i(a1, i)))
                 i += 1
             }
-            cmd = sb.finish()
-        } else { cmd = V.as_str(a1) }
+        } else {
+            cmd = V.as_str(a1)
+            let sh_opt = V.as_str(ST.get_option_val("shell", 0, 0))
+            let sh_bin = if str.len(sh_opt) > 0 { sh_opt } else { "/bin/sh" }
+            let sh_flg = V.as_str(ST.get_option_val("shellcmdflag", 0, 0))
+            argv_sys.push(sh_bin)
+            if str.len(sh_flg) > 0 { argv_sys.push(sh_flg) } else { argv_sys.push("-c") }
+            argv_sys.push(cmd)
+        }
         var inp = ""
         if n >= 2 {
             if V.kind(a2) == VK_TABLE {
@@ -5211,10 +5331,85 @@ pub fn call_builtin_fn(name: str, args: i64) -> i64 {
                 inp = sb.finish()
             } else if V.kind(a2) != VK_NIL { inp = V.as_str(a2) }
         }
-        let cap = pos.exec_capture(cmd, inp)
-        let rc = str.to_i64(cap.get(0))
+        var rc: i64 = 0
+        var out_s = ""
+        let sp = pos.spawn_argv(argv_sys, "")
+        if sp.len() >= 4 && sp[0] > 0 {
+            let spid = sp[0]; let in_fd = sp[1]; let out_fd = sp[2]; let err_fd = sp[3]
+            if in_fd >= 0 {
+                if str.len(inp) > 0 { let _ = pos.write_fd_str(in_fd, inp) }
+                let _ = pos.close_fd(in_fd)
+            }
+            if out_fd >= 0 { let _ = pos.set_nonblock(out_fd, 1) }
+            if err_fd >= 0 { let _ = pos.set_nonblock(err_fd, 1) }
+            var ob = StringBuilder.with_capacity(256)
+            var eb = StringBuilder.with_capacity(64)
+            var out_eof: i64 = if out_fd < 0 { 1 } else { 0 }
+            var err_eof: i64 = if err_fd < 0 { 1 } else { 0 }
+            ST.wait_depth_inc()
+            var interrupted_s: i64 = 0
+            let max_cap_bytes: i64 = 33554432 // 32 MiB cap prevents OOM on infinite commands like `yes`
+            loop {
+                if ST.is_embed() == 1 { let _ = ST.call_embed_poll_cb() }
+                if ST.is_running() == 0 || ST.wait_interrupted() == 1 {
+                    if ST.wait_interrupted() == 1 { ST.set_wait_interrupted(0) }
+                    interrupted_s = 1
+                    let _ = pos.kill_pid(spid, 9)
+                    break
+                }
+                var got_data: i64 = 0
+                if out_eof == 0 {
+                    let ch = pos.read_fd(out_fd, 65536)
+                    if ch.len() > 0 {
+                        if ob.len() + eb.len() < max_cap_bytes { ob.push_str(ch.to_str()) }
+                        got_data = 1
+                    } else if pos.last_read_rc() == 0 { out_eof = 1 }
+                }
+                if err_eof == 0 {
+                    let ch2 = pos.read_fd(err_fd, 65536)
+                    if ch2.len() > 0 {
+                        if ob.len() + eb.len() < max_cap_bytes { eb.push_str(ch2.to_str()) }
+                        got_data = 1
+                    } else if pos.last_read_rc() == 0 { err_eof = 1 }
+                }
+                let wst = pos.waitpid_nohang(spid)
+                if wst >= 0 {
+                    rc = wst
+                    // Drain any remaining buffered pipe bytes after child exit
+                    var dg: i64 = 0
+                    while out_eof == 0 && dg < 32 {
+                        let ch = pos.read_fd(out_fd, 65536)
+                        if ch.len() > 0 { if ob.len() + eb.len() < max_cap_bytes { ob.push_str(ch.to_str()) } } else { break }
+                        dg += 1
+                    }
+                    dg = 0
+                    while err_eof == 0 && dg < 32 {
+                        let ch2 = pos.read_fd(err_fd, 65536)
+                        if ch2.len() > 0 { if ob.len() + eb.len() < max_cap_bytes { eb.push_str(ch2.to_str()) } } else { break }
+                        dg += 1
+                    }
+                    break
+                }
+                if got_data == 0 {
+                    var pfds = Vec.with_capacity(4)
+                    if ST.is_embed() == 1 { pfds.push(0) }
+                    if out_eof == 0 { pfds.push(out_fd) }
+                    if err_eof == 0 { pfds.push(err_fd) }
+                    if pfds.len() > 0 { let _ = pos.poll_many(pfds, 20) } else { sys.sleep_ms(10) }
+                }
+            }
+            ST.wait_depth_dec()
+            if out_fd >= 0 { let _ = pos.close_fd(out_fd) }
+            if err_fd >= 0 { let _ = pos.close_fd(err_fd) }
+            if interrupted_s == 1 {
+                let _ = pos.waitpid_nohang(spid)
+                rc = -1
+            }
+            out_s = str.concat(ob.finish(), eb.finish())
+        } else {
+            rc = 127
+        }
         V.tbl_set_s(ST.vars_v(), "shell_error", V.mk_int(rc))
-        let out_s = str.concat(cap.get(1), cap.get(2))
         if str.eq(name, "systemlist") == 1 {
             if str.len(out_s) == 0 { return V.mk_list() }
             let lv = ST.split_str_lines(out_s)
@@ -5240,23 +5435,21 @@ pub fn call_builtin_fn(name: str, args: i64) -> i64 {
         if l1 <= 0 { return V.mk_int(1) }
         if V.kind(a2) == VK_TABLE {
             let cnt = V.tbl_len(a2)
-            ST.chg_suppress_inc()
-            var li: i64 = 1
-            while li <= cnt {
-                let row0 = l1 - 1 + (li - 1)
-                let new_s = V.as_str(V.tbl_get_i(a2, li))
-                let lv = V.mk_list(); V.tbl_set_i(lv, 1, V.mk_str(new_s))
-                let cur_n = ST.buf_line_count(b)
-                if row0 < cur_n {
-                    let old_ln = ST.buf_get_line(b, row0)
-                    let _ = ST.buf_set_text(b, row0, 0, row0, str.len(old_ln), lv)
-                } else {
-                    let _ = ST.buf_set_lines(b, cur_n, cur_n, lv, 1)
-                }
-                li += 1
+            let cur_n = ST.buf_line_count(b)
+            if l1 - 1 > cur_n { return V.mk_int(1) }
+            if cnt == 1 && l1 - 1 < cur_n {
+                let row0 = l1 - 1
+                let lv = V.mk_list(); V.tbl_set_i(lv, 1, V.mk_str(V.as_str(V.tbl_get_i(a2, 1))))
+                let old_ln = ST.buf_get_line(b, row0)
+                let _ = ST.buf_set_text(b, row0, 0, row0, str.len(old_ln), lv)
+                ST.chg_push(b, l1, 0)
+            } else if cnt > 0 {
+                let end_r = if l1 - 1 + cnt < cur_n { l1 - 1 + cnt } else { cur_n }
+                ST.chg_suppress_inc()
+                let _ = ST.buf_set_lines(b, l1 - 1, end_r, a2, 1)
+                ST.chg_suppress_dec()
+                ST.chg_push(b, l1, 0)
             }
-            ST.chg_suppress_dec()
-            if cnt > 0 { ST.chg_push(b, l1, 0) }
         } else {
             let row0 = l1 - 1
             let lv = V.mk_list(); V.tbl_set_i(lv, 1, V.mk_str(V.as_str(a2)))
@@ -5307,7 +5500,7 @@ pub fn call_builtin_fn(name: str, args: i64) -> i64 {
         }
         return V.mk_int(0)
     }
-    if str.eq(name, "col") == 1 || str.eq(name, "virtcol") == 1 {
+    if str.eq(name, "col") == 1 {
         let s = V.as_str(a1)
         if str.eq(s, ".") == 1 { return V.mk_int(ST.win_get_ccol(ST.cur_win()) + 1) }
         if str.eq(s, "$") == 1 {
@@ -5321,6 +5514,45 @@ pub fn call_builtin_fn(name: str, args: i64) -> i64 {
             return V.mk_int(ST.win_get_ccol(ST.cur_win()) + 1)
         }
         return V.mk_int(0)
+    }
+    if str.eq(name, "virtcol") == 1 {
+        let s = V.as_str(a1)
+        let w = ST.cur_win(); let b = ST.cur_buf()
+        let ts_raw = V.as_int(ST.get_option_val("tabstop", 1, b))
+        let ts = if ts_raw > 0 { ts_raw } else { 8 }
+        let is_list = V.as_bool_i64(ST.get_option_val("list", 2, w))
+        let lcs_s = if is_list == 1 { V.as_str(ST.get_option_val("listchars", 2, w)) } else { "" }
+        let tab_as_ci = if is_list == 1 && str.contains(lcs_s, "tab:") == 0 { 1 } else { 0 }
+        var tr = ST.win_get_crow(w); var tc: i64 = 0; var want_end: i64 = 0
+        if str.eq(s, ".") == 1 { tc = ST.win_get_ccol(w) }
+        else if str.eq(s, "$") == 1 { want_end = 1 }
+        else if str.eq(s, "v") == 1 {
+            let md = ST.get_mode()
+            if str.eq(md, "v") == 1 || str.eq(md, "V") == 1 || (str.len(md) == 1 && (str.byte_at(md, 0) == 22 || str.byte_at(md, 0) == 19)) || str.eq(md, "s") == 1 || str.eq(md, "S") == 1 {
+                tr = ST.vis_anchor_row(); tc = ST.vis_anchor_col()
+            } else { tc = ST.win_get_ccol(w) }
+        } else { return V.mk_int(0) }
+        let ln = ST.buf_get_line(b, tr - 1)
+        let ll = str.len(ln)
+        let lim = if want_end == 1 { ll } else if tc < ll { tc } else { ll }
+        var vc: i64 = 0; var bi: i64 = 0
+        while bi < lim {
+            let b0 = str.byte_at(ln, bi)
+            if b0 == 9 {
+                vc += if tab_as_ci == 1 { 2 } else { ts - (vc % ts) }
+                bi += 1
+            } else if b0 < 32 || b0 == 127 {
+                vc += 2; bi += 1
+            } else if b0 < 128 {
+                vc += 1; bi += 1
+            } else {
+                let cw = U.cp_width(U.utf8_decode_at(ln, bi))
+                vc += if cw <= 0 { 1 } else { cw }
+                bi = U.vim_cluster_next_off(ln, bi)
+            }
+        }
+        if want_end == 1 { return V.mk_int(vc + 1) }
+        return V.mk_int(vc + 1)
     }
     if str.eq(name, "visualmode") == 1 {
         let md = ST.get_mode()
@@ -5708,7 +5940,11 @@ pub fn call_builtin_fn(name: str, args: i64) -> i64 {
                 let ln = ST.buf_get_line(b, r - 1)
                 let ll = str.len(ln)
                 let sc = if r == r1 { if c1 - 1 < ll { c1 - 1 } else { ll } } else { 0 }
-                let ec = if r == r2 { if c2 < ll { c2 } else { ll } } else { ll }
+                let ec = if r == r2 {
+                    if excl == 1 && r1 == r2 && c2 == c1 { sc }
+                    else if c2 - 1 < ll { U.char_next_off(ln, c2 - 1) }
+                    else { ll }
+                } else { ll }
                 V.tbl_push(out, V.mk_str(if ec >= sc { str.slice(ln, sc, ec) } else { "" }))
                 r += 1
             }
@@ -5727,7 +5963,11 @@ pub fn call_builtin_fn(name: str, args: i64) -> i64 {
             let ln = ST.buf_get_line(b, r - 1)
             let ll = str.len(ln)
             let sc = if r == r1 { c1 } else { 1 }
-            let ec = if r == r2 { c2 } else { ll + (if eol_f == 1 { 1 } else { 0 }) }
+            let ec = if r == r2 {
+                if excl == 1 && r1 == r2 && c2 == c1 { sc }
+                else if c2 >= 1 && c2 - 1 < ll { U.char_next_off(ln, c2 - 1) }
+                else { c2 }
+            } else { ll + (if eol_f == 1 { 1 } else { 0 }) }
             let pair = V.mk_list()
             let s_p = V.mk_list(); V.tbl_push(s_p, V.mk_int(b)); V.tbl_push(s_p, V.mk_int(r)); V.tbl_push(s_p, V.mk_int(sc)); V.tbl_push(s_p, V.mk_int(0))
             let e_p = V.mk_list(); V.tbl_push(e_p, V.mk_int(b)); V.tbl_push(e_p, V.mk_int(r)); V.tbl_push(e_p, V.mk_int(if ec < 1 { 1 } else { ec })); V.tbl_push(e_p, V.mk_int(0))
@@ -6059,6 +6299,20 @@ pub fn call_builtin_fn(name: str, args: i64) -> i64 {
                         V.tbl_set_s(d, "botline", V.mk_int(ST.win_get_top(wh) + th - 1))
                         V.tbl_set_s(d, "winrow", V.mk_int(ST.win_get_y(wh) + 1))
                         V.tbl_set_s(d, "wincol", V.mk_int(ST.win_get_x(wh) + 1))
+                        let b_wi = ST.win_get_buf(wh)
+                        let fdc_wi = V.as_str(ST.get_option_val("foldcolumn", 2, wh))
+                        let fw_wi = if str.len(fdc_wi) > 0 && str.byte_at(fdc_wi, 0) >= 48 && str.byte_at(fdc_wi, 0) <= 57 { str.byte_at(fdc_wi, 0) - 48 } else { 0 }
+                        let sc_wi = V.as_str(ST.get_option_val("signcolumn", 2, wh))
+                        var sw_wi: i64 = if str.starts_with(sc_wi, "yes") == 1 { 2 } else { 0 }
+                        if sw_wi == 0 && str.starts_with(sc_wi, "auto") == 1 && ST.sign_buf_has_any(b_wi) == 1 { sw_wi = 2 }
+                        var nw_wi: i64 = 0
+                        if V.as_bool_i64(ST.get_option_val("number", 2, wh)) == 1 || V.as_bool_i64(ST.get_option_val("relativenumber", 2, wh)) == 1 {
+                            let dg_wi = str.len(str.from_i64(ST.buf_line_count(b_wi)))
+                            let nwo_wi = V.as_int(ST.get_option_val("numberwidth", 2, wh))
+                            let mw_wi = if nwo_wi > 0 { nwo_wi } else { 4 }
+                            nw_wi = if dg_wi + 1 > mw_wi { dg_wi + 1 } else { mw_wi }
+                        }
+                        V.tbl_set_s(d, "textoff", V.mk_int(fw_wi + sw_wi + nw_wi))
                         V.tbl_set_s(d, "variables", ST.win_vars(wh))
                         V.tbl_set_i(out, oi, d); oi += 1
                     }
@@ -7592,25 +7846,42 @@ pub fn call_builtin_fn(name: str, args: i64) -> i64 {
         }
         return V.mk_str(sb.finish())
     }
-    if str.eq(name, "match") == 1 {
-        let st = if n >= 3 { V.as_int(a3) } else { 0 }
-        return V.mk_int(if RX.vim_search(V.as_str(a2), V.as_str(a1), st, 0) == 1 { RX.last_match_start(0) } else { -1 })
-    }
-    if str.eq(name, "matchend") == 1 {
-        let st = if n >= 3 { V.as_int(a3) } else { 0 }
-        return V.mk_int(if RX.vim_search(V.as_str(a2), V.as_str(a1), st, 0) == 1 { RX.last_match_end(0) } else { -1 })
-    }
-    if str.eq(name, "matchstr") == 1 {
-        let s = V.as_str(a1); let st = if n >= 3 { V.as_int(a3) } else { 0 }
-        if RX.vim_search(V.as_str(a2), s, st, 0) == 1 {
-            return V.mk_str(str.slice(s, RX.last_match_start(0), RX.last_match_end(0)))
+    if str.eq(name, "match") == 1 || str.eq(name, "matchend") == 1 || str.eq(name, "matchstr") == 1 || str.eq(name, "matchlist") == 1 {
+        let s = V.as_str(a1)
+        let pat = V.as_str(a2)
+        let slen = str.len(s)
+        var st = if n >= 3 { V.as_int(a3) } else { 0 }
+        if st < 0 { st = 0 }
+        var cnt = if n >= 4 { V.as_int(V.tbl_get_i(args, 4)) } else { 1 }
+        if cnt <= 0 { cnt = 1 }
+        let ic = V.as_bool_i64(ST.get_option_val("ignorecase", 0, 0))
+        RX.set_default_magic(V.as_bool_i64(ST.get_option_val("magic", 0, 0)))
+        var ok_m: i64 = 0
+        var ki: i64 = 0
+        while ki < cnt {
+            if st > slen { ok_m = 0; break }
+            if RX.vim_search(pat, s, st, ic) == 0 { ok_m = 0; break }
+            ok_m = 1
+            ki += 1
+            if ki < cnt {
+                let ms_k = RX.last_match_start(0)
+                let nx_k = if ms_k < slen { U.vim_cluster_next_off(s, ms_k) } else { slen + 1 }
+                st = if nx_k > st { nx_k } else { st + 1 }
+            }
         }
-        return V.mk_str("")
-    }
-    if str.eq(name, "matchlist") == 1 {
-        let s = V.as_str(a1); let st = if n >= 3 { V.as_int(a3) } else { 0 }
+        RX.set_default_magic(1)
+        if str.eq(name, "match") == 1 {
+            return V.mk_int(if ok_m == 1 { RX.last_match_start(0) } else { -1 })
+        }
+        if str.eq(name, "matchend") == 1 {
+            return V.mk_int(if ok_m == 1 { RX.last_match_end(0) } else { -1 })
+        }
+        if str.eq(name, "matchstr") == 1 {
+            if ok_m == 1 { return V.mk_str(str.slice(s, RX.last_match_start(0), RX.last_match_end(0))) }
+            return V.mk_str("")
+        }
         let out = V.mk_list()
-        if RX.vim_search(V.as_str(a2), s, st, 0) == 1 {
+        if ok_m == 1 {
             var g: i64 = 0
             while g < 10 {
                 let gs = RX.last_match_start(g); let ge = RX.last_match_end(g)
@@ -7826,6 +8097,11 @@ pub fn call_builtin_fn(name: str, args: i64) -> i64 {
     }
     if str.eq(name, "get") == 1 {
         let def = if n >= 3 { a3 } else { V.mk_int(0) }
+        if V.kind(a1) != VK_TABLE && V.kind(a1) != VK_FUNC && V.kind(a1) != VK_BLOB {
+            let em_g = "E116: Invalid arguments for function get"
+            ST.set_err(em_g); ST.emit_msg(em_g, 1)
+            return V.mk_int(0)
+        }
         if V.kind(a1) == VK_TABLE {
             var v = VID_NIL
             if V.tbl_is_list(a1) == 1 {
@@ -8665,7 +8941,8 @@ pub fn call_builtin_fn(name: str, args: i64) -> i64 {
         return V.mk_int(0)
     }
     if str.eq(name, "chanclose") == 1 { return V.mk_int(ST.chan_close(V.as_int(a1))) }
-    if str.eq(name, "search") == 1 {
+    if str.eq(name, "search") == 1 || str.eq(name, "searchpos") == 1 {
+        let is_pos = if str.eq(name, "searchpos") == 1 { 1 } else { 0 }
         let pat = V.as_str(a1)
         let flags = if n >= 2 { V.as_str(a2) } else { "" }
         let stopline = if n >= 3 { V.as_int(a3) } else { 0 }
@@ -8706,9 +8983,11 @@ pub fn call_builtin_fn(name: str, args: i64) -> i64 {
                         } else { break }
                     }
                     if best_s >= 0 {
-                        if fl_n == 0 {
-                            let mc = if fl_e == 1 && best_e > best_s { best_e - 1 } else { best_s }
-                            let _ = ST.win_set_cursor(w, r, mc)
+                        let mc = if fl_e == 1 && best_e > best_s { best_e - 1 } else { best_s }
+                        if fl_n == 0 { let _ = ST.win_set_cursor(w, r, mc) }
+                        if is_pos == 1 {
+                            let rp = V.mk_list(); V.tbl_push(rp, V.mk_int(r)); V.tbl_push(rp, V.mk_int(mc + 1))
+                            return rp
                         }
                         return V.mk_int(r)
                     }
@@ -8719,6 +8998,10 @@ pub fn call_builtin_fn(name: str, args: i64) -> i64 {
                 } else { r -= 1 }
                 step += 1
             }
+            if is_pos == 1 {
+                let rp0 = V.mk_list(); V.tbl_push(rp0, V.mk_int(0)); V.tbl_push(rp0, V.mk_int(0))
+                return rp0
+            }
             return V.mk_int(0)
         }
         var r = cur_r
@@ -8728,11 +9011,13 @@ pub fn call_builtin_fn(name: str, args: i64) -> i64 {
             let ln = ST.buf_get_line(b, r - 1)
             let st_c = if step == 0 { if fl_c == 1 { cur_c } else { cur_c + 1 } } else { 0 }
             if st_c <= str.len(ln) && RX.vim_search(pat, ln, st_c, ic) == 1 {
-                if fl_n == 0 {
-                    let ms = RX.last_match_start(0)
-                    let me = RX.last_match_end(0)
-                    let mc = if fl_e == 1 && me > ms { me - 1 } else { ms }
-                    let _ = ST.win_set_cursor(w, r, mc)
+                let ms = RX.last_match_start(0)
+                let me = RX.last_match_end(0)
+                let mc = if fl_e == 1 && me > ms { me - 1 } else { ms }
+                if fl_n == 0 { let _ = ST.win_set_cursor(w, r, mc) }
+                if is_pos == 1 {
+                    let rp = V.mk_list(); V.tbl_push(rp, V.mk_int(r)); V.tbl_push(rp, V.mk_int(mc + 1))
+                    return rp
                 }
                 return V.mk_int(r)
             }
@@ -8741,6 +9026,10 @@ pub fn call_builtin_fn(name: str, args: i64) -> i64 {
                 r = 1
             } else { r += 1 }
             step += 1
+        }
+        if is_pos == 1 {
+            let rp0 = V.mk_list(); V.tbl_push(rp0, V.mk_int(0)); V.tbl_push(rp0, V.mk_int(0))
+            return rp0
         }
         return V.mk_int(0)
     }

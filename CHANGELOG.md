@@ -4,6 +4,37 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.28.0] - 2027-01-01
+
+### Summary — `ivim`: Neovim v0.13.0 Parity Milestone (**313 / 492 Specs 100% PASS — 63.6%**, `+31` Net New Passing Specs, `0` Regressions, `0` OOMs)
+
+Completed Wave 69 of upstream Neovim v0.13.0 functional test parity across pure-Ichor `ivim` (`12` `.ichor` files updated, `0%` C / Go / Rust / Python / Lua), advancing from **`282 -> 313 / 492` passing upstream specs** (`+31` net new, `0` regressions, `0` OOMs across the entire 492-spec suite):
+
+- **Interactive Ex Mode, Statuscolumn, Statusline, Ctrl-C Interrupts & Visual/Insert Operators ([`ivim/normal.ichor`](ivim/normal.ichor), [`ivim/ui.ichor`](ivim/ui.ichor), [`ivim/engine.ichor`](ivim/engine.ichor), [`ivim/state.ichor`](ivim/state.ichor), [`ivim/vimscript.ichor`](ivim/vimscript.ichor), [`ivim/rpc.ichor`](ivim/rpc.ichor))**:
+  - Implemented Neovim v0.13 interactive Ex mode (`[count]q:` / `:exmode` -> `vim._core.exmode.open()`), multiline `vim._core.ex_docmd`, full `'statuscolumn'` evaluation (`%#Group#`, `%{expr}` with `v:lnum`/`v:relnum`/`v:virtnum`), `nvim_feedkeys(..., 'ni', ...)` front-of-typeahead prepend, `:normal` cmdwin/exmode cleanup, `LT_COL` fixed-height clamp, and `nofile` `[+]` suppression (`legacy/global_spec.lua`, `ex_cmds/normal_spec.lua`).
+  - Implemented `<C-C>` interrupt handling across `:global`, `:sleep`, and recursive mappings with fast-event RPC deferral during non-sleeping `:global` loops, plus `ST.set_mode` stale-message clearing (`editor/ctrl_c_spec.lua`, `legacy/092_mksession_cursor_cols_utf8_spec.lua`, `legacy/093_mksession_cursor_cols_latin1_spec.lua`).
+  - Implemented Neovim visual-repeat recorder (`{count}v`/`{count}V`/`{count}<C-v>` reselect), Visual `/` & `?` search, `searchpos()`, `g?` ROT13 operator, operator-pending `:` + `onoremap` dot-repeat with persistent count/inserted text, and UTF-8 display-width `win_virtcol_at()` + `getregion()`/`getregionpos()` full-character end offsets (`legacy/094_visual_mode_operators_spec.lua`, `legacy/visual_spec.lua`, `legacy/020_blockwise_visual_spec.lua`, `treesitter/select_spec.lua`).
+  - Implemented autoindent fresh-line removal on `<Esc>`, Insert `<C-R>"` overlay and `<C-R>=` expression highlighting/errors (`E976`), `<C-x><C-n>`/`<C-x><C-p>` local keyword completion with Pmenu alignment, wrap-aware `L`/`M`/`gm`/`g^`/`gj`/`gk`, fold-skipping `j`/`k`, `<C-d>`/`<C-u>`/`<C-f>`/`<C-b>`/`<C-e>` `virt_lines` (`topfill` + below-EOF), and stale `g_win_center_id` clearing on local moves and `zz`/`zt`/`zb` (`legacy/edit_spec.lua`, `legacy/normal_spec.lua`, `legacy/number_spec.lua`, `legacy/107_adjust_window_and_contents_spec.lua`, `plugin/lsp/semantic_tokens_spec.lua`).
+  - Implemented per-window `g_win_eval_stl`, `%1*..%9*` and `%.N(...%)` statusline highlights, `showcmd` timeout flush, `'listchars'` / `'breakindent'` / `'cpoptions'` / digraphs / signs / tabline / alignment / virtual replace / undo tree / Lisp indent / fileformats / directory / autoformat-join / put / match / autocmd / vimscript legacy conformance (`legacy/statusline_spec.lua`, `legacy/tabline_spec.lua`, `legacy/signs_spec.lua`, `legacy/listchars_spec.lua`, `legacy/breakindent_spec.lua`, `legacy/digraph_spec.lua`, `legacy/put_spec.lua`, `legacy/match_spec.lua`, `legacy/012_directory_spec.lua`, `legacy/015_alignment_spec.lua`, `legacy/028_source_ctrl_v_spec.lua`, `legacy/030_fileformats_spec.lua`, `legacy/033_lisp_indent_spec.lua`, `legacy/034_user_function_spec.lua`, `legacy/038_virtual_replace_spec.lua`, `legacy/061_undo_tree_spec.lua`, `legacy/066_visual_block_tab_spec.lua`, `legacy/autocmd_spec.lua`, `legacy/autoformat_join_spec.lua`, `legacy/cpoptions_spec.lua`, `legacy/vimscript_spec.lua`).
+- **O(N) Memory Safety, Regex UTF-8 Soundness & Ex Command Hardening ([`ivim/mpack.ichor`](ivim/mpack.ichor), [`ivim/engine.ichor`](ivim/engine.ichor), [`ivim/api_core.ichor`](ivim/api_core.ichor), [`ivim/regex.ichor`](ivim/regex.ichor), [`ivim/vimscript.ichor`](ivim/vimscript.ichor), [`ivim/options.ichor`](ivim/options.ichor))**:
+  - Replaced O(N²) `vim.mpack.Session` incremental string concatenation with O(1) chunk accumulation + Msgpack `last_need()` frame-length pre-check (`~4 GiB -> ~25 MiB` on multi-megabyte RPC frames) and batched multi-line `setline(l1, list)` into a single O(N) `buf_set_lines` call (eliminating O(N²) 10k-line undo snapshot explosions; **0 OOMs across all 492 specs**).
+  - Distinguished invalid raw bytes (`0x200000 + b0`) from valid UTF-8 codepoints in `ivim/regex.ichor`, reused static `g_rx_empty_c`, and enforced per-search step cap (`legacy/044_099_regexp_multibyte_magic_spec.lua`, `legacy/095_regexp_multibyte_spec.lua`, `shada/history_spec.lua`).
+  - Fixed `HB_CHECK_INTERRUPT` vs `HB_SCREENCHARS` ID collision, added `nvim_call_function` >20-arg validation, added `:source` unquoted trailing comment stripping, added menu command abbreviations (`:an`, etc.) and body-aware `au!` `|` preservation in `expand_bar_lines`, and derived `'packlockfile'` dynamically from `XDG_CONFIG_HOME`/`HOME`/`NVIM_APPNAME` without creating stray `~/` directories (`vimscript/screenchar_spec.lua`, `api/autocmd_spec.lua`, `ex_cmds/menu_spec.lua`, `autocmd/autocmd_oldtest_spec.lua`, `vimscript/environ_spec.lua`).
+- **Verification**:
+  - **12/12 internal pure-Ichor conformance layers** passed on `mote` (macOS arm64).
+  - **Full 492-spec Neovim functional verification sweep** on `mote` (`run_specs.py -j 8 -t 30`, 2 GiB RSS watchdog + tree killpg, `0` orphan processes, `0` OOMs, `0` regressions): **`313 / 492` specs 100% PASS (`63.6%`, `+31` net new vs `v0.27.0`)**.
+  - Bit-identical `PATH=/nonexistent` double-builds across `darwin-arm64`, `linux-x64`, and `linux-arm64` (`mote`), `codesign --verify --strict` on `darwin-arm64`, independent GitHub Release download + SHA-256 verification, and live `40×120` `~/.config/nvim` PTY smoke verification (`hq`).
+
+### Verified Cross-Arch Bit-Identical `ivim v0.28.0` Binaries
+
+```text
+1a7c5d84c3fbecb34458f50ee2ceff7302958d8e6cfb2b5751c582a955ce7e96  ivim-0.28.0-darwin-arm64  (4,145,943 B)
+660962bc53dff4df2560c9317d9e690b478364e76cd52f02da37b05992425412  ivim-0.28.0-linux-x64     (4,484,296 B)
+e13954ff753b50fb720e6034caa6613f283322ea4d08517e5180152b1c3ed252  ivim-0.28.0-linux-arm64   (4,205,744 B)
+```
+
+---
+
 ## [0.27.0] - 2027-01-01
 
 ### Summary — `ivim`: Neovim v0.13.0 Parity Milestone (**282 / 492 Specs 100% PASS — 57.3%**, `+28` Net New Passing Specs, `0` Regressions)
