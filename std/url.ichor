@@ -203,13 +203,11 @@ fn scheme_end(s: str) -> i64 {
     return -1
 }
 
-// Non-network schemes without a slash after the colon carry an opaque path.
-// Keep their payload out of the authority parser so `urn:` and `data:` retain
-// their scheme-specific bytes.
-fn is_opaque_scheme(scheme: str, s: str, start: i64) -> i64 {
-    if start >= str.len(s) || str.byte_at(s, start) == 47 { return 0 }
-    if default_port(scheme) != 0 || str.eq(scheme, "file") == 1 || str.eq(scheme, "ftp") == 1 { return 0 }
-    1
+// The opaque path after a non-network scheme may be empty, as in app:.
+fn has_opaque_path(s: str, scheme: str) -> i64 {
+    if is_file_or_network_scheme(scheme) { return 0 }
+    let start = str.len(scheme) + 1
+    start >= str.len(s) || str.byte_at(s, start) != 47
 }
 
 fn parse_url(raw_in: str, resolving: i64) -> Url {
@@ -226,17 +224,10 @@ fn parse_url(raw_in: str, resolving: i64) -> Url {
     if resolving == 1 && str.eq(scheme, "file") == 1 { s = file_slashes(s) }
     let frag_pos = fragment_start(s, rest_start)
     let frag = if frag_pos < n { str.slice(s, frag_pos + 1, n) } else { "" }
-    if colon > 0 && is_opaque_scheme(scheme, s, rest_start) == 1 {
-        let opaque = str.slice(s, rest_start, frag_pos)
-        let on = str.len(opaque)
-        var qpos = on
-        var oi: i64 = 0
-        while oi < on {
-            if str.byte_at(opaque, oi) == 63 { qpos = oi; break }
-            oi += 1
-        }
-        let path = str.slice(opaque, 0, qpos)
-        let query = if qpos < on { str.slice(opaque, qpos + 1, on) } else { "" }
+    if colon > 0 && has_opaque_path(s, scheme) {
+        let qpos = path_end(s, rest_start)
+        let path = str.slice(s, rest_start, qpos)
+        let query = if qpos < frag_pos { str.slice(s, qpos + 1, frag_pos) } else { "" }
         return Url { scheme: scheme, userinfo: "", host: "", port: 0, path: path, query: query, fragment: frag, raw: s }
     }
     let before_frag = str.slice(s, rest_start, frag_pos)
@@ -393,13 +384,6 @@ fn is_file_or_network_scheme(scheme: str) -> i64 {
     default_port(scheme) != 0 || str.eq(scheme, "file") == 1 || str.eq(scheme, "ftp") == 1
 }
 
-fn has_opaque_path(s: str) -> i64 {
-    let colon = scheme_end(s)
-    if colon < 0 { return 0 }
-    if colon + 1 < str.len(s) && str.byte_at(s, colon + 1) == 47 { return 0 }
-    is_file_or_network_scheme(lower_ascii(str.slice(s, 0, colon))) == 0
-}
-
 // A single slash in app:/path introduces a hierarchical path without an
 // authority. Keep the existing handling of file and network schemes.
 fn path_without_authority(s: str, scheme: str) -> i64 {
@@ -423,14 +407,6 @@ pub fn resolve(base_str: str, rel_in: str) -> str {
         if end_pos == str.len(base_str) { return base_str }
         return str.slice(base_str, 0, end_pos)
     }
-    if str.byte_at(rel, 0) == 35 {
-        // An opaque path can contain colons, mixed case and literal dot segments.
-        // Replace only its fragment before the authority parser sees the payload.
-        let base = trim_ws(base_str)
-        if has_opaque_path(base) {
-            return str.concat(str.slice(base, 0, fragment_start(base, 0)), rel)
-        }
-    }
     let colon = scheme_end(rel)
     if colon > 0 {
         let scheme = lower_ascii(str.slice(rel, 0, colon))
@@ -453,6 +429,14 @@ pub fn resolve(base_str: str, rel_in: str) -> str {
         return rel
     }
     var b = parse_url(base_str, 1)
+    let first = str.byte_at(rel, 0)
+    if (first == 63 || first == 35) && has_opaque_path(b.raw, b.scheme) {
+        // Replace only the suffix. An opaque path has no authority and may
+        // contain colons, mixed case and literal dot segments.
+        let start = str.len(b.scheme) + 1
+        let end_pos = if first == 63 { start + str.len(b.path) } else { fragment_start(b.raw, start) }
+        return str.concat(str.slice(b.raw, 0, end_pos), rel)
+    }
     let is_file = str.eq(b.scheme, "file")
     if is_file { rel = file_slashes(rel) }
     if starts_authority(rel, 0) == 1 {
@@ -473,7 +457,7 @@ pub fn resolve(base_str: str, rel_in: str) -> str {
     }
     let no_authority = path_without_authority(b.raw, b.scheme)
     var prefix = if no_authority { str.concat(b.scheme, ":") } else { origin(b) }
-    if str.byte_at(rel, 0) == 35 {
+    if first == 35 {
         return join_resolved_path(prefix, request_target(b), rel, no_authority)
     }
     var bp = b.path
@@ -484,7 +468,7 @@ pub fn resolve(base_str: str, rel_in: str) -> str {
         if start > 0 { prefix = str.concat(prefix, str.slice(bp, 0, start)) }
         bp = str.slice(bp, start, path_end(bp, start))
     }
-    if str.byte_at(rel, 0) == 63 {
+    if first == 63 {
         return join_resolved_path(prefix, bp, rel, no_authority)
     }
     let split_pos = path_end(rel, 0)
