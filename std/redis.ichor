@@ -120,25 +120,51 @@ impl RedisClient {
         sb.finish()
     }
 
-    fn read_n_str(self, n: i64) -> str with net.Connect {
-        if n <= 0 { return "" }
-        if self.ensure_bytes(n) == 0 { return "" }
+    // A framing error leaves no reliable boundary for the next reply.
+    fn fail_reply(self, msg: str) -> RedisVal with net.Connect {
+        let _ = self.close()
+        self.last_err = msg
+        RedisVal.err_val(msg)
+    }
+
+    fn read_bulk(self) -> RedisVal with net.Connect {
+        var b = self.read_byte()
+        if b == 45 { // Only $-1 is a null bulk string.
+            if self.read_byte() == 49 && self.read_byte() == 13 && self.read_byte() == 10 {
+                return RedisVal.nil_val()
+            }
+            return self.fail_reply("invalid RESP bulk length")
+        }
+        if b < 48 || b > 57 { return self.fail_reply("invalid RESP bulk length") }
+        var n: i64 = 0
+        while b >= 48 && b <= 57 {
+            let digit = b - 48
+            // Leave room for the trailing CRLF in the byte count.
+            if n > (9223372036854775807 - 2 - digit) / 10 {
+                return self.fail_reply("RESP bulk length overflow")
+            }
+            n = n * 10 + digit
+            b = self.read_byte()
+        }
+        if b != 13 || self.read_byte() != 10 { return self.fail_reply("invalid RESP bulk length") }
+        if self.ensure_bytes(n + 2) == 0 { return self.fail_reply("EOF reading RESP bulk string") }
+        let end = self.rpos + n
+        if self.rbuf[end] != 13 || self.rbuf[end + 1] != 10 {
+            return self.fail_reply("invalid RESP bulk terminator")
+        }
         var sb = StringBuilder.with_capacity(n + 2)
         var i: i64 = 0
         while i < n {
             sb.push_byte(self.rbuf[self.rpos + i])
             i += 1
         }
-        self.rpos += n
-        sb.finish()
+        self.rpos = end + 2
+        RedisVal { kind: 2, str_val: sb.finish(), int_val: 0, arr: StrVec.with_capacity(1), arr_nulls: Vec.with_capacity(1) }
     }
 
     fn read_reply(self) -> RedisVal with net.Connect {
         let prefix = self.read_byte()
-        if prefix < 0 {
-            self.last_err = "EOF reading RESP reply"
-            return RedisVal.err_val(self.last_err)
-        }
+        if prefix < 0 { return self.fail_reply("EOF reading RESP reply") }
         if prefix == 43 { // '+' Simple String
             let s = self.read_line()
             return RedisVal { kind: 1, str_val: s, int_val: 0, arr: StrVec.with_capacity(1), arr_nulls: Vec.with_capacity(1) }
@@ -165,14 +191,7 @@ impl RedisClient {
             let s = self.read_line()
             return RedisVal { kind: 7, str_val: s, int_val: 0, arr: StrVec.with_capacity(1), arr_nulls: Vec.with_capacity(1) }
         }
-        if prefix == 36 { // '$' Bulk String
-            let ln = str.to_i64(self.read_line())
-            if ln < 0 { return RedisVal.nil_val() }
-            let s = self.read_n_str(ln)
-            let _ = self.read_byte() // \r
-            let _ = self.read_byte() // \n
-            return RedisVal { kind: 2, str_val: s, int_val: 0, arr: StrVec.with_capacity(1), arr_nulls: Vec.with_capacity(1) }
-        }
+        if prefix == 36 { return self.read_bulk() } // Bulk String
         if prefix == 42 || prefix == 126 || prefix == 37 { // '*' Array / '~' Set / '%' Map (2*n elements)
             let raw_cnt = str.to_i64(self.read_line())
             if raw_cnt < 0 { return RedisVal.nil_val() }
@@ -182,6 +201,8 @@ impl RedisClient {
             var i: i64 = 0
             while i < cnt {
                 let elem = self.read_reply()
+                // Propagate framing failures, but keep valid -ERR elements in the array.
+                if self.fd < 0 { return elem }
                 if elem.kind == 0 {
                     items.push("")
                     nulls.push(1)

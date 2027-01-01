@@ -1,0 +1,71 @@
+// Exercise the real RESP reader over TCP without a Redis daemon or fork.
+// Closing the peer after the write makes truncated frames end in EOF.
+use std.redis
+
+fn replies(wire: str) -> RedisClient with net.Connect {
+    let lfd = net.tcp_listen("127.0.0.1", 0)
+    assert lfd >= 0
+    let r = redis.connect("127.0.0.1", net.tcp_local_port(lfd))
+    assert r.is_open() == 1
+    let peer = net.tcp_accept(lfd)
+    assert peer >= 0
+    let _ = net.tcp_close(lfd)
+    assert net.tcp_send_str(peer, wire) == str.len(wire)
+    let _ = net.tcp_close(peer)
+    r
+}
+
+fn reject(wire: str) with net.Connect {
+    let r = replies(wire)
+    let bad = r.read_reply()
+    assert bad.is_err() == 1
+    assert str.len(r.error()) > 0 && str.eq(r.error(), bad.as_str()) == 1
+    assert r.is_open() == 0
+}
+
+test "redis_bulk_body_and_terminator" {
+    reject("$5\r\nabc")
+    reject("$3\r\nabc")
+    reject("$3\r\nabc\r")
+    reject("$0\r\nX\n")
+    reject("$3\r\nabc\rX")
+}
+
+test "redis_bulk_length" {
+    reject("$1\nx\r\n")
+    reject("$1\rXx\r\n")
+    reject("$-1\rX")
+    reject("$-2\r\n")
+    reject("$\r\n\r\n")
+    reject("$1x\r\nx\r\n")
+    reject("$9223372036854775806\r\n")
+    reject("$18446744073709551616\r\n\r\n")
+}
+
+test "redis_bulk_nested_failure" {
+    reject("*2\r\n+ok\r\n*1\r\n$3\r\nab")
+    reject("*2\r\n$1\r\na\r\n")
+}
+
+test "redis_bulk_empty_nil_binary_and_following_replies" {
+    let r = replies("$0\r\n\r\n$-1\r\n$5\r\na\0\r\nb\r\n*2\r\n-ERR item\r\n$1\r\nz\r\n+OK\r\n")
+    let empty = r.read_reply()
+    assert empty.kind == 2 && str.len(empty.as_str()) == 0
+    assert r.read_reply().is_nil() == 1
+    let binary = r.read_reply()
+    assert binary.kind == 2 && str.eq(binary.as_str(), "a\0\r\nb") == 1
+    assert str.len(binary.as_str()) == 5 && str.byte_at(binary.as_str(), 1) == 0
+    let arr = r.read_reply()
+    assert arr.len() == 2 && str.eq(arr.get(0), "ERR item") == 1 && str.eq(arr.get(1), "z") == 1
+    assert str.eq(r.read_reply().as_str(), "OK") == 1
+    let _ = r.close()
+}
+
+test "redis_bulk_spans_receives" {
+    var body = "x"
+    while str.len(body) < 4096 { body = str.concat(body, body) }
+    let r = replies(str.concat("$4096\r\n", str.concat(body, "\r\n+OK\r\n")))
+    assert str.eq(r.read_reply().as_str(), body) == 1
+    assert str.eq(r.read_reply().as_str(), "OK") == 1
+    let _ = r.close()
+}
