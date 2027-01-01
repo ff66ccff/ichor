@@ -1,0 +1,98 @@
+// Exercise CF_UNICODETEXT storage without opening or replacing the user's clipboard.
+use ui.backend_windows as win
+
+fn kernel() -> Ptr with sys.Ffi {
+    let k = __libc.win_load_lib("kernel32.dll")
+    assert __raw.is_null(k) == 0
+    win.init_global_memory(k)
+    k
+}
+
+fn roundtrip(text: str) -> i64 with sys.Ffi {
+    let k = kernel()
+    let h = win.clipboard_alloc(text)
+    if h == 0 { return 0 }
+    let result = win.clipboard_read(h)
+    let freed = __raw.call_c1_i64(win.wproc(k, "GlobalFree"), h)
+    if freed != 0 { return 0 }
+    str.eq(text, result)
+}
+
+fn windows() -> i64 with sys.Ffi { __raw.target_os() }
+
+test "win_clipboard_unicode" {
+    if windows() == 3 {
+        assert roundtrip("") == 1
+        assert roundtrip("A汉字🙂é") == 1
+    }
+}
+
+test "win_clipboard_long_surrogate_pair" {
+    if windows() == 3 {
+        var sb = StringBuilder.with_capacity(65550)
+        for i in 0..65535 { sb.push_byte(97) }
+        sb.push_str("🙂end")
+        assert roundtrip(sb.finish()) == 1
+    }
+}
+
+fn check_embedded_nul() with sys.Ffi {
+    if windows() == 3 {
+        let k = kernel()
+        var sb = StringBuilder.with_capacity(3)
+        sb.push_byte(65)
+        sb.push_byte(0)
+        sb.push_byte(66)
+        let h = win.clipboard_alloc(sb.finish())
+        assert h != 0
+        let addr = __raw.call_c1_i64(win.wproc(k, "GlobalLock"), h)
+        assert addr != 0
+        let size = __raw.call_c1_i64(win.wproc(k, "GlobalSize"), h)
+        var tail: i64 = 0
+        if size >= 6 {
+            tail = __raw.load8(__raw.i64_to_ptr(addr), 4) | __raw.load8(__raw.i64_to_ptr(addr), 5)
+        }
+        let _ = __raw.call_c1_i64(win.wproc(k, "GlobalUnlock"), h)
+        let result = win.clipboard_read(h)
+        let freed = __raw.call_c1_i64(win.wproc(k, "GlobalFree"), h)
+        assert freed == 0
+        assert str.eq(result, "A") == 1
+        assert tail == 0
+    }
+}
+
+test "win_clipboard_embedded_nul" {
+    check_embedded_nul()
+}
+
+// Fill the entire reported block. There is deliberately no terminating UTF-16 NUL.
+fn check_full_block() with sys.Ffi {
+    let k = kernel()
+    let h = __raw.call_c2_i64(win.wproc(k, "GlobalAlloc"), 0x0002, 32)
+    assert h != 0
+    let size = __raw.call_c1_i64(win.wproc(k, "GlobalSize"), h)
+    assert size >= 32
+    let addr = __raw.call_c1_i64(win.wproc(k, "GlobalLock"), h)
+    assert addr != 0
+    let ptr = __raw.i64_to_ptr(addr)
+    for i in 0..size { __raw.store8(ptr, i, 0x41) }
+    let _ = __raw.call_c1_i64(win.wproc(k, "GlobalUnlock"), h)
+    let result = win.clipboard_read(h)
+    let freed = __raw.call_c1_i64(win.wproc(k, "GlobalFree"), h)
+    assert freed == 0
+    // Each U+4141 takes three UTF-8 bytes.
+    assert str.len(result) == (size / 2) * 3
+}
+
+test "win_clipboard_allocation_boundary" {
+    if windows() == 3 { check_full_block() }
+}
+
+test "win_utf16_incomplete_pair" {
+    let p = win.utf16_alloc("🙂")
+    let clipped = win.utf16_read(p, 1)
+    let low = win.utf16_read(p + 2, 1)
+    win.utf16_free(p)
+    assert str.eq(clipped, "�") == 1
+    assert str.eq(low, "�") == 1
+}

@@ -156,6 +156,8 @@ static mut g_get_mod_h: i64 = 0
 static mut g_glob_alloc: i64 = 0
 static mut g_glob_lock: i64 = 0
 static mut g_glob_unlock: i64 = 0
+static mut g_glob_size: i64 = 0
+static mut g_glob_free: i64 = 0
 static mut g_init_cc: i64 = 0
 static mut g_dwm_set_attr: i64 = 0
 static mut g_get_open_fn: i64 = 0
@@ -171,6 +173,13 @@ static mut g_timer_wins: Vec = 0
 fn utf16_alloc(s: str) -> i64 with sys.Ffi {
     let n = str.len(s)
     let p = __raw.alloc((n + 2) * 2)
+    utf16_write(p, s)
+    __raw.ptr_to_i64(p)
+}
+
+// The caller reserves at least one UTF-16 unit per input byte plus the terminator.
+fn utf16_write(p: Ptr, s: str) with sys.Ffi {
+    let n = str.len(s)
     var i: i64 = 0
     var o: i64 = 0
     while i < n {
@@ -196,6 +205,7 @@ fn utf16_alloc(s: str) -> i64 with sys.Ffi {
         } else {
             i += 1
         }
+        if cp == 0 { break }
         if cp <= 0xFFFF {
             __raw.store8(p, o, cp & 255)
             __raw.store8(p, o + 1, (cp >> 8) & 255)
@@ -213,7 +223,6 @@ fn utf16_alloc(s: str) -> i64 with sys.Ffi {
     }
     __raw.store8(p, o, 0)
     __raw.store8(p, o + 1, 0)
-    __raw.ptr_to_i64(p)
 }
 
 fn utf16_free(addr: i64) with sys.Ffi {
@@ -240,6 +249,8 @@ fn utf16_read(addr: i64, max_units: i64) -> str with sys.Ffi {
                 i += 1
             }
         }
+        // A lone surrogate (including a pair cut by max_units) is not a Unicode scalar.
+        if cp >= 0xD800 && cp <= 0xDFFF { cp = 0xFFFD }
         if cp < 0x80 {
             sb.push_byte(cp)
         } else if cp < 0x800 {
@@ -441,6 +452,14 @@ fn make_font(pt: i64, weight: i64, face: str) -> i64 with sys.Ffi {
     h
 }
 
+fn init_global_memory(h_k32: Ptr) with sys.Ffi {
+    g_glob_alloc = wproc(h_k32, "GlobalAlloc")
+    g_glob_lock = wproc(h_k32, "GlobalLock")
+    g_glob_unlock = wproc(h_k32, "GlobalUnlock")
+    g_glob_size = wproc(h_k32, "GlobalSize")
+    g_glob_free = wproc(h_k32, "GlobalFree")
+}
+
 pub fn init(cb: fn(i64, i64, i64, i64)) -> i64 with sys.Ffi, fs.Read {
     g_dispatch_fn = cb
     g_has_dispatch = 1
@@ -508,9 +527,7 @@ pub fn init(cb: fn(i64, i64, i64, i64)) -> i64 with sys.Ffi, fs.Read {
     g_set_bk_mode = wproc(h_gdi, "SetBkMode")
 
     g_get_mod_h = wproc(h_k32, "GetModuleHandleW")
-    g_glob_alloc = wproc(h_k32, "GlobalAlloc")
-    g_glob_lock = wproc(h_k32, "GlobalLock")
-    g_glob_unlock = wproc(h_k32, "GlobalUnlock")
+    init_global_memory(h_k32)
 
     g_init_cc = wproc(h_cc, "InitCommonControlsEx")
     g_dwm_set_attr = wproc(h_dwm, "DwmSetWindowAttribute")
@@ -992,39 +1009,56 @@ pub fn save_file_dialog(win: i64, title: str) -> str with sys.Ffi {
     res
 }
 
+// CF_UNICODETEXT uses a movable HGLOBAL. Zero unused space after the first NUL.
+fn clipboard_alloc(text: str) -> i64 with sys.Ffi {
+    if g_glob_alloc == 0 || g_glob_lock == 0 || g_glob_unlock == 0 || g_glob_free == 0 { return 0 }
+    let nbytes = (str.len(text) + 1) * 2
+    let hmem = __raw.call_c2_i64(g_glob_alloc, 0x0042, nbytes) // GMEM_MOVEABLE | GMEM_ZEROINIT
+    if hmem == 0 { return 0 }
+    let addr = __raw.call_c1_i64(g_glob_lock, hmem)
+    if addr == 0 {
+        let _ = __raw.call_c1_i64(g_glob_free, hmem)
+        return 0
+    }
+    utf16_write(__raw.i64_to_ptr(addr), text)
+    let _ = __raw.call_c1_i64(g_glob_unlock, hmem)
+    hmem
+}
+
+fn clipboard_read(hmem: i64) -> str with sys.Ffi {
+    if hmem == 0 || g_glob_size == 0 || g_glob_lock == 0 || g_glob_unlock == 0 { return "" }
+    let units = __raw.call_c1_i64(g_glob_size, hmem) / 2
+    if units <= 0 { return "" }
+    let addr = __raw.call_c1_i64(g_glob_lock, hmem)
+    if addr == 0 { return "" }
+    let text = utf16_read(addr, units)
+    let _ = __raw.call_c1_i64(g_glob_unlock, hmem)
+    text
+}
+
 pub fn clipboard_set(text: str) with sys.Ffi {
-    if g_win_ready == 0 || g_open_clip == 0 { return }
+    if g_win_ready == 0 || g_open_clip == 0 || g_close_clip == 0 || g_empty_clip == 0 || g_set_clip == 0 { return }
     let hwnd = if g_active_win > 0 { L.get_native_h(g_active_win) } else { 0 }
     if __raw.call_c1_i32(g_open_clip, hwnd) == 0 { return }
-    let _ = __raw.call_c0_i64(g_empty_clip)
-    let w16 = utf16_alloc(text)
-    let nbytes = (str.len(text) + 2) * 2
-    let hmem = __raw.call_c2_i64(g_glob_alloc, 0x0002, nbytes) // GMEM_MOVEABLE
+    let hmem = clipboard_alloc(text)
     if hmem != 0 {
-        let dst = __raw.call_c1_i64(g_glob_lock, hmem)
-        if dst != 0 {
-            __raw.memcpy(__raw.i64_to_ptr(dst), __raw.i64_to_ptr(w16), nbytes)
-            let _ = __raw.call_c1_i64(g_glob_unlock, hmem)
-            let _ = __raw.call_c2_i64(g_set_clip, 13, hmem) // CF_UNICODETEXT
+        // Only a successful SetClipboardData transfers ownership to Windows.
+        var transferred: i64 = 0
+        if __raw.call_c0_i64(g_empty_clip) != 0 {
+            transferred = __raw.call_c2_i64(g_set_clip, 13, hmem)
+        }
+        if transferred == 0 {
+            let _ = __raw.call_c1_i64(g_glob_free, hmem)
         }
     }
-    utf16_free(w16)
     let _ = __raw.call_c0_i64(g_close_clip)
 }
 
 pub fn clipboard_get() -> str with sys.Ffi {
-    if g_win_ready == 0 || g_open_clip == 0 { return "" }
+    if g_win_ready == 0 || g_open_clip == 0 || g_close_clip == 0 || g_get_clip == 0 { return "" }
     let hwnd = if g_active_win > 0 { L.get_native_h(g_active_win) } else { 0 }
     if __raw.call_c1_i32(g_open_clip, hwnd) == 0 { return "" }
-    var res = ""
-    let hmem = __raw.call_c1_i64(g_get_clip, 13)
-    if hmem != 0 {
-        let ptr = __raw.call_c1_i64(g_glob_lock, hmem)
-        if ptr != 0 {
-            res = utf16_read(ptr, 65536)
-            let _ = __raw.call_c1_i64(g_glob_unlock, hmem)
-        }
-    }
+    let res = clipboard_read(__raw.call_c1_i64(g_get_clip, 13))
     let _ = __raw.call_c0_i64(g_close_clip)
     res
 }
