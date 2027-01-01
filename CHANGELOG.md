@@ -14,6 +14,41 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 - **Query-only and fragment-only references** ([`std.url`](std/url.ichor)) preserve opaque paths, including empty ones. Resolving `?new` against `urn:example:Label?old#part` returns `urn:example:Label?new`. A fragment-only reference keeps the original query.
 - **File URL resolution** ([`std.url`](std/url.ichor)) now keeps the server name when resolving relative or rooted paths and ignores slashes in the base query when finding the directory. A query-only reference replaces the previous query. Resolving `?new` against `file:docs/page` yields `file:///docs/page?new`, keeping `docs` in the path. A leading drive segment such as `C:` survives `..` at the drive root and rooted references such as `/icons/a`. An explicit `/D:/` selects the new drive. Resolving `/D:/img` against `file://C:/docs/page` now yields `file:///D:/img` without treating `C:` as a server. A drive path such as `file:C:/docs/page` also works as a base or reference, with the same drive handling as `file:///C:/docs/page`. A single-slash reference such as `file:/docs/../img` resolves to `file:///img` without inheriting the base host or drive. File URL resolution accepts Windows backslashes and the legacy `C|` spelling of a leading drive segment. Resolving `../../img` against `file:///C|/docs/page` yields `file:///C:/img`. Query and fragment text stays intact.
 
+## [0.26.0] - 2027-01-01
+
+### Summary — `ivim`: Neovim v0.13.0 Parity Milestone (**254 / 492 Specs 100% PASS — 51.6%**, `+34` Net New Passing Specs, `0` Regressions)
+
+Completed Waves 67a–67f of upstream Neovim v0.13.0 functional test parity across pure-Ichor `ivim` (`12` `.ichor` files updated, `0%` C / Go / Rust / Python / Lua), crossing the **50% mark** with **`+34` newly 100%-passing upstream specs** (`220 -> 254 / 492`, `9/9` `shada/` = 100%, `3/3` `provider/` = 100%) and **zero regressions**:
+
+- **Autocmd, Cmdwin, CursorHold, SafeState & TextYankPost Semantics ([`ivim/state.ichor`](ivim/state.ichor), [`ivim/normal.ichor`](ivim/normal.ichor), [`ivim/engine.ichor`](ivim/engine.ichor), [`ivim/rpc.ichor`](ivim/rpc.ichor), [`ivim/val.ichor`](ivim/val.ichor), [`ivim/vimscript.ichor`](ivim/vimscript.ichor))**:
+  - Matched upstream `buffer.c:1485-1501` + `window.c:2855` `buf_delete_impl` tab-closing break logic (`editor/cmdwin_spec.lua` `17/17`, `autocmd/tabclose_spec.lua` `6/6`, `legacy/008_autocommands_spec.lua`).
+  - Added `NM.is_safe_state()`, `<C-x><C-z>` pum dismissal, cmdline wildmenu flag, and `SafeState` firing (`autocmd/safestate_spec.lua` `5/5`); live `&updatetime` `CursorHold`/`CursorHoldI` with `<Ignore>` reset (`autocmd/cursorhold_spec.lua` `4/4`); `show_spec.lua` (`6/6`) and `editor/tabpage_spec.lua` (`12/12`).
+  - Added table locking (`E742`/`E46`), `buf_nul_to_nl`, `reg_record_yank_list`/`reg_record_delete_list` (`"0`, `"1`..`"9`, `"-`), `nv_lineop` `inclusive` persistence, non-reentrant `TextYankPost`, Ex `:yank`/`:delete` triggers, and embed-mode clipboard bypass (`autocmd/textyankpost_spec.lua` `8/8`).
+- **Normal/Visual/Cmdline/Ex Modes, Unicode Graphemes & `:append`/`:insert`/`:change` ([`ivim/normal.ichor`](ivim/normal.ichor), [`ivim/utf8.ichor`](ivim/utf8.ichor), [`ivim/ui.ichor`](ivim/ui.ichor), [`ivim/vimscript.ichor`](ivim/vimscript.ichor))**:
+  - Added full UTF-8 ZWJ/VS16 grapheme clusters (`U.grapheme_next_off`, `U.strwidth`, Normal `r{char}`, line renderer), linewise `curswant` preservation (`#27470`), and empty-buffer Insert ruler (`#28419`) (`editor/mode_normal_spec.lua` `5/5`).
+  - Added cmdline `<C-\><C-n>`/`<C-\><C-g>`, `<C-R><C-R>{reg}`, `<C-S-V>` unsimplified key notation, `mode(1) == "cr"` overstrike, and display-width cmdline cursor (`editor/mode_cmdline_spec.lua` `8/8`); interactive + Ex-script `:append`/`:insert`/`:change` with UI `cmdline_normal` mode (`ex_cmds/append_spec.lua` `8/8`, `ui/mode_spec.lua` `9/9`).
+  - Added Normal `K` (`keywordprg` `:cmd`, shell scratch terminal with `<Esc>` kill, and `:help` `doc/tags` + `doc/*.txt` tag fallback with `E149`) (`editor/K_spec.lua` `4/4`, `autocmd/filetype_spec.lua` `3/3`, `plugin/optwin_spec.lua` `2/2`).
+  - Added text-object counts (`2ap`/`2ip`), `g@` / Visual `vip gc` `.`-repeat, Visual-Line `MAXCOL` `'>` mark (`lua/comment_spec.lua` `29/29`), `[<C-i>` / `<C-w><Tab>` keyword jump (`legacy/021_control_wi_spec.lua`), Insert `<C-w>` CJK/Hiragana/Katakana word classes (`legacy/erasebackword_spec.lua`), `OptionSet` `g_buf_lock_depth` `E788` (`legacy/gf_spec.lua`), `:setlocal <opt><` (`legacy/lispwords_spec.lua`), and undo/redo mark restoration + Visual `<C-a>`/`<C-x>` `'[`/`']` (`legacy/marks_spec.lua` `2/2`).
+- **Vim Regex, Multi-Line `:s`, `hlsearch`, Options/Vars, Quickfix/Location Lists, Errorformat & `:mksession` ([`ivim/regex.ichor`](ivim/regex.ichor), [`ivim/ui.ichor`](ivim/ui.ichor), [`ivim/api_core.ichor`](ivim/api_core.ichor), [`ivim/state.ichor`](ivim/state.ichor), [`ivim/vimscript.ichor`](ivim/vimscript.ichor), [`ivim/options.ichor`](ivim/options.ichor))**:
+  - Fixed `RN_QUANT` `qmin`/`qmax` bit-packing overlap (`<< 25`), added `\_` multi-line character classes (`\_.`, `\_d`, `\_[...]`, etc.), and implemented `ex_cmds.c:ADJUST_SUB_FIRSTLNUM()` multi-line `:s` continuation (`legacy/046_multi_line_regexps_spec.lua`).
+  - Fixed `Search` highlight resolution (no hardcoded fg override) and multi-match `hlsearch` rendering across every line, plus `vim.v`/`vim.g`/`vim.b`/`vim.w`/`vim.bo`/`vim.wo` edge cases (`lua/option_and_var_spec.lua` `88/88`).
+  - Implemented per-window location list jumps (`lrewind`/`lnext`/`lprev`/`ll`), `win_split` location-list cloning, quickfix `<CR>` reusable window selection, `wincmd n`, `:normal` trailing `\r` preservation, and `expand_bar_lines` `normal!`/`norm!` preservation (`legacy/096_location_list_spec.lua`).
+  - Implemented full `errorformat` rule compiler (`%E`/`%W`/`%I`/`%N`/`%C`/`%Z`/`%G`, `%+`/`%-`, `%.%#`, multi-line continuation, `strtrans` `\n -> ^@`) (`legacy/106_errorformat_spec.lua`); `win_virtcol()`, display-column `|`, `zl`/`zh`/`zL`/`zH`/`zs`/`ze`, 2D `lt_min_height` `E36` check, and Neovim-exact `:mksession` cursor-column/scroll + `runtimepath`/`packpath` emission (`legacy/092_mksession_cursor_cols_utf8_spec.lua`, `legacy/093_mksession_cursor_cols_latin1_spec.lua`, `legacy/mksession_spec.lua`).
+  - Added `fnamemodify()` `:s`/`:gs`, POSIX `///` vs `//` `:h`, `~user` `:p`, trailing-slash `$HOME` `:~` (`vimscript/fnamemodify_spec.lua` `13/13`); `glob()`/`globpath()` sorting + `\` escapes (`legacy/097_glob_path_spec.lua`); `:source` depth-20 `E22` guard (`legacy/source_spec.lua`); `searchpair()`/`searchpairpos()` + 2-elem `matchaddpos` (`plugin/matchparen_spec.lua` `4/4`); plus `provider/{provider,python3,ruby}`, `options/shell`, `vimscript/screenchar`, `plugin/vim_syntax`, `legacy/056_script_local_function`, `plugin/lsp/codelens`, and `treesitter/inspect_tree`.
+- **Verification**:
+  - **12/12 internal conformance layers** (`mote`), **clean killpg-isolated 492-spec sweep** (`mote`, `-j 2`, `25s` timeout, `0` orphan processes: `251/492` direct + `3` regression-fixed specs re-verified 100% PASS on the final `v0.26.0` binary: `autocmd/filetype_spec.lua` `3/3`, `plugin/optwin_spec.lua` `2/2`, `ui/mode_spec.lua` `9/9`): **`254 / 492` specs 100% PASS (`+34` net new vs `v0.25.0`, `0` regressions)**.
+  - Bit-identical `PATH=/nonexistent` double-builds across `darwin-arm64`, `linux-x64`, and `linux-arm64` (`mote`), `codesign --verify --strict` on `darwin-arm64`, independent GitHub Release SHA-256 verification, and live `40×120` `~/.config/nvim` PTY smoke verification (`hq`).
+
+### Verified Cross-Arch Bit-Identical `ivim v0.26.0` Binaries
+
+```text
+a142fd9db6e73532b8824d01f63e90012194ab010583cb0c8140e570010ce397  ivim-0.26.0-darwin-arm64  (3,782,679 B)
+9c7e5bf40a632d428555629f414f2aa622f27b5bd4e44a834e47768906698ff6  ivim-0.26.0-linux-x64     (4,045,400 B)
+b2fdf736bddafbcd61de71d55e32e9ac4747dfb4e331adbd3f76da228b6980c1  ivim-0.26.0-linux-arm64   (3,746,368 B)
+```
+
+---
+
 ## [0.25.0] - 2027-01-01
 
 ### Summary — `ivim`: Neovim v0.13.0 Parity Milestone (**220 / 492 Specs 100% PASS**, `+25` Net New Passing Specs, `0` Regressions)
