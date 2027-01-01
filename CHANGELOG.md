@@ -4,6 +4,38 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.27.0] - 2027-01-01
+
+### Summary — `ivim`: Neovim v0.13.0 Parity Milestone (**282 / 492 Specs 100% PASS — 57.3%**, `+28` Net New Passing Specs, `0` Regressions)
+
+Completed Waves 68a–68e of upstream Neovim v0.13.0 functional test parity across pure-Ichor `ivim` (`13` `.ichor` files updated, `0%` C / Go / Rust / Python / Lua), advancing from **`254 -> 282 / 492` passing upstream specs** (`+28` net new, `0` regressions) with full RSS-capped process-tree test safety:
+
+- **Vimscript Heredocs, Mappings (`mapset`), Blobs, Options & Evaluation ([`ivim/vimscript.ichor`](ivim/vimscript.ichor), [`ivim/api_core.ichor`](ivim/api_core.ichor), [`ivim/val.ichor`](ivim/val.ichor), [`ivim/options.ichor`](ivim/options.ichor), [`ivim/state.ichor`](ivim/state.ichor))**:
+  - Implemented `:let` / `:const` heredoc (`=<< [trim] [eval]`) across `join_vim_continuations`, `expand_bar_lines`, `find_matching_end`, and `exec_lines_block`, quote-aware `\n` splitting in `exec_ex_command`, curly-brace/subscript `:let` listing, `*=`, `/=`, `%=`, `&g:`/`&l:` explicit-local resolution, legacy TTY `t_*`/`term`/`ttytype` validation (`E730`/`E734`/`E928`), global-local boolean `-1` unsetting, and `list2blob()`/`blob2list()` + in-place `blob_set_byte()` (`E1239`) (`vimscript/let_spec.lua` `14/14`, `legacy/tagcase_spec.lua` `3/3`, `plugin/optwin_spec.lua` `2/2`).
+  - Implemented `mapset()` (3-arg and 1-arg forms, `E460`, `abbr`, `lhsraw`, `desc`, `replace_keycodes`, Lua `callback`, `buffer`), fixed 1-arg `feedkeys(keys)` nil-flag bug, `:map <expr>` default `replace_keycodes = 1`, `:iabbr`/`:abbr` listing, and API (`noremap=2`) vs Vimscript (`noremap=1`) `<script>` parity (`vimscript/map_functions_spec.lua` `16/16`, `api/keymap_spec.lua` `326/326`).
+  - Implemented `setqflist()`/`setloclist()` strict type checks (`E714`/`E928`/`E715`) + string `{what}` compat, `screenpos()`, `winsaveview`/`winrestview` (`leftcol`/`skipcol`/`topfill`), `wincol()`, `line(expr, [winid])`, `strchars(s, skipcc)`, `taglist()`, `sort()`, `vim_echo_escape_str`, `vim_string_repr_seen`, `utf8_casefold_prefix`, and deleted-buffer `changedtick` (`vimscript/errorlist_spec.lua` `9/9`, `vimscript/screenpos_spec.lua` `5/5`, `vimscript/changedtick_spec.lua` `10/10`, `ex_cmds/echo_spec.lua` `41/41`, `ex_cmds/quickfix_commands_spec.lua` `6/6`, `legacy/082_string_comparison_spec.lua`, `legacy/function_sort_spec.lua` `6/6`, `legacy/utf8_spec.lua` `3/3`).
+- **Meta/Alt Keys, Macros, Visual-Block, Undo & Modal Editing ([`ivim/normal.ichor`](ivim/normal.ichor), [`ivim/utf8.ichor`](ivim/utf8.ichor), [`ivim/ui.ichor`](ivim/ui.ichor), [`ivim/rpc.ichor`](ivim/rpc.ichor))**:
+  - Added unmapped ALT/META chord reinterpretation (`<M-c>` -> `<Esc>c` outside Terminal & `<C-V>`/`<C-S-V>` literal capture), 5/6-byte Vim extended UTF-8 (`<= 0x7fffffff`), `<M-S-Tab>` `kB` encoding, passive `nvim_open_term` `on_input` dispatch, `vim.on_key(buf, typed)` mapping distinction, `:0,$d` clamping, and Insert `<Esc>` dot-repeat capture (`editor/meta_key_spec.lua` `7/7`, `editor/mode_cmdline_spec.lua` `8/8`, `editor/mode_normal_spec.lua` `5/5`).
+  - Fixed macro recording to capture typed mapping LHS at `g_map_depth == 0`, disabled Insert hot-path coalescing while recording, fixed Visual-Block `A` `g_vblock_vcol` across rows 2..N, wrapped `@{reg}`/`@@` in nested `g_undo_grouping` counter, and added tab-aware display columns for `j`/`k` and Visual-Block operators (`editor/macro_spec.lua` `12/12`, `legacy/020_blockwise_visual_spec.lua` `3/3`, `legacy/019_smarttab_expandtab_spec.lua`, `legacy/081_coptions_movement_spec.lua`).
+  - Added `:confirm quit` 4-row UI prompt & remaining arglist check (`E173`), Visual-mode `ZQ` guard + `:quit` `ModeChanged` abort check, `:lclose` owner-window resolution + exclusive loclist buffer wipe in `win_close`, and `:confirm enew` `"Untitled"` dir check (`E502`) (`legacy/arglist_spec.lua` `2/2`, `legacy/crash_spec.lua` `8/8`).
+- **Autocmds, File/Filter I/O, Folds, Runtime, Modelines, Tree-sitter & Persistent Undo ([`ivim/engine.ichor`](ivim/engine.ichor), [`ivim/state.ichor`](ivim/state.ichor), [`ivim/vimscript.ichor`](ivim/vimscript.ichor), [`ivim/treesitter.ichor`](ivim/treesitter.ichor))**:
+  - Added comma-separated autocmd event splitting (`autocmd_create`/`autocmd_matches_filter`), `<SNR>N_...`/`<SID>...` function calls (with function-only `s:fn(` rewriting in `:au`), per-buffer `g_buf_did_filetype`, `contained`-aware `:syntax keyword` top-level filtering, and `effective_cwd_scope()` `last_chdir_reason` (`autocmd/autocmd_oldtest_spec.lua` `2/2`, `autocmd/completedone_spec.lua` `6/6`, `autocmd/filetype_spec.lua` `3/3`, `editor/runtime_spec.lua` `20/20`, `legacy/autochdir_spec.lua` `5/5`, `plugin/vim_syntax_spec.lua` `1/1`, `autocmd/tabclose_spec.lua` `6/6`).
+  - Added full `FileReadPre`/`FileReadPost`, `FileAppendPre`/`FileAppendPost`, `FileWritePre`/`FileWritePost` (`binary` `noeol`), `FilterReadPre`/`FilterReadPost`, `BufReadPre` buffer-name ordering, modelines on `:split`/`:edit`, undo-tree clear on reload + `set undofile` load, `foldexpr` cache invalidation, and Linux `libtree-sitter.so` auto-discovery (`legacy/011_autocommands_spec.lua` `5/5`, `legacy/004_bufenter_with_modelines_spec.lua` `1/1`, `legacy/025_jump_tag_hidden_spec.lua` `1/1`, `legacy/072_undo_file_spec.lua` `1/1`, `editor/fold_spec.lua` `19/19`, `treesitter/select_spec.lua` `13/13`).
+- **Verification**:
+  - **12/12 internal conformance layers** verified on both Xiaomi GPU WSL2 and `mote` (macOS).
+  - **Clean RSS-capped (2 GiB watchdog + process-tree killpg) 492-spec sweep** on `mote` (`-j 2`, `25s` timeout, `0` orphan processes: `274/492` direct + all `8` regression/clean-CWD specs + all `31` gained specs = `39/39` re-verified 100% PASS on the final `v0.27.0` release binary): **`282 / 492` specs 100% PASS (`+28` net new vs `v0.26.0`, `0` regressions)**.
+  - Bit-identical `PATH=/nonexistent` double-builds across `darwin-arm64`, `linux-x64`, and `linux-arm64` (`mote`), `codesign --verify --strict` on `darwin-arm64`, independent GitHub Release SHA-256 verification, and live `40×120` `~/.config/nvim` PTY smoke verification (`hq`).
+
+### Verified Cross-Arch Bit-Identical `ivim v0.27.0` Binaries
+
+```text
+1e3abcfca357288f1fdc734dd9f9e93fc47aadf6f83e33b946e193b957bd5acd  ivim-0.27.0-darwin-arm64  (3,931,287 B)
+c85f4fd4fe920e21ce927706dbecdcccb413fb4efb0922f6e7c5fe20954f53a5  ivim-0.27.0-linux-x64     (4,225,736 B)
+9ddc5f5453c340827718abab0f4afafcaef809f2ccc1df105cc78ca42ef49c58  ivim-0.27.0-linux-arm64   (4,008,624 B)
+```
+
+---
+
 ## [0.26.0] - 2027-01-01
 
 ### Summary — `ivim`: Neovim v0.13.0 Parity Milestone (**254 / 492 Specs 100% PASS — 51.6%**, `+34` Net New Passing Specs, `0` Regressions)

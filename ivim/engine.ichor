@@ -594,7 +594,8 @@ fn exec_autocmds_impl(events_vid: i64, opts_vid: i64) {
                         let prev_am = ST.au_cur_amatch()
                         let prev_af = ST.au_cur_afile()
                         let prev_ab = ST.au_cur_abuf()
-                        let file_val = if has_pat == 1 { pat_s } else { rel_afile(ST.buf_get_name(target_b)) }
+                        let has_af_ov = if V.kind(opts_vid) == VK_TABLE && V.tbl_has_s(opts_vid, "_afile") == 1 { 1 } else { 0 }
+                        let file_val = if has_af_ov == 1 { V.as_str(V.tbl_get_s(opts_vid, "_afile")) } else if has_pat == 1 { pat_s } else { rel_afile(ST.buf_get_name(target_b)) }
                         let match_val = if is_nonfile_event(ev_nm) == 0 && str.len(pat_s) > 0 && str.byte_at(pat_s, 0) != 47 && str.byte_at(pat_s, 0) != 60 && str.contains(pat_s, "://") == 0 { AC.fnamemodify(pat_s, ":p") } else { pat_s }
                         let ev_win = if (str.eq(ev_nm, "WinClosed") == 1 || str.eq(ev_nm, "WinNew") == 1 || str.eq(ev_nm, "WinResized") == 1 || str.eq(ev_nm, "WinScrolled") == 1) && str.to_i64(pat_s) >= 1000 { str.to_i64(pat_s) } else { trigger_win }
                         let block_nest = if ST.au_nested(i) == 0 { 1 } else { 0 }
@@ -1829,6 +1830,7 @@ fn rpc_dispatch_inner(method: str, args: i64, chan_id: i64) -> i64 {
         AC.clear_fn_missing()
         let r = VS.invoke_vim_fn(fn_nm, a2, host_cb())
         if ST.ba_ev_count() > 0 { let _ = flush_buf_attach_events() }
+        if ST.au_ev_count() > 0 { let _ = flush_pending_autocmds() }
         if AC.last_fn_missing() == 1 && str.len(ST.last_err()) == 0 {
             ST.set_errmsg_var(prev_em)
             AC.set_api_err_quiet(str.concat("Vim:E117: Unknown function: ", fn_nm))
@@ -2417,6 +2419,9 @@ pub fn post_feed_keys_flush() {
     if ST.sched_count() > 0 { flush_scheduled() }
     let _ = drain_feedkeys()
     check_cursor_moved()
+    if ST.dp_count() > 0 && ST.is_running() == 1 {
+        dp_run_on_start()
+    }
     if NM.is_safe_state() == 1 && has_pending_fk() == 0 && ST.is_running() == 1 && ST.has_autocmd_for("SafeState") == 1 {
         exec_autocmds(V.mk_str("SafeState"), V.mk_empty_dict())
     }
@@ -3658,6 +3663,9 @@ pub fn host_dispatch(fid: i64, args: i64) -> i64 {
             let target_b = if V.kind(a2) == VK_INT && V.as_int(a2) > 0 { V.as_int(a2) } else { ST.cur_buf() }
             V.tbl_set_s(ao, "buffer", V.mk_int(target_b))
             if str.len(pat) > 0 { V.tbl_set_s(ao, "pattern", V.mk_str(pat)) }
+            if V.tbl_len(args) >= 3 && V.kind(V.tbl_get_i(args, 3)) == VK_STR {
+                V.tbl_set_s(ao, "_afile", V.tbl_get_i(args, 3))
+            }
             if V.kind(a2) == VK_TABLE { V.tbl_set_s(ao, "data", a2) }
             let is_mc = if str.eq(ev_nm, "ModeChanged") == 1 { 1 } else { 0 }
             var saved_vev: i64 = 0
@@ -3777,7 +3785,10 @@ pub fn host_dispatch(fid: i64, args: i64) -> i64 {
             }
         }
         let path = psb.finish()
-        if str.eq(ST.get_mode(), "i") == 1 { ST.set_mode("n") }
+        let cur_m_ef = ST.get_mode()
+        if str.eq(cur_m_ef, "i") == 1 || str.eq(cur_m_ef, "v") == 1 || str.eq(cur_m_ef, "V") == 1 || str.eq(cur_m_ef, "s") == 1 || str.eq(cur_m_ef, "S") == 1 || (str.len(cur_m_ef) == 1 && (str.byte_at(cur_m_ef, 0) == 22 || str.byte_at(cur_m_ef, 0) == 19)) {
+            ST.set_mode("n")
+        }
         let w = ST.cur_win()
         let cur_b = ST.cur_buf()
         let full = if ST.is_uri_scheme(path) == 1 { path } else if str.len(path) > 0 && str.byte_at(path, 0) != 47 { ST.normalize_path(str.concat(ST.effective_cwd(), str.concat("/", path))) } else { ST.normalize_path(path) }
@@ -3843,6 +3854,7 @@ pub fn host_dispatch(fid: i64, args: i64) -> i64 {
                     }
                     exec_autocmds(V.mk_str("BufNewFile"), ao)
                 } else {
+                    ST.buf_set_name(target_b, full)
                     exec_autocmds(V.mk_str("BufReadPre"), ao)
                     let _ = ST.buf_load_file(target_b, path)
                     // Paint newly opened file immediately in TUI before slower FileType plugins (e.g. colorizer) run!
@@ -6469,7 +6481,7 @@ function vim.lsp.start(cfg, opts)
 
   local init_params = {
     processId = vim.fn.getpid(),
-    clientInfo = { name = 'ivim', version = '0.26.0' },
+    clientInfo = { name = 'ivim', version = '0.27.0' },
     rootPath = root_dir,
     rootUri = (root_dir and root_dir ~= '') and vim.uri_from_fname(root_dir) or vim.NIL,
     workspaceFolders = wfolders,
