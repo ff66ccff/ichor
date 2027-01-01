@@ -449,8 +449,8 @@ fn ve_cmp(s: str, pv: Vec[i64], host: fn(i64, i64) -> i64) -> i64 {
         return V.mk_int(if RX.vim_search(V.as_str(r), ls, 0, ic) == 1 { 0 } else { 1 })
     }
     if V.kind(l) == VK_STR && V.kind(r) == VK_STR {
-        let ls = if ic == 1 { U.str_lower(V.raw_str(l)) } else { V.raw_str(l) }
-        let rs = if ic == 1 { U.str_lower(V.raw_str(r)) } else { V.raw_str(r) }
+        let ls = if ic == 1 { U.utf8_casefold_prefix(V.raw_str(l)) } else { V.raw_str(l) }
+        let rs = if ic == 1 { U.utf8_casefold_prefix(V.raw_str(r)) } else { V.raw_str(r) }
         let cmp = vs_str_cmp(ls, rs)
         if str.eq(op, "==") == 1 { return V.mk_int(if cmp == 0 { 1 } else { 0 }) }
         if str.eq(op, "!=") == 1 { return V.mk_int(if cmp != 0 { 1 } else { 0 }) }
@@ -1005,7 +1005,7 @@ fn ve_atom(s: str, pv: Vec[i64], host: fn(i64, i64) -> i64) -> i64 {
     if c == 38 { // &opt, &l:opt, &g:opt
         var j = p + 1
         var sc: i64 = -1
-        if j + 2 <= n && str.eq(str.slice(s, j, j + 2), "l:") == 1 { sc = -1; j += 2 }
+        if j + 2 <= n && str.eq(str.slice(s, j, j + 2), "l:") == 1 { sc = -2; j += 2 }
         else if j + 2 <= n && str.eq(str.slice(s, j, j + 2), "g:") == 1 { sc = 0; j += 2 }
         let st = j
         while j < n && (is_vid_s(str.byte_at(s, j)) == 1 || (str.byte_at(s, j) >= 48 && str.byte_at(s, j) <= 57)) { j += 1 }
@@ -1077,6 +1077,33 @@ fn ve_atom(s: str, pv: Vec[i64], host: fn(i64, i64) -> i64) -> i64 {
         pv[0] = p
         let ns = str.slice(s, st, p)
         return if is_f == 1 { V.mk_float(pos.str_to_f64(ns)) } else { V.mk_int(str.to_i64(ns)) }
+    }
+    if c == 60 && p + 5 <= n && (str.eq(str.slice(s, p, p + 5), "<SNR>") == 1 || str.eq(str.slice(s, p, p + 5), "<SID>") == 1) {
+        let is_sid = str.eq(str.slice(s, p, p + 5), "<SID>")
+        var j = p + 5
+        while j < n && is_vid_c(str.byte_at(s, j)) == 1 { j += 1 }
+        let nm = if is_sid == 1 && ST.cur_sid() > 0 {
+            str.concat("<SNR>", str.concat(str.from_i64(ST.cur_sid()), str.concat("_", str.slice(s, p + 5, j))))
+        } else {
+            str.slice(s, p, j)
+        }
+        pv[0] = j
+        let p_lp = vs_skip_ws(s, j)
+        if p_lp < n && str.byte_at(s, p_lp) == 40 {
+            pv[0] = p_lp + 1
+            let args = V.mk_list()
+            var ja = vs_skip_ws(s, pv[0])
+            while ja < n && str.byte_at(s, ja) != 41 {
+                pv[0] = ja
+                V.tbl_push(args, ve_ternary(s, pv, host))
+                ja = vs_skip_ws(s, pv[0])
+                if ja < n && str.byte_at(s, ja) == 44 { ja = vs_skip_ws(s, ja + 1) } else { break }
+            }
+            if ja < n && str.byte_at(s, ja) == 41 { pv[0] = ja + 1 }
+            if g_vs_eval_skip != 0 { return V.mk_int(0) }
+            return invoke_vim_fn(nm, args, host)
+        }
+        return V.mk_int(0)
     }
     if is_vid_s(c) == 1 {
         var nm_sb = StringBuilder.with_capacity(24)
@@ -1675,7 +1702,7 @@ pub fn invoke_vim_fn(name: str, args: i64, host: fn(i64, i64) -> i64) -> i64 {
     }
     if str.eq(name, "feedkeys") == 1 {
         let keys = V.as_str(V.tbl_get_i(args, 1))
-        let m = V.as_str(V.tbl_get_i(args, 2))
+        let m = if V.tbl_len(args) >= 2 && V.kind(V.tbl_get_i(args, 2)) == VK_STR { V.raw_str(V.tbl_get_i(args, 2)) } else { "" }
         let remap = if str.contains(m, "n") == 1 { 0 } else { 1 }
         feed_via_host(keys, remap, host)
         return V.mk_int(0)
@@ -2090,6 +2117,18 @@ pub fn invoke_vim_fn(name: str, args: i64, host: fn(i64, i64) -> i64) -> i64 {
                     else { LUA.call_val(expr_v, ca, host) }
                 } else { eval_expr(V.as_str(expr_v), host) }
                 if is_fe == 0 {
+                    if ST.is_buf_vars_dict(tgt) == 1 && str.eq(k_s, "changedtick") == 1 {
+                        if is_filt == 1 && V.is_truthy_vim(rv) == 0 {
+                            V.tbl_set_s(gv, "key", prev_key); V.tbl_set_s(gv, "val", prev_val)
+                            ST.emit_fn_err("E795: Cannot delete variable filter() argument")
+                            return V.mk_int(0)
+                        }
+                        if is_filt == 0 {
+                            V.tbl_set_s(gv, "key", prev_key); V.tbl_set_s(gv, "val", prev_val)
+                            ST.emit_fn_err("E742: Cannot change value of map() argument")
+                            return V.mk_int(0)
+                        }
+                    }
                     if is_filt == 1 {
                         if V.is_truthy_vim(rv) == 0 { V.tbl_set_s(tgt, k_s, VID_NIL) }
                     } else {
@@ -2220,6 +2259,9 @@ pub fn invoke_vim_fn(name: str, args: i64, host: fn(i64, i64) -> i64) -> i64 {
             if LUA.has_err() == 0 && V.kind(res) == VK_TABLE { return res }
             LUA.clear_err()
         }
+    }
+    if str.eq(name, "foldclosed") == 1 || str.eq(name, "foldclosedend") == 1 || str.eq(name, "foldlevel") == 1 {
+        ensure_fold_expr(ST.cur_buf(), host)
     }
     AC.call_builtin_fn(name, args)
 }
@@ -2381,6 +2423,38 @@ fn feed_via_host(keys: str, remap: i64, host: fn(i64, i64) -> i64) {
 // ===========================================================================
 // Expand inline `|` command separators (e.g. `if cond | break | endif`) while preserving
 // `:lua`, `:s`, `:g`, `:v`, `:echo`, `:normal`, `:map`, `:au`, `:com`, strings, and `||`.
+fn parse_let_heredoc_marker(rest: str) -> str {
+    var s = AC.trim_ws(rest)
+    var guard: i64 = 0
+    while guard < 4 && str.len(s) > 0 {
+        let w = first_word(s)
+        if str.eq(w, "trim") == 1 || str.eq(w, "eval") == 1 {
+            s = AC.trim_ws(after_word(s))
+            guard += 1
+        } else { break }
+    }
+    let m = first_word(s)
+    if str.len(m) > 0 { m } else { "." }
+}
+
+fn find_let_heredoc_op(s: str) -> i64 {
+    let n = str.len(s)
+    var i: i64 = 0
+    var q: i64 = 0
+    while i + 2 < n {
+        let c = str.byte_at(s, i)
+        if q != 0 {
+            if c == 92 && q == 34 && i + 1 < n { i += 2; continue }
+            if c == q { q = 0 }
+            i += 1; continue
+        }
+        if c == 34 || c == 39 { q = c; i += 1; continue }
+        if c == 61 && str.byte_at(s, i + 1) == 60 && str.byte_at(s, i + 2) == 60 { return i }
+        i += 1
+    }
+    return -1
+}
+
 fn expand_bar_lines(raw_lines: i64) -> i64 {
     let out = V.mk_list()
     var in_heredoc: i64 = 0
@@ -2404,6 +2478,15 @@ fn expand_bar_lines(raw_lines: i64) -> i64 {
             in_heredoc = 1
             V.tbl_push(out, V.mk_str(ln))
             i += 1; continue
+        }
+        if (str.eq(w, "let") == 1 || str.eq(w, "le") == 1 || str.eq(w, "const") == 1) && str.contains(rest, "=<<") == 1 {
+            let hp = find_let_heredoc_op(rest)
+            if hp > 0 {
+                hd_end = parse_let_heredoc_marker(str.slice(rest, hp + 3, str.len(rest)))
+                in_heredoc = 1
+                V.tbl_push(out, V.mk_str(ln))
+                i += 1; continue
+            }
         }
         let is_sub_delim = if str.len(cl) >= 2 && str.byte_at(cl, 0) == 115 && is_vid_s(str.byte_at(cl, 1)) == 0 && str.byte_at(cl, 1) != 32 && str.byte_at(cl, 1) != 9 { 1 } else { 0 }
         // Skip splitting lines that take raw command bodies or comments
@@ -2460,7 +2543,30 @@ pub fn exec_cmdline_command(cmd: str, host: fn(i64, i64) -> i64) -> i64 {
 pub fn exec_ex_command(cmd: str, host: fn(i64, i64) -> i64) -> i64 {
     init()
     if str.contains(cmd, "\n") == 1 {
-        return exec_ex_script(cmd, host)
+        // Only split into multi-line script if a newline occurs OUTSIDE single/double-quoted strings!
+        var has_unquoted_nl: i64 = 0
+        var qi: i64 = 0
+        var qmode: i64 = 0
+        let clen_q = str.len(cmd)
+        while qi < clen_q {
+            let qc = str.byte_at(cmd, qi)
+            if qmode == 0 {
+                if qc == 10 { has_unquoted_nl = 1; break }
+                else if qc == 39 { qmode = 1 }
+                else if qc == 34 { qmode = 2 }
+            } else if qmode == 1 {
+                if qc == 39 {
+                    if qi + 1 < clen_q && str.byte_at(cmd, qi + 1) == 39 { qi += 1 } else { qmode = 0 }
+                }
+            } else {
+                if qc == 92 && qi + 1 < clen_q { qi += 1 }
+                else if qc == 34 { qmode = 0 }
+            }
+            qi += 1
+        }
+        if has_unquoted_nl == 1 {
+            return exec_ex_script(cmd, host)
+        }
     }
     let clean = strip_leading_colon(AC.trim_ws(cmd))
     let w0 = first_word(clean)
@@ -2502,13 +2608,13 @@ fn join_vim_continuations(raw_lines: i64) -> i64 {
             i += 1
             continue
         }
-        // Detect heredoc start (:lua << EOF, :python3 << END, etc.)
+        // Detect heredoc start (:lua << EOF, :let x =<< trim END, :python3 << END, etc.)
         if str.contains(ln, "<<") == 1 {
             var hi: i64 = 0
             while hi + 1 < str.len(ln) {
                 if str.byte_at(ln, hi) == 60 && str.byte_at(ln, hi + 1) == 60 {
                     let rest = AC.trim_ws(str.slice(ln, hi + 2, str.len(ln)))
-                    let m = first_word(rest)
+                    let m = if hi > 0 && str.byte_at(ln, hi - 1) == 61 { parse_let_heredoc_marker(rest) } else { first_word(rest) }
                     if str.len(m) > 0 && str.eq(m, "eval") == 0 { in_here = m }
                     break
                 }
@@ -2566,10 +2672,29 @@ pub fn exec_ex_script(script: str, host: fn(i64, i64) -> i64) -> i64 {
 
 fn find_matching_end(lines: i64, start_i: i64, end_i: i64, open_kw: str, close_kw: str) -> i64 {
     var depth: i64 = 1
+    var in_here = ""
     var i = start_i
     while i <= end_i {
-        let t = strip_leading_colon(AC.trim_ws(V.as_str(V.tbl_get_i(lines, i))))
+        let raw_t = AC.trim_ws(V.as_str(V.tbl_get_i(lines, i)))
+        if str.len(in_here) > 0 {
+            if str.eq(raw_t, in_here) == 1 { in_here = "" }
+            i += 1; continue
+        }
+        let t = strip_leading_colon(raw_t)
         let w = first_word(t)
+        let rw = AC.trim_ws(after_word(t))
+        if (str.eq(w, "let") == 1 || str.eq(w, "le") == 1 || str.eq(w, "const") == 1) && str.contains(rw, "=<<") == 1 {
+            let hp = find_let_heredoc_op(rw)
+            if hp > 0 {
+                in_here = parse_let_heredoc_marker(str.slice(rw, hp + 3, str.len(rw)))
+                i += 1; continue
+            }
+        }
+        if (str.eq(w, "lua") == 1 || str.eq(w, "lu") == 1) && str.starts_with(rw, "<<") == 1 {
+            let m = AC.trim_ws(str.slice(rw, 2, str.len(rw)))
+            in_here = if str.len(m) > 0 { m } else { "." }
+            i += 1; continue
+        }
         if str.eq(w, open_kw) == 1 || (str.eq(open_kw, "function") == 1 && (str.eq(w, "fu") == 1 || str.eq(w, "fu!") == 1 || str.eq(w, "fun") == 1 || str.eq(w, "fun!") == 1 || str.eq(w, "func") == 1 || str.eq(w, "func!") == 1 || str.eq(w, "function!") == 1)) {
             depth += 1
         } else if str.eq(w, close_kw) == 1 || (str.eq(close_kw, "endif") == 1 && (str.eq(w, "en") == 1 || str.eq(w, "end") == 1 || str.eq(w, "endi") == 1)) ||
@@ -2643,13 +2768,16 @@ fn exec_lines_block(lines: i64, start_i: i64, end_i: i64, host: fn(i64, i64) -> 
         if str.len(ST.script_file()) > 0 && (str.len(ST.lua_loc_file()) == 0 || str.starts_with(ST.script_file(), "anonymous :source ") == 1 || str.eq(ST.script_file(), "nvim_exec2()") == 1) { ST.set_script_line(i) }
         let raw_ln = V.as_str(V.tbl_get_i(lines, i))
         var ln = AC.trim_ws(raw_ln)
-        // Line continuation (\ at start of next line)
-        while i + 1 <= end_i {
-            let nxt = AC.trim_ws(V.as_str(V.tbl_get_i(lines, i + 1)))
-            if str.len(nxt) > 0 && str.byte_at(nxt, 0) == 92 {
-                ln = str.concat(ln, str.slice(nxt, 1, str.len(nxt)))
-                i += 1
-            } else { break }
+        let is_hd_hdr = if str.contains(ln, "=<<") == 1 || str.contains(ln, " <<") == 1 { 1 } else { 0 }
+        // Line continuation (\ at start of next line; skip if starting a heredoc!)
+        if is_hd_hdr == 0 {
+            while i + 1 <= end_i {
+                let nxt = AC.trim_ws(V.as_str(V.tbl_get_i(lines, i + 1)))
+                if str.len(nxt) > 0 && str.byte_at(nxt, 0) == 92 {
+                    ln = str.concat(ln, str.slice(nxt, 1, str.len(nxt)))
+                    i += 1
+                } else { break }
+            }
         }
         let clean = strip_leading_colon(ln)
         if str.len(clean) == 0 || str.byte_at(clean, 0) == 34 { i += 1; continue }
@@ -2671,6 +2799,92 @@ fn exec_lines_block(lines: i64, start_i: i64, end_i: i64, host: fn(i64, i64) -> 
             ST.ex_ins_apply(ST.cur_buf(), ST.cur_win(), ei_kind, eir[0], eir[1], lv_ei)
             i += 1
             continue
+        }
+
+        // :let var =<< [trim] [eval] END heredoc list assignment
+        if (str.eq(w, "let") == 1 || str.eq(w, "le") == 1 || str.eq(w, "const") == 1) && str.contains(rest, "=<<") == 1 {
+            let hp = find_let_heredoc_op(rest)
+            if hp > 0 {
+                let lhs_hd = AC.trim_ws(str.slice(rest, 0, hp))
+                var opts_s = AC.trim_ws(str.slice(rest, hp + 3, str.len(rest)))
+                var hd_trim: i64 = 0
+                var hd_eval: i64 = 0
+                var hg: i64 = 0
+                while hg < 4 && str.len(opts_s) > 0 {
+                    let ow = first_word(opts_s)
+                    if str.eq(ow, "trim") == 1 { hd_trim = 1; opts_s = AC.trim_ws(after_word(opts_s)); hg += 1 }
+                    else if str.eq(ow, "eval") == 1 { hd_eval = 1; opts_s = AC.trim_ws(after_word(opts_s)); hg += 1 }
+                    else { break }
+                }
+                let fw_hd = first_word(opts_s)
+                let end_m = if str.len(fw_hd) > 0 { fw_hd } else { "." }
+                var raw_hd = StrVec.with_capacity(16)
+                var trim_ind = ""
+                i += 1
+                while i <= end_i {
+                    let ll = V.as_str(V.tbl_get_i(lines, i))
+                    if hd_trim == 1 {
+                        if str.eq(AC.trim_ws(ll), end_m) == 1 { break }
+                    } else {
+                        if str.eq(ll, end_m) == 1 { break }
+                    }
+                    raw_hd.push(ll)
+                    i += 1
+                }
+                // In trim mode, strip the minimum common leading whitespace across all non-empty lines
+                if hd_trim == 1 && raw_hd.len() > 0 {
+                    var min_ws: i64 = 999999
+                    var ri_w: i64 = 0
+                    while ri_w < raw_hd.len() {
+                        let rl_w = raw_hd.get(ri_w)
+                        if str.len(AC.trim_ws(rl_w)) > 0 {
+                            var k_w: i64 = 0
+                            while k_w < str.len(rl_w) && (str.byte_at(rl_w, k_w) == 32 || str.byte_at(rl_w, k_w) == 9) { k_w += 1 }
+                            if k_w < min_ws { min_ws = k_w; trim_ind = str.slice(rl_w, 0, k_w) }
+                        }
+                        ri_w += 1
+                    }
+                }
+                let out_lst = V.mk_list()
+                var ri_h: i64 = 0
+                while ri_h < raw_hd.len() {
+                    var rl_h = raw_hd.get(ri_h)
+                    if hd_trim == 1 && str.len(trim_ind) > 0 && str.starts_with(rl_h, trim_ind) == 1 {
+                        rl_h = str.slice(rl_h, str.len(trim_ind), str.len(rl_h))
+                    } else if hd_trim == 1 && str.len(AC.trim_ws(rl_h)) == 0 {
+                        rl_h = ""
+                    }
+                    if hd_eval == 1 && str.contains(rl_h, "{") == 1 {
+                        var esb = StringBuilder.with_capacity(str.len(rl_h) + 16)
+                        var ei_h: i64 = 0
+                        let rlen = str.len(rl_h)
+                        while ei_h < rlen {
+                            let ch_h = str.byte_at(rl_h, ei_h)
+                            if ch_h == 123 && ei_h + 1 < rlen && str.byte_at(rl_h, ei_h + 1) == 123 { esb.push_byte(123); ei_h += 2; continue }
+                            if ch_h == 125 && ei_h + 1 < rlen && str.byte_at(rl_h, ei_h + 1) == 125 { esb.push_byte(125); ei_h += 2; continue }
+                            if ch_h == 123 {
+                                var ej_h = ei_h + 1; var dep_h: i64 = 1
+                                while ej_h < rlen && dep_h > 0 {
+                                    let cc_h = str.byte_at(rl_h, ej_h)
+                                    if cc_h == 123 { dep_h += 1 } else if cc_h == 125 { dep_h -= 1 }
+                                    if dep_h > 0 { ej_h += 1 }
+                                }
+                                if dep_h == 0 {
+                                    let ev_h = eval_expr(str.slice(rl_h, ei_h + 1, ej_h), host)
+                                    esb.push_str(V.as_str(ev_h))
+                                    ei_h = ej_h + 1; continue
+                                }
+                            }
+                            esb.push_byte(ch_h); ei_h += 1
+                        }
+                        rl_h = esb.finish()
+                    }
+                    V.tbl_push(out_lst, V.mk_str(rl_h))
+                    ri_h += 1
+                }
+                set_scope_var(lhs_hd, out_lst)
+                i += 1; continue
+            }
         }
 
         // :lua << EOF heredoc
@@ -2775,7 +2989,18 @@ fn exec_lines_block(lines: i64, start_i: i64, end_i: i64, host: fn(i64, i64) -> 
                             di += 1
                         }
                     } else {
-                        set_scope_var(vnm, elem)
+                        if str.len(vnm) > 1 && str.byte_at(vnm, 0) == 38 {
+                            let onm = str.slice(vnm, 1, str.len(vnm))
+                            if str.starts_with(onm, "g:") == 1 {
+                                let _ = ST.set_option_val_ex(str.slice(onm, 2, str.len(onm)), elem, 0, 0, "set", 0)
+                            } else if str.starts_with(onm, "l:") == 1 {
+                                let _ = ST.set_option_val_ex(str.slice(onm, 2, str.len(onm)), elem, -1, 0, "set", 1)
+                            } else {
+                                let _ = ST.set_option_val_ex(onm, elem, -1, 0, "set", 0)
+                            }
+                        } else {
+                            set_scope_var(vnm, elem)
+                        }
                     }
                     exec_lines_block(lines, i + 1, end_idx - 1, host)
                     if g_vs_ret_flag == 1 || g_vs_throw_flag == 1 { break }
@@ -3031,16 +3256,21 @@ fn maybe_autochdir(host: fn(i64, i64) -> i64) {
     let rp = pos.realpath(pdir)
     let td = if str.len(rp) > 0 { rp } else { ST.normalize_path(pdir) }
     let old_eff = ST.effective_cwd()
-    if pos.stat_kind(td) == 2 && str.eq(td, old_eff) == 0 {
-        ST.fire_dir_changed_pre("window", "auto", td, 0)
-        if ST.au_ev_count() > 0 { let _ = host(HB_FLUSH_AU, V.mk_list()) }
-        if str.len(ST.win_get_dir(ST.cur_win())) == 0 && str.len(ST.tab_get_dir(ST.cur_tab())) == 0 {
-            let _ = ST.set_cwd_raw(td)
+    if pos.stat_kind(td) == 2 {
+        if str.eq(td, old_eff) == 0 {
+            ST.fire_dir_changed_pre("window", "auto", td, 0)
+            if ST.au_ev_count() > 0 { let _ = host(HB_FLUSH_AU, V.mk_list()) }
+            if str.len(ST.win_get_dir(ST.cur_win())) == 0 && str.len(ST.tab_get_dir(ST.cur_tab())) == 0 {
+                let _ = ST.set_cwd_raw(td)
+            } else {
+                ST.win_set_dir(ST.cur_win(), td)
+            }
+            ST.set_cwd_is_acd(1)
+            ST.fire_dir_changed_ex("window", "auto", td, 0)
+            if ST.au_ev_count() > 0 { let _ = host(HB_FLUSH_AU, V.mk_list()) }
         } else {
-            ST.win_set_dir(ST.cur_win(), td)
+            ST.set_cwd_is_acd(1)
         }
-        ST.fire_dir_changed_ex("window", "auto", td, 0)
-        if ST.au_ev_count() > 0 { let _ = host(HB_FLUSH_AU, V.mk_list()) }
     }
 }
 
@@ -3734,12 +3964,33 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
             var sb = StringBuilder.with_capacity(128)
             var r = r1; while r <= r2 { sb.push_str(ST.buf_get_line(b, r - 1)); sb.push_byte(10); r += 1 }
             let cap = pos.exec_capture(sh, sb.finish())
-            let out_s = cap.get(1)
+            var out_s = cap.get(1)
+            let bnm_f = ST.buf_get_name(b)
+            if ST.is_noautocmd() == 0 && mod_noa == 0 && ST.has_autocmd_for("FilterReadPre") == 1 && V.as_bool_i64(ST.get_option_val("shelltemp", 0, 0)) == 1 {
+                let tmpf = str.concat("/tmp/ivim_flt_", str.concat(str.from_i64(pos.getpid()), ".tmp"))
+                let _ = fs.write_text(tmpf, out_s)
+                let fa = V.mk_list()
+                V.tbl_set_i(fa, 1, V.mk_str(str.concat("FilterReadPre ", bnm_f)))
+                V.tbl_set_i(fa, 2, V.mk_int(b))
+                V.tbl_set_i(fa, 3, V.mk_str(tmpf))
+                let _ = host(HB_DOAUTOCMD, fa)
+                if pos.stat_kind(tmpf) == 1 { out_s = fs.read_text(tmpf) }
+                let _ = pos.unlink(tmpf)
+            }
             let lv = ST.split_str_lines(out_s)
             if str.len(out_s) > 0 && str.byte_at(out_s, str.len(out_s) - 1) == 10 { let _ = V.tbl_remove_at(lv, V.tbl_len(lv)) }
             ST.set_in_filter(1)
             let _ = ST.buf_set_lines(b, r1 - 1, r2, lv, 1)
             ST.set_in_filter(0)
+            let n_ins_f = V.tbl_len(lv)
+            let _ = ST.buf_set_mark(b, "[", r1, 0)
+            let _ = ST.buf_set_mark(b, "]", if n_ins_f > 0 { r1 + n_ins_f - 1 } else { r1 }, 0)
+            if ST.is_noautocmd() == 0 && mod_noa == 0 && ST.has_autocmd_for("FilterReadPost") == 1 {
+                let fp = V.mk_list()
+                V.tbl_set_i(fp, 1, V.mk_str(str.concat("FilterReadPost ", bnm_f)))
+                V.tbl_set_i(fp, 2, V.mk_int(b))
+                let _ = host(HB_DOAUTOCMD, fp)
+            }
         } else {
             let cap = pos.exec_capture(sh, "")
             V.tbl_set_s(ST.vars_v(), "shell_error", V.mk_int(str.to_i64(cap.get(0))))
@@ -4283,7 +4534,7 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
         var flag_g: i64 = 0
         var flag_j: i64 = 0
         let dch = str.byte_at(a_s, 0)
-        if (dch < 65 || dch > 90) && (dch < 97 || dch > 122) && (dch < 48 || dch > 57) && dch != 95 {
+        if dch < 128 && (dch < 65 || dch > 90) && (dch < 97 || dch > 122) && (dch < 48 || dch > 57) && dch != 95 {
             var pi: i64 = 1
             while pi < str.len(a_s) {
                 if str.byte_at(a_s, pi) == 92 && pi + 1 < str.len(a_s) { pi += 2 }
@@ -4300,12 +4551,15 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
             }
             rest = AC.trim_ws(str.slice(a_s, fi, str.len(a_s)))
         } else {
-            pat = first_word(a_s)
-            rest = AC.trim_ws(after_word(a_s))
+            var pi_w: i64 = 0
+            while pi_w < str.len(a_s) && str.byte_at(a_s, pi_w) != 32 && str.byte_at(a_s, pi_w) != 9 { pi_w += 1 }
+            pat = str.slice(a_s, 0, pi_w)
+            rest = AC.trim_ws(str.slice(a_s, pi_w, str.len(a_s)))
         }
         if str.len(pat) == 0 { pat = ST.last_search() }
         if str.len(pat) == 0 { ST.set_err("E35: No previous regular expression"); return 1 }
         ST.set_last_search(pat, 1)
+        ST.set_hlsearch_active(0)
         let fparts = AC.split_str_by_byte(rest, 32)
         let qf_items = V.mk_list()
         var fi2: i64 = 1
@@ -4348,7 +4602,8 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
             let _ = AC.call_builtin_fn("setqflist", qa)
         }
         if V.tbl_len(qf_items) == 0 {
-            ST.set_err(str.concat("E480: No match: ", pat))
+            let full_vg = if str.eq(cname, "vim") == 1 { "vimgrep" } else if str.eq(cname, "lvim") == 1 { "lvimgrep" } else { cname }
+            ST.set_err(str.concat("Vim(", str.concat(full_vg, str.concat("):E480: No match: ", pat))))
             return 1
         }
         if flag_j == 0 {
@@ -4368,8 +4623,55 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
        str.eq(cname, "tag") == 1 || str.eq(cname, "ta") == 1 {
         let tnm = AC.trim_ws(arg)
         if str.len(tnm) == 0 { ST.set_err("E73: Tag stack empty"); return 1 }
-        ST.set_err(str.concat("E426: Tag not found: ", tnm))
-        return 1
+        let tlist = AC.taglist_search(tnm, 1)
+        if V.tbl_len(tlist) == 0 {
+            ST.set_err(str.concat("E426: Tag not found: ", tnm))
+            return 1
+        }
+        let hit = V.tbl_get_i(tlist, 1)
+        let tfp = V.as_str(V.tbl_get_s(hit, "filename"))
+        let tcmd = V.as_str(V.tbl_get_s(hit, "cmd"))
+        // Check if target file resolves via realpath to the current buffer (avoids symlink E325/reopen!)
+        let cur_nm = ST.buf_get_name(b)
+        let rp_cur = if str.len(cur_nm) > 0 { pos.realpath(cur_nm) } else { "" }
+        let rp_tgt = if str.len(tfp) > 0 { pos.realpath(tfp) } else { "" }
+        let same_f = if str.len(rp_cur) > 0 && str.len(rp_tgt) > 0 && str.eq(rp_cur, rp_tgt) == 1 { 1 }
+                     else if str.len(tfp) > 0 && ST.buf_find_exact(tfp) == b { 1 } else { 0 }
+        if same_f == 0 && str.len(tfp) > 0 {
+            let ea = V.mk_list(); V.tbl_set_i(ea, 1, V.mk_str(tfp)); V.tbl_set_i(ea, 2, V.mk_int(bang))
+            let _ = host(HB_EDIT_FILE, ea)
+        }
+        let tw_t = ST.cur_win(); let tb_t = ST.cur_buf()
+        if str.len(tcmd) > 0 {
+            let c0_t = str.byte_at(tcmd, 0)
+            if c0_t >= 48 && c0_t <= 57 {
+                let lno = str.to_i64(tcmd)
+                if lno >= 1 { let _ = ST.win_set_cursor(tw_t, lno, 0) }
+            } else if c0_t == 47 || c0_t == 63 {
+                // Search command /^pattern$/ or ?pattern?
+                var pe = str.len(tcmd)
+                if pe > 1 && str.byte_at(tcmd, pe - 1) == c0_t { pe -= 1 }
+                var pat_t = str.slice(tcmd, 1, pe)
+                let anchored_s = if str.starts_with(pat_t, "^") == 1 { 1 } else { 0 }
+                if anchored_s == 1 { pat_t = str.slice(pat_t, 1, str.len(pat_t)) }
+                let anchored_e = if str.len(pat_t) > 0 && str.byte_at(pat_t, str.len(pat_t) - 1) == 36 { 1 } else { 0 }
+                if anchored_e == 1 { pat_t = str.slice(pat_t, 0, str.len(pat_t) - 1) }
+                let nl_t = ST.buf_line_count(tb_t)
+                var li_t: i64 = 0
+                while li_t < nl_t {
+                    let lstr = ST.buf_get_line(tb_t, li_t)
+                    let ok_m = if anchored_s == 1 && anchored_e == 1 { str.eq(lstr, pat_t) }
+                               else if anchored_s == 1 { str.starts_with(lstr, pat_t) }
+                               else { str.contains(lstr, pat_t) }
+                    if ok_m == 1 {
+                        let _ = ST.win_set_cursor(tw_t, li_t + 1, 0)
+                        break
+                    }
+                    li_t += 1
+                }
+            }
+        }
+        return 0
     }
     if str.eq(cname, "echo") == 1 || str.eq(cname, "ec") == 1 || str.eq(cname, "echomsg") == 1 || str.eq(cname, "echom") == 1 ||
        str.eq(cname, "echon") == 1 || str.eq(cname, "echoerr") == 1 {
@@ -4465,11 +4767,13 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
 
     // --- Line Editing (:d, :y, :pu, :j, :sort, :normal, :undo, :redo, :m, :t/:copy) ---
     if str.eq(cname, "d") == 1 || str.eq(cname, "delete") == 1 || str.eq(cname, "del") == 1 {
+        let dr1 = if r1 < 1 { 1 } else { r1 }
+        let dr2 = if r2 < dr1 { dr1 } else { r2 }
         let lv_d = V.mk_list()
-        var r = r1; while r <= r2 { V.tbl_push(lv_d, V.mk_str(ST.buf_nul_to_nl(ST.buf_get_line(b, r - 1)))); r += 1 }
+        var r = dr1; while r <= dr2 { V.tbl_push(lv_d, V.mk_str(ST.buf_nul_to_nl(ST.buf_get_line(b, r - 1)))); r += 1 }
         let dreg = if str.len(arg) > 0 && str.byte_at(arg, 0) != 32 { str.slice(arg, 0, 1) } else { "" }
         if str.eq(dreg, "_") == 0 { ST.reg_record_delete_list(dreg, lv_d, 1, 0) }
-        let _ = ST.buf_set_lines(b, r1 - 1, r2, V.mk_list(), 1)
+        let _ = ST.buf_set_lines(b, dr1 - 1, dr2, V.mk_list(), 1)
         if str.eq(dreg, "_") == 0 && ST.in_textyankpost() == 0 && ST.is_noautocmd() == 0 && mod_noa == 0 && ST.has_autocmd_for("TextYankPost") == 1 {
             ST.set_in_textyankpost(1)
             let prev_vev_d = V.tbl_get_s(ST.vars_v(), "event")
@@ -4849,9 +5153,11 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
                 }
                 if same_t == 1 && bang == 1 {
                     let _ = ST.buf_load_file(b, edit_tgt)
+                    do_modelines_for_buf(b)
                 } else {
                     let ea = V.mk_list(); V.tbl_set_i(ea, 1, V.mk_str(edit_tgt))
                     let _ = host(HB_EDIT_FILE, ea)
+                    do_modelines_for_buf(ST.cur_buf())
                     if bang == 1 && ST.cur_buf() != b { abandon_buf_if_unshown(b) }
                 }
             }
@@ -4867,7 +5173,18 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
                 }
             }
         } else if str.len(ST.buf_get_name(b)) > 0 && str.eq(V.as_str(ST.get_option_val("buftype", 1, b)), "terminal") == 0 {
-            if bang == 0 && ST.buf_is_modified(b) == 1 && is_nowrite_buftype(b) == 0 {
+            if bang == 0 && g_arglist.len() > 1 && g_arg_idx < g_arglist.len() - 1 {
+            let rem_a = g_arglist.len() - 1 - g_arg_idx
+            if mod_confirm == 1 {
+                ST.set_confirm_quit(rem_a, ":confirm quit")
+                return 0
+            }
+            let ce173 = str.concat("E173: ", str.concat(str.from_i64(rem_a), if rem_a == 1 { " more file to edit" } else { " more files to edit" }))
+            let em173 = str.concat("Vim(quit):", ce173)
+            ST.set_err(em173); ST.set_errmsg_var(ce173); ST.emit_msg(em173, 1)
+            return 1
+        }
+        if bang == 0 && ST.buf_is_modified(b) == 1 && is_nowrite_buftype(b) == 0 {
                 let em = "E37: No write since last change (add ! to override)"
                 ST.set_err(em); ST.emit_msg(em, 1)
                 V.tbl_set_s(ST.vars_v(), "cmdarg", prev_ca)
@@ -4883,8 +5200,22 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
         return if str.len(ST.last_err()) > 0 { 1 } else { 0 }
     }
     if str.eq(cname, "enew") == 1 || str.eq(cname, "ene") == 1 {
+        let cur_m_en = ST.get_mode()
+        if str.eq(cur_m_en, "v") == 1 || str.eq(cur_m_en, "V") == 1 || str.eq(cur_m_en, "s") == 1 || str.eq(cur_m_en, "S") == 1 || (str.len(cur_m_en) == 1 && (str.byte_at(cur_m_en, 0) == 22 || str.byte_at(cur_m_en, 0) == 19)) {
+            ST.set_mode("n")
+        }
         let bt_enew = V.as_str(ST.get_option_val("buftype", 1, b))
         let no_wr_enew = if str.eq(bt_enew, "nofile") == 1 || str.eq(bt_enew, "nowrite") == 1 || str.eq(bt_enew, "terminal") == 1 || str.eq(bt_enew, "prompt") == 1 || str.eq(bt_enew, "quickfix") == 1 || str.eq(bt_enew, "help") == 1 { 1 } else { 0 }
+        if mod_confirm == 1 && bang == 0 && ST.buf_is_modified(b) == 1 && no_wr_enew == 0 {
+            let bnm_c = ST.buf_get_name(b)
+            let save_tgt = if str.len(bnm_c) > 0 { bnm_c } else { "Untitled" }
+            if pos.stat_kind(save_tgt) == 2 {
+                let ce_u = str.concat("E502: \"", str.concat(save_tgt, "\" is a directory"))
+                let em_u = str.concat("Vim(enew):", ce_u)
+                ST.set_err(em_u); ST.set_errmsg_var(ce_u); ST.emit_msg(em_u, 1)
+                return 1
+            }
+        }
         if bang == 0 && ST.buf_is_modified(b) == 1 && no_wr_enew == 0 && V.as_bool_i64(ST.get_option_val("hidden", 0, 0)) == 0 && ST.mod_hide() == 0 {
             let em = "E37: No write since last change (add ! to override)"
             ST.set_err(em); ST.emit_msg(em, 1); return 1
@@ -4904,6 +5235,7 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
             is_append = 1
             w_arg = AC.trim_ws(str.slice(w_arg, 2, str.len(w_arg)))
         }
+        let had_name_w = if str.len(ST.buf_get_name(b)) > 0 { 1 } else { 0 }
         let target_p = OPT.expand_env_tilde(unescape_set_val(w_arg))
         let lcnt = ST.buf_line_count(b)
         let is_partial = if has_range == 1 && (r1 > 1 || r2 < lcnt || (str.len(target_p) > 0 && str.len(ST.buf_get_name(b)) == 0)) { 1 } else { 0 }
@@ -4938,10 +5270,19 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
             if str.len(eff_p) == 0 { ST.set_err("E32: No file name"); return 1 }
             let sr1 = if has_range == 1 { r1 } else { 1 }
             let sr2 = if has_range == 1 { r2 } else { lcnt }
-            let add_eol_w = if V.as_bool_i64(ST.get_option_val("eol", 1, b)) == 1 || V.as_bool_i64(ST.get_option_val("fixeol", 1, b)) == 1 { 1 } else { 0 }
+            let _ = ST.buf_set_mark(b, "[", sr1, 0)
+            let _ = ST.buf_set_mark(b, "]", sr2, 0)
+            if ST.is_noautocmd() == 0 && mod_noa == 0 {
+                let pre_ev = if is_append == 1 { "FileAppendPre" } else { "FileWritePre" }
+                let pa = V.mk_list(); V.tbl_set_i(pa, 1, V.mk_str(str.concat(pre_ev, str.concat(" ", eff_p))))
+                let _ = host(HB_DOAUTOCMD, pa)
+            }
+            let lcnt_now = ST.buf_line_count(b)
+            let is_bin_w = V.as_bool_i64(ST.get_option_val("binary", 1, b))
+            let add_eol_w = if V.as_bool_i64(ST.get_option_val("eol", 1, b)) == 1 || (is_bin_w == 0 && V.as_bool_i64(ST.get_option_val("fixeol", 1, b)) == 1) { 1 } else { 0 }
             var sb = StringBuilder.with_capacity(256)
             var li = sr1
-            while li <= sr2 && li <= lcnt {
+            while li <= sr2 && li <= lcnt_now {
                 sb.push_str(ST.buf_get_line(b, li - 1))
                 if li < sr2 || add_eol_w == 1 { sb.push_byte(10) }
                 li += 1
@@ -4950,7 +5291,14 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
             if is_append == 1 && pos.stat_kind(eff_p) == 1 {
                 content = str.concat(fs.read_text(eff_p), content)
             }
-            if fs.write_text(eff_p, content) == 1 { return 0 }
+            if fs.write_text(eff_p, content) == 1 {
+                if ST.is_noautocmd() == 0 && mod_noa == 0 {
+                    let post_ev = if is_append == 1 { "FileAppendPost" } else { "FileWritePost" }
+                    let pa2 = V.mk_list(); V.tbl_set_i(pa2, 1, V.mk_str(str.concat(post_ev, str.concat(" ", eff_p))))
+                    let _ = host(HB_DOAUTOCMD, pa2)
+                }
+                return 0
+            }
             return 1
         }
         if str.len(eff_p) > 0 {
@@ -4968,6 +5316,9 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
             if str.len(eff_p) > 0 {
                 let post_a = V.mk_list(); V.tbl_set_i(post_a, 1, V.mk_str(str.concat("BufWritePost ", eff_p)))
                 let _ = host(HB_DOAUTOCMD, post_a)
+            }
+            if had_name_w == 0 && str.len(ST.buf_get_name(b)) > 0 {
+                maybe_autochdir(host)
             }
             return 0
         }
@@ -4995,6 +5346,19 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
         ST.set_running(0); return 0
     }
     if str.eq(cname, "q") == 1 || str.eq(cname, "quit") == 1 {
+        let cur_m_q = ST.get_mode()
+        if str.eq(cur_m_q, "v") == 1 || str.eq(cur_m_q, "V") == 1 || str.eq(cur_m_q, "s") == 1 || str.eq(cur_m_q, "S") == 1 || (str.len(cur_m_q) == 1 && (str.byte_at(cur_m_q, 0) == 22 || str.byte_at(cur_m_q, 0) == 19)) {
+            ST.set_mode("n")
+            if ST.is_noautocmd() == 0 && mod_noa == 0 {
+                let mc_ev = V.mk_empty_dict()
+                V.tbl_set_s(mc_ev, "old_mode", V.mk_str(cur_m_q))
+                V.tbl_set_s(mc_ev, "new_mode", V.mk_str("n"))
+                V.tbl_set_s(ST.vars_v(), "event", mc_ev)
+                let hamc = V.mk_list(); V.tbl_set_i(hamc, 1, V.mk_str(str.concat("ModeChanged ", str.concat(cur_m_q, ":n"))))
+                let _ = host(HB_DOAUTOCMD, hamc)
+            }
+            if ST.win_is_valid(w) == 0 { return 0 }
+        }
         let is_last_win = if ST.win_is_float(w) == 0 && ST.tab_normal_win_count(ST.cur_tab()) <= 1 && ST.tab_order_len() <= 1 { 1 } else { 0 }
         if is_last_win == 0 {
             if can_abandon_buf(b, bang) == 0 {
@@ -5021,6 +5385,17 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
                 if ST.au_ev_count() > 0 { let _ = host(HB_FLUSH_AU, V.mk_list()) }
             }
             return 0
+        }
+        if bang == 0 && g_arglist.len() > 1 && g_arg_idx < g_arglist.len() - 1 {
+            let rem_a = g_arglist.len() - 1 - g_arg_idx
+            if mod_confirm == 1 {
+                ST.set_confirm_quit(rem_a, ":confirm quit")
+                return 0
+            }
+            let ce173 = str.concat("E173: ", str.concat(str.from_i64(rem_a), if rem_a == 1 { " more file to edit" } else { " more files to edit" }))
+            let em173 = str.concat("Vim(quit):", ce173)
+            ST.set_err(em173); ST.set_errmsg_var(ce173); ST.emit_msg(em173, 1)
+            return 1
         }
         if bang == 0 && ST.buf_is_modified(b) == 1 && is_nowrite_buftype(b) == 0 {
             let em = "E37: No write since last change (add ! to override)"
@@ -5077,11 +5452,13 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
         var ca_v = StrVec.with_capacity(2)
         let clean_a = extract_cmdarg(arg, ca_v)
         var txt = ""
+        var read_p = ""
         if str.starts_with(clean_a, "!") == 1 {
             let cap = pos.exec_capture(str.slice(clean_a, 1, str.len(clean_a)), "")
             txt = cap.get(1)
         } else if str.len(clean_a) > 0 {
             let rp = OPT.expand_env_tilde(unescape_set_val(clean_a))
+            read_p = rp
             let ha_q = V.mk_list(); V.tbl_set_i(ha_q, 1, V.mk_str("FileReadCmd")); V.tbl_set_i(ha_q, 2, V.mk_str(rp)); V.tbl_set_i(ha_q, 3, V.mk_int(b))
             if V.as_int(host(HB_HAS_AU, ha_q)) == 1 {
                 let _ = ST.buf_set_mark(b, "[", r2, 0)
@@ -5093,11 +5470,32 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
                 V.tbl_set_s(ST.vars_v(), "cmdarg", prev_ca)
                 return if str.len(ST.last_err()) > 0 { 1 } else { 0 }
             }
+            if ST.is_noautocmd() == 0 && mod_noa == 0 && ST.has_autocmd_for("FileReadPre") == 1 {
+                let fa_pre = V.mk_list(); V.tbl_set_i(fa_pre, 1, V.mk_str(str.concat("FileReadPre ", rp)))
+                let _ = host(HB_DOAUTOCMD, fa_pre)
+            }
             if pos.stat_kind(rp) == 1 { txt = fs.read_text(rp) }
         }
         let lv = ST.split_str_lines(txt)
-        if str.len(txt) > 0 && str.byte_at(txt, str.len(txt) - 1) == 10 { let _ = V.tbl_remove_at(lv, V.tbl_len(lv)) }
+        let read_had_eol = if str.len(txt) > 0 && str.byte_at(txt, str.len(txt) - 1) == 10 { 1 } else { 0 }
+        if read_had_eol == 1 { let _ = V.tbl_remove_at(lv, V.tbl_len(lv)) }
+        else if str.len(read_p) > 0 && V.as_bool_i64(ST.get_option_val("binary", 1, b)) == 1 {
+            let _ = ST.set_option_val("eol", VID_FALSE, 1, b, "set")
+        }
         let _ = ST.buf_set_lines(b, r2, r2, lv, 1)
+        let n_read = V.tbl_len(lv)
+        if n_read > 0 {
+            let nl_r = ST.buf_line_count(b)
+            let nr_r = if r2 + 1 <= nl_r { r2 + 1 } else { nl_r }
+            let end_r = if r2 + n_read <= nl_r { r2 + n_read } else { nl_r }
+            let _ = ST.buf_set_mark(b, "[", nr_r, 0)
+            let _ = ST.buf_set_mark(b, "]", end_r, 0)
+            let _ = ST.win_set_cursor(w, nr_r, 0)
+        }
+        if str.len(read_p) > 0 && ST.is_noautocmd() == 0 && mod_noa == 0 && ST.has_autocmd_for("FileReadPost") == 1 {
+            let fa_post = V.mk_list(); V.tbl_set_i(fa_post, 1, V.mk_str(str.concat("FileReadPost ", read_p)))
+            let _ = host(HB_DOAUTOCMD, fa_post)
+        }
         return 0
     }
     if str.eq(cname, "cd") == 1 || str.eq(cname, "chdir") == 1 || str.eq(cname, "chd") == 1 {
@@ -5116,6 +5514,8 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
         if ST.set_cwd_raw(full) != 0 { ST.set_err(str.concat("E344: Can't find directory \"", str.concat(p, "\" in cdpath"))); return 1 }
         ST.win_set_dir(w, "")
         ST.tab_set_dir(ST.cur_tab(), "")
+        ST.set_cwd_is_acd(0)
+        ST.win_set_dir_acd(w, 0)
         let new_eff = ST.effective_cwd()
         if will_fire == 1 && str.eq(new_eff, old_eff) == 0 {
             ST.fire_dir_changed_ex("global", "global", new_eff, 0)
@@ -5144,6 +5544,7 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
         }
         if pos.stat_kind(td) != 2 { ST.set_err(str.concat("E344: Can't find directory \"", str.concat(p, "\" in cdpath"))); return 1 }
         ST.win_set_dir(w, td)
+        ST.set_cwd_is_acd(0)
         ST.sync_os_cwd_to_effective()
         let new_eff = ST.effective_cwd()
         if will_fire == 1 && str.eq(new_eff, old_eff) == 0 {
@@ -5174,6 +5575,7 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
         if pos.stat_kind(td) != 2 { ST.set_err(str.concat("E344: Can't find directory \"", str.concat(p, "\" in cdpath"))); return 1 }
         ST.tab_set_dir(ST.cur_tab(), td)
         ST.win_set_dir(w, "")
+        ST.set_cwd_is_acd(0)
         let new_eff = ST.effective_cwd()
         if will_fire == 1 && str.eq(new_eff, old_eff) == 0 {
             ST.fire_dir_changed_ex("tabpage", "tabpage", new_eff, 0)
@@ -5201,6 +5603,7 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
         }
         if pos.stat_kind(td) != 2 { ST.set_err(str.concat("E344: Can't find directory \"", str.concat(p, "\" in cdpath"))); return 1 }
         ST.buf_set_dir(b, td)
+        ST.set_cwd_is_acd(0)
         let new_eff = ST.effective_cwd()
         if will_fire == 1 && str.eq(new_eff, old_eff) == 0 {
             ST.fire_dir_changed_ex("buffer", "buffer", new_eff, 0)
@@ -5208,8 +5611,18 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
         }
         return 0
     }
-    if str.eq(cname, "pwd") == 1 { ST.emit_msg(ST.effective_cwd(), 0); return 0 }
-    if str.eq(cname, "b") == 1 || str.eq(cname, "buffer") == 1 {
+    if str.eq(cname, "pwd") == 1 {
+        let cwd_s = ST.effective_cwd()
+        let v_lvl = if mod_verb > 0 { mod_verb } else { V.as_int(ST.get_option_val("verbose", 0, 0)) }
+        if v_lvl > 0 {
+            let sc_s = ST.effective_cwd_scope()
+            ST.emit_msg(str.concat("[", str.concat(sc_s, str.concat("] ", cwd_s))), 0)
+        } else {
+            ST.emit_msg(cwd_s, 0)
+        }
+        return 0
+    }
+    if str.eq(cname, "b") == 1 || str.eq(cname, "bu") == 1 || str.eq(cname, "buf") == 1 || str.eq(cname, "buff") == 1 || str.eq(cname, "buffer") == 1 {
         var nb = b
         if str.len(arg) > 0 {
             if str.eq(arg, "#") == 1 { nb = ST.alt_buf() }
@@ -5227,7 +5640,7 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
         }
         return 0
     }
-    if str.eq(cname, "bfirst") == 1 || str.eq(cname, "bf") == 1 || str.eq(cname, "brewind") == 1 || str.eq(cname, "br") == 1 ||
+    if str.eq(cname, "bfirst") == 1 || str.eq(cname, "bf") == 1 || str.eq(cname, "brewind") == 1 || str.eq(cname, "br") == 1 || str.eq(cname, "brew") == 1 || str.eq(cname, "brewi") == 1 || str.eq(cname, "brewin") == 1 ||
        str.eq(cname, "blast") == 1 || str.eq(cname, "bl") == 1 {
         let is_last = if str.eq(cname, "blast") == 1 || str.eq(cname, "bl") == 1 { 1 } else { 0 }
         var target_b: i64 = 0
@@ -5506,7 +5919,10 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
         ST.noautocmd_inc()
         let nw = ST.win_split_tree_sized(vert, mod_scope, mod_after, 0, nb, 1, req_sz)
         ST.noautocmd_dec()
-        if need_load_sp == 1 { let _ = ST.buf_load_file(nb, OPT.expand_env_tilde(sp_arg)) }
+        if need_load_sp == 1 {
+            let _ = ST.buf_load_file(nb, OPT.expand_env_tilde(sp_arg))
+            do_modelines_for_buf(nb)
+        }
         if ST.noautocmd_active() == 0 && nw > 0 {
             let new_nm = ST.buf_get_name(nb)
             if created_new_b == 1 {
@@ -5901,7 +6317,15 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
     }
     if str.eq(cname, "file") == 1 || str.eq(cname, "f") == 1 {
         if str.len(arg) > 0 {
-            ST.buf_set_name(b, OPT.expand_env_tilde(arg))
+            let old_nm_f = ST.buf_get_name(b)
+            let new_nm_f = OPT.expand_env_tilde(arg)
+            if str.len(old_nm_f) > 0 && str.eq(old_nm_f, new_nm_f) == 0 {
+                // Neovim keeps the old filename as an unlisted buffer when :file renames a named buffer
+                let alt_ob = ST.buf_create(0, 0)
+                ST.buf_set_name(alt_ob, old_nm_f)
+                ST.buf_set_unloaded(alt_ob)
+            }
+            ST.buf_set_name(b, new_nm_f)
         } else {
             let nm = ST.buf_get_name(b)
             let disp = if str.len(nm) > 0 { nm } else { "[No Name]" }
@@ -6000,8 +6424,15 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
         }
         return 0
     }
-    if str.eq(cname, "next") == 1 || str.eq(cname, "n") == 1 || str.eq(cname, "previous") == 1 || str.eq(cname, "prev") == 1 || str.eq(cname, "Next") == 1 || str.eq(cname, "N") == 1 {
-        let dir = if str.eq(cname, "next") == 1 || str.eq(cname, "n") == 1 { 1 } else { -1 }
+    if str.eq(cname, "snext") == 1 || str.eq(cname, "sn") == 1 ||
+       str.eq(cname, "next") == 1 || str.eq(cname, "n") == 1 || str.eq(cname, "previous") == 1 || str.eq(cname, "prev") == 1 || str.eq(cname, "Next") == 1 || str.eq(cname, "N") == 1 {
+        let is_split_n = if str.eq(cname, "snext") == 1 || str.eq(cname, "sn") == 1 { 1 } else { 0 }
+        let dir = if is_split_n == 1 || str.eq(cname, "next") == 1 || str.eq(cname, "n") == 1 { 1 } else { -1 }
+        if is_split_n == 1 {
+            let nb_sn = ST.buf_create(1, 0)
+            let nw_sn = ST.win_split_tree(0, 0, 0, w, nb_sn, 0)
+            let _ = ST.set_cur_win(nw_sn)
+        }
         if dir == -1 {
             if g_arglist.len() <= 1 {
                 let fnm = if str.starts_with(cname, "N") == 1 { "Next" } else { "previous" }
@@ -6024,15 +6455,17 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
                 ti_n += 1
             }
             if g_arglist.len() > 0 {
-                let _ = open_arg_file(w, b, g_arglist.get(0), bang)
+                let _ = open_arg_file(ST.cur_win(), ST.cur_buf(), g_arglist.get(0), bang)
                 if ST.au_ev_count() > 0 { let _ = host(HB_FLUSH_AU, V.mk_list()) }
+                maybe_autochdir(host)
             }
         } else if g_arglist.len() > 0 {
             let ni = g_arg_idx + dir
             if ni >= 0 && ni < g_arglist.len() {
                 g_arg_idx = ni
-                let _ = open_arg_file(w, b, g_arglist.get(ni), bang)
+                let _ = open_arg_file(ST.cur_win(), ST.cur_buf(), g_arglist.get(ni), bang)
                 if ST.au_ev_count() > 0 { let _ = host(HB_FLUSH_AU, V.mk_list()) }
+                maybe_autochdir(host)
             } else {
                 ST.set_err(if dir > 0 { "E165: Cannot go beyond last file" } else { "E164: Cannot go before first file" })
                 return 1
@@ -6072,32 +6505,31 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
         }
         return 0
     }
-    if str.eq(cname, "lockvar") == 1 || str.eq(cname, "lockv") == 1 {
+    if str.eq(cname, "lockvar") == 1 || str.eq(cname, "lockv") == 1 || str.eq(cname, "unlockvar") == 1 || str.eq(cname, "unlo") == 1 {
+        let is_lock = if str.byte_at(cname, 0) == 108 { 1 } else { 0 }
+        let full_lc = if is_lock == 1 { "lockvar" } else { "unlockvar" }
         var rest = AC.trim_ws(arg)
         // Skip optional numeric depth
         if str.len(rest) > 0 && str.byte_at(rest, 0) >= 48 && str.byte_at(rest, 0) <= 57 { rest = AC.trim_ws(after_word(rest)) }
         while str.len(rest) > 0 {
-            let vn = first_word(rest)
-            if str.starts_with(vn, "g:") == 1 || str.starts_with(vn, "b:") == 1 || str.starts_with(vn, "w:") == 1 || str.starts_with(vn, "t:") == 1 {
-                ST.var_lock(vn)
-            } else {
-                ST.var_lock(str.concat("g:", vn))
+            let sp_l = find_ch(rest, 32)
+            let vn = if sp_l < 0 { rest } else { str.slice(rest, 0, sp_l) }
+            if str.eq(vn, "b:changedtick") == 1 {
+                let em = str.concat("Vim(", str.concat(full_lc, "):E940: Cannot lock or unlock variable b:changedtick"))
+                ST.set_err(em); ST.emit_msg(em, 1); return 1
             }
-            rest = AC.trim_ws(after_word(rest))
-        }
-        return 0
-    }
-    if str.eq(cname, "unlockvar") == 1 || str.eq(cname, "unlo") == 1 {
-        var rest = AC.trim_ws(arg)
-        if str.len(rest) > 0 && str.byte_at(rest, 0) >= 48 && str.byte_at(rest, 0) <= 57 { rest = AC.trim_ws(after_word(rest)) }
-        while str.len(rest) > 0 {
-            let vn = first_word(rest)
-            if str.starts_with(vn, "g:") == 1 || str.starts_with(vn, "b:") == 1 || str.starts_with(vn, "w:") == 1 || str.starts_with(vn, "t:") == 1 {
-                ST.var_unlock(vn)
-            } else {
-                ST.var_unlock(str.concat("g:", vn))
+            let dot_l = find_ch(vn, 46)
+            if dot_l > 0 && dot_l + 1 < str.len(vn) {
+                let bv_l = get_scope_var(str.slice(vn, 0, dot_l))
+                let kn_l = str.slice(vn, dot_l + 1, str.len(vn))
+                if ST.is_buf_vars_dict(bv_l) == 1 && str.eq(kn_l, "changedtick") == 1 {
+                    let em = str.concat("Vim(", str.concat(full_lc, str.concat("):E46: Cannot change read-only variable \"", str.concat(vn, "\""))))
+                    ST.set_err(em); ST.emit_msg(em, 1); return 1
+                }
             }
-            rest = AC.trim_ws(after_word(rest))
+            let full_vn = if str.starts_with(vn, "g:") == 1 || str.starts_with(vn, "b:") == 1 || str.starts_with(vn, "w:") == 1 || str.starts_with(vn, "t:") == 1 { vn } else { str.concat("g:", vn) }
+            if is_lock == 1 { ST.var_lock(full_vn) } else { ST.var_unlock(full_vn) }
+            rest = if sp_l < 0 { "" } else { AC.trim_ws(str.slice(rest, sp_l + 1, str.len(rest))) }
         }
         return 0
     }
@@ -6144,6 +6576,36 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
             if str.len(cmd_s) == 0 { return 0 }
         }
         if str.len(ev) > 0 && str.len(cmd_s) > 0 {
+            let csid_au = ST.cur_sid()
+            if csid_au > 0 {
+                let snr_p = str.concat("<SNR>", str.concat(str.from_i64(csid_au), "_"))
+                if str.contains(cmd_s, "<SID>") == 1 { cmd_s = RX.vim_substitute(cmd_s, "<SID>", snr_p, 1, 0) }
+                if str.contains(cmd_s, "s:") == 1 {
+                    var asb = StringBuilder.with_capacity(str.len(cmd_s) + 16)
+                    var ai_s: i64 = 0
+                    let cln_s = str.len(cmd_s)
+                    while ai_s < cln_s {
+                        if ai_s + 2 < cln_s && str.byte_at(cmd_s, ai_s) == 115 && str.byte_at(cmd_s, ai_s + 1) == 58 {
+                            let prev_ok = if ai_s == 0 { 1 } else { let pb = str.byte_at(cmd_s, ai_s - 1); if (pb >= 65 && pb <= 90) || (pb >= 97 && pb <= 122) || (pb >= 48 && pb <= 57) || pb == 95 { 0 } else { 1 } }
+                            if prev_ok == 1 {
+                                // Only rewrite s:FuncName(...) calls to <SNR>N_FuncName(...), NOT script variables like s:tp!
+                                var fi_s = ai_s + 2
+                                while fi_s < cln_s {
+                                    let fb = str.byte_at(cmd_s, fi_s)
+                                    if (fb >= 65 && fb <= 90) || (fb >= 97 && fb <= 122) || (fb >= 48 && fb <= 57) || fb == 95 { fi_s += 1 } else { break }
+                                }
+                                var fp_s = fi_s
+                                while fp_s < cln_s && (str.byte_at(cmd_s, fp_s) == 32 || str.byte_at(cmd_s, fp_s) == 9) { fp_s += 1 }
+                                if fi_s > ai_s + 2 && fp_s < cln_s && str.byte_at(cmd_s, fp_s) == 40 {
+                                    asb.push_str(snr_p); ai_s += 2; continue
+                                }
+                            }
+                        }
+                        asb.push_byte(str.byte_at(cmd_s, ai_s)); ai_s += 1
+                    }
+                    cmd_s = asb.finish()
+                }
+            }
             let opts = V.mk_empty_dict()
             if str.eq(pat, "<buffer>") == 1 {
                 V.tbl_set_s(opts, "buffer", V.mk_int(b))
@@ -6361,14 +6823,22 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
         return 0
     }
     if str.eq(cname, "fold") == 1 || str.eq(cname, "fo") == 1 {
-        ST.fold_add(b, r1, r2); return 0
+        ST.fold_mark_create(b, w, r1, r2); return 0
     }
     if str.eq(cname, "foldopen") == 1 || str.eq(cname, "foldo") == 1 {
-        if bang == 1 { ST.fold_set_all(b, 0) } else { ST.fold_set_at(b, r1, 0) }
+        ensure_fold_expr(b, host)
+        if bang == 1 { ST.fold_set_all(b, 0) }
+        else {
+            var fr = r1; while fr <= r2 { ST.fold_set_at(b, fr, 0); fr += 1 }
+        }
         return 0
     }
     if str.eq(cname, "foldclose") == 1 || str.eq(cname, "foldc") == 1 {
-        if bang == 1 { ST.fold_set_all(b, 1) } else { ST.fold_set_at(b, r1, 1) }
+        ensure_fold_expr(b, host)
+        if bang == 1 { ST.fold_set_all(b, 1) }
+        else {
+            var fr = r1; while fr <= r2 { ST.fold_set_at(b, fr, 1); fr += 1 }
+        }
         return 0
     }
     if str.eq(cname, "hi") == 1 || str.eq(cname, "highlight") == 1 { return exec_hi_cmd(arg, mod_verb, bang) }
@@ -6581,7 +7051,7 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
             hb = ST.win_get_buf(hw)
         } else {
             hb = ST.buf_create(0, 1)
-            let help_txt = "ivim 0.26.0 (Neovim v0.13.0 API Level 15 compatible, 100% Pure-Ichor)\n====================================================================\nModes: Normal (Esc), Insert (i/I/a/A/o/O), Visual (v/V/<C-v>), Command (: / ?)\nFiles: :e <file>  :w  :wq  :q  :q!  :qa!  :ls  :bn  :bp  :bd\nSplits: :sp  :vsp  :close  :only  <C-w>v/s/h/j/k/l/w/c/o  :tabnew  gt  gT\nEdit: u (undo)  <C-r> (redo)  ciw/di\"/ci(  gcc (comment)  qa..q/@a  Q/v_Q (multicursor)\nSearch: /pat  ?pat  n  N  :noh  :%s/pat/rep/g  :g/pat/cmd  :sort\nScripting: :lua <code>  :luafile <f>  :source <f>  require('ffi')  lazy.nvim\nHealth: :checkhealth  :version  :messages  :reg  :marks"
+            let help_txt = "ivim 0.27.0 (Neovim v0.13.0 API Level 15 compatible, 100% Pure-Ichor)\n====================================================================\nModes: Normal (Esc), Insert (i/I/a/A/o/O), Visual (v/V/<C-v>), Command (: / ?)\nFiles: :e <file>  :w  :wq  :q  :q!  :qa!  :ls  :bn  :bp  :bd\nSplits: :sp  :vsp  :close  :only  <C-w>v/s/h/j/k/l/w/c/o  :tabnew  gt  gT\nEdit: u (undo)  <C-r> (redo)  ciw/di\"/ci(  gcc (comment)  qa..q/@a  Q/v_Q (multicursor)\nSearch: /pat  ?pat  n  N  :noh  :%s/pat/rep/g  :g/pat/cmd  :sort\nScripting: :lua <code>  :luafile <f>  :source <f>  require('ffi')  lazy.nvim\nHealth: :checkhealth  :version  :messages  :reg  :marks"
             // Try loading runtime doc/help.txt if present
             let rt_h = V.mk_list()
             if str.len(target_doc) > 0 && pos.stat_kind(target_doc) == 1 {
@@ -7108,6 +7578,25 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
             let lhs = str.slice(rest, 0, sp2)
             let rhs = AC.trim_ws(str.slice(rest, sp2 + 1, str.len(rest)))
             ST.keymap_set(target_b, amode, lhs, rhs, opts)
+        } else {
+            // List matching abbreviations (e.g. `:iabbr foo` or `:iabbr`)
+            let ml = ST.keymap_list(target_b, amode)
+            var found_a: i64 = 0
+            var ai: i64 = 1
+            while ai <= V.tbl_len(ml) {
+                let item = V.tbl_get_i(ml, ai)
+                let kl = V.as_str(V.tbl_get_s(item, "lhs"))
+                if str.len(rest) == 0 || str.starts_with(kl, rest) == 1 {
+                    let m_s = V.as_str(V.tbl_get_s(item, "mode"))
+                    let nr_ch = if V.as_int(V.tbl_get_s(item, "noremap")) == 1 { "*" } else { " " }
+                    let rhs_d = norm_map_rhs_display(V.as_str(V.tbl_get_s(item, "rhs")))
+                    let row = str.concat(if found_a == 0 { "\n" } else { "" }, str.concat(m_s, str.concat("  ", str.concat(pad_col_r(kl, 12), str.concat(nr_ch, str.concat(" ", rhs_d))))))
+                    ST.emit_msg(row, 0)
+                    found_a += 1
+                }
+                ai += 1
+            }
+            if found_a == 0 { ST.emit_msg("\nNo abbreviation found", 0) }
         }
         return 0
     }
@@ -7163,7 +7652,12 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
                             }
                             let _ = V.tbl_remove_at(base_v, idx + 1)
                         } else {
-                            V.tbl_set_s(base_v, V.as_str(idx_v), VID_NIL)
+                            let ks_u = V.as_str(idx_v)
+                            if ST.is_buf_vars_dict(base_v) == 1 && str.eq(ks_u, "changedtick") == 1 {
+                                let em = str.concat("Vim(unlet):E46: Cannot change read-only variable \"", str.concat(vn, "\""))
+                                ST.set_err(em); ST.emit_msg(em, 1); return 1
+                            }
+                            V.tbl_set_s(base_v, ks_u, VID_NIL)
                         }
                     }
                 }
@@ -7172,6 +7666,10 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
                 let key_nm = str.slice(vn, dot_i + 1, str.len(vn))
                 let base_v = get_scope_var(base_nm)
                 if V.kind(base_v) == VK_TABLE {
+                    if ST.is_buf_vars_dict(base_v) == 1 && str.eq(key_nm, "changedtick") == 1 {
+                        let em = str.concat("Vim(unlet):E46: Cannot change read-only variable \"", str.concat(vn, "\""))
+                        ST.set_err(em); ST.emit_msg(em, 1); return 1
+                    }
                     V.tbl_set_s(base_v, key_nm, VID_NIL)
                 }
             } else if str.starts_with(vn, "g:") == 1 {
@@ -7180,6 +7678,10 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
                 V.tbl_set_s(ST.vars_g(), k, VID_NIL)
             } else if str.starts_with(vn, "b:") == 1 {
                 let k = str.slice(vn, 2, str.len(vn))
+                if str.eq(k, "changedtick") == 1 {
+                    let em = "Vim(unlet):E795: Cannot delete variable b:changedtick"
+                    ST.set_err(em); ST.emit_msg(em, 1); return 1
+                }
                 V.tbl_set_s(ST.buf_vars(b), k, VID_NIL)
             } else if str.starts_with(vn, "w:") == 1 {
                 let k = str.slice(vn, 2, str.len(vn))
@@ -7254,6 +7756,13 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
         return 0
     }
     if str.eq(cname, "move") == 1 || str.eq(cname, "m") == 1 {
+        ensure_fold_expr(b, host)
+        if has_range == 0 {
+            let fcs = ST.fold_closed(b, r1)
+            let fce = ST.fold_closed_end(b, r2)
+            if fcs > 0 && fcs < r1 { r1 = fcs }
+            if fce > 0 && fce > r2 { r2 = fce }
+        }
         var mpv = Vec.with_capacity(2); mpv.push(0); mpv.push(0)
         var dest = parse_ex_addr(arg, mpv, cur_l, max_l)
         if dest < 0 { dest = str.to_i64(arg) }
@@ -7263,6 +7772,7 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
             let cnt = r2 - r1 + 1
             ST.buf_move_lines_with_extmarks(b, r1 - 1, r2 - 1, dest)
             ST.fold_move_range(b, r1, r2, dest)
+            ensure_fold_expr(b, host)
             let new_c = if dest > r2 { dest } else { dest + cnt }
             let _ = ST.win_set_cursor(w, if new_c < 1 { 1 } else { new_c }, 0)
         }
@@ -7361,7 +7871,13 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
         return 0
     }
     if str.eq(cname, "cclose") == 1 || str.eq(cname, "ccl") == 1 { ST.el_close_win(0); return 0 }
-    if str.eq(cname, "lclose") == 1 || str.eq(cname, "lcl") == 1 { ST.el_close_win(ST.cur_win()); return 0 }
+    if str.eq(cname, "lclose") == 1 || str.eq(cname, "lcl") == 1 {
+        var own_lc = ST.cur_win()
+        let fw_lc = ST.el_filewin_for_qfwin(own_lc)
+        if fw_lc > 0 { own_lc = fw_lc }
+        ST.el_close_win(own_lc)
+        return 0
+    }
     if str.eq(cname, "cwindow") == 1 || str.eq(cname, "cw") == 1 {
         let h = if str.len(arg) > 0 { str.to_i64(arg) } else { 10 }
         if ST.el_has_valid(0) == 1 { let _ = ST.el_open_win(0, h) } else { ST.el_close_win(0) }
@@ -7402,6 +7918,39 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
                 let _ = ST.win_close(wid, 1); break
             }
             wi += 1
+        }
+        return 0
+    }
+    if str.eq(cname, "cfile") == 1 || str.eq(cname, "cf") == 1 || str.eq(cname, "cgetfile") == 1 || str.eq(cname, "cg") == 1 ||
+       str.eq(cname, "caddfile") == 1 || str.eq(cname, "caddf") == 1 ||
+       str.eq(cname, "lfile") == 1 || str.eq(cname, "lf") == 1 || str.eq(cname, "lgetfile") == 1 || str.eq(cname, "lg") == 1 ||
+       str.eq(cname, "laddfile") == 1 || str.eq(cname, "laddf") == 1 {
+        let is_loc = if str.byte_at(cname, 0) == 108 { 1 } else { 0 }
+        let owner = if is_loc == 1 { ST.cur_win() } else { 0 }
+        let is_add = if str.contains(cname, "add") == 1 { 1 } else { 0 }
+        let is_get = if str.contains(cname, "get") == 1 || str.eq(cname, "cg") == 1 || str.eq(cname, "lg") == 1 { 1 } else { 0 }
+        let do_jump = if is_add == 0 && is_get == 0 { 1 } else { 0 }
+        if do_jump == 1 && bang == 0 && ST.buf_is_modified(b) == 1 && V.as_bool_i64(ST.get_option_val("hidden", 0, 0)) == 0 && ST.mod_hide() == 0 {
+            let full_cf = if is_loc == 1 { "lfile" } else { "cfile" }
+            let em = str.concat("Vim(", str.concat(full_cf, "):E37: No write since last change (add ! to override)"))
+            ST.set_err(em); ST.emit_msg(em, 1); return 1
+        }
+        let fp_raw = if str.len(arg) > 0 { OPT.expand_env_tilde(arg) } else { V.as_str(ST.get_option_val("errorfile", 0, 0)) }
+        if pos.stat_kind(fp_raw) != 1 {
+            ST.set_err(str.concat("E40: Can't open errorfile ", fp_raw)); return 1
+        }
+        let txt_f = fs.read_text(fp_raw)
+        let lines_v = ST.split_str_lines(txt_f)
+        // Drop trailing empty line from final newline
+        if V.tbl_len(lines_v) > 0 && str.len(V.as_str(V.tbl_get_i(lines_v, V.tbl_len(lines_v)))) == 0 {
+            let _ = V.tbl_remove_at(lines_v, V.tbl_len(lines_v))
+        }
+        let items = parse_efm_lines(lines_v, V.as_str(ST.get_option_val("errorformat", 0, 0)))
+        let wh = V.mk_empty_dict()
+        V.tbl_set_s(wh, "title", V.mk_str(str.concat(":", str.concat(cname, str.concat(" ", fp_raw)))))
+        let _ = ST.el_set(owner, items, if is_add == 1 { "a" } else { " " }, wh)
+        if do_jump == 1 && V.tbl_len(items) > 0 {
+            let _ = exec_ex_line(if is_loc == 1 { "lfirst" } else { "cfirst" }, host)
         }
         return 0
     }
@@ -7533,6 +8082,11 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
             if ql > 0 { let _ = ST.win_set_cursor(ST.cur_win(), ql, if qc > 0 { qc - 1 } else { 0 }) }
             // Keep qf/loclist window cursor synced to active entry
             ST.el_set_idx(owner, idx)
+            if mod_sil == 0 && ST.mod_silent() == 0 {
+                let qtxt = V.as_str(V.tbl_get_s(it, "text"))
+                let qmsg = str.concat("(", str.concat(str.from_i64(idx), str.concat(" of ", str.concat(str.from_i64(qn), str.concat("): ", qtxt)))))
+                ST.set_status_msg(qmsg)
+            }
         }
         return 0
     }
@@ -7929,11 +8483,17 @@ fn exec_ex_line_impl(raw_cmd: str, host: fn(i64, i64) -> i64) -> i64 {
                 }
                 gi += 1
             }
+            var is_cont_kw: i64 = 0
+            var scan_rem = AC.trim_ws(after_word(srest))
+            while str.len(scan_rem) > 0 {
+                if str.eq(first_word(scan_rem), "contained") == 1 { is_cont_kw = 1; break }
+                scan_rem = AC.trim_ws(after_word(scan_rem))
+            }
             var wrem = AC.trim_ws(after_word(srest))
             while str.len(wrem) > 0 {
                 let kw = first_word(wrem)
                 if str.len(kw) > 0 && str.contains(kw, "=") == 0 && str.eq(kw, "contained") == 0 && str.eq(kw, "transparent") == 0 && str.eq(kw, "skipwhite") == 0 && str.eq(kw, "skipnl") == 0 && str.eq(kw, "skipempty") == 0 {
-                    ST.syn_add_keyword(b, grp, kw)
+                    ST.syn_add_keyword_ex(b, grp, kw, is_cont_kw)
                 }
                 wrem = AC.trim_ws(after_word(wrem))
             }
@@ -8403,19 +8963,75 @@ fn expand_curly_name(s: str, host: fn(i64, i64) -> i64) -> str {
 
 fn exec_let_cmd(arg: str, host: fn(i64, i64) -> i64) -> i64 {
     let eq = find_ch(arg, 61)
-    if eq <= 0 { return 1 }
+    if eq <= 0 {
+        // :let <scope-dict> or :let <var> listing
+        let a_tr = AC.trim_ws(arg)
+        var pref = ""
+        var sd: i64 = 0
+        if str.eq(a_tr, "b:") == 1 { pref = "b:"; sd = ST.buf_vars(ST.cur_buf()) }
+        else if str.eq(a_tr, "g:") == 1 { pref = "g:"; sd = ST.vars_g() }
+        else if str.eq(a_tr, "w:") == 1 { pref = "w:"; sd = ST.win_vars(ST.cur_win()) }
+        else if str.eq(a_tr, "t:") == 1 { pref = "t:"; sd = ST.tab_vars(ST.cur_tab()) }
+        if sd > 0 && V.kind(sd) == VK_TABLE {
+            var out_sb = StringBuilder.with_capacity(64)
+            var e = V.tbl_first_ent(sd)
+            while e >= 0 {
+                let kv = V.ent_key(e); let vv = V.ent_val(e)
+                if V.kind(kv) == VK_STR {
+                    if out_sb.len() > 0 { out_sb.push_byte(10) }
+                    let full_n = str.concat(pref, V.raw_str(kv))
+                    out_sb.push_str(full_n)
+                    var pad = 22 - str.len(full_n)
+                    if pad < 1 { pad = 1 }
+                    var pi_p: i64 = 0; while pi_p < pad { out_sb.push_byte(32); pi_p += 1 }
+                    if V.kind(vv) == VK_INT { out_sb.push_byte(35); out_sb.push_i64(V.as_int(vv)) }
+                    else { out_sb.push_byte(32); out_sb.push_str(V.as_str(vv)) }
+                }
+                e = V.tbl_next_ent(e)
+            }
+            if out_sb.len() > 0 { ST.emit_msg(out_sb.finish(), 0) }
+            return 0
+        }
+        if str.len(a_tr) > 0 {
+            // List specific variable / curly-brace name / subscript expression (`:let {"v"}`, `:let v[0]`, `:let {"g:"}["v"][0]`)
+            let disp_nm = if str.contains(a_tr, "[") == 0 && str.contains(a_tr, ".") == 0 && str.contains(a_tr, "{") == 1 {
+                expand_curly_name(a_tr, host)
+            } else { a_tr }
+            let eval_s = if str.contains(a_tr, "{") == 1 { expand_curly_name(a_tr, host) } else { a_tr }
+            let vv = eval_expr(eval_s, host)
+            if str.len(ST.last_err()) == 0 && V.kind(vv) != VK_NIL {
+                var osb = StringBuilder.with_capacity(48)
+                osb.push_str(disp_nm)
+                var pad = 22 - str.len(disp_nm)
+                if pad < 1 { pad = 1 }
+                var pi_p: i64 = 0; while pi_p < pad { osb.push_byte(32); pi_p += 1 }
+                let vk = V.kind(vv)
+                if vk == VK_INT { osb.push_byte(35); osb.push_i64(V.as_int(vv)) }
+                else if vk == VK_STR { osb.push_byte(32); osb.push_str(V.raw_str(vv)) }
+                else { osb.push_str(AC.vim_string_repr(vv, 0)) }
+                ST.emit_msg(osb.finish(), 0)
+            }
+        }
+        return 0
+    }
     var op = "="
     var lhs_end = eq
     if eq > 0 {
         let prev = str.byte_at(arg, eq - 1)
         if prev == 46 && eq >= 2 && str.byte_at(arg, eq - 2) == 46 {
             op = "..="; lhs_end = eq - 2
-        } else if prev == 43 || prev == 45 || prev == 42 || prev == 47 || prev == 46 {
+        } else if prev == 43 || prev == 45 || prev == 42 || prev == 47 || prev == 37 || prev == 46 {
             op = str.slice(arg, eq - 1, eq + 1); lhs_end = eq - 1
         }
     }
     let lhs_raw = AC.trim_ws(str.slice(arg, 0, lhs_end))
     let lhs = if str.len(lhs_raw) > 0 && str.byte_at(lhs_raw, 0) != 91 { expand_curly_name(lhs_raw, host) } else { lhs_raw }
+    if str.eq(lhs, "b:changedtick") == 1 {
+        let ce = "E46: Cannot change read-only variable \"b:changedtick\""
+        let em = str.concat("Vim(let):", ce)
+        ST.set_err(em); ST.set_errmsg_var(ce); ST.emit_msg(em, 1)
+        return 1
+    }
     if str.starts_with(lhs, "v:event.") == 1 || str.starts_with(lhs, "v:event[") == 1 {
         let vev_l = V.tbl_get_s(ST.vars_v(), "event")
         var ek_l = ""
@@ -8465,7 +9081,53 @@ fn exec_let_cmd(arg: str, host: fn(i64, i64) -> i64) -> i64 {
         ST.set_errmsg_var(ce)
     }
     var val = rhs
-    if str.eq(op, "+=") == 1 || str.eq(op, "-=") == 1 || str.eq(op, ".=") == 1 || str.eq(op, "..=") == 1 {
+    if str.starts_with(lhs, "&") == 1 {
+        let raw_o = str.slice(lhs, 1, str.len(lhs))
+        var opt_sc: i64 = -1
+        var opt_lo: i64 = 0
+        var opt_nm = raw_o
+        if str.starts_with(raw_o, "g:") == 1 { opt_sc = 0; opt_nm = str.slice(raw_o, 2, str.len(raw_o)) }
+        else if str.starts_with(raw_o, "l:") == 1 { opt_sc = -1; opt_lo = 1; opt_nm = str.slice(raw_o, 2, str.len(raw_o)) }
+        let is_tty = if str.starts_with(opt_nm, "t_") == 1 || str.eq(opt_nm, "term") == 1 || str.eq(opt_nm, "ttytype") == 1 { 1 } else { 0 }
+        let otype = if is_tty == 1 { 2 } else { OPT.opt_type(opt_nm) }
+        if otype == 2 {
+            if str.eq(op, "+=") == 1 || str.eq(op, "-=") == 1 || str.eq(op, "*=") == 1 || str.eq(op, "/=") == 1 || str.eq(op, "%=") == 1 {
+                let ce_o = str.concat("E734: Wrong variable type for ", op)
+                let em_o = str.concat("Vim(let):", ce_o)
+                ST.set_err(em_o); ST.set_errmsg_var(ce_o); ST.emit_err_display(ce_o)
+                return 1
+            }
+            let rk = V.kind(rhs)
+            if rk == VK_TABLE && V.tbl_is_list(rhs) == 1 {
+                let ce_o = "E730: Using a List as a String"
+                let em_o = str.concat("Vim(let):", ce_o)
+                ST.set_err(em_o); ST.set_errmsg_var(ce_o); ST.emit_err_display(ce_o)
+                return 1
+            }
+            if rk == VK_BOOL || rk == VK_VIM_NIL || rk == VK_NIL {
+                let ce_o = "E928: String required"
+                let em_o = str.concat("Vim(let):", ce_o)
+                ST.set_err(em_o); ST.set_errmsg_var(ce_o); ST.emit_err_display(ce_o)
+                return 1
+            }
+            if is_tty == 1 { return 0 }
+            if str.eq(op, ".=") == 1 || str.eq(op, "..=") == 1 {
+                let lv_o = eval_expr(lhs, host)
+                val = V.mk_str(str.concat(vim_concat_str(lv_o), vim_concat_str(rhs)))
+            }
+        } else if str.eq(op, "+=") == 1 || str.eq(op, "-=") == 1 || str.eq(op, "*=") == 1 || str.eq(op, "/=") == 1 || str.eq(op, "%=") == 1 {
+            let lv_o = V.as_int(eval_expr(lhs, host))
+            let rv_o = V.as_int(rhs)
+            if str.eq(op, "+=") == 1 { val = V.mk_int(lv_o + rv_o) }
+            else if str.eq(op, "-=") == 1 { val = V.mk_int(lv_o - rv_o) }
+            else if str.eq(op, "*=") == 1 { val = V.mk_int(lv_o * rv_o) }
+            else if str.eq(op, "/=") == 1 { val = V.mk_int(if rv_o != 0 { lv_o / rv_o } else { 0 }) }
+            else { val = V.mk_int(if rv_o != 0 { lv_o % rv_o } else { 0 }) }
+        }
+        let _ = ST.set_option_val_ex(opt_nm, val, opt_sc, 0, "set", opt_lo)
+        return if str.len(ST.last_err()) > 0 { 1 } else { 0 }
+    }
+    if str.eq(op, "+=") == 1 || str.eq(op, "-=") == 1 || str.eq(op, "*=") == 1 || str.eq(op, "/=") == 1 || str.eq(op, "%=") == 1 || str.eq(op, ".=") == 1 || str.eq(op, "..=") == 1 {
         let lv_cur = eval_expr(lhs, host)
         let lvk = V.kind(lv_cur)
         if lvk == VK_BOOL || lvk == VK_VIM_NIL || lvk == VK_NIL {
@@ -8490,13 +9152,19 @@ fn exec_let_cmd(arg: str, host: fn(i64, i64) -> i64) -> i64 {
             }
         } else if str.eq(op, "-=") == 1 {
             val = V.mk_int(V.as_int(lv_cur) - V.as_int(rhs))
+        } else if str.eq(op, "*=") == 1 {
+            val = V.mk_int(V.as_int(lv_cur) * V.as_int(rhs))
+        } else if str.eq(op, "/=") == 1 {
+            let dv = V.as_int(rhs)
+            val = V.mk_int(if dv != 0 { V.as_int(lv_cur) / dv } else { 0 })
+        } else if str.eq(op, "%=") == 1 {
+            let mv = V.as_int(rhs)
+            val = V.mk_int(if mv != 0 { V.as_int(lv_cur) % mv } else { 0 })
         } else {
             val = V.mk_str(str.concat(vim_concat_str(lv_cur), vim_concat_str(rhs)))
         }
     }
-    if str.starts_with(lhs, "&") == 1 {
-        let _ = ST.set_option_val(str.slice(lhs, 1, str.len(lhs)), val, -1, 0, "set")
-    } else if str.starts_with(lhs, "$") == 1 {
+    if str.starts_with(lhs, "$") == 1 {
         let _ = pos.setenv(str.slice(lhs, 1, str.len(lhs)), V.as_str(val))
     } else if str.starts_with(lhs, "@") == 1 && str.len(lhs) >= 2 {
         let rnm = str.slice(lhs, 1, 2)
@@ -8546,14 +9214,45 @@ fn exec_let_cmd(arg: str, host: fn(i64, i64) -> i64) -> i64 {
             let idx_s = AC.trim_ws(str.slice(lhs, open_b + 1, str.len(lhs) - 1))
             let obj = eval_expr(base_s, host)
             let iv = eval_expr(idx_s, host)
-            if V.kind(obj) == VK_TABLE {
+            if V.kind(obj) == VK_BLOB && V.kind(iv) == VK_INT {
+                let bv = V.as_int(val)
+                if bv < 0 || bv > 255 {
+                    var hsb = StringBuilder.with_capacity(20)
+                    let hex_d = "0123456789ABCDEF"
+                    var sh: i64 = 60
+                    var started: i64 = 0
+                    while sh >= 0 {
+                        let nib = (bv >> sh) & 15
+                        if nib != 0 || started == 1 || sh == 0 {
+                            hsb.push_byte(str.byte_at(hex_d, nib))
+                            started = 1
+                        }
+                        sh -= 4
+                    }
+                    let ce_b = str.concat("E1239: Invalid value for blob: 0x", hsb.finish())
+                    let em_b = str.concat("Vim(let):", ce_b)
+                    ST.set_err(em_b); ST.set_errmsg_var(ce_b); ST.emit_err_display(ce_b)
+                    return 1
+                }
+                let blen = V.blob_bytes(obj).len()
+                var bidx = V.as_int(iv); if bidx < 0 { bidx = blen + bidx }
+                if bidx >= 0 && bidx < blen { let _ = V.blob_set_byte(obj, bidx, bv) }
+                else { ST.set_err(str.concat("E979: Blob index out of range: ", str.from_i64(V.as_int(iv)))) }
+            } else if V.kind(obj) == VK_TABLE {
                 if V.tbl_is_list(obj) == 1 && V.kind(iv) == VK_INT {
                     let tl = V.tbl_len(obj)
                     var idx = V.as_int(iv); if idx < 0 { idx = tl + idx }
                     if idx >= 0 && idx < tl { V.tbl_set_i(obj, idx + 1, val) }
                     else { ST.set_err(str.concat("E684: List index out of range: ", str.from_i64(V.as_int(iv)))) }
                 } else {
-                    V.tbl_set_s(obj, V.as_str(iv), val)
+                    let ks_l = V.as_str(iv)
+                    if ST.is_buf_vars_dict(obj) == 1 && str.eq(ks_l, "changedtick") == 1 {
+                        let ce = str.concat("E46: Cannot change read-only variable \"", str.concat(lhs, "\""))
+                        let em = str.concat("Vim(let):", ce)
+                        ST.set_err(em); ST.set_errmsg_var(ce); ST.emit_msg(em, 1)
+                        return 1
+                    }
+                    V.tbl_set_s(obj, ks_l, val)
                 }
             }
         } else {
@@ -8570,7 +9269,15 @@ fn exec_let_cmd(arg: str, host: fn(i64, i64) -> i64) -> i64 {
         if dot_p > 0 {
             let obj = eval_expr(AC.trim_ws(str.slice(lhs, 0, dot_p)), host)
             let key = AC.trim_ws(str.slice(lhs, dot_p + 1, str.len(lhs)))
-            if V.kind(obj) == VK_TABLE { V.tbl_set_s(obj, key, val) }
+            if V.kind(obj) == VK_TABLE {
+                if ST.is_buf_vars_dict(obj) == 1 && str.eq(key, "changedtick") == 1 {
+                    let ce = str.concat("E46: Cannot change read-only variable \"", str.concat(lhs, "\""))
+                    let em = str.concat("Vim(let):", ce)
+                    ST.set_err(em); ST.set_errmsg_var(ce); ST.emit_msg(em, 1)
+                    return 1
+                }
+                V.tbl_set_s(obj, key, val)
+            }
         } else {
             set_scope_var(lhs, val)
         }
@@ -8578,6 +9285,49 @@ fn exec_let_cmd(arg: str, host: fn(i64, i64) -> i64) -> i64 {
         set_scope_var(lhs, val)
     }
     0
+}
+
+fn ensure_fold_expr(b: i64, host: fn(i64, i64) -> i64) {
+    if ST.fold_needs_expr(b) == 0 { return }
+    let fex = V.as_str(ST.get_option_val("foldexpr", 2, ST.cur_win()))
+    let n = ST.buf_line_count(b)
+    if n <= 0 || str.len(fex) == 0 { return }
+    var lvls = Vec.with_capacity(n)
+    var marks = Vec.with_capacity(n)
+    let gv = ST.vars_v()
+    let prev_lnum = V.tbl_get_s(gv, "lnum")
+    var prev_lv: i64 = 0
+    var row1: i64 = 1
+    while row1 <= n {
+        V.tbl_set_s(gv, "lnum", V.mk_int(row1))
+        let rv = eval_expr(fex, host)
+        var lv: i64 = 0
+        var mk: i64 = 0
+        if V.kind(rv) == VK_STR {
+            let rs = V.raw_str(rv)
+            if str.starts_with(rs, ">") == 1 {
+                lv = str.to_i64(str.slice(rs, 1, str.len(rs))); mk = 1
+            } else if str.starts_with(rs, "<") == 1 {
+                lv = str.to_i64(str.slice(rs, 1, str.len(rs))); mk = 2
+            } else if str.starts_with(rs, "a") == 1 {
+                lv = prev_lv + str.to_i64(str.slice(rs, 1, str.len(rs)))
+            } else if str.starts_with(rs, "s") == 1 {
+                lv = prev_lv - str.to_i64(str.slice(rs, 1, str.len(rs)))
+            } else if str.eq(rs, "=") == 1 {
+                lv = prev_lv
+            } else {
+                lv = str.to_i64(rs)
+            }
+        } else {
+            lv = V.as_int(rv)
+        }
+        if lv < 0 { lv = 0 }
+        lvls.push(lv); marks.push(mk)
+        prev_lv = if mk == 2 { if lv > 0 { lv - 1 } else { 0 } } else { lv }
+        row1 += 1
+    }
+    V.tbl_set_s(gv, "lnum", prev_lnum)
+    ST.fold_apply_expr_levels(b, lvls, marks)
 }
 
 fn unescape_set_val(s: str) -> str {
@@ -8594,6 +9344,75 @@ fn unescape_set_val(s: str) -> str {
         }
     }
     sb.finish()
+}
+
+fn check_modeline_str(ln: str, b: i64) {
+    let n = str.len(ln)
+    if n < 4 { return }
+    var p: i64 = 0
+    while p < n {
+        let prev_ok = if p == 0 { 1 } else {
+            let pb = str.byte_at(ln, p - 1)
+            if pb == 32 || pb == 9 { 1 } else { 0 }
+        }
+        if prev_ok == 1 {
+            var mlen: i64 = 0
+            if p + 4 <= n && str.eq(str.slice(ln, p, p + 4), "vim:") == 1 { mlen = 4 }
+            else if p + 3 <= n && (str.eq(str.slice(ln, p, p + 3), "vi:") == 1 || str.eq(str.slice(ln, p, p + 3), "ex:") == 1) { mlen = 3 }
+            else if p + 5 <= n && str.eq(str.slice(ln, p, p + 5), "Vim:") == 1 { mlen = 4 }
+            if mlen > 0 {
+                var body = AC.trim_ws(str.slice(ln, p + mlen, n))
+                if str.starts_with(body, "set ") == 1 || str.starts_with(body, "se ") == 1 {
+                    let sp = find_ch(body, 32)
+                    var rest = AC.trim_ws(str.slice(body, sp + 1, str.len(body)))
+                    // Ends at first unescaped ':'
+                    var ci: i64 = 0
+                    while ci < str.len(rest) {
+                        if str.byte_at(rest, ci) == 92 && ci + 1 < str.len(rest) { ci += 2; continue }
+                        if str.byte_at(rest, ci) == 58 { rest = AC.trim_ws(str.slice(rest, 0, ci)); break }
+                        ci += 1
+                    }
+                    if str.len(rest) > 0 { let _ = exec_set_cmd(rest, -2, -1) }
+                    return
+                } else {
+                    // Form 2: colon-separated options until EOL
+                    var sb = StringBuilder.with_capacity(str.len(body) + 4)
+                    var ci: i64 = 0
+                    while ci < str.len(body) {
+                        let ch = str.byte_at(body, ci)
+                        if ch == 92 && ci + 1 < str.len(body) { sb.push_byte(ch); sb.push_byte(str.byte_at(body, ci + 1)); ci += 2; continue }
+                        if ch == 58 { sb.push_byte(32) } else { sb.push_byte(ch) }
+                        ci += 1
+                    }
+                    let opts_s = AC.trim_ws(sb.finish())
+                    if str.len(opts_s) > 0 { let _ = exec_set_cmd(opts_s, -2, -1) }
+                    return
+                }
+            }
+        }
+        p += 1
+    }
+}
+
+pub fn do_modelines_for_buf(b: i64) {
+    if ST.buf_is_valid(b) == 0 { return }
+    if V.as_bool_i64(ST.get_option_val("modeline", 1, b)) == 0 { return }
+    let mls = V.as_int(ST.get_option_val("modelines", 0, 0))
+    if mls <= 0 { return }
+    let lc = ST.buf_line_count(b)
+    if lc <= 0 { return }
+    let top_n = if mls < lc { mls } else { lc }
+    var li: i64 = 0
+    while li < top_n {
+        check_modeline_str(ST.buf_get_line(b, li), b)
+        li += 1
+    }
+    let bot_s = if lc - mls > top_n { lc - mls } else { top_n }
+    li = bot_s
+    while li < lc {
+        check_modeline_str(ST.buf_get_line(b, li), b)
+        li += 1
+    }
 }
 
 fn exec_set_cmd(arg: str, sc_in: i64, mod_verb: i64) -> i64 {
@@ -9383,7 +10202,7 @@ fn exec_map_cmd(c: str, bang: i64, arg: str, mod_verb: i64) -> i64 {
         let rest_r = AC.trim_ws(str.slice(r, gt + 1, str.len(r)))
         if str.eq(w, "<silent>") == 1 { V.tbl_set_s(opts, "silent", VID_TRUE); r = rest_r }
         else if str.eq(w, "<buffer>") == 1 { buf = ST.cur_buf(); r = rest_r }
-        else if str.eq(w, "<expr>") == 1 { V.tbl_set_s(opts, "expr", VID_TRUE); r = rest_r }
+        else if str.eq(w, "<expr>") == 1 { V.tbl_set_s(opts, "expr", VID_TRUE); V.tbl_set_s(opts, "replace_keycodes", VID_TRUE); r = rest_r }
         else if str.eq(w, "<nowait>") == 1 { V.tbl_set_s(opts, "nowait", VID_TRUE); r = rest_r }
         else if str.eq(w, "<script>") == 1 { V.tbl_set_s(opts, "script", VID_TRUE); r = rest_r }
         else if str.eq(w, "<unique>") == 1 { is_unique = 1; r = rest_r }
