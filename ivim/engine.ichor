@@ -163,6 +163,9 @@ const HB_TIMER_ACTIVE: i64  = 1136
 const HB_SET_ON_KEY_FN: i64 = 1137
 const HB_SET_ON_KEY_CNT: i64 = 1138
 const HB_SCREENATTR: i64    = 1139
+const HB_SCREENCHAR: i64    = 1140
+const HB_SCREENCHARS: i64   = 1141
+const HB_SCREENSTRING: i64  = 1142
 
 pub fn process_tui_raw_input(raw: Bytes) -> i64 {
     let n = raw.len()
@@ -312,6 +315,10 @@ fn fk_enqueue(keys: str, remap: i64, prepend: i64) {
         g_fk_keys.push(keys)
         g_fk_remap.push(remap)
     }
+}
+
+pub fn has_pending_fk() -> i64 {
+    if g_fk_init == 1 && g_fk_keys.len() > 0 { 1 } else { 0 }
 }
 
 pub fn drain_feedkeys() -> i64 {
@@ -564,6 +571,7 @@ fn exec_autocmds_impl(events_vid: i64, opts_vid: i64) {
                 g_ft_loading = 0
             }
             if str.eq(ev_nm, "TextYankPost") == 1 { ST.textlock_inc() }
+            if str.eq(ev_nm, "OptionSet") == 1 { ST.buf_lock_inc() }
             let n_au = ST.au_len()
             var i: i64 = 0
             while i < n_au {
@@ -615,6 +623,9 @@ fn exec_autocmds_impl(events_vid: i64, opts_vid: i64) {
                             let _ = VS.exec_ex_script(str.concat("call ", str.concat(V.raw_str(cb), "()")), host_cb())
                         } else if str.len(ST.au_cmd(i)) > 0 {
                             let _ = VS.exec_ex_script(ST.au_cmd(i), host_cb())
+                            if str.eq(ev_nm, "OptionSet") == 1 && str.len(ST.last_err()) > 0 && str.contains(ST.last_err(), "Autocommands for ") == 0 {
+                                ST.set_err(str.concat("OptionSet Autocommands for \"", str.concat(pat_s, str.concat("\": ", ST.last_err()))))
+                            }
                         }
                         if block_nest == 1 { g_au_no_nest -= 1 }
                         ST.au_set_ctx(prev_am, prev_af, prev_ab)
@@ -643,6 +654,7 @@ fn exec_autocmds_impl(events_vid: i64, opts_vid: i64) {
                 }
             }
             if str.eq(ev_nm, "TextYankPost") == 1 { ST.textlock_dec() }
+            if str.eq(ev_nm, "OptionSet") == 1 { ST.buf_lock_dec() }
             p_idx += 1
         }
         ei += 1
@@ -944,11 +956,32 @@ fn run_check_handles() -> i64 {
 
 pub fn poll_timers_and_procs() -> i64 {
     var work: i64 = run_check_handles()
+    let fk_w = drain_feedkeys()
+    if fk_w > 0 { work += fk_w }
     if ST.showmatch_check_expire() == 1 {
         UI.mark_dirty()
         work += 1
     }
     let now = pos.epoch_ms()
+    if ST.ch_did() == 0 && ST.is_running() == 1 {
+        let ut_ms = V.as_int(ST.get_option_val("updatetime", 0, 0))
+        if ut_ms >= 0 && (now - ST.ch_last_ms()) >= ut_ms {
+            let cm_ch = ST.get_mode()
+            if str.eq(cm_ch, "i") == 1 || str.eq(cm_ch, "R") == 1 {
+                ST.ch_set_did(1)
+                if ST.has_autocmd_for("CursorHoldI") == 1 {
+                    exec_autocmds(V.mk_str("CursorHoldI"), V.mk_empty_dict())
+                    work += 1
+                }
+            } else if str.eq(cm_ch, "c") == 0 && str.eq(cm_ch, "t") == 0 && NM.is_safe_state() == 1 {
+                ST.ch_set_did(1)
+                if ST.has_autocmd_for("CursorHold") == 1 {
+                    exec_autocmds(V.mk_str("CursorHold"), V.mk_empty_dict())
+                    work += 1
+                }
+            }
+        }
+    }
     // Poll incoming msgpack RPC notifications/requests from active job+rpc channels (e.g. jobstart(..., {'rpc': v:true}))
     var rcid: i64 = 1
     while rcid <= ST.chan_count() {
@@ -1586,6 +1619,13 @@ fn rpc_dispatch_inner(method: str, args: i64, chan_id: i64) -> i64 {
                 return VID_NIL
             }
             return res_v
+        }
+    }
+    if str.eq(method, "nvim_get_var") == 1 {
+        let k_gv = V.as_str(V.tbl_get_i(args, 1))
+        if str.contains(k_gv, "#") == 1 && V.tbl_has_s(ST.vars_g(), k_gv) == 0 {
+            let _ = VS.eval_expr(str.concat("g:", k_gv), host_cb())
+            ST.clear_err()
         }
     }
     var out = Vec.with_capacity(1); out.push(VID_NIL)
@@ -2373,8 +2413,13 @@ pub fn flush_win_scrolled() -> i64 {
 pub fn post_feed_keys_flush() {
     if ST.ba_ev_count() > 0 { let _ = flush_buf_attach_events() }
     if ST.au_ev_count() > 0 { let _ = flush_pending_autocmds() }
+    let _ = drain_feedkeys()
     if ST.sched_count() > 0 { flush_scheduled() }
+    let _ = drain_feedkeys()
     check_cursor_moved()
+    if NM.is_safe_state() == 1 && has_pending_fk() == 0 && ST.is_running() == 1 && ST.has_autocmd_for("SafeState") == 1 {
+        exec_autocmds(V.mk_str("SafeState"), V.mk_empty_dict())
+    }
 }
 
 pub fn feed_keys(raw_keys: str, remap: i64) {
@@ -4144,6 +4189,18 @@ pub fn host_dispatch(fid: i64, args: i64) -> i64 {
         UI.compose_screen()
         return V.mk_int(UI.screen_attr_at(V.as_int(a1) - 1, V.as_int(a2) - 1))
     }
+    if fid == HB_SCREENCHAR {
+        UI.compose_screen()
+        return V.mk_int(UI.screen_char_at(V.as_int(a1) - 1, V.as_int(a2) - 1))
+    }
+    if fid == HB_SCREENCHARS {
+        UI.compose_screen()
+        return UI.screen_chars_at(V.as_int(a1) - 1, V.as_int(a2) - 1)
+    }
+    if fid == HB_SCREENSTRING {
+        UI.compose_screen()
+        return V.mk_str(UI.screen_string_at(V.as_int(a1) - 1, V.as_int(a2) - 1))
+    }
     VID_NIL
 }
 
@@ -4800,7 +4857,7 @@ vim.t = setmetatable({}, {
   __call = function(_, s) return vim.keycode(s) end
 })
 vim.g = setmetatable({}, {
-  __index = function(_, k) local ok, v = pcall(vim.api.nvim_get_var, k); return ok and v or nil end,
+  __index = function(_, k) local ok, v = pcall(vim.api.nvim_get_var, k); if ok then return v end return nil end,
   __newindex = function(_, k, v)
     if v == nil then vim.api.nvim_del_var(k) else vim.api.nvim_set_var(k, v) end
   end
@@ -4809,13 +4866,13 @@ vim.b = setmetatable({}, {
   __index = function(_, k)
     if type(k) == 'number' then
       return setmetatable({}, {
-        __index = function(_, bk) local ok, v = pcall(vim.api.nvim_buf_get_var, k, bk); return ok and v or nil end,
+        __index = function(_, bk) local ok, v = pcall(vim.api.nvim_buf_get_var, k, bk); if ok then return v end return nil end,
         __newindex = function(_, bk, v)
           if v == nil then vim.api.nvim_buf_del_var(k, bk) else vim.api.nvim_buf_set_var(k, bk, v) end
         end
       })
     end
-    local ok, v = pcall(vim.api.nvim_buf_get_var, 0, k); return ok and v or nil
+    local ok, v = pcall(vim.api.nvim_buf_get_var, 0, k); if ok then return v end return nil
   end,
   __newindex = function(_, k, v)
     if v == nil then vim.api.nvim_buf_del_var(0, k) else vim.api.nvim_buf_set_var(0, k, v) end
@@ -4825,13 +4882,13 @@ vim.w = setmetatable({}, {
   __index = function(_, k)
     if type(k) == 'number' then
       return setmetatable({}, {
-        __index = function(_, wk) local ok, v = pcall(vim.api.nvim_win_get_var, k, wk); return ok and v or nil end,
+        __index = function(_, wk) local ok, v = pcall(vim.api.nvim_win_get_var, k, wk); if ok then return v end return nil end,
         __newindex = function(_, wk, v)
           if v == nil then vim.api.nvim_win_del_var(k, wk) else vim.api.nvim_win_set_var(k, wk, v) end
         end
       })
     end
-    local ok, v = pcall(vim.api.nvim_win_get_var, 0, k); return ok and v or nil
+    local ok, v = pcall(vim.api.nvim_win_get_var, 0, k); if ok then return v end return nil
   end,
   __newindex = function(_, k, v)
     if v == nil then vim.api.nvim_win_del_var(0, k) else vim.api.nvim_win_set_var(0, k, v) end
@@ -6412,7 +6469,7 @@ function vim.lsp.start(cfg, opts)
 
   local init_params = {
     processId = vim.fn.getpid(),
-    clientInfo = { name = 'ivim', version = '0.25.0' },
+    clientInfo = { name = 'ivim', version = '0.26.0' },
     rootPath = root_dir,
     rootUri = (root_dir and root_dir ~= '') and vim.uri_from_fname(root_dir) or vim.NIL,
     workspaceFolders = wfolders,
