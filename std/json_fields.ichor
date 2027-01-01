@@ -1,0 +1,119 @@
+// Byte offsets let native and Wasm32 callers use their own string builders.
+fn skip_space(s: str, i: i64) -> i64 {
+    var p = i
+    while p < str.len(s) {
+        let c = str.byte_at(s, p)
+        if c != 32 && c != 9 && c != 10 && c != 13 { break }
+        p += 1
+    }
+    p
+}
+
+fn hex_quad(s: str, i: i64) -> i64 {
+    if str.len(s) - i < 4 { return -1 }
+    var p = i
+    var value: i64 = 0
+    while p < i + 4 {
+        let c = str.byte_at(s, p)
+        value *= 16
+        if c >= 48 && c <= 57 { value += c - 48 }
+        else if c >= 65 && c <= 70 { value += c - 55 }
+        else if c >= 97 && c <= 102 { value += c - 87 }
+        else { return -1 }
+        p += 1
+    }
+    value
+}
+
+// Decode one escape at the backslash, including a UTF-16 surrogate pair.
+pub fn escape_scalar(s: str, i: i64) -> i64 {
+    if i < 0 || i >= str.len(s) - 1 || str.byte_at(s, i) != 92 { return -1 }
+    let c = str.byte_at(s, i + 1)
+    if c == 34 || c == 47 || c == 92 { return c }
+    if c == 98 { return 8 }
+    if c == 102 { return 12 }
+    if c == 110 { return 10 }
+    if c == 114 { return 13 }
+    if c == 116 { return 9 }
+    if c != 117 { return -1 }
+    let hi = hex_quad(s, i + 2)
+    if hi < 0xD800 || hi > 0xDFFF { return hi }
+    if hi > 0xDBFF || str.len(s) - i < 12 { return -1 }
+    if str.byte_at(s, i + 6) != 92 || str.byte_at(s, i + 7) != 117 { return -1 }
+    let lo = hex_quad(s, i + 8)
+    if lo < 0xDC00 || lo > 0xDFFF { return -1 }
+    0x10000 + (hi - 0xD800) * 1024 + lo - 0xDC00
+}
+
+// Byte count for the result of escape_scalar at the same offset.
+pub fn escape_width(s: str, i: i64, scalar: i64) -> i64 {
+    if i < 0 || i >= str.len(s) - 1 || scalar < 0 { return 0 }
+    if scalar > 0xFFFF { return 12 }
+    if str.byte_at(s, i + 1) == 117 { return 6 }
+    2
+}
+
+// Skip a quoted token without treating escaped quotes as delimiters.
+fn closing_quote(s: str, start: i64) -> i64 {
+    var p = start + 1
+    while p < str.len(s) {
+        let c = str.byte_at(s, p)
+        if c == 34 { return p }
+        if c < 32 { return -1 }
+        if c == 92 {
+            if p == str.len(s) - 1 { return -1 }
+            p += 1
+        }
+        p += 1
+    }
+    return -1
+}
+
+fn key_matches(s: str, start: i64, end: i64, key: str) -> i64 {
+    var p = start + 1
+    var k: i64 = 0
+    while p < end && k < str.len(key) {
+        var c = str.byte_at(s, p)
+        if c == 92 {
+            c = escape_scalar(s, p)
+            if c < 0 || c > 127 { return 0 }
+            p += escape_width(s, p, c)
+        } else { p += 1 }
+        if c != str.byte_at(key, k) { return 0 }
+        k += 1
+    }
+    if p == end && k == str.len(key) { 1 } else { 0 }
+}
+
+// Locate a root object's first matching ASCII key. Return the first byte
+// inside its string value, or -1. This lookup does not validate the document.
+pub fn string_field_start(s: str, key: str) -> i64 {
+    let n = str.len(s)
+    var p = skip_space(s, 0)
+    if p >= n || str.byte_at(s, p) != 123 { return -1 }
+    p += 1
+    var depth: i64 = 1
+    while p < n && depth > 0 {
+        let c = str.byte_at(s, p)
+        if c == 34 {
+            let end = closing_quote(s, p)
+            if end < 0 { return -1 }
+            let colon = skip_space(s, end + 1)
+            if depth == 1 && colon < n && str.byte_at(s, colon) == 58 && key_matches(s, p, end, key) == 1 {
+                let value = skip_space(s, colon + 1)
+                if value >= n || str.byte_at(s, value) != 34 { return -1 }
+                let last = closing_quote(s, value)
+                if last < 0 { return -1 }
+                let after = skip_space(s, last + 1)
+                if after >= n { return -1 }
+                let delim = str.byte_at(s, after)
+                if delim != 44 && delim != 125 { return -1 }
+                return value + 1
+            }
+            p = end
+        } else if c == 123 || c == 91 { depth += 1 }
+        else if c == 125 || c == 93 { depth -= 1 }
+        p += 1
+    }
+    return -1
+}
