@@ -1,0 +1,93 @@
+use std.compress
+use std.http
+use std.thread
+
+fn payload() -> Bytes {
+    Bytes.from_str("layers of HTTP content")
+}
+
+fn reply(fd: i64, fields: str, body: Bytes) -> i64 {
+    var head = StringBuilder.with_capacity(128)
+    head.push_str("HTTP/1.1 200 OK\r\nConnection: close\r\n")
+    head.push_str(fields)
+    head.push_str("\r\nContent-Length: ")
+    head.push_i64(body.len())
+    head.push_str("\r\n\r\n")
+    let wire = head.finish()
+    assert net.tcp_send_str(fd, wire) == str.len(wire)
+    assert net.tcp_send(fd, body) == body.len()
+    let _ = net.tcp_close(fd)
+    1
+}
+
+fn serve(listener: i64) -> i64 {
+    let fd = net.tcp_accept(listener)
+    assert fd >= 0
+    let req = http.read_request(fd)
+    let gz = compress.gzip_compress(payload())
+    if str.eq(req.path, "/list") == 1 {
+        return reply(fd, "Content-Encoding: GZip ,\tDeFLaTe", compress.zlib_compress(gz))
+    }
+    if str.eq(req.path, "/fields") == 1 {
+        let z = compress.zlib_compress(payload())
+        return reply(fd, "Content-Encoding: deflate\r\ncontent-encoding: gzip", compress.gzip_compress(z))
+    }
+    if str.eq(req.path, "/mixed") == 1 {
+        let outer = compress.gzip_compress(compress.zlib_compress(gz))
+        return reply(fd, "Content-Encoding: gzip, deflate\r\nContent-Encoding: gzip", outer)
+    }
+    if str.eq(req.path, "/plain") == 1 {
+        return reply(fd, "Content-Type: application/octet-stream", gz)
+    }
+    if str.eq(req.path, "/unknown") == 1 {
+        return reply(fd, "Content-Encoding: custom-gzip", gz)
+    }
+    if str.eq(req.path, "/unsupported") == 1 {
+        return reply(fd, "Content-Encoding: other\r\nContent-Encoding: gzip", gz)
+    }
+    if str.eq(req.path, "/invalid") == 1 {
+        return reply(fd, "Content-Encoding: deflate, gzip", gz)
+    }
+    reply(fd, "Content-Encoding: X-GZip", gz)
+}
+
+fn expect_body(path: str, expected: Bytes) -> i64 {
+    let listener = net.tcp_listen("127.0.0.1", 0)
+    assert listener >= 0
+    let port = net.tcp_local_port(listener)
+    assert port > 0
+    let worker = thread.spawn(serve, listener)
+    let base = str.concat("http://127.0.0.1:", str.from_i64(port))
+    let response = http.get(str.concat(base, path))
+    assert thread.join(worker) == 1
+    let _ = net.tcp_close(listener)
+    assert response.status_code() == 200
+    let actual = response.body_bytes()
+    assert actual.len() == expected.len()
+    var i: i64 = 0
+    while i < actual.len() {
+        assert actual[i] == expected[i]
+        i += 1
+    }
+    1
+}
+
+test "HTTP decodes comma-separated content codings in reverse order" {
+    assert expect_body("/list", payload()) == 1
+}
+
+test "HTTP combines repeated Content-Encoding fields in wire order" {
+    assert expect_body("/fields", payload()) == 1
+    assert expect_body("/mixed", payload()) == 1
+}
+
+test "HTTP matches whole coding names and retains the x-gzip alias" {
+    assert expect_body("/plain", compress.gzip_compress(payload())) == 1
+    assert expect_body("/alias", payload()) == 1
+    assert expect_body("/unknown", compress.gzip_compress(payload())) == 1
+}
+
+test "HTTP preserves wire bytes on unsupported or failed inner codings" {
+    assert expect_body("/unsupported", compress.gzip_compress(payload())) == 1
+    assert expect_body("/invalid", compress.gzip_compress(payload())) == 1
+}
