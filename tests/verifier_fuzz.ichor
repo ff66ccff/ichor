@@ -4,7 +4,7 @@
 //         Issue #5 and our full verifier audit (match/if/&&/|| joins, eval order, shadowing,
 //         static mut globals, closures, instance methods, generics, loops, container aliasing,
 //         UDIV/even_div2 miscompiles, and lexical scoping).
-// Part 2: Machine-checkable randomized soundness oracle (128 generated programs):
+// Part 2: Machine-checkable randomized soundness oracle (256 generated programs):
 //         WIN CONDITION: For every generated program P, if `./build/ichor build P` accepts P,
 //         executing P MUST satisfy every `requires`, `ensures`, bounds, and exact-division
 //         runtime assertion with exit code 0! Any accepted program violating a contract fails!
@@ -513,7 +513,7 @@ fn run_crafted_exploits() -> i64 {
 
 // ===========================================================================
 // Part 2: Machine-Checkable Randomized Verifier Soundness Fuzzer!
-// Generates 128 adversarial programs mixing match, if/else, &&, ||, while,
+// Generates 256 adversarial programs mixing match, if/else, &&, ||, while,
 // for, break, closures, shadowing, static mut globals, side-effecting args,
 // and checked requires/ensures/division contracts.
 //
@@ -558,7 +558,8 @@ fn gen_mut_stmt(sb: StringBuilder) {
     } else if kind == 5 {
         sb.push_str("flip_g()")
     } else if kind == 6 {
-        sb.push_str("let x: i64 = "); gen_val(sb)
+        // The next statement in a loop may assign to this shadow.
+        sb.push_str("var x: i64 = "); gen_val(sb)
     } else if kind == 7 {
         sb.push_str("let _ = ({ x = "); gen_val(sb); sb.push_str("; 1 }) as i64")
     } else if kind == 8 {
@@ -590,10 +591,10 @@ fn gen_ctrl_stmt(sb: StringBuilder) {
         sb.push_str("    var k: i64 = 0; while k < 2 { "); gen_mut_stmt(sb); sb.push_str("; k += 1; if sel == 2 { break }; if sel == 1 { continue }; "); gen_mut_stmt(sb); sb.push_str(" }\n")
     } else if kind == 6 {
         // nested block with shadowing
-        sb.push_str("    { let x: i64 = "); gen_val(sb); sb.push_str("; "); gen_mut_stmt(sb); sb.push_str(" }\n")
+        sb.push_str("    { var x: i64 = "); gen_val(sb); sb.push_str("; "); gen_mut_stmt(sb); sb.push_str(" }\n")
     } else if kind == 7 {
         // match with pattern binding
-        sb.push_str("    let _ = match p { P::V(x) => { "); gen_mut_stmt(sb); sb.push_str("; x }, P::N => 0 }\n")
+        sb.push_str("    let _ = match p { P::V(x) => { var x: i64 = x; "); gen_mut_stmt(sb); sb.push_str("; x }, P::N => 0 }\n")
     } else if kind == 8 {
         // early return inside guarded branch
         sb.push_str("    if x <= 0 { return 1 }\n")
@@ -673,6 +674,29 @@ fn gen_fuzz_program(idx: i64) -> str {
     sb.finish()
 }
 
+fn has_prefix(line: str, prefix: str) -> i64 {
+    let n = str.len(prefix)
+    str.len(line) >= n && str.eq(str.slice(line, 0, n), prefix) == 1
+}
+
+// A case can fail several contracts. Reject mixed diagnostics as well as empty stderr.
+fn only_contract_errors(err: str) -> i64 {
+    let n = str.len(err)
+    var start: i64 = 0
+    while start < n {
+        var end = start
+        while end < n && str.byte_at(err, end) != 10 { end += 1 }
+        let line = str.slice(err, start, end)
+        let pre = has_prefix(line, "error[octagon_contract_violation]: ")
+        let post = has_prefix(line, "error[octagon_ensures_violation]: ")
+        if pre == 0 && post == 0 {
+            return 0
+        }
+        start = end + 1
+    }
+    n > 0
+}
+
 pub fn main() -> i64 {
     let crafted = run_crafted_exploits()
     var accepted: i64 = 0
@@ -681,9 +705,10 @@ pub fn main() -> i64 {
     while i < 256 {
         let src = gen_fuzz_program(i)
         let sp = "/tmp/ichor_vf_rand.ichor"
-        let bp = "/tmp/ichor_vf_rand_bin"
         assert fs.write_text(sp, src) == 1
-        let brc = sys.exec("PATH=/nonexistent ./build/ichor build /tmp/ichor_vf_rand.ichor -o /tmp/ichor_vf_rand_bin > /dev/null 2> /dev/null")
+        let ep = "/tmp/ichor_vf_rand.err"
+        assert fs.write_text(ep, "") == 1
+        let brc = sys.exec(str.concat("PATH=/nonexistent ./build/ichor build /tmp/ichor_vf_rand.ichor -o /tmp/ichor_vf_rand_bin > /dev/null 2> ", ep))
         if brc == 0 {
             accepted += 1
             // MACHINE-CHECKABLE WIN CONDITION: Every verifier-accepted program MUST pass all runtime contract assertions!
@@ -694,6 +719,15 @@ pub fn main() -> i64 {
                 assert 0 == 1
             }
         } else {
+            let err = fs.read_text(ep)
+            // system() returns the exit code on Windows and a wait status on POSIX.
+            if (brc != 1 && brc != 256) || only_contract_errors(err) == 0 {
+                eprintln(str.concat("UNEXPECTED BUILD FAILURE ON RANDOM CASE #", str.from_i64(i)))
+                eprintln(str.concat("build status: ", str.from_i64(brc)))
+                eprintln(err)
+                eprintln(src)
+                assert 0 == 1
+            }
             rejected += 1
         }
         i += 1
