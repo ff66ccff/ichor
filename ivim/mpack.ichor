@@ -268,7 +268,13 @@ fn f32_bits_to_f64(u32: i64) -> f64 {
     pos.f64_from_bits((sign << 63) | (e64 << 52) | f64m)
 }
 
-fn decode_rec(b: Bytes, st: Vec[i64], depth: i64) -> i64 {
+fn is_container(tag: i64) -> i64 {
+    if (tag >= 0x80 && tag <= 0x9f) || (tag >= 0xdc && tag <= 0xdf) { 1 } else { 0 }
+}
+
+// A container can run out of bytes after decoding several children. Walk the
+// same headers and bounds first, without committing values to the shared arena.
+fn decode_rec(b: Bytes, st: Vec[i64], depth: i64, scan: i64) -> i64 {
     // st[0] = cursor offset, st[1] = ok (1=ok, 0=incomplete/err)
     let p = st[0]
     let n = b.len()
@@ -276,38 +282,47 @@ fn decode_rec(b: Bytes, st: Vec[i64], depth: i64) -> i64 {
     let tag = b[p] & 255
     st[0] = p + 1
 
-    if tag <= 0x7f { return V.mk_int(tag) }
-    if tag >= 0xe0 { return V.mk_int(tag - 256) }
+    if tag <= 0x7f || tag >= 0xe0 {
+        if scan == 1 { return VID_NIL }
+        return V.mk_int(if tag <= 0x7f { tag } else { tag - 256 })
+    }
     if tag >= 0xa0 && tag <= 0xbf {
         let ln = tag & 31
         if p + 1 + ln > n { st[1] = 0; return VID_NIL }
-        let s = b.slice(p + 1, p + 1 + ln).to_str()
         st[0] = p + 1 + ln
+        if scan == 1 { return VID_NIL }
+        let s = b.slice(p + 1, p + 1 + ln).to_str()
         return V.mk_str(s)
     }
-    if tag >= 0x90 && tag <= 0x9f {
-        let ln = tag & 15
-        let t = V.mk_list()
-        var i: i64 = 1
-        while i <= ln {
-            let v = decode_rec(b, st, depth + 1)
-            if st[1] == 0 { return VID_NIL }
-            V.tbl_set_i(t, i, v)
-            i += 1
+    if is_container(tag) == 1 {
+        var ln = tag & 15
+        if tag >= 0xdc {
+            let hdr = if tag == 0xdc || tag == 0xde { 2 } else { 4 }
+            if p + 1 + hdr > n { st[1] = 0; return VID_NIL }
+            ln = if hdr == 2 { read_u16_be(b, p + 1) } else { read_u32_be(b, p + 1) }
+            st[0] = p + 1 + hdr
         }
-        return t
-    }
-    if tag >= 0x80 && tag <= 0x8f {
-        let ln = tag & 15
-        let t = V.mk_empty_dict()
-        if ln == 0 && V.empty_dict_mt() > 0 { V.tbl_set_mt(t, V.empty_dict_mt()) }
+        let is_map = tag < 0x90 || tag == 0xde || tag == 0xdf
+        var t = VID_NIL
+        if scan == 0 {
+            if is_map {
+                t = V.mk_empty_dict()
+                if ln == 0 && V.empty_dict_mt() > 0 { V.tbl_set_mt(t, V.empty_dict_mt()) }
+            } else {
+                t = V.mk_list()
+            }
+        }
         var i: i64 = 0
         while i < ln {
-            let k = decode_rec(b, st, depth + 1)
+            let first = decode_rec(b, st, depth + 1, scan)
             if st[1] == 0 { return VID_NIL }
-            let v = decode_rec(b, st, depth + 1)
-            if st[1] == 0 { return VID_NIL }
-            V.tbl_rawset(t, k, v)
+            if is_map {
+                let v = decode_rec(b, st, depth + 1, scan)
+                if st[1] == 0 { return VID_NIL }
+                if scan == 0 { V.tbl_rawset(t, first, v) }
+            } else if scan == 0 {
+                V.tbl_set_i(t, i + 1, first)
+            }
             i += 1
         }
         return t
@@ -317,110 +332,98 @@ fn decode_rec(b: Bytes, st: Vec[i64], depth: i64) -> i64 {
     if tag == 0xc3 { return VID_TRUE }
     if tag == 0xcc {
         if p + 2 > n { st[1] = 0; return VID_NIL }
-        st[0] = p + 2; return V.mk_int(b[p + 1] & 255)
+        st[0] = p + 2
+        if scan == 1 { return VID_NIL }
+        return V.mk_int(b[p + 1] & 255)
     }
     if tag == 0xcd {
         if p + 3 > n { st[1] = 0; return VID_NIL }
-        st[0] = p + 3; return V.mk_int(read_u16_be(b, p + 1))
+        st[0] = p + 3
+        if scan == 1 { return VID_NIL }
+        return V.mk_int(read_u16_be(b, p + 1))
     }
     if tag == 0xce {
         if p + 5 > n { st[1] = 0; return VID_NIL }
-        st[0] = p + 5; return V.mk_int(read_u32_be(b, p + 1))
+        st[0] = p + 5
+        if scan == 1 { return VID_NIL }
+        return V.mk_int(read_u32_be(b, p + 1))
     }
     if tag == 0xcf {
         if p + 9 > n { st[1] = 0; return VID_NIL }
-        st[0] = p + 9; return V.mk_int(read_u64_be(b, p + 1))
+        st[0] = p + 9
+        if scan == 1 { return VID_NIL }
+        return V.mk_int(read_u64_be(b, p + 1))
     }
     if tag == 0xd0 {
         if p + 2 > n { st[1] = 0; return VID_NIL }
+        st[0] = p + 2
+        if scan == 1 { return VID_NIL }
         var v = b[p + 1] & 255
         if v >= 128 { v -= 256 }
-        st[0] = p + 2; return V.mk_int(v)
+        return V.mk_int(v)
     }
     if tag == 0xd1 {
         if p + 3 > n { st[1] = 0; return VID_NIL }
+        st[0] = p + 3
+        if scan == 1 { return VID_NIL }
         var v = read_u16_be(b, p + 1)
         if v >= 32768 { v -= 65536 }
-        st[0] = p + 3; return V.mk_int(v)
+        return V.mk_int(v)
     }
     if tag == 0xd2 {
         if p + 5 > n { st[1] = 0; return VID_NIL }
+        st[0] = p + 5
+        if scan == 1 { return VID_NIL }
         var v = read_u32_be(b, p + 1)
         if v >= 2147483648 { v -= 4294967296 }
-        st[0] = p + 5; return V.mk_int(v)
+        return V.mk_int(v)
     }
     if tag == 0xd3 {
         if p + 9 > n { st[1] = 0; return VID_NIL }
-        st[0] = p + 9; return V.mk_int(read_u64_be(b, p + 1))
+        st[0] = p + 9
+        if scan == 1 { return VID_NIL }
+        return V.mk_int(read_u64_be(b, p + 1))
     }
     if tag == 0xca { // float32
         if p + 5 > n { st[1] = 0; return VID_NIL }
-        let u = read_u32_be(b, p + 1)
         st[0] = p + 5
+        if scan == 1 { return VID_NIL }
+        let u = read_u32_be(b, p + 1)
         return V.mk_float(f32_bits_to_f64(u))
     }
     if tag == 0xcb { // float64
         if p + 9 > n { st[1] = 0; return VID_NIL }
-        let u = read_u64_be(b, p + 1)
         st[0] = p + 9
+        if scan == 1 { return VID_NIL }
+        let u = read_u64_be(b, p + 1)
         return V.mk_float(pos.f64_from_bits(u))
     }
     if tag == 0xd9 || tag == 0xc4 {
         if p + 2 > n { st[1] = 0; g_last_need = p + 2; return VID_NIL }
         let ln = b[p + 1] & 255
         if p + 2 + ln > n { st[1] = 0; g_last_need = p + 2 + ln; return VID_NIL }
-        let sl = b.slice(p + 2, p + 2 + ln)
         st[0] = p + 2 + ln
+        if scan == 1 { return VID_NIL }
+        let sl = b.slice(p + 2, p + 2 + ln)
         return if tag == 0xc4 { V.mk_blob(sl) } else { V.mk_str(sl.to_str()) }
     }
     if tag == 0xda || tag == 0xc5 {
         if p + 3 > n { st[1] = 0; g_last_need = p + 3; return VID_NIL }
         let ln = read_u16_be(b, p + 1)
         if p + 3 + ln > n { st[1] = 0; g_last_need = p + 3 + ln; return VID_NIL }
-        let sl = b.slice(p + 3, p + 3 + ln)
         st[0] = p + 3 + ln
+        if scan == 1 { return VID_NIL }
+        let sl = b.slice(p + 3, p + 3 + ln)
         return if tag == 0xc5 { V.mk_blob(sl) } else { V.mk_str(sl.to_str()) }
     }
     if tag == 0xdb || tag == 0xc6 {
         if p + 5 > n { st[1] = 0; g_last_need = p + 5; return VID_NIL }
         let ln = read_u32_be(b, p + 1)
         if p + 5 + ln > n { st[1] = 0; g_last_need = p + 5 + ln; return VID_NIL }
-        let sl = b.slice(p + 5, p + 5 + ln)
         st[0] = p + 5 + ln
+        if scan == 1 { return VID_NIL }
+        let sl = b.slice(p + 5, p + 5 + ln)
         return if tag == 0xc6 { V.mk_blob(sl) } else { V.mk_str(sl.to_str()) }
-    }
-    if tag == 0xdc || tag == 0xdd {
-        let hdr = if tag == 0xdc { 2 } else { 4 }
-        if p + 1 + hdr > n { st[1] = 0; return VID_NIL }
-        let ln = if tag == 0xdc { read_u16_be(b, p + 1) } else { read_u32_be(b, p + 1) }
-        st[0] = p + 1 + hdr
-        let t = V.mk_list()
-        var i: i64 = 1
-        while i <= ln {
-            let v = decode_rec(b, st, depth + 1)
-            if st[1] == 0 { return VID_NIL }
-            V.tbl_set_i(t, i, v)
-            i += 1
-        }
-        return t
-    }
-    if tag == 0xde || tag == 0xdf {
-        let hdr = if tag == 0xde { 2 } else { 4 }
-        if p + 1 + hdr > n { st[1] = 0; return VID_NIL }
-        let ln = if tag == 0xde { read_u16_be(b, p + 1) } else { read_u32_be(b, p + 1) }
-        st[0] = p + 1 + hdr
-        let t = V.mk_empty_dict()
-        if ln == 0 && V.empty_dict_mt() > 0 { V.tbl_set_mt(t, V.empty_dict_mt()) }
-        var i: i64 = 0
-        while i < ln {
-            let k = decode_rec(b, st, depth + 1)
-            if st[1] == 0 { return VID_NIL }
-            let v = decode_rec(b, st, depth + 1)
-            if st[1] == 0 { return VID_NIL }
-            V.tbl_rawset(t, k, v)
-            i += 1
-        }
-        return t
     }
     // Ext types: fixext 1/2/4/8/16 (0xd4..0xd8) and ext 8/16/32 (0xc7..0xc9)
     var ext_len: i64 = -1
@@ -442,11 +445,12 @@ fn decode_rec(b: Bytes, st: Vec[i64], depth: i64) -> i64 {
     }
     if ext_len >= 0 {
         if p + 1 + hdr_len + ext_len > n { st[1] = 0; g_last_need = p + 1 + hdr_len + ext_len; return VID_NIL }
+        st[0] = p + 1 + hdr_len + ext_len
+        if scan == 1 { return VID_NIL }
         let et = b[p + hdr_len] & 255
         let payload = b.slice(p + 1 + hdr_len, p + 1 + hdr_len + ext_len)
-        st[0] = p + 1 + hdr_len + ext_len
         var ist = Vec.with_capacity(2); ist.push(0); ist.push(1)
-        let inner_v = decode_rec(payload, ist, depth + 1)
+        let inner_v = decode_rec(payload, ist, depth + 1, 0)
         let handle = if ist[1] == 1 { V.as_int(inner_v) } else { 0 }
         return V.mk_ext(et, handle)
     }
@@ -462,7 +466,14 @@ pub fn decode_at(b: Bytes, off: i64, out_meta: Vec[i64]) -> i64 {
     g_last_need = 0
     out_meta[0] = off
     out_meta[1] = 1
-    let v = decode_rec(b, out_meta, 0)
+    if off < 0 || off >= b.len() { out_meta[1] = 0; return VID_NIL }
+    let tag = b[off] & 255
+    if is_container(tag) == 1 {
+        let _ = decode_rec(b, out_meta, 0, 1)
+        out_meta[0] = off
+        if out_meta[1] == 0 { return VID_NIL }
+    }
+    let v = decode_rec(b, out_meta, 0, 0)
     if out_meta[1] == 0 { out_meta[0] = off }
     v
 }
@@ -470,5 +481,5 @@ pub fn decode_at(b: Bytes, off: i64, out_meta: Vec[i64]) -> i64 {
 pub fn decode(b: Bytes) -> i64 {
     var st = Vec.with_capacity(2)
     st.push(0); st.push(1)
-    decode_rec(b, st, 0)
+    decode_at(b, 0, st)
 }
