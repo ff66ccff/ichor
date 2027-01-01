@@ -1,0 +1,198 @@
+// Exercise COM_QUERY over loopback with the response queued before the query.
+// Only the transport EOF case needs a thread to wait for the query before closing.
+use std.mysql
+use std.tls
+
+struct ResultPeer {
+    db: MysqlClient,
+    peer: i64
+}
+
+fn packet(peer: i64, seq: i64, body: Bytes) with net.Connect {
+    let n = body.len()
+    var data = Bytes.with_capacity(n + 4)
+    data.push(n & 255); data.push((n >> 8) & 255); data.push((n >> 16) & 255)
+    data.push(seq)
+    data.append(body)
+    assert net.tcp_send(peer, data) == n + 4
+}
+
+fn end_packet(peer: i64, seq: i64) with net.Connect {
+    var eof = Bytes.with_capacity(5)
+    eof.push(254); eof.push(0); eof.push(0); eof.push(2); eof.push(0)
+    packet(peer, seq, eof)
+}
+
+fn connection() -> ResultPeer with net.Connect {
+    let listener = net.tcp_listen("127.0.0.1", 0)
+    assert listener >= 0
+    let fd = net.tcp_connect("127.0.0.1", net.tcp_local_port(listener))
+    assert fd >= 0
+    let peer = net.tcp_accept(listener)
+    assert peer >= 0
+    let _ = net.tcp_close(listener)
+    let db = MysqlClient {
+        fd: fd, use_tls: 0, tls_conn: tls.empty_conn(),
+        conn_id: 1, server_version: "", err_code: 0, sqlstate: "", err_msg: ""
+    }
+    ResultPeer { db: db, peer: peer }
+}
+
+fn result_peer() -> ResultPeer with net.Connect {
+    let pair = connection()
+    let peer = pair.peer
+    var count = Bytes.with_capacity(1)
+    count.push(2)
+    packet(peer, 1, count)
+    // ColumnDefinition41 names, followed by the fixed fields for VAR_STRING.
+    var col = Bytes.with_capacity(24)
+    col.push(3); col.push(100); col.push(101); col.push(102)
+    col.push(0); col.push(0); col.push(0)
+    col.push(1); col.push(120); col.push(0)
+    col.push(12); col.push(33); col.push(0)
+    col.push(255); col.push(0); col.push(0); col.push(0); col.push(253)
+    col.push(0); col.push(0); col.push(0); col.push(0); col.push(0)
+    packet(peer, 2, col)
+    packet(peer, 3, col)
+    end_packet(peer, 4)
+    pair
+}
+
+fn reject_row(row: Bytes) with net.Connect {
+    let pair = result_peer()
+    let db = pair.db
+    var good = Bytes.with_capacity(2)
+    good.push(0); good.push(251)
+    packet(pair.peer, 5, good)
+    packet(pair.peer, 6, row)
+    end_packet(pair.peer, 7)
+    let r = db.query("SELECT 1, 2")
+    assert r.is_ok() == 0 && r.row_count() == 0
+    assert r.code() == 2027 && str.eq(r.state(), "HY000") == 1
+    assert str.eq(db.error(), r.error()) == 1 && str.eq(db.state(), r.state()) == 1
+    assert db.is_open() == 0 && db.ping() == -1
+    let _ = net.tcp_close(pair.peer)
+}
+
+test "mysql_rejects_short_missing_and_extra_fields" {
+    var short = Bytes.with_capacity(3)
+    short.push(0); short.push(3); short.push(65)
+    reject_row(short)
+    var missing = Bytes.with_capacity(1)
+    missing.push(251)
+    reject_row(missing)
+    var extra = Bytes.with_capacity(3)
+    extra.push(0); extra.push(251); extra.push(0)
+    reject_row(extra)
+}
+
+test "mysql_rejects_invalid_length_encodings" {
+    var tag: i64 = 252
+    while tag <= 255 {
+        var row = Bytes.with_capacity(2)
+        row.push(0); row.push(tag)
+        reject_row(row)
+        tag += 1
+    }
+    var huge = Bytes.with_capacity(10)
+    huge.push(0); huge.push(254)
+    var i: i64 = 0
+    while i < 8 { huge.push(255); i += 1 }
+    reject_row(huge)
+    var short_eof = Bytes.with_capacity(1)
+    short_eof.push(254)
+    reject_row(short_eof)
+}
+
+test "mysql_preserves_null_empty_and_multibyte_lengths" {
+    let pair = result_peer()
+    let db = pair.db
+    var row = Bytes.with_capacity(2)
+    row.push(251); row.push(0)
+    packet(pair.peer, 5, row)
+    var long_row = Bytes.with_capacity(256)
+    long_row.push(252); long_row.push(251); long_row.push(0)
+    var i: i64 = 0
+    while i < 251 { long_row.push(65); i += 1 }
+    long_row.push(1); long_row.push(66)
+    packet(pair.peer, 6, long_row)
+    var binary = Bytes.with_capacity(4)
+    binary.push(2); binary.push(0); binary.push(251); binary.push(251)
+    packet(pair.peer, 7, binary)
+    end_packet(pair.peer, 8)
+    let r = db.query("SELECT 1, 2")
+    assert r.is_ok() == 1 && r.row_count() == 3 && r.col_count() == 2
+    assert r.is_null(0, 0) == 1 && r.is_null(0, 1) == 0 && str.len(r.get_str(0, 1)) == 0
+    assert str.len(r.get_str(1, 0)) == 251 && str.eq(r.get_str(1, 1), "B") == 1
+    let raw = r.get_str(2, 0)
+    assert str.len(raw) == 2 && str.byte_at(raw, 0) == 0 && str.byte_at(raw, 1) == 251
+    assert r.is_null(2, 1) == 1
+    assert db.is_open() == 1
+    let _ = db.close()
+    let _ = net.tcp_close(pair.peer)
+}
+
+test "mysql_rejects_incomplete_lengths_before_rows" {
+    var phase: i64 = 0
+    while phase < 3 {
+        let pair = connection()
+        let db = pair.db
+        var bad = Bytes.with_capacity(2)
+        if phase == 0 { bad.push(0) } // OK with a truncated affected-row count
+        if phase == 2 {
+            var count = Bytes.with_capacity(1)
+            count.push(1)
+            packet(pair.peer, 1, count)
+        }
+        bad.push(252)
+        packet(pair.peer, if phase == 2 { 2 } else { 1 }, bad)
+        // Bound the read even if a decoder mistakenly accepts the bad length.
+        end_packet(pair.peer, 3)
+        end_packet(pair.peer, 4)
+        let r = db.query("SELECT 1")
+        assert r.is_ok() == 0 && r.code() == 2027 && db.is_open() == 0
+        let _ = net.tcp_close(pair.peer)
+        phase += 1
+    }
+}
+
+test "mysql_server_error_allows_next_query" {
+    let pair = result_peer()
+    let db = pair.db
+    var err = Bytes.with_capacity(10)
+    err.push(255); err.push(40); err.push(4)
+    err.push(35); err.push(52); err.push(50); err.push(48); err.push(48); err.push(48)
+    err.push(69)
+    packet(pair.peer, 5, err)
+    var ok = Bytes.with_capacity(7)
+    ok.push(0); ok.push(1); ok.push(99)
+    ok.push(2); ok.push(0); ok.push(0); ok.push(0)
+    packet(pair.peer, 1, ok)
+    let failed = db.query("SELECT 1, 2")
+    assert failed.is_ok() == 0 && failed.code() == 1064 && db.is_open() == 1
+    assert str.eq(failed.state(), "42000") == 1
+    let r = db.query("INSERT INTO t VALUES (1)")
+    assert r.is_ok() == 1 && r.affected() == 1 && r.insert_id() == 99
+    let _ = db.close()
+    let _ = net.tcp_close(pair.peer)
+}
+
+test "mysql_rejects_incomplete_eof_packet" {
+    let pair = result_peer()
+    let db = pair.db
+    var partial = Bytes.with_capacity(5)
+    partial.push(5); partial.push(0); partial.push(0); partial.push(5)
+    partial.push(254)
+    assert net.tcp_send(pair.peer, partial) == 5
+    let worker = thread.spawn(|peer: i64| -> i64 {
+        let n = 4 + 1 + str.len("SELECT 1, 2")
+        let query = net.tcp_recv_exact(peer, n)
+        let _ = net.tcp_close(peer)
+        query.len()
+    }, pair.peer)
+    let r = db.query("SELECT 1, 2")
+    assert thread.join(worker) == 4 + 1 + str.len("SELECT 1, 2")
+    assert r.is_ok() == 0 && r.code() == 2013
+    assert str.eq(r.error(), "row stream EOF") == 1
+    assert db.is_open() == 0
+}

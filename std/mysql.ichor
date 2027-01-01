@@ -134,9 +134,13 @@ impl MysqlClient {
     }
 
     // Read length-encoded integer, updating pos[0]
+    // A negative cursor marks a failed read, distinct from a valid zero length.
     fn rd_lenenc_int(b: Bytes, pos: Vec) -> i64 {
         let p = pos[0]
-        if p >= b.len() { return 0 }
+        if p < 0 || p >= b.len() {
+            pos[0] = -1
+            return 0
+        }
         let fb = b[p] & 255
         if fb < 251 {
             pos[0] = p + 1
@@ -157,12 +161,16 @@ impl MysqlClient {
             pos[0] = p + 9
             return v
         }
-        pos[0] = p + 1
+        pos[0] = -1
         0
     }
 
     fn rd_lenenc_str(b: Bytes, pos: Vec) -> str {
         let ln = MysqlClient.rd_lenenc_int(b, pos)
+        if pos[0] < 0 || ln < 0 || ln > b.len() - pos[0] {
+            pos[0] = -1
+            return ""
+        }
         let s = MysqlClient.slice_to_str(b, pos[0], ln)
         pos[0] = pos[0] + ln
         s
@@ -199,7 +207,12 @@ impl MysqlClient {
         let ln = MysqlClient.rd_le24(hdr, 0)
         out_seq[0] = hdr[3] & 255
         if ln <= 0 { return Bytes.with_capacity(1) }
-        self.raw_recv_exact(ln)
+        let body = self.raw_recv_exact(ln)
+        if body.len() != ln {
+            out_seq[0] = -1
+            return Bytes.with_capacity(1)
+        }
+        body
     }
 
     // mysql_native_password: SHA1(pass) XOR SHA1(salt || SHA1(SHA1(pass)))
@@ -430,6 +443,13 @@ impl MysqlClient {
         if seqv[0] >= 0 && r.len() > 0 && (r[0] & 255) == 0 { 0 } else { -1 }
     }
 
+    // A broken response may leave unread packets. Never reuse that stream.
+    fn fail_query(self, code: i64, msg: str) -> MysqlResult with net.Connect {
+        self.err_code = code; self.sqlstate = "HY000"; self.err_msg = msg
+        let _ = self.disconnect()
+        MysqlResult.empty_err(code, "HY000", msg)
+    }
+
     pub fn query(self, sql: str) -> MysqlResult with net.Connect {
         if self.fd < 0 { return MysqlResult.empty_err(2006, "HY000", "not connected") }
         var p = Bytes.with_capacity(str.len(sql) + 2)
@@ -441,7 +461,7 @@ impl MysqlClient {
         var seqv = Vec.with_capacity(2); seqv.push(0)
         let p0 = self.read_packet(seqv)
         if seqv[0] < 0 || p0.len() == 0 {
-            return MysqlResult.empty_err(2013, "HY000", "query response EOF")
+            return self.fail_query(2013, "query response EOF")
         }
         let h0 = p0[0] & 255
         if h0 == 255 {
@@ -455,6 +475,7 @@ impl MysqlClient {
             var pos = Vec.with_capacity(2); pos.push(1)
             let aff = MysqlClient.rd_lenenc_int(p0, pos)
             let lid = MysqlClient.rd_lenenc_int(p0, pos)
+            if pos[0] < 0 { return self.fail_query(2027, "invalid OK packet") }
             self.err_code = 0; self.sqlstate = ""; self.err_msg = ""
             return MysqlResult {
                 ok: 1, nrows: 0, ncols: 0,
@@ -467,23 +488,29 @@ impl MysqlClient {
         }
         var cpos = Vec.with_capacity(2); cpos.push(0)
         let ncols = MysqlClient.rd_lenenc_int(p0, cpos)
+        if cpos[0] < 0 || ncols <= 0 { return self.fail_query(2027, "invalid column count") }
         var cnames = StrVec.with_capacity(ncols + 2)
         var ci: i64 = 0
         while ci < ncols {
             let cp = self.read_packet(seqv)
-            if seqv[0] < 0 { return MysqlResult.empty_err(2013, "HY000", "column def EOF") }
+            if seqv[0] < 0 { return self.fail_query(2013, "column def EOF") }
             var pos = Vec.with_capacity(2); pos.push(0)
             let _ = MysqlClient.rd_lenenc_str(cp, pos)
             let _ = MysqlClient.rd_lenenc_str(cp, pos)
             let _ = MysqlClient.rd_lenenc_str(cp, pos)
             let _ = MysqlClient.rd_lenenc_str(cp, pos)
             let cname = MysqlClient.rd_lenenc_str(cp, pos)
+            if pos[0] < 0 { return self.fail_query(2027, "invalid column definition") }
             cnames.push(cname)
             ci += 1
         }
         let eof1 = self.read_packet(seqv)
         if seqv[0] < 0 || eof1.len() == 0 {
-            return MysqlResult.empty_err(2013, "HY000", "missing column EOF")
+            return self.fail_query(2013, "missing column EOF")
+        }
+
+        if (eof1[0] & 255) != 254 || eof1.len() != 5 {
+            return self.fail_query(2027, "invalid column EOF")
         }
 
         var cells = StrVec.with_capacity(32)
@@ -492,10 +519,13 @@ impl MysqlClient {
         loop {
             let rp = self.read_packet(seqv)
             if seqv[0] < 0 || rp.len() == 0 {
-                return MysqlResult.empty_err(2013, "HY000", "row stream EOF")
+                return self.fail_query(2013, "row stream EOF")
             }
             let r0 = rp[0] & 255
-            if r0 == 254 && rp.len() < 9 { break }
+            if r0 == 254 && rp.len() < 9 {
+                if rp.len() != 5 { return self.fail_query(2027, "invalid row EOF") }
+                break
+            }
             if r0 == 255 {
                 let ec = MysqlClient.parse_err_code(rp)
                 let es = MysqlClient.parse_err_state(rp)
@@ -511,11 +541,14 @@ impl MysqlClient {
                     cells.push("")
                     nulls.push(1)
                 } else {
-                    cells.push(MysqlClient.rd_lenenc_str(rp, pos))
+                    let value = MysqlClient.rd_lenenc_str(rp, pos)
+                    if pos[0] < 0 { return self.fail_query(2027, "invalid text row field") }
+                    cells.push(value)
                     nulls.push(0)
                 }
                 fi += 1
             }
+            if pos[0] != rp.len() { return self.fail_query(2027, "extra text row data") }
             nrows += 1
         }
         self.err_code = 0; self.sqlstate = ""; self.err_msg = ""
@@ -541,6 +574,10 @@ impl MysqlClient {
         var p = Bytes.with_capacity(2)
         p.push(1)
         let _ = self.send_packet(0, p)
+        self.disconnect()
+    }
+
+    fn disconnect(self) -> i64 with net.Connect {
         if self.use_tls == 1 {
             tls.close(self.tls_conn)
             self.use_tls = 0
