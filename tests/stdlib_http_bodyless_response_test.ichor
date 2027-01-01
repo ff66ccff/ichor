@@ -1,0 +1,71 @@
+use std.http
+
+// Read the socket directly so a client parser cannot hide stray body bytes.
+fn response_wire(status: i64, body: str) -> str {
+    let listener = net.tcp_listen("127.0.0.1", 0)
+    assert listener >= 0
+    let port = net.tcp_local_port(listener)
+    assert port > 0
+    let client = net.tcp_connect("127.0.0.1", port)
+    assert client >= 0
+    let server = net.tcp_accept(listener)
+    assert server >= 0
+    let _ = net.tcp_close(listener)
+    let result = http.write_response(server, status, "text/plain", body)
+    let _ = net.tcp_close(server)
+    assert result == 0
+
+    var wire = StringBuilder.with_capacity(128)
+    while true {
+        let chunk = net.tcp_recv(client, 64)
+        if chunk.len() == 0 { break }
+        var i: i64 = 0
+        while i < chunk.len() {
+            wire.push_byte(chunk[i] & 255)
+            i += 1
+        }
+    }
+    let _ = net.tcp_close(client)
+    wire.finish()
+}
+
+fn expect_no_body(status: i64, reason: str, body: str) -> i64 {
+    let wire = response_wire(status, body)
+    let prefix = str.concat("HTTP/1.1 ", str.from_i64(status))
+    let line = str.concat(prefix, str.concat(" ", str.concat(reason, "\r\n")))
+    assert str.len(wire) >= 4
+    assert str.eq(str.slice(wire, str.len(wire) - 4, str.len(wire)), "\r\n\r\n") == 1
+    assert str.eq(str.slice(wire, 0, str.len(line)), line) == 1
+    if status == 205 {
+        assert str.contains(wire, "\r\nContent-Length: 0\r\n") == 1
+    } else {
+        assert str.contains(wire, "Content-Length:") == 0
+    }
+    1
+}
+
+test "204 omits both content and length even for a nonempty argument" {
+    assert expect_no_body(204, "No Content", "ignored") == 1
+    assert expect_no_body(204, "No Content", "") == 1
+}
+
+test "informational responses omit content and length across the 1xx range" {
+    assert expect_no_body(100, "Continue", "ignored") == 1
+    assert expect_no_body(103, "Early Hints", "ignored") == 1
+    assert expect_no_body(199, "", "ignored") == 1
+}
+
+test "304 does not infer a representation length from the supplied body" {
+    assert expect_no_body(304, "Not Modified", "ignored") == 1
+}
+
+test "205 explicitly frames an empty response" {
+    assert expect_no_body(205, "Reset Content", "ignored") == 1
+}
+
+test "ordinary responses keep the original body and length" {
+    let wire = response_wire(200, "hello")
+    assert str.eq(wire, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello") == 1
+    let empty = response_wire(201, "")
+    assert str.contains(empty, "\r\nContent-Length: 0\r\n") == 1
+}
