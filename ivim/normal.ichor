@@ -51,6 +51,10 @@ static mut g_ins_expr_buf: str = ""
 static mut g_ins_cv_mode: i64 = 0    // 0=off, 1=expect_first, 2=dec(3), 3=oct(3), 4=hex(2), 5=u4(4), 6=U8(8), 7=<C-S-V>
 static mut g_ins_cv_val: i64 = 0
 static mut g_ins_cv_cnt: i64 = 0
+static mut g_rep_start_col: i64 = 0
+static mut g_rep_hist_line: StrVec = 0
+static mut g_rep_hist_col: Vec[i64] = 0
+static mut g_rep_hist_init: i64 = 0
 static mut g_pending_opfunc_type: str = ""
 static mut g_dot_last_opfunc: str = ""
 static mut g_dot_last_opfunc_lua: i64 = 0
@@ -68,6 +72,7 @@ static mut g_vblock_ins_mode: i64 = 0 // 0=none, 1=I, 2=A
 static mut g_vblock_r1: i64 = 0
 static mut g_vblock_r2: i64 = 0
 static mut g_vblock_col: i64 = 0
+static mut g_vblock_vcol: i64 = 0
 static mut g_vblock_buf: str = ""
 static mut g_ins_buf: str = ""
 static mut g_ins_count: i64 = 1
@@ -672,6 +677,10 @@ fn apply_operator(op: i64, sr0_in: i64, sc0_in: i64, er0_in: i64, ec0_in: i64, l
         let _ = ST.buf_set_lines(b, sr, er + 1, out_l, 1)
         return
     }
+    if op == 102 { // zf create fold (manual or marker)
+        ST.fold_mark_create(b, w, sr + 1, er + 1)
+        return
+    }
     if op == 81 { // gq format operator
         let fp = V.as_str(ST.get_option_val("formatprg", 1, b))
         if str.len(fp) > 0 {
@@ -703,6 +712,48 @@ fn apply_operator(op: i64, sr0_in: i64, sc0_in: i64, er0_in: i64, ec0_in: i64, l
 // ===========================================================================
 // Motion Computation (returns 1 if valid motion; writes target [r0, c0, inclusive, linewise])
 // ===========================================================================
+fn line_byte_to_vcol(ln: str, byte_off: i64, ts: i64) -> i64 {
+    let n = str.len(ln)
+    let lim = if byte_off < n { byte_off } else { n }
+    var bi: i64 = 0
+    var vc: i64 = 0
+    while bi < lim {
+        let b0 = str.byte_at(ln, bi)
+        if b0 == 9 {
+            vc = ((vc / ts) + 1) * ts
+            bi += 1
+        } else if b0 < 0x80 {
+            vc += 1
+            bi += 1
+        } else {
+            let nxt = U.char_next_off(ln, bi)
+            let w0 = U.cp_width(U.utf8_decode_at(ln, bi))
+            vc += if w0 <= 0 { 1 } else { w0 }
+            bi = nxt
+        }
+    }
+    vc
+}
+
+fn line_vcol_to_byte(ln: str, target_vc: i64, ts: i64, end_incl: i64) -> i64 {
+    let n = str.len(ln)
+    var bi: i64 = 0
+    var vc: i64 = 0
+    while bi < n {
+        let b0 = str.byte_at(ln, bi)
+        let nxt = if b0 < 0x80 { bi + 1 } else { U.char_next_off(ln, bi) }
+        let cw = if b0 == 9 { ts - (vc % ts) } else if b0 < 0x80 { 1 } else { let w0 = U.cp_width(U.utf8_decode_at(ln, bi)); if w0 <= 0 { 1 } else { w0 } }
+        if end_incl == 0 {
+            if vc + cw > target_vc { return bi }
+        } else {
+            if vc > target_vc { return bi }
+        }
+        vc += cw
+        bi = nxt
+    }
+    n
+}
+
 fn compute_motion(k: i64, cnt: i64, out: Vec[i64]) -> i64 {
     let b = ST.cur_buf()
     let w = ST.cur_win()
@@ -728,12 +779,28 @@ fn compute_motion(k: i64, cnt: i64, out: Vec[i64]) -> i64 {
     if k == 106 { // j
         if r0 + 1 >= n && g_op == 0 { ST.ring_bell("cursor") }
         var nr = r0 + cnt; if nr >= n { nr = n - 1 }
-        out[0] = nr; out[1] = ST.win_get_want(w); out[3] = 1; return 1
+        let tln = ST.buf_get_line(b, nr)
+        var tcol = ST.win_get_want(w)
+        if str.contains(tln, "\t") == 1 || str.contains(ln, "\t") == 1 {
+            let ts0 = V.as_int(ST.get_option_val("tabstop", 1, b))
+            let ts = if ts0 > 0 { ts0 } else { 8 }
+            let want_vc = if str.contains(ln, "\t") == 1 { line_byte_to_vcol(ln, c0, ts) } else { tcol }
+            tcol = line_vcol_to_byte(tln, want_vc, ts, 0)
+        }
+        out[0] = nr; out[1] = tcol; out[3] = 1; return 1
     }
     if k == 107 { // k
         if r0 == 0 && g_op == 0 { ST.ring_bell("cursor") }
         var nr = r0 - cnt; if nr < 0 { nr = 0 }
-        out[0] = nr; out[1] = ST.win_get_want(w); out[3] = 1; return 1
+        let tln = ST.buf_get_line(b, nr)
+        var tcol = ST.win_get_want(w)
+        if str.contains(tln, "\t") == 1 || str.contains(ln, "\t") == 1 {
+            let ts0 = V.as_int(ST.get_option_val("tabstop", 1, b))
+            let ts = if ts0 > 0 { ts0 } else { 8 }
+            let want_vc = if str.contains(ln, "\t") == 1 { line_byte_to_vcol(ln, c0, ts) } else { tcol }
+            tcol = line_vcol_to_byte(tln, want_vc, ts, 0)
+        }
+        out[0] = nr; out[1] = tcol; out[3] = 1; return 1
     }
     if k == 43 || k == 13 { // + / <CR>: cnt lines downward, first non-blank
         if r0 + 1 >= n { ST.ring_bell("cursor"); return 0 }
@@ -962,9 +1029,10 @@ fn find_char_in_line(op: i64, ch: i64, cnt: i64, is_rep: i64, out: Vec[i64]) -> 
     let ln = ST.buf_get_line(b, r0); let ll = str.len(ln)
     var found = -1
     var rem = cnt
+    let cpo_semi = str.contains(V.as_str(ST.get_option_val("cpoptions", 0, 0)), ";")
     if op == 102 || op == 116 { // f / t forward
         var i = c0 + 1
-        if op == 116 && is_rep == 1 && i < ll && str.byte_at(ln, i) == ch { i += 1 }
+        if op == 116 && is_rep == 1 && cpo_semi == 0 && i < ll && str.byte_at(ln, i) == ch { i += 1 }
         while i < ll {
             if str.byte_at(ln, i) == ch {
                 rem -= 1
@@ -974,7 +1042,7 @@ fn find_char_in_line(op: i64, ch: i64, cnt: i64, is_rep: i64, out: Vec[i64]) -> 
         }
     } else { // F / T backward
         var i = c0 - 1
-        if op == 84 && is_rep == 1 && i >= 0 && str.byte_at(ln, i) == ch { i -= 1 }
+        if op == 84 && is_rep == 1 && cpo_semi == 0 && i >= 0 && str.byte_at(ln, i) == ch { i -= 1 }
         while i >= 0 {
             if str.byte_at(ln, i) == ch {
                 rem -= 1
@@ -1037,6 +1105,60 @@ fn search_in_buf(pat: str, dir: i64, ic: i64, ex_fn: fn(str) -> i64) -> i64 {
     let c0 = ST.win_get_ccol(w)
     let ws = V.as_bool_i64(ST.get_option_val("wrapscan", 0, 0))
     RX.set_default_magic(V.as_bool_i64(ST.get_option_val("magic", 0, 0)))
+    let shm = V.as_str(ST.get_option_val("shortmess", 0, 0))
+    let show_wrap_msg = if str.contains(shm, "s") == 0 { 1 } else { 0 }
+    if str.contains(pat, "\\n") == 1 || str.contains(pat, "\\_") == 1 {
+        // Multi-line search across joined buffer lines
+        var sb = StringBuilder.with_capacity(256)
+        var loffs = Vec.with_capacity(n + 1)
+        var li: i64 = 0
+        while li < n {
+            loffs.push(sb.len())
+            if li > 0 { sb.push_byte(10); loffs[li] = sb.len() }
+            sb.push_str(ST.buf_get_line(b, li))
+            li += 1
+        }
+        let full = sb.finish()
+        let cur_off = loffs[r0] + c0
+        var m_s: i64 = -1; var m_e: i64 = -1; var ml_wrapped: i64 = 0
+        if dir > 0 {
+            let st_o = if cur_off + 1 <= str.len(full) { cur_off + 1 } else { str.len(full) }
+            if RX.vim_search(pat, full, st_o, ic) == 1 {
+                m_s = RX.last_match_start(0); m_e = RX.last_match_end(0)
+            } else if ws == 1 && RX.vim_search(pat, full, 0, ic) == 1 {
+                m_s = RX.last_match_start(0); m_e = RX.last_match_end(0); ml_wrapped = 1
+            }
+        } else {
+            var po: i64 = 0
+            while po < cur_off && RX.vim_search(pat, full, po, ic) == 1 {
+                let s0 = RX.last_match_start(0)
+                if s0 >= cur_off { break }
+                m_s = s0; m_e = RX.last_match_end(0); po = s0 + 1
+            }
+            if m_s < 0 && ws == 1 {
+                var po2 = cur_off
+                while po2 <= str.len(full) && RX.vim_search(pat, full, po2, ic) == 1 {
+                    m_s = RX.last_match_start(0); m_e = RX.last_match_end(0); po2 = m_s + 1; ml_wrapped = 1
+                }
+            }
+        }
+        RX.set_default_magic(1)
+        if m_s >= 0 {
+            var mr: i64 = 0
+            while mr + 1 < n && loffs[mr + 1] <= m_s { mr += 1 }
+            let mc = m_s - loffs[mr]
+            apply_search_match(b, w, r0, c0, mr, mc, mc + (m_e - m_s))
+            if ml_wrapped == 1 {
+                if show_wrap_msg == 1 {
+                    ST.set_status_msg(if dir > 0 { "search hit BOTTOM, continuing at TOP" } else { "search hit TOP, continuing at BOTTOM" })
+                }
+                let _ = ex_fn("doautocmd <nomodeline> SearchWrapped")
+            }
+            return 1
+        }
+        ST.set_err(str.concat("E486: Pattern not found: ", pat))
+        return 0
+    }
     var wrapped: i64 = 0
     var step: i64 = 0
     while step <= n {
@@ -1058,7 +1180,10 @@ fn search_in_buf(pat: str, dir: i64, ic: i64, ex_fn: fn(str) -> i64) -> i64 {
             if m_ok == 1 {
                 RX.set_vis_ctx(0, 0, 0, 0, 0, 0, 0); RX.set_default_magic(1)
                 apply_search_match(b, w, r0, c0, r, RX.last_match_start(0), RX.last_match_end(0))
-                if wrapped == 1 { let _ = ex_fn("doautocmd <nomodeline> SearchWrapped") }
+                if wrapped == 1 {
+                    if show_wrap_msg == 1 { ST.set_status_msg("search hit BOTTOM, continuing at TOP") }
+                    let _ = ex_fn("doautocmd <nomodeline> SearchWrapped")
+                }
                 return 1
             }
         } else {
@@ -1082,7 +1207,10 @@ fn search_in_buf(pat: str, dir: i64, ic: i64, ex_fn: fn(str) -> i64) -> i64 {
             if best_s >= 0 {
                 RX.set_default_magic(1)
                 apply_search_match(b, w, r0, c0, r, best_s, best_e)
-                if wrapped == 1 { let _ = ex_fn("doautocmd <nomodeline> SearchWrapped") }
+                if wrapped == 1 {
+                    if show_wrap_msg == 1 { ST.set_status_msg("search hit TOP, continuing at BOTTOM") }
+                    let _ = ex_fn("doautocmd <nomodeline> SearchWrapped")
+                }
                 return 1
             }
         }
@@ -1115,12 +1243,29 @@ fn apply_block_operator(op: i64, r1: i64, c1: i64, r2: i64, c2: i64) {
     let b = ST.cur_buf(); let w = ST.cur_win()
     let ve_opt = V.as_str(ST.get_option_val("virtualedit", 0, 0))
     let ve_blk = if str.contains(ve_opt, "block") == 1 || str.contains(ve_opt, "all") == 1 { 1 } else { 0 }
+    let ts_b0 = V.as_int(ST.get_option_val("tabstop", 1, b))
+    let ts_b = if ts_b0 > 0 { ts_b0 } else { 8 }
+    var has_tab_blk: i64 = 0
+    var tr_chk = r1
+    while tr_chk <= r2 {
+        if str.contains(ST.buf_get_line(b, tr_chk), "\t") == 1 { has_tab_blk = 1; break }
+        tr_chk += 1
+    }
+    var vc1: i64 = c1; var vc2: i64 = c2
+    if has_tab_blk == 1 {
+        let ar = ST.vis_anchor_row() - 1; let ac = ST.vis_anchor_col()
+        let cr = ST.win_get_crow(w) - 1; let cc = ST.win_get_ccol(w)
+        let va = line_byte_to_vcol(ST.buf_get_line(b, ar), ac, ts_b)
+        let vb_c = line_byte_to_vcol(ST.buf_get_line(b, cr), cc, ts_b)
+        vc1 = if va <= vb_c { va } else { vb_c }
+        vc2 = if va <= vb_c { vb_c } else { va }
+    }
     let lv_blk = V.mk_list()
     var r = r1
     while r <= r2 {
         let ln = ST.buf_get_line(b, r); let ll = str.len(ln)
-        let s = if c1 < ll { c1 } else { ll }
-        let e = if c2 + 1 < ll { c2 + 1 } else { ll }
+        let s = if has_tab_blk == 1 { line_vcol_to_byte(ln, vc1, ts_b, 0) } else if c1 < ll { c1 } else { ll }
+        let e = if has_tab_blk == 1 { line_vcol_to_byte(ln, vc2, ts_b, 1) } else if c2 + 1 < ll { c2 + 1 } else { ll }
         var rsb = StringBuilder.with_capacity(32)
         if e > s { rsb.push_str(ST.buf_nul_to_nl(str.slice(ln, s, e))) }
         if ve_blk == 1 && c2 + 1 > ll {
@@ -1130,7 +1275,7 @@ fn apply_block_operator(op: i64, r1: i64, c1: i64, r2: i64, c2: i64) {
         V.tbl_push(lv_blk, V.mk_str(rsb.finish()))
         r += 1
     }
-    let blk_w = c2 - c1 + 1
+    let blk_w = if has_tab_blk == 1 { vc2 - vc1 + 1 } else { c2 - c1 + 1 }
     let ln_end = ST.buf_get_line(b, r2); let ll_end = str.len(ln_end)
     var end_col: i64 = c2
     var end_off: i64 = 0
@@ -1166,8 +1311,8 @@ fn apply_block_operator(op: i64, r1: i64, c1: i64, r2: i64, c2: i64) {
         var dr = r1
         while dr <= r2 {
             let ln = ST.buf_get_line(b, dr); let ll = str.len(ln)
-            let s = if c1 < ll { c1 } else { ll }
-            let e = if c2 + 1 < ll { c2 + 1 } else { ll }
+            let s = if has_tab_blk == 1 { line_vcol_to_byte(ln, vc1, ts_b, 0) } else if c1 < ll { c1 } else { ll }
+            let e = if has_tab_blk == 1 { line_vcol_to_byte(ln, vc2, ts_b, 1) } else if c2 + 1 < ll { c2 + 1 } else { ll }
             if e > s {
                 let elv = V.mk_list(); V.tbl_set_i(elv, 1, V.mk_str(""))
                 let _ = ST.buf_set_text(b, dr, s, dr, e, elv)
@@ -1175,12 +1320,13 @@ fn apply_block_operator(op: i64, r1: i64, c1: i64, r2: i64, c2: i64) {
             dr += 1
         }
         ST.buf_tick_hold_dec()
+        let cur_c1 = if has_tab_blk == 1 { line_vcol_to_byte(ST.buf_get_line(b, r1), vc1, ts_b, 0) } else { c1 }
         if op == 99 {
-            g_vblock_ins_mode = 1; g_vblock_r1 = r1; g_vblock_r2 = r2; g_vblock_col = c1; g_vblock_buf = ""
-            ST.set_mode("i"); ST.win_set_cursor_insert(w, r1 + 1, c1)
+            g_vblock_ins_mode = 1; g_vblock_r1 = r1; g_vblock_r2 = r2; g_vblock_col = cur_c1; g_vblock_vcol = vc1; g_vblock_buf = ""
+            ST.set_mode("i"); ST.win_set_cursor_insert(w, r1 + 1, cur_c1)
         } else {
             ST.undo_group_end()
-            let _ = ST.win_set_cursor(w, r1 + 1, c1)
+            let _ = ST.win_set_cursor(w, r1 + 1, cur_c1)
         }
         if str.eq(reg_nm, "_") == 0 && ST.in_textyankpost() == 0 && ST.has_autocmd_for("TextYankPost") == 1 {
             ST.set_typ_pending(ST.typ_build_event(if op == 99 { "c" } else { "d" }, reg_nm, lv_blk, 2, blk_w, 1, g_op_is_visual))
@@ -1570,7 +1716,10 @@ fn handle_insert_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn: fn(i64, 
             return
         }
         if k == 25 { // <C-y>: accept current completion item and close popupmenu
-            ST.pum_hide()
+            let sel_i = ST.pum_sel()
+            let items_y = ST.pum_items()
+            let ci_y = if sel_i >= 0 && sel_i < V.tbl_len(items_y) { V.tbl_get_i(items_y, sel_i + 1) } else { V.mk_empty_dict() }
+            ST.pum_finish("accept", ci_y)
             return
         }
         if k == 5 { // <C-e>: cancel completion and restore original text
@@ -1580,8 +1729,13 @@ fn handle_insert_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn: fn(i64, 
             let lv = V.mk_list(); V.tbl_set_i(lv, 1, V.mk_str(orig))
             let _ = ST.buf_set_text(b, r - 1, scol, r - 1, ce, lv)
             ST.win_set_cursor_insert(w, r, scol + str.len(orig))
-            ST.pum_hide()
+            ST.pum_finish("cancel", V.mk_empty_dict())
             return
+        }
+        if k == 27 || k == 3 {
+            ST.pum_finish("discard", V.mk_empty_dict())
+        } else if k != 8 && k != 127 && k != 23 && k != 24 && (k == 32 || k == 13 || k == 10 || k == 9 || (k >= 33 && k <= 126 && char_class(k, 0) != 1)) {
+            ST.pum_finish("discard", V.mk_empty_dict())
         }
     }
 
@@ -1599,6 +1753,9 @@ fn handle_insert_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn: fn(i64, 
             g_dot_gn_pending = 0
             g_dot_omap_op = 0; g_dot_last_opfunc = ""; g_dot_last_opfunc_lua = 0
             ST.set_dot_keys(str.concat(gn_s, str.concat(typed, U.utf8_encode(27))))
+        } else if icmd == 105 || icmd == 73 || icmd == 97 || icmd == 65 || icmd == 111 || icmd == 79 {
+            g_dot_omap_op = 0; g_dot_last_opfunc = ""; g_dot_last_opfunc_lua = 0
+            ST.set_dot_keys(str.concat(U.utf8_encode(icmd), str.concat(typed, U.utf8_encode(27))))
         }
         // Repeat inserted text when count > 1 (e.g. 15Ofoo<Esc>, 5ifoo<Esc>)
         var cur_r = r
@@ -1625,14 +1782,45 @@ fn handle_insert_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn: fn(i64, 
                 cur_c = cur_c + str.len(rep_s)
             }
         }
-        // Apply Visual-Block I/A multi-line insert to remaining lines!
+        // Apply Visual-Block I/A multi-line insert to remaining lines (display-column aware for wide/UTF-8 chars!)
         if g_vblock_ins_mode != 0 && str.len(g_vblock_buf) > 0 {
+            let ts_vb0 = V.as_int(ST.get_option_val("tabstop", 1, b))
+            let ts_vb = if ts_vb0 > 0 { ts_vb0 } else { 8 }
             var rr = g_vblock_r1 + 1
             while rr <= g_vblock_r2 {
                 let l2 = ST.buf_get_line(b, rr)
-                let ic = if g_vblock_ins_mode == 2 { str.len(l2) } else if g_vblock_col < str.len(l2) { g_vblock_col } else { str.len(l2) }
-                let lv = V.mk_list(); V.tbl_set_i(lv, 1, V.mk_str(g_vblock_buf))
-                let _ = ST.buf_set_text(b, rr, ic, rr, ic, lv)
+                if g_vblock_ins_mode == 2 && g_vblock_vcol < 0 {
+                    let ic = str.len(l2)
+                    let lv = V.mk_list(); V.tbl_set_i(lv, 1, V.mk_str(g_vblock_buf))
+                    let _ = ST.buf_set_text(b, rr, ic, rr, ic, lv)
+                } else {
+                    // Walk l2 by display column to g_vblock_vcol without splitting multi-byte UTF-8 chars!
+                    let l2n = str.len(l2)
+                    var bi_v: i64 = 0
+                    var vc_v: i64 = 0
+                    var pad_sp: i64 = 0
+                    while bi_v < l2n && vc_v < g_vblock_vcol {
+                        let b0_v = str.byte_at(l2, bi_v)
+                        let nxt_v = if b0_v < 0x80 { bi_v + 1 } else { U.char_next_off(l2, bi_v) }
+                        let cw_v = if b0_v == 9 { ts_vb - (vc_v % ts_vb) } else { let w0 = U.cp_width(U.utf8_decode_at(l2, bi_v)); if w0 <= 0 { 1 } else { w0 } }
+                        if vc_v + cw_v > g_vblock_vcol {
+                            // Target vcol lands inside a wide char/tab: pad spaces before it!
+                            pad_sp = g_vblock_vcol - vc_v
+                            break
+                        }
+                        vc_v += cw_v
+                        bi_v = nxt_v
+                    }
+                    var ins_s = g_vblock_buf
+                    if pad_sp > 0 {
+                        var psb = StringBuilder.with_capacity(pad_sp + str.len(ins_s) + 1)
+                        var pk: i64 = 0; while pk < pad_sp { psb.push_byte(32); pk += 1 }
+                        psb.push_str(ins_s)
+                        ins_s = psb.finish()
+                    }
+                    let lv = V.mk_list(); V.tbl_set_i(lv, 1, V.mk_str(ins_s))
+                    let _ = ST.buf_set_text(b, rr, bi_v, rr, bi_v, lv)
+                }
                 rr += 1
             }
         }
@@ -1655,8 +1843,9 @@ fn handle_insert_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn: fn(i64, 
         var ind = ""
         let do_ai = V.as_bool_i64(ST.get_option_val("autoindent", 1, b))
         let do_ci = V.as_bool_i64(ST.get_option_val("cindent", 1, b))
+        let do_si = V.as_bool_i64(ST.get_option_val("smartindent", 1, b))
         var strip_blank_ai: i64 = 0
-        if do_ai == 1 || do_ci == 1 {
+        if do_ai == 1 || do_ci == 1 || do_si == 1 {
             let ts_raw = V.as_int(ST.get_option_val("tabstop", 1, b))
             let ts = if ts_raw > 0 { ts_raw } else { 8 }
             let sw_raw = V.as_int(ST.get_option_val("shiftwidth", 1, b))
@@ -1665,11 +1854,11 @@ fn handle_insert_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn: fn(i64, 
             var m = Vec.with_capacity(2); m.push(0); m.push(0)
             measure_indent_at(left, 0, ts, m)
             var icols = m[1]
-            if do_ci == 1 {
+            if do_ci == 1 || do_si == 1 {
                 let lt = AC.trim_ws(left)
                 if str.len(lt) > 0 && str.byte_at(lt, str.len(lt) - 1) == 123 { icols += sw }
             }
-            if do_ci == 1 && icols != m[1] { ind = format_indent_str(icols, ts, et) }
+            if (do_ci == 1 || do_si == 1) && icols != m[1] { ind = format_indent_str(icols, ts, et) }
             else { ind = str.slice(left, 0, m[0]) }
             if c > 0 && m[0] == c && str.len(ln) == c { strip_blank_ai = 1 }
         }
@@ -1707,6 +1896,14 @@ fn handle_insert_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn: fn(i64, 
     }
     if k == 8 || k == 127 { // <BS>
         g_ins_buf = str.concat(g_ins_buf, U.utf8_encode(8))
+        if is_rep == 1 && g_rep_hist_init == 1 && g_rep_hist_col.len() > 0 {
+            let prev_ln = g_rep_hist_line.pop()
+            let prev_c = g_rep_hist_col.pop()
+            let lv_rb = V.mk_list(); V.tbl_set_i(lv_rb, 1, V.mk_str(prev_ln))
+            let _ = ST.buf_set_lines(b, r - 1, r, lv_rb, 1)
+            ST.win_set_cursor_insert(w, r, prev_c)
+            return
+        }
         if c > 0 {
             let p = U.char_prev_off(ln, c)
             let _ = ST.buf_set_text(b, r - 1, p, r - 1, c, V.mk_list())
@@ -1801,6 +1998,54 @@ fn handle_insert_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn: fn(i64, 
         let sw_raw = V.as_int(ST.get_option_val("shiftwidth", 1, b))
         let sts = V.as_int(ST.get_option_val("softtabstop", 1, b))
         let smt = V.as_bool_i64(ST.get_option_val("smarttab", 1, b))
+        if is_rep == 1 {
+            if g_rep_hist_init == 0 {
+                g_rep_hist_line = StrVec.with_capacity(32); g_rep_hist_col = Vec.with_capacity(32); g_rep_hist_init = 1
+            }
+            g_rep_hist_line.push(ln); g_rep_hist_col.push(c)
+            var at_lead_r: i64 = 1
+            var vcol_r: i64 = 0
+            var vi_r: i64 = 0
+            while vi_r < c && vi_r < str.len(ln) {
+                let bch = str.byte_at(ln, vi_r)
+                if bch == 9 { vcol_r = ((vcol_r / ts) + 1) * ts }
+                else { if bch != 32 { at_lead_r = 0 }; vcol_r += 1 }
+                vi_r += 1
+            }
+            let ec_r = if c < str.len(ln) { U.grapheme_next_off(ln, c) } else { c }
+            let step_r = if at_lead_r == 1 && smt == 1 && sw_raw > 0 { sw_raw } else if sts > 0 { sts } else { ts }
+            let need_r = step_r - (vcol_r % step_r)
+            if et == 0 && at_lead_r == 1 && smt == 1 && sw_raw > 0 && sw_raw != ts {
+                let end_v = vcol_r + need_r
+                if end_v % ts == 0 {
+                    var sp_s = c
+                    var sp_n: i64 = 0
+                    while sp_s > g_rep_start_col && sp_n < ts && str.byte_at(ln, sp_s - 1) == 32 {
+                        sp_s -= 1; sp_n += 1
+                    }
+                    let lvt = V.mk_list(); V.tbl_set_i(lvt, 1, V.mk_str("\t"))
+                    let _ = ST.buf_set_text(b, r - 1, sp_s, r - 1, ec_r, lvt)
+                    ST.win_set_cursor_insert(w, r, sp_s + 1)
+                } else {
+                    var ssb = StringBuilder.with_capacity(need_r + 1)
+                    var sk: i64 = 0; while sk < need_r { ssb.push_byte(32); sk += 1 }
+                    let lvs = V.mk_list(); V.tbl_set_i(lvs, 1, V.mk_str(ssb.finish()))
+                    let _ = ST.buf_set_text(b, r - 1, c, r - 1, ec_r, lvs)
+                    ST.win_set_cursor_insert(w, r, c + need_r)
+                }
+            } else if et == 1 {
+                var ssb = StringBuilder.with_capacity(need_r + 1)
+                var sk: i64 = 0; while sk < need_r { ssb.push_byte(32); sk += 1 }
+                let lvs = V.mk_list(); V.tbl_set_i(lvs, 1, V.mk_str(ssb.finish()))
+                let _ = ST.buf_set_text(b, r - 1, c, r - 1, ec_r, lvs)
+                ST.win_set_cursor_insert(w, r, c + need_r)
+            } else {
+                let lvt = V.mk_list(); V.tbl_set_i(lvt, 1, V.mk_str("\t"))
+                let _ = ST.buf_set_text(b, r - 1, c, r - 1, ec_r, lvt)
+                ST.win_set_cursor_insert(w, r, c + 1)
+            }
+            return
+        }
         var at_lead: i64 = 1
         var vcol: i64 = 0
         var vi: i64 = 0
@@ -1965,16 +2210,32 @@ fn trigger_keyword_complete(b: i64, w: i64, r: i64, c: i64, dir: i64) {
         li += 1
     }
     if V.tbl_len(items) > 0 {
-        ST.pum_set_orig(pref)
-        ST.pum_show(items, 0, st)
+        let copt = V.as_str(ST.get_option_val("completeopt", 0, 0))
+        let has_menuone = str.contains(copt, "menuone")
+        let has_noinsert = str.contains(copt, "noinsert")
+        let has_noselect = str.contains(copt, "noselect")
         let w0 = V.as_str(V.tbl_get_s(V.tbl_get_i(items, 1), "word"))
-        let lv = V.mk_list(); V.tbl_set_i(lv, 1, V.mk_str(w0))
-        let _ = ST.buf_set_text(b, r - 1, st, r - 1, c, lv)
-        ST.win_set_cursor_insert(w, r, st + str.len(w0))
+        if V.tbl_len(items) == 1 && has_menuone == 0 {
+            if has_noinsert == 0 && has_noselect == 0 {
+                let lv = V.mk_list(); V.tbl_set_i(lv, 1, V.mk_str(w0))
+                let _ = ST.buf_set_text(b, r - 1, st, r - 1, c, lv)
+                ST.win_set_cursor_insert(w, r, st + str.len(w0))
+            }
+            ST.pum_finish("accept", V.tbl_get_i(items, 1))
+        } else {
+            ST.pum_set_orig(pref)
+            let isel = if has_noselect == 1 { -1 } else { 0 }
+            ST.pum_show(items, isel, st)
+            if isel == 0 && has_noinsert == 0 {
+                let lv = V.mk_list(); V.tbl_set_i(lv, 1, V.mk_str(w0))
+                let _ = ST.buf_set_text(b, r - 1, st, r - 1, c, lv)
+                ST.win_set_cursor_insert(w, r, st + str.len(w0))
+            }
+        }
     }
 }
 
-fn handle_terminal_key(k: i64, k_str: str) {
+fn handle_terminal_key(k: i64, k_str: str, lua_fn: fn(i64, i64) -> i64) {
     let cur_tb = ST.cur_buf()
     let ti = ST.term_find_by_buf(cur_tb)
     let kw_prev = ST.term_kwprg_prev(cur_tb)
@@ -2033,7 +2294,20 @@ fn handle_terminal_key(k: i64, k_str: str) {
     } else {
         out = k_str
     }
-    if str.len(out) > 0 { let _ = ST.term_send(ti, out) }
+    if str.len(out) > 0 {
+        let on_in_cb = ST.term_on_input_cb(ti)
+        if V.kind(on_in_cb) == VK_FUNC {
+            let ia = V.mk_list()
+            V.tbl_set_i(ia, 1, V.mk_str("input"))
+            V.tbl_set_i(ia, 2, V.mk_int(ST.term_chan(ti)))
+            V.tbl_set_i(ia, 3, V.mk_int(cur_tb))
+            V.tbl_set_i(ia, 4, V.mk_str(out))
+            V.tbl_set_argn(ia, 4)
+            let _ = lua_fn(on_in_cb, ia)
+        } else {
+            let _ = ST.term_send(ti, out)
+        }
+    }
 }
 
 fn open_cmdwin(pref: i64, init_line: str, init_col: i64, ex_fn: fn(str) -> i64) {
@@ -2261,7 +2535,20 @@ fn handle_cmdline_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn: fn(i64,
             let sw = ST.cur_win()
             let sr0 = ST.win_get_crow(sw) - 1
             let sc0 = ST.win_get_ccol(sw)
-            let ok_s = search_in_buf(pat_s, dir, ic, ex_fn)
+            ST.set_status_msg("")
+            let s_cnt = ST.cmd_search_cnt()
+            ST.set_cmd_search_cnt(1)
+            var ok_s: i64 = 0
+            var sci: i64 = 0
+            while sci < s_cnt {
+                ST.set_status_msg("")
+                ok_s = search_in_buf(pat_s, dir, ic, ex_fn)
+                if ok_s == 0 { break }
+                sci += 1
+            }
+            if ok_s == 1 && str.len(ST.status_msg()) == 0 && ST.has_any_ui() == 1 {
+                ST.set_status_msg(str.concat(if pref == 47 { "/" } else { "?" }, if str.len(buf) > 0 { buf } else { pat_s }))
+            }
             if g_op != 0 {
                 if ok_s == 1 {
                     let tr = ST.win_get_crow(sw) - 1
@@ -2292,7 +2579,15 @@ fn handle_cmdline_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn: fn(i64,
         return
     }
     if k == 21 { ST.set_cmd_buf(str.slice(buf, p, str.len(buf))); ST.set_cmd_pos(0); return } // <C-u>
-    if k == 9 && ST.cmd_prefix() == 58 { // <Tab> command-line wildchar completion
+    if k == 2 { ST.set_cmd_pos(0); return } // <C-b>: start of command line
+    if k == 5 { ST.set_cmd_pos(str.len(buf)); return } // <C-e>: end of command line
+    if (k == 7 || k == 20) && (ST.cmd_prefix() == 47 || ST.cmd_prefix() == 63) { // <C-g> / <C-t> incsearch next/prev match
+        let cur_sc = ST.cmd_search_cnt()
+        ST.set_cmd_search_cnt(if k == 7 { cur_sc + 1 } else if cur_sc > 1 { cur_sc - 1 } else { 1 })
+        return
+    }
+    if (k == 9 || k == 12) && ST.cmd_prefix() == 58 { // <Tab> / <C-l> command-line completion
+        let is_cl = if k == 12 { 1 } else { 0 }
         g_cmd_wild_active = 1
         var cs: i64 = 0
         while cs < p && (str.byte_at(buf, cs) == 32 || str.byte_at(buf, cs) == 9) { cs += 1 }
@@ -2305,10 +2600,10 @@ fn handle_cmdline_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn: fn(i64,
                 let uo = ST.ucmd_opts(uci)
                 if V.kind(uo) == VK_TABLE && V.tbl_has_s(uo, "complete") == 1 {
                     let comp_v = V.tbl_get_s(uo, "complete")
+                    var as_i = p
+                    while as_i > ce && str.byte_at(buf, as_i - 1) != 32 && str.byte_at(buf, as_i - 1) != 9 { as_i -= 1 }
+                    let arglead = str.slice(buf, as_i, p)
                     if V.kind(comp_v) == VK_FUNC {
-                        var as_i = p
-                        while as_i > ce && str.byte_at(buf, as_i - 1) != 32 && str.byte_at(buf, as_i - 1) != 9 { as_i -= 1 }
-                        let arglead = str.slice(buf, as_i, p)
                         let ca = V.mk_list()
                         V.tbl_set_i(ca, 1, V.mk_str(arglead))
                         V.tbl_set_i(ca, 2, V.mk_str(buf))
@@ -2316,12 +2611,113 @@ fn handle_cmdline_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn: fn(i64,
                         V.tbl_set_argn(ca, 3)
                         let res = lua_fn(comp_v, ca)
                         if V.kind(res) == VK_TABLE && V.tbl_len(res) >= 1 {
-                            let first_m = V.as_str(V.tbl_get_i(res, 1))
-                            let nb = str.concat(str.slice(buf, 0, as_i), str.concat(first_m, str.slice(buf, p, str.len(buf))))
+                            var rep_m = V.as_str(V.tbl_get_i(res, 1))
+                            if is_cl == 1 {
+                                var ri_c: i64 = 2
+                                while ri_c <= V.tbl_len(res) && str.len(rep_m) > 0 {
+                                    let nxt_m = V.as_str(V.tbl_get_i(res, ri_c))
+                                    var ci_p: i64 = 0
+                                    while ci_p < str.len(rep_m) && ci_p < str.len(nxt_m) {
+                                        let n1 = U.char_next_off(rep_m, ci_p)
+                                        let n2 = U.char_next_off(nxt_m, ci_p)
+                                        if n1 != n2 || str.eq(str.slice(rep_m, ci_p, n1), str.slice(nxt_m, ci_p, n2)) == 0 { break }
+                                        ci_p = n1
+                                    }
+                                    rep_m = str.slice(rep_m, 0, ci_p)
+                                    ri_c += 1
+                                }
+                            }
+                            let nb = str.concat(str.slice(buf, 0, as_i), str.concat(rep_m, str.slice(buf, p, str.len(buf))))
                             ST.set_cmd_buf(nb)
-                            ST.set_cmd_pos(as_i + str.len(first_m))
+                            ST.set_cmd_pos(as_i + str.len(rep_m))
                         }
                         return
+                    }
+                    if V.kind(comp_v) == 5 { // VK_STR: customlist / custom
+                        let cspec = V.raw_str(comp_v)
+                        var cfn = ""
+                        var is_clist: i64 = 0
+                        if str.eq(cspec, "customlist") == 1 && V.tbl_has_s(uo, "complete_arg") == 1 {
+                            cfn = V.as_str(V.tbl_get_s(uo, "complete_arg")); is_clist = 1
+                        } else if str.eq(cspec, "custom") == 1 && V.tbl_has_s(uo, "complete_arg") == 1 {
+                            cfn = V.as_str(V.tbl_get_s(uo, "complete_arg")); is_clist = 0
+                        } else if str.starts_with(cspec, "customlist,") == 1 {
+                            cfn = str.slice(cspec, 11, str.len(cspec)); is_clist = 1
+                        } else if str.starts_with(cspec, "custom,") == 1 {
+                            cfn = str.slice(cspec, 7, str.len(cspec)); is_clist = 0
+                        }
+                        if str.len(cfn) > 0 {
+                            let esc_sq = |s_in: str| -> str {
+                                var esb = StringBuilder.with_capacity(str.len(s_in) + 4)
+                                var ei_s: i64 = 0
+                                while ei_s < str.len(s_in) {
+                                    let b_s = str.byte_at(s_in, ei_s)
+                                    if b_s == 39 { esb.push_str("''") } else { esb.push_byte(b_s) }
+                                    ei_s += 1
+                                }
+                                esb.finish()
+                            }
+                            let call_e = str.concat(cfn, str.concat("('", str.concat(esc_sq(arglead), str.concat("','", str.concat(esc_sq(buf), str.concat("',", str.concat(str.from_i64(p), ")")))))))
+                            let raw_res = if is_clist == 1 { expr_fn(str.concat("join(", str.concat(call_e, ", \"\\n\")"))) } else { expr_fn(call_e) }
+                            if str.len(raw_res) > 0 {
+                                let items = ST.split_str_lines(raw_res)
+                                if V.tbl_len(items) >= 1 {
+                                    var rep_m = V.as_str(V.tbl_get_i(items, 1))
+                                    if is_cl == 1 {
+                                        var ri_c: i64 = 2
+                                        while ri_c <= V.tbl_len(items) && str.len(rep_m) > 0 {
+                                            let nxt_m = V.as_str(V.tbl_get_i(items, ri_c))
+                                            var ci_p: i64 = 0
+                                            while ci_p < str.len(rep_m) && ci_p < str.len(nxt_m) {
+                                                let n1 = U.char_next_off(rep_m, ci_p)
+                                                let n2 = U.char_next_off(nxt_m, ci_p)
+                                                if n1 != n2 || str.eq(str.slice(rep_m, ci_p, n1), str.slice(nxt_m, ci_p, n2)) == 0 { break }
+                                                ci_p = n1
+                                            }
+                                            rep_m = str.slice(rep_m, 0, ci_p)
+                                            ri_c += 1
+                                        }
+                                    }
+                                    let nb = str.concat(str.slice(buf, 0, as_i), str.concat(rep_m, str.slice(buf, p, str.len(buf))))
+                                    ST.set_cmd_buf(nb)
+                                    ST.set_cmd_pos(as_i + str.len(rep_m))
+                                }
+                            }
+                            return
+                        }
+                    }
+                }
+            }
+            // Scope variable completion (b:, g:, w:, t:, v:)
+            var vs_i = p
+            while vs_i > ce && str.byte_at(buf, vs_i - 1) != 32 && str.byte_at(buf, vs_i - 1) != 9 { vs_i -= 1 }
+            let vlead = str.slice(buf, vs_i, p)
+            if str.len(vlead) >= 2 && str.byte_at(vlead, 1) == 58 {
+                let sc_ch = str.byte_at(vlead, 0)
+                let vpref = str.slice(vlead, 2, str.len(vlead))
+                let sc_d = if sc_ch == 98 { ST.buf_vars(ST.cur_buf()) }
+                           else if sc_ch == 103 { ST.vars_g() }
+                           else if sc_ch == 119 { ST.win_vars(ST.cur_win()) }
+                           else if sc_ch == 116 { ST.tab_vars(ST.cur_tab()) }
+                           else if sc_ch == 118 { ST.vars_v() } else { 0 }
+                if sc_d > 0 && V.kind(sc_d) == VK_TABLE {
+                    var best_k = ""
+                    var e = V.tbl_first_ent(sc_d)
+                    while e >= 0 {
+                        let kv = V.ent_key(e)
+                        if V.kind(kv) == VK_STR {
+                            let ks = V.raw_str(kv)
+                            if str.starts_with(ks, vpref) == 1 {
+                                if str.len(best_k) == 0 || str.len(ks) < str.len(best_k) { best_k = ks }
+                            }
+                        }
+                        e = V.tbl_next_ent(e)
+                    }
+                    if str.len(best_k) > 0 {
+                        let comp_s = str.concat(str.slice(vlead, 0, 2), best_k)
+                        let nb = str.concat(str.slice(buf, 0, vs_i), str.concat(comp_s, str.slice(buf, p, str.len(buf))))
+                        ST.set_cmd_buf(nb)
+                        ST.set_cmd_pos(vs_i + str.len(comp_s))
                     }
                 }
             }
@@ -2332,6 +2728,8 @@ fn handle_cmdline_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn: fn(i64,
         let k1 = str.byte_at(k_str, 1); let k2 = str.byte_at(k_str, 2)
         if k1 == 107 && k2 == 108 && p > 0 { ST.set_cmd_pos(p - 1) }
         else if k1 == 107 && k2 == 114 && p < str.len(buf) { ST.set_cmd_pos(p + 1) }
+        else if k1 == 107 && k2 == 104 { ST.set_cmd_pos(0) } // <Home>
+        else if k1 == 64 && k2 == 55 { ST.set_cmd_pos(str.len(buf)) } // <End>
         else if k1 == 107 && k2 == 73 { ST.set_cmd_replace(1 - ST.cmd_replace()) } // <Insert>
         else if k1 == 107 && k2 == 117 { // Up history
             let kind = if ST.cmd_prefix() == 58 { ":" } else { "/" }
@@ -2428,7 +2826,7 @@ fn feed_keys_impl(raw_keys_in: str, remap: i64, force_flush: i64, ex_fn: fn(str)
         g_map_pending_ts = 0
         ST.set_map_blocking(0)
     }
-    let n = str.len(raw_keys)
+    var n = str.len(raw_keys)
     var i: i64 = 0
     while i < n && ST.is_running() == 1 {
         let tok_start = i
@@ -2495,6 +2893,35 @@ fn feed_keys_impl(raw_keys_in: str, remap: i64, force_flush: i64, ex_fn: fn(str)
                 }
             }
             if kmi >= 0 {
+                // Record typed mapping LHS into macro register before mapping expansion!
+                if g_map_depth == 0 && ST.rec_reg() > 0 && str.len(omap_lhs) > 0 {
+                    ST.set_rec_buf(str.concat(ST.rec_buf(), omap_lhs))
+                }
+                // Notify vim.on_key(buf="", typed=omap_lhs) when a typed key enters a mapping!
+                if g_map_depth == 0 && ST.in_on_key() == 0 && (ST.on_key_lua_cnt() > 0 || ST.on_key_count() > 0) && str.len(omap_lhs) > 0 {
+                    ST.set_in_on_key(1)
+                    if ST.on_key_lua_cnt() > 0 && V.kind(ST.on_key_lua_fn()) == VK_FUNC {
+                        let oka = V.mk_list()
+                        V.tbl_set_i(oka, 1, V.mk_str(""))
+                        V.tbl_set_i(oka, 2, V.mk_str(omap_lhs))
+                        V.tbl_set_argn(oka, 2)
+                        let _ = lua_fn(ST.on_key_lua_fn(), oka)
+                    }
+                    var oki: i64 = 0
+                    let okc = ST.on_key_count()
+                    while oki < okc {
+                        let cb_ok = ST.on_key_cb_at(oki)
+                        if V.kind(cb_ok) == VK_FUNC {
+                            let oka = V.mk_list()
+                            V.tbl_set_i(oka, 1, V.mk_str(""))
+                            V.tbl_set_i(oka, 2, V.mk_str(omap_lhs))
+                            V.tbl_set_argn(oka, 2)
+                            let _ = lua_fn(cb_ok, oka)
+                        }
+                        oki += 1
+                    }
+                    ST.set_in_on_key(0)
+                }
                 // Sync v:count / v:count1 for <expr> / Lua keymap callbacks (e.g. 2gcc!)
                 V.tbl_set_s(ST.vars_v(), "count", V.mk_int(g_count))
                 V.tbl_set_s(ST.vars_v(), "count1", V.mk_int(if g_count > 0 { g_count } else { 1 }))
@@ -2543,11 +2970,16 @@ fn feed_keys_impl(raw_keys_in: str, remap: i64, force_flush: i64, ex_fn: fn(str)
                 } else if ST.km_expr(kmi) == 1 {
                     let eval_s = expr_fn(ST.km_rhs(kmi))
                     if str.len(eval_s) > 0 {
-                        let ld_v = V.tbl_get_s(ST.vars_g(), "mapleader")
-                        let ll_v = V.tbl_get_s(ST.vars_g(), "maplocalleader")
-                        let ld = if V.kind(ld_v) == VK_STR { V.raw_str(ld_v) } else { "" }
-                        let ll = if V.kind(ll_v) == VK_STR { V.raw_str(ll_v) } else { "" }
-                        feed_keys_impl(U.replace_termcodes(eval_s, 1, 1, ld, ll), if ST.km_noremap(kmi) == 1 { 0 } else { 1 }, 1, ex_fn, lua_fn, expr_fn)
+                        let expr_remap = if ST.km_noremap(kmi) == 1 { 0 } else { 1 }
+                        if ST.km_replace_kc(kmi) == 1 {
+                            let ld_v = V.tbl_get_s(ST.vars_g(), "mapleader")
+                            let ll_v = V.tbl_get_s(ST.vars_g(), "maplocalleader")
+                            let ld = if V.kind(ld_v) == VK_STR { V.raw_str(ld_v) } else { "" }
+                            let ll = if V.kind(ll_v) == VK_STR { V.raw_str(ll_v) } else { "" }
+                            feed_keys_impl(U.replace_termcodes(eval_s, 1, 1, ld, ll), expr_remap, 1, ex_fn, lua_fn, expr_fn)
+                        } else {
+                            feed_keys_impl(eval_s, expr_remap, 1, ex_fn, lua_fn, expr_fn)
+                        }
                     }
                 } else {
                     let ld_v = V.tbl_get_s(ST.vars_g(), "mapleader")
@@ -2719,8 +3151,28 @@ fn feed_keys_impl(raw_keys_in: str, remap: i64, force_flush: i64, ex_fn: fn(str)
             }
         }
 
-        // Macro recording (records raw untranslated key, matching Neovim!)
-        if ST.rec_reg() > 0 && !(str.eq(ST.get_mode(), "n") == 1 && k_code == 113 && g_prefix == 0) {
+        // Unmapped ALT/META chord (<A-c> / <M-c>, MOD_MASK_ALT = 0x08) outside Terminal mode
+        // and outside Insert/Cmdline <C-V>/<C-S-V> literal-next capture:
+        // Reinterpret as <Esc> followed by <c without ALT bit> (#8226 #13042 #13235)!
+        if str.len(k_str) >= 4 && str.byte_at(k_str, 0) == K_SPECIAL && str.byte_at(k_str, 1) == KS_MOD &&
+           (str.byte_at(k_str, 2) & 8) != 0 && str.eq(ST.get_mode(), "t") == 0 &&
+           g_ins_cv_mode == 0 && g_cmd_ctrl_v == 0 {
+            let new_mb = str.byte_at(k_str, 2) & (255 ^ 8)
+            var rsb = StringBuilder.with_capacity(str.len(k_str) + (n - i) + 4)
+            rsb.push_byte(27)
+            if new_mb != 0 {
+                rsb.push_byte(K_SPECIAL); rsb.push_byte(KS_MOD); rsb.push_byte(new_mb)
+            }
+            rsb.push_str(str.slice(k_str, 3, str.len(k_str)))
+            if i < n { rsb.push_str(str.slice(raw_keys, i, n)) }
+            raw_keys = rsb.finish()
+            n = str.len(raw_keys)
+            i = 0
+            continue
+        }
+
+        // Macro recording (records raw untranslated typed keys only, never expanded mapping RHS!)
+        if g_map_depth == 0 && ST.rec_reg() > 0 && !(str.eq(ST.get_mode(), "n") == 1 && k_code == 113 && g_prefix == 0) {
             ST.set_rec_buf(str.concat(ST.rec_buf(), k_str))
         }
 
@@ -2740,10 +3192,11 @@ fn feed_keys_impl(raw_keys_in: str, remap: i64, force_flush: i64, ex_fn: fn(str)
         if ST.in_on_key() == 0 && (ST.on_key_lua_cnt() > 0 || ST.on_key_count() > 0) {
             ST.set_in_on_key(1)
             var ok_discard: i64 = 0
+            let ok_typed_s = if g_map_depth == 0 { k_str } else { "" }
             if ST.on_key_lua_cnt() > 0 && V.kind(ST.on_key_lua_fn()) == VK_FUNC {
                 let oka = V.mk_list()
                 V.tbl_set_i(oka, 1, V.mk_str(k_str))
-                V.tbl_set_i(oka, 2, V.mk_str(k_str))
+                V.tbl_set_i(oka, 2, V.mk_str(ok_typed_s))
                 V.tbl_set_argn(oka, 2)
                 let rv_ok = lua_fn(ST.on_key_lua_fn(), oka)
                 if V.as_bool_i64(rv_ok) == 1 { ok_discard = 1 }
@@ -2755,7 +3208,7 @@ fn feed_keys_impl(raw_keys_in: str, remap: i64, force_flush: i64, ex_fn: fn(str)
                 if V.kind(cb_ok) == VK_FUNC {
                     let oka = V.mk_list()
                     V.tbl_set_i(oka, 1, V.mk_str(k_str))
-                    V.tbl_set_i(oka, 2, V.mk_str(k_str))
+                    V.tbl_set_i(oka, 2, V.mk_str(ok_typed_s))
                     V.tbl_set_argn(oka, 2)
                     let rv_ok = lua_fn(cb_ok, oka)
                     if V.kind(rv_ok) == VK_STR && str.len(V.raw_str(rv_ok)) == 0 { ok_discard = 1 }
@@ -2764,6 +3217,14 @@ fn feed_keys_impl(raw_keys_in: str, remap: i64, force_flush: i64, ex_fn: fn(str)
             }
             ST.set_in_on_key(0)
             if ok_discard == 1 { continue }
+        }
+        if ST.confirm_quit_rem() > 0 {
+            ST.set_confirm_quit(0, "")
+            ST.set_status_msg("")
+            if k_code == 121 || k_code == 89 || k_code == 13 || k_code == 10 {
+                ST.set_running(0)
+            }
+            continue
         }
         if ST.ex_ins_active() == 1 {
             if k_code == 13 || k_code == 10 {
@@ -2796,8 +3257,8 @@ fn feed_keys_impl(raw_keys_in: str, remap: i64, force_flush: i64, ex_fn: fn(str)
         let pre_r = ST.win_get_crow(pre_w)
         let pre_c = ST.win_get_ccol(pre_w)
         if str.eq(m, "i") == 1 || str.eq(m, "R") == 1 {
-            // Neovim Insert-mode hot path: coalesce consecutive printable ASCII chars with no active mappings/abbrs/on_key into a single buf_set_text edit!
-            if str.eq(m, "i") == 1 && ST.on_key_count() == 0 && ST.on_key_lua_cnt() == 0 && k_code >= 33 && k_code <= 126 && is_abbr_kw_byte(k_code) == 1 && g_ins_cg_pending == 0 && g_ins_ctrl_bs == 0 && g_ins_cr_pending == 0 && g_ins_expr_mode == 0 && g_ins_cv_mode == 0 && ST.showmatch_active() == 0 {
+            // Neovim Insert-mode hot path: coalesce consecutive printable ASCII chars with no active mappings/abbrs/on_key/recording into a single buf_set_text edit!
+            if str.eq(m, "i") == 1 && ST.rec_reg() == 0 && ST.on_key_count() == 0 && ST.on_key_lua_cnt() == 0 && k_code >= 33 && k_code <= 126 && is_abbr_kw_byte(k_code) == 1 && g_ins_cg_pending == 0 && g_ins_ctrl_bs == 0 && g_ins_cr_pending == 0 && g_ins_expr_mode == 0 && g_ins_cv_mode == 0 && ST.showmatch_active() == 0 {
                 var run_sb = StringBuilder.with_capacity(16)
                 run_sb.push_str(k_str)
                 while i < n {
@@ -2815,7 +3276,7 @@ fn feed_keys_impl(raw_keys_in: str, remap: i64, force_flush: i64, ex_fn: fn(str)
                     let _ = ST.buf_set_text(ib, ir - 1, ic, ir - 1, ic, lv)
                     ST.win_set_cursor_insert(iw, ir, ic + str.len(run_s))
                     g_ins_buf = str.concat(g_ins_buf, run_s)
-                    if g_vblock_ins_mode == 1 { g_vblock_buf = str.concat(g_vblock_buf, run_s) }
+                    if g_vblock_ins_mode != 0 { g_vblock_buf = str.concat(g_vblock_buf, run_s) }
                 } else {
                     handle_insert_key(k_code, k_str, ex_fn, lua_fn, expr_fn)
                 }
@@ -2825,7 +3286,7 @@ fn feed_keys_impl(raw_keys_in: str, remap: i64, force_flush: i64, ex_fn: fn(str)
         } else if str.eq(m, "s") == 1 || str.eq(m, "S") == 1 {
             handle_select_key(k_code, k_str, ex_fn, lua_fn, expr_fn)
         } else if str.eq(m, "t") == 1 {
-            handle_terminal_key(k_code, k_str)
+            handle_terminal_key(k_code, k_str, lua_fn)
         } else if str.eq(m, "cv") == 1 {
             // Interactive Ex mode ([count]q: / :exmode)
             if k_code == 27 || k_code == 3 {
@@ -3033,6 +3494,42 @@ fn handle_normal_or_visual_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn
         return
     }
 
+    // Modified special keys (6-byte: K_SPECIAL KS_MOD mod K_SPECIAL k1 k2, e.g. <C-End>, <C-Home>, <C-Left>, <C-Right>)
+    if str.len(k_str) == 6 && str.byte_at(k_str, 0) == K_SPECIAL && str.byte_at(k_str, 1) == KS_MOD && str.byte_at(k_str, 3) == K_SPECIAL {
+        let mb = str.byte_at(k_str, 2); let k1 = str.byte_at(k_str, 4); let k2 = str.byte_at(k_str, 5)
+        if (mb & 4) != 0 && k1 == 64 && k2 == 55 { // <C-End>: last line (or count), end of line
+            let n_ce = ST.buf_line_count(b)
+            let tr_ce = if g_count > 0 { if cnt > n_ce { n_ce } else if cnt < 1 { 1 } else { cnt } } else { n_ce }
+            let ln_ce = ST.buf_get_line(b, tr_ce - 1)
+            let tc_ce = if str.len(ln_ce) > 0 { str.len(ln_ce) - 1 } else { 0 }
+            if g_op != 0 {
+                var mo = Vec.with_capacity(4); mo.push(tr_ce - 1); mo.push(tc_ce); mo.push(1); mo.push(0)
+                apply_motion_target(mo, 0)
+            } else {
+                let _ = ST.win_set_cursor(w, tr_ce, tc_ce)
+                reset_pending()
+            }
+            return
+        }
+        if (mb & 4) != 0 && k1 == 107 && k2 == 104 { // <C-Home>: line 1 (or count), col 0
+            let n_ch = ST.buf_line_count(b)
+            let tr_ch = if g_count > 0 { if cnt > n_ch { n_ch } else if cnt < 1 { 1 } else { cnt } } else { 1 }
+            if g_op != 0 {
+                var mo = Vec.with_capacity(4); mo.push(tr_ch - 1); mo.push(0); mo.push(0); mo.push(0)
+                apply_motion_target(mo, 0)
+            } else {
+                let _ = ST.win_set_cursor(w, tr_ch, 0)
+                reset_pending()
+            }
+            return
+        }
+        if ((mb & 4) != 0 || (mb & 2) != 0) && k1 == 107 && k2 == 108 { handle_normal_or_visual_key(98, "b", ex_fn, lua_fn, expr_fn); return }
+        if ((mb & 4) != 0 || (mb & 2) != 0) && k1 == 107 && k2 == 114 { handle_normal_or_visual_key(119, "w", ex_fn, lua_fn, expr_fn); return }
+        if k1 == 107 && k2 == 117 { handle_normal_or_visual_key(107, "k", ex_fn, lua_fn, expr_fn); return }
+        if k1 == 107 && k2 == 100 { handle_normal_or_visual_key(106, "j", ex_fn, lua_fn, expr_fn); return }
+        reset_pending(); return
+    }
+
     // Modified keys (e.g. <C-Tab> = K_SPECIAL KS_MOD 4 \t)
     if str.len(k_str) == 4 && str.byte_at(k_str, 0) == K_SPECIAL && str.byte_at(k_str, 1) == KS_MOD {
         let mb = str.byte_at(k_str, 2); let ch = str.byte_at(k_str, 3)
@@ -3156,17 +3653,21 @@ fn handle_normal_or_visual_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn
         }
         if pf == 64 { // @{reg} / @@
             let reg_c = if k == 64 { ST.last_exec_reg() } else { k }
+            let rep_cnt = cnt
+            reset_pending()
             if reg_c > 0 {
                 ST.set_last_exec_reg(reg_c)
                 let body = ST.reg_get_text(U.utf8_encode(reg_c))
+                ST.undo_group_begin()
                 var rep: i64 = 0
-                while rep < cnt {
+                while rep < rep_cnt {
                     if reg_c == 58 { let _ = ex_fn(body) }
                     else { feed_keys(body, 1, ex_fn, lua_fn, expr_fn) }
                     rep += 1
                 }
+                ST.undo_group_end()
             }
-            reset_pending(); return
+            return
         }
         if pf == 114 { // r{char} replace (normal or visual!)
             if is_vis == 1 {
@@ -3197,13 +3698,35 @@ fn handle_normal_or_visual_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn
             }
             let ln = ST.buf_get_line(b, r0)
             if c0 < str.len(ln) {
-                var sb = StringBuilder.with_capacity(cnt * str.len(k_str) + 4)
+                var rep_unit = k_str
+                if k == 9 {
+                    let et_r = V.as_bool_i64(ST.get_option_val("expandtab", 1, b))
+                    let smt_r = V.as_bool_i64(ST.get_option_val("smarttab", 1, b))
+                    let ts_r0 = V.as_int(ST.get_option_val("tabstop", 1, b))
+                    let ts_r = if ts_r0 > 0 { ts_r0 } else { 8 }
+                    let sw_r0 = V.as_int(ST.get_option_val("shiftwidth", 1, b))
+                    var at_l_r: i64 = 1; var vc_r: i64 = 0; var vi_r: i64 = 0
+                    while vi_r < c0 {
+                        let b_r = str.byte_at(ln, vi_r)
+                        if b_r == 9 { vc_r = ((vc_r / ts_r) + 1) * ts_r }
+                        else { if b_r != 32 { at_l_r = 0 }; vc_r += 1 }
+                        vi_r += 1
+                    }
+                    if et_r == 1 || (smt_r == 1 && at_l_r == 1) {
+                        let stp_r = if at_l_r == 1 && smt_r == 1 && sw_r0 > 0 { sw_r0 } else { ts_r }
+                        let nsp_r = stp_r - (vc_r % stp_r)
+                        var sp_sb = StringBuilder.with_capacity(nsp_r + 1)
+                        var sk_r: i64 = 0; while sk_r < nsp_r { sp_sb.push_byte(32); sk_r += 1 }
+                        rep_unit = sp_sb.finish()
+                    }
+                }
+                var sb = StringBuilder.with_capacity(cnt * str.len(rep_unit) + 4)
                 var ec = c0; var i: i64 = 0
-                while i < cnt && ec < str.len(ln) { sb.push_str(k_str); ec = U.grapheme_next_off(ln, ec); i += 1 }
+                while i < cnt && ec < str.len(ln) { sb.push_str(rep_unit); ec = U.grapheme_next_off(ln, ec); i += 1 }
                 if i == cnt {
                     let lv = V.mk_list(); V.tbl_set_i(lv, 1, V.mk_str(sb.finish()))
                     let _ = ST.buf_set_text(b, r0, c0, r0, ec, lv)
-                    let end_c = c0 + (i - 1) * str.len(k_str)
+                    let end_c = if k == 9 && str.len(rep_unit) > 1 { c0 + i * str.len(rep_unit) - 1 } else { c0 + (i - 1) * str.len(rep_unit) }
                     ST.chg_push(b, r0 + 1, end_c)
                     let _ = ST.win_set_cursor(w, r0 + 1, end_c)
                 }
@@ -3220,6 +3743,7 @@ fn handle_normal_or_visual_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn
             return
         }
         if pf == 90 { // ZZ, ZQ, ZR (v0.13.0!)
+            if is_vis == 1 { reset_pending(); return }
             if k == 90 { let _ = ex_fn("wq") }
             else if k == 81 { let _ = ex_fn("q!") }
             else if k == 82 { let _ = ex_fn("restart") }
@@ -3545,10 +4069,33 @@ fn handle_normal_or_visual_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn
             else if k == 72 && is_wrap == 0 { let hw = ST.win_get_w(w) / 2; ST.win_set_left(w, ST.win_get_left(w) - cnt * (if hw > 0 { hw } else { 1 })) }
             else if k == 115 && is_wrap == 0 { ST.win_set_left(w, ST.win_virtcol(w)) }
             else if k == 101 && is_wrap == 0 { ST.win_set_left(w, ST.win_virtcol(w) - ST.win_get_w(w) + 1) }
-            else if k == 111 { ST.fold_set_at(b, r0 + 1, 0) }
-            else if k == 99 { ST.fold_set_at(b, r0 + 1, 1) }
-            else if k == 82 { ST.fold_set_all(b, 0) }
-            else if k == 77 { ST.fold_set_all(b, 1) }
+            else if k == 102 { // zf: create fold (Visual immediate or Normal operator-pending)
+                if is_vis == 1 {
+                    var vb_f = Vec.with_capacity(4); vb_f.push(0); vb_f.push(0); vb_f.push(0); vb_f.push(0)
+                    get_visual_bounds(vb_f)
+                    ST.save_last_vis(m, vb_f[0] + 1, vb_f[1], vb_f[2] + 1, vb_f[3])
+                    ST.set_mode("n")
+                    ST.fold_mark_create(b, w, vb_f[0] + 1, vb_f[2] + 1)
+                    reset_pending(); return
+                }
+                g_op = 102; ST.set_op_pending(1); return
+            }
+            else if k == 111 {
+                if str.eq(V.as_str(ST.get_option_val("foldmethod", 2, w)), "expr") == 1 { let _ = ex_fn("foldopen") }
+                else { ST.fold_set_at(b, r0 + 1, 0) }
+            }
+            else if k == 99 {
+                if str.eq(V.as_str(ST.get_option_val("foldmethod", 2, w)), "expr") == 1 { let _ = ex_fn("foldclose") }
+                else { ST.fold_set_at(b, r0 + 1, 1) }
+            }
+            else if k == 82 {
+                if str.eq(V.as_str(ST.get_option_val("foldmethod", 2, w)), "expr") == 1 { let _ = ex_fn("foldopen!") }
+                else { ST.fold_set_all(b, 0) }
+            }
+            else if k == 77 {
+                if str.eq(V.as_str(ST.get_option_val("foldmethod", 2, w)), "expr") == 1 { let _ = ex_fn("foldclose!") }
+                else { ST.fold_set_all(b, 1) }
+            }
             else if k == 100 { ST.fold_del_at(b, r0 + 1, 0) }
             else if k == 68 { ST.fold_del_at(b, r0 + 1, 1) }
             else if k == 69 { ST.fold_del_all(b) }
@@ -3749,6 +4296,18 @@ fn handle_normal_or_visual_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn
             g_vblock_ins_mode = if k == 73 { 1 } else { 2 }
             g_vblock_r1 = vb[0]; g_vblock_r2 = vb[2]
             g_vblock_col = if k == 73 { vb[1] } else { vb[3] + 1 }
+            // Compute display column of g_vblock_col on line vb[0] for multi-byte/wide alignment
+            let l_vb0 = ST.buf_get_line(b, vb[0])
+            let ts_vb0 = V.as_int(ST.get_option_val("tabstop", 1, b))
+            let ts_vb = if ts_vb0 > 0 { ts_vb0 } else { 8 }
+            var vc_vb0: i64 = 0; var bi_vb0: i64 = 0
+            while bi_vb0 < g_vblock_col && bi_vb0 < str.len(l_vb0) {
+                let b0_vb = str.byte_at(l_vb0, bi_vb0)
+                let nxt_vb = if b0_vb < 0x80 { bi_vb0 + 1 } else { U.char_next_off(l_vb0, bi_vb0) }
+                vc_vb0 += if b0_vb == 9 { ts_vb - (vc_vb0 % ts_vb) } else { let w0 = U.cp_width(U.utf8_decode_at(l_vb0, bi_vb0)); if w0 <= 0 { 1 } else { w0 } }
+                bi_vb0 = nxt_vb
+            }
+            g_vblock_vcol = vc_vb0
             g_vblock_buf = ""
             ST.undo_group_begin()
             ST.set_mode("i")
@@ -3887,7 +4446,7 @@ fn handle_normal_or_visual_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn
 
     // Mode switches & direct Normal commands
     if k == 58 { ST.set_mode("c"); ST.set_cmd_prefix(58); ST.set_cmd_buf(""); ST.set_cmd_pos(0); reset_pending(); return }
-    if k == 47 || k == 63 { ST.set_mode("c"); ST.set_cmd_prefix(k); ST.set_cmd_buf(""); ST.set_cmd_pos(0); if g_op == 0 { reset_pending() }; return }
+    if k == 47 || k == 63 { ST.set_cmd_search_cnt(cnt); ST.set_mode("c"); ST.set_cmd_prefix(k); ST.set_cmd_buf(""); ST.set_cmd_pos(0); if g_op == 0 { reset_pending() }; return }
     if k == 118 {
         if g_op != 0 { g_op_force = 1; return }
         ST.set_mode("v"); ST.set_vis_anchor(r0 + 1, c0); reset_pending(); return
@@ -3900,7 +4459,14 @@ fn handle_normal_or_visual_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn
         if g_op != 0 { g_op_force = 3; return }
         ST.set_mode(U.utf8_encode(22)); ST.set_vis_anchor(r0 + 1, c0); reset_pending(); return
     }
-    if k == 82 { ST.undo_group_begin(); ST.set_mode("R"); g_ins_buf = ""; reset_pending(); return } // R Replace
+    if k == 82 {
+        ST.undo_group_begin(); ST.set_mode("R"); g_ins_buf = ""
+        g_rep_start_col = c0
+        if g_rep_hist_init == 0 {
+            g_rep_hist_line = StrVec.with_capacity(32); g_rep_hist_col = Vec.with_capacity(32); g_rep_hist_init = 1
+        } else { g_rep_hist_line.clear(); g_rep_hist_col.clear() }
+        reset_pending(); return
+    } // R Replace
     if k == 105 || (str.len(k_str) == 3 && str.byte_at(k_str, 0) == K_SPECIAL && str.byte_at(k_str, 1) == 107 && str.byte_at(k_str, 2) == 73) {
         if str.eq(V.as_str(ST.get_option_val("buftype", 1, b)), "terminal") == 1 { ST.set_mode("t"); reset_pending(); return }
         ST.undo_group_begin(); ST.set_mode("i"); g_ins_buf = ""; g_ins_count = cnt; g_ins_cmd = 105; ST.win_set_cursor_insert(w, r0 + 1, c0); reset_pending(); return
@@ -4000,13 +4566,21 @@ fn handle_normal_or_visual_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn
         inc_dec_number(b, w, r0, c0, if k == 1 { cnt } else { 0 - cnt })
         reset_pending(); return
     }
+    if k == 29 { // <C-]> jump to tag under cursor
+        let tw = AC.word_under_cursor(0)
+        if str.len(tw) > 0 { let _ = ex_fn(str.concat("tag ", tw)) }
+        reset_pending(); return
+    }
     if k == 42 || k == 35 { // * / # search word under cursor
         let wd = AC.word_under_cursor(0)
         if str.len(wd) > 0 {
             let pat = str.concat("\\<", str.concat(wd, "\\>"))
             let dir = if k == 42 { 1 } else { -1 }
             ST.set_last_search(pat, dir)
-            let _ = search_in_buf(pat, dir, 0, ex_fn)
+            let ok_w = search_in_buf(pat, dir, 0, ex_fn)
+            if ok_w == 1 && ST.has_any_ui() == 1 {
+                ST.set_status_msg(str.concat(if dir > 0 { "/" } else { "?" }, pat))
+            }
         }
         reset_pending(); return
     }
@@ -4016,7 +4590,17 @@ fn handle_normal_or_visual_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn
         if V.as_bool_i64(ST.get_option_val("hlsearch", 0, 0)) == 1 && str.len(ST.last_search()) > 0 {
             ST.set_hlsearch_active(1)
         }
-        let _ = search_in_buf(ST.last_search(), dir, ic, ex_fn)
+        var ok_n: i64 = 0
+        var ni: i64 = 0
+        while ni < cnt {
+            ST.set_status_msg("")
+            ok_n = search_in_buf(ST.last_search(), dir, ic, ex_fn)
+            if ok_n == 0 { break }
+            ni += 1
+        }
+        if ok_n == 1 && str.len(ST.status_msg()) == 0 && ST.has_any_ui() == 1 {
+            ST.set_status_msg(str.concat(if dir > 0 { "/" } else { "?" }, ST.last_search()))
+        }
         reset_pending(); return
     }
     if k == 81 { // Neovim v0.13.0 Q: toggle multicursor!
@@ -4043,15 +4627,46 @@ fn handle_normal_or_visual_key(k: i64, k_str: str, ex_fn: fn(str) -> i64, lua_fn
         let _ = ST.win_set_cursor(w, ntop, 0)
         reset_pending(); return
     }
-    if k == 2 { // <C-b> / <PageUp>: scroll backward by wh - 2 lines
+    if k == 2 { // <C-b> / <PageUp>: scroll backward by wh - 2 lines, cursor to bottom visible line
+        let n_ln = ST.buf_line_count(b)
+        let old_top = ST.win_get_top(w)
         let step = if wh > 2 { wh - 2 } else { 1 }
-        var ntop = ST.win_get_top(w) - step * cnt
+        var ntop = old_top - step * cnt
         if ntop < 1 { ntop = 1 }
         ST.win_set_top(w, ntop)
-        let _ = ST.win_set_cursor(w, ntop, 0)
+        var ncur = if old_top <= 1 { 1 } else { ntop + wh - 1 }
+        if ncur > n_ln { ncur = n_ln }
+        if ncur < 1 { ncur = 1 }
+        let nc_b = first_nonblank_col(ST.buf_get_line(b, ncur - 1))
+        let _ = ST.win_set_cursor(w, ncur, nc_b)
         reset_pending(); return
     }
-    if k == 5 { ST.win_set_top(w, ST.win_get_top(w) + cnt); reset_pending(); return }
+    if k == 5 { // <C-e>: scroll down cnt screen rows (respecting virt_lines below topline via topfill)
+        let n_ln_e = ST.buf_line_count(b)
+        var rem_e = cnt
+        while rem_e > 0 {
+            let cur_tf = ST.win_get_topfill(w)
+            if cur_tf > 0 {
+                ST.win_set_topfill(w, cur_tf - 1)
+            } else {
+                let cur_top = ST.win_get_top(w)
+                if cur_top < n_ln_e {
+                    let vl_below = ST.extmark_virt_lines_count(b, cur_top - 1, 0)
+                    let fc_e = ST.fold_closed_end(b, cur_top)
+                    let nxt_top = if fc_e > cur_top { fc_e + 1 } else { cur_top + 1 }
+                    if nxt_top <= n_ln_e {
+                        ST.win_set_top(w, nxt_top)
+                        if vl_below > 0 { ST.win_set_topfill(w, vl_below) }
+                    }
+                }
+            }
+            rem_e -= 1
+        }
+        if ST.win_get_crow(w) < ST.win_get_top(w) {
+            let _ = ST.win_set_cursor(w, ST.win_get_top(w), ST.win_get_ccol(w))
+        }
+        reset_pending(); return
+    }
     if k == 25 { ST.win_set_top(w, ST.win_get_top(w) - cnt); reset_pending(); return }
     if k == 46 { // . repeat
         if g_dot_omap_op != 0 && str.len(g_dot_omap_lhs) > 0 {
