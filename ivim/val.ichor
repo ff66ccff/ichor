@@ -1457,7 +1457,22 @@ fn j_hex_val(c: i64) -> i64 {
     if c >= 48 && c <= 57 { return c - 48 }
     if c >= 65 && c <= 70 { return c - 55 }
     if c >= 97 && c <= 102 { return c - 87 }
-    0
+    return -1
+}
+
+fn j_hex_quad(s: str, start: i64, strict: i64) -> i64 {
+    var cp = 0
+    var k = 0
+    while k < 4 {
+        var d = j_hex_val(str.byte_at(s, start + k))
+        if d < 0 {
+            if strict == 1 { return -1 }
+            d = 0
+        }
+        cp = (cp << 4) | d
+        k += 1
+    }
+    cp
 }
 
 fn j_push_utf8(sb: StringBuilder, cp: i64) {
@@ -1477,13 +1492,25 @@ fn j_push_utf8(sb: StringBuilder, cp: i64) {
     }
 }
 
-fn j_parse_str(s: str, pos_v: Vec[i64]) -> str {
+// In strict mode a negative cursor encodes the one-based error position.
+// j_parse_lua_str consumes the error before the caller can use the cursor.
+fn j_string_error(pos_v: Vec[i64], at: i64, reason: str) -> str {
+    pos_v[0] = -(at + 1)
+    reason
+}
+
+fn j_parse_str(s: str, pos_v: Vec[i64], strict: i64) -> str {
     var i = pos_v[0] + 1 // skip opening "
     let n = str.len(s)
     var sb = StringBuilder.with_capacity(32)
     while i < n {
         let c = str.byte_at(s, i)
-        if c == 34 { i += 1; break }
+        if c == 34 {
+            pos_v[0] = i + 1
+            return sb.finish()
+        }
+        if strict == 1 && c < 32 { return j_string_error(pos_v, i, "unescaped control character") }
+        if strict == 1 && c == 92 && i + 1 == n { return j_string_error(pos_v, i, "invalid escape code") }
         if c == 92 && i + 1 < n {
             i += 1
             let e = str.byte_at(s, i)
@@ -1496,23 +1523,23 @@ fn j_parse_str(s: str, pos_v: Vec[i64]) -> str {
             else if e == 114 { sb.push_byte(13) }
             else if e == 116 { sb.push_byte(9) }
             else if e == 117 && i + 4 < n {
-                var cp = (j_hex_val(str.byte_at(s, i + 1)) << 12) |
-                         (j_hex_val(str.byte_at(s, i + 2)) << 8) |
-                         (j_hex_val(str.byte_at(s, i + 3)) << 4) |
-                         j_hex_val(str.byte_at(s, i + 4))
+                let slash = i - 1
+                var cp = j_hex_quad(s, i + 1, strict)
                 i += 4
-                // Combine UTF-16 surrogate pair \uD800..\uDBFF + \uDC00..\uDFFF -> U+10000..U+10FFFF
                 if cp >= 0xD800 && cp <= 0xDBFF && i + 6 < n && str.byte_at(s, i + 1) == 92 && str.byte_at(s, i + 2) == 117 {
-                    let lo = (j_hex_val(str.byte_at(s, i + 3)) << 12) |
-                             (j_hex_val(str.byte_at(s, i + 4)) << 8) |
-                             (j_hex_val(str.byte_at(s, i + 5)) << 4) |
-                             j_hex_val(str.byte_at(s, i + 6))
+                    let lo = j_hex_quad(s, i + 3, strict)
                     if lo >= 0xDC00 && lo <= 0xDFFF {
                         cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
                         i += 6
                     }
                 }
+                if strict == 1 && (cp < 0 || (cp >= 0xD800 && cp <= 0xDFFF)) {
+                    return j_string_error(pos_v, slash, "invalid unicode escape code")
+                }
                 j_push_utf8(sb, cp)
+            } else if strict == 1 {
+                if e == 117 { return j_string_error(pos_v, i - 1, "invalid unicode escape code") }
+                return j_string_error(pos_v, i - 1, "invalid escape code")
             } else { sb.push_byte(e) }
             i += 1
         } else {
@@ -1520,8 +1547,20 @@ fn j_parse_str(s: str, pos_v: Vec[i64]) -> str {
             i += 1
         }
     }
+    if strict == 1 { return j_string_error(pos_v, n, "unexpected end of string") }
     pos_v[0] = i
     sb.finish()
+}
+
+fn j_parse_lua_str(s: str, pos_v: Vec[i64], expected: str, err_out: StrVec) -> str {
+    let text = j_parse_str(s, pos_v, 1)
+    if pos_v[0] < 0 {
+        let at = -pos_v[0]
+        pos_v[0] = at - 1
+        err_out.push(str.concat(expected, str.concat(text, str.concat(" at character ", str.from_i64(at)))))
+        return ""
+    }
+    text
 }
 
 fn j_str_has_nul(s: str) -> i64 {
@@ -1541,7 +1580,7 @@ fn j_parse_val_ex(s: str, pos_v: Vec[i64], depth: i64, mpt_map: i64) -> i64 {
     if i >= n { return VID_NIL }
     let c = str.byte_at(s, i)
     if c == 34 {
-        return mk_str(j_parse_str(s, pos_v))
+        return mk_str(j_parse_str(s, pos_v, 0))
     }
     if c == 123 { // {
         pos_v[0] = i + 1
@@ -1554,7 +1593,7 @@ fn j_parse_val_ex(s: str, pos_v: Vec[i64], depth: i64, mpt_map: i64) -> i64 {
         while j < n {
             pos_v[0] = j
             if str.byte_at(s, j) != 34 { break }
-            let k = j_parse_str(s, pos_v)
+            let k = j_parse_str(s, pos_v, 0)
             j = j_skip_ws(s, pos_v[0])
             if j < n && str.byte_at(s, j) == 58 { j += 1 }
             pos_v[0] = j
@@ -1687,7 +1726,11 @@ fn j_parse_lua_val(s: str, pos_v: Vec[i64], depth: i64, ln_obj: i64, ln_arr: i64
         return VID_NIL
     }
     let c = str.byte_at(s, i)
-    if c == 34 { return mk_str(j_parse_str(s, pos_v)) }
+    if c == 34 {
+        let text = j_parse_lua_str(s, pos_v, "Expected value but found ", err_out)
+        if err_out.len() > 0 { return VID_NIL }
+        return mk_str(text)
+    }
     if c == 123 { // {
         pos_v[0] = i + 1
         var j = j_skip_ws_c(s, pos_v[0], skip_c, err_out)
@@ -1700,7 +1743,8 @@ fn j_parse_lua_val(s: str, pos_v: Vec[i64], depth: i64, ln_obj: i64, ln_arr: i64
                 err_out.push(str.concat("Expected object key string but found ", str.concat(j_tok_name(s, j), str.concat(" at character ", str.from_i64(j + 1)))))
                 return VID_NIL
             }
-            let k = j_parse_str(s, pos_v)
+            let k = j_parse_lua_str(s, pos_v, "Expected object key string but found ", err_out)
+            if err_out.len() > 0 { return VID_NIL }
             j = j_skip_ws_c(s, pos_v[0], skip_c, err_out)
             if err_out.len() > 0 { return VID_NIL }
             if j >= n || str.byte_at(s, j) != 58 {
