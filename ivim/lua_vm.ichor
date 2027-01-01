@@ -196,6 +196,7 @@ const BI_IO_WRITE: i64    = 216
 const BI_IO_FSEEK: i64    = 217
 const BI_IO_FLINES_ITER: i64 = 218
 const BI_IO_LINES: i64    = 219
+const BI_IO_POPEN: i64    = 220
 
 // coroutine.* 230..239
 const BI_CO_CREATE: i64   = 230
@@ -492,7 +493,7 @@ fn snap_err_stack() {
 pub fn err_with_traceback() -> str {
     if g_err_flag == 0 { return "" }
     var base = V.as_str(g_err_val)
-    if str.starts_with(base, "[string ") == 0 && str.starts_with(base, "/") == 0 {
+    if str.starts_with(base, "[string ") == 0 && str.starts_with(base, "/") == 0 && str.starts_with(base, "Vim:") == 0 {
         var ei: i64 = 0
         while ei < g_err_stack.len() {
             let fr = g_err_stack.get(ei)
@@ -522,6 +523,12 @@ pub fn err_with_traceback() -> str {
         i += 1
     }
     sb.finish()
+}
+pub fn err_val() -> i64 { g_err_val }
+pub fn top_fn_name() -> str {
+    if g_stack_fn.len() == 0 { return "" }
+    let fv = g_stack_fn[g_stack_fn.len() - 1]
+    if V.kind(fv) == VK_FUNC { V.func_name(fv) } else { "" }
 }
 pub fn raise_err(msg: str) { g_err_flag = 1; g_err_val = V.mk_str(msg); snap_err_stack() }
 pub fn raise_err_val(v: i64) { g_err_flag = 1; g_err_val = v; snap_err_stack() }
@@ -842,6 +849,7 @@ pub fn init() {
     reg_bi(itbl, "open", BI_IO_OPEN); reg_bi(itbl, "type", BI_IO_TYPE)
     reg_bi(itbl, "write", BI_IO_WRITE); reg_bi(itbl, "close", BI_IO_FCLOSE)
     reg_bi(itbl, "lines", BI_IO_LINES)
+    reg_bi(itbl, "popen", BI_IO_POPEN)
     reg_bi(itbl, "flush", BI_COLLECT)
     g_fh_mt = V.mk_table()
     let fh_idx = V.mk_table()
@@ -2052,29 +2060,34 @@ fn call_stdlib(fid: i64, args: i64, host: fn(i64, i64) -> i64) -> i64 {
         set_mret1(a1); return a1
     }
     if fid == BI_ERROR {
-        if n < 1 { raise_err_val(VID_NIL); return VID_NIL }
-        let lvl = if n >= 2 && V.kind(a2) == VK_INT { V.as_int(a2) } else { 1 }
-        if lvl > 0 && V.kind(a1) == VK_STR {
-            var idx = g_stack_src.len() - 1
-            var rem = lvl
-            while idx >= 0 {
-                if idx >= g_stack_tail.len() || g_stack_tail[idx] == 0 {
-                    rem -= 1
-                    if rem == 0 { break }
+        var ev_e = VID_NIL
+        if n >= 1 {
+            ev_e = a1
+            let lvl = if n >= 2 && V.kind(a2) == VK_INT { V.as_int(a2) } else { 1 }
+            if lvl > 0 && V.kind(a1) == VK_STR {
+                var idx = g_stack_src.len() - 1
+                var rem = lvl
+                while idx >= 0 {
+                    if idx >= g_stack_tail.len() || g_stack_tail[idx] == 0 {
+                        rem -= 1
+                        if rem == 0 { break }
+                    }
+                    idx -= 1
                 }
-                idx -= 1
-            }
-            if idx >= 0 && idx < g_stack_src.len() {
-                let raw_s = g_stack_src.get(idx)
-                let disp_s = if str.len(raw_s) > 1 && str.byte_at(raw_s, 0) == 64 { str.slice(raw_s, 1, str.len(raw_s)) }
-                             else if str.len(raw_s) > 1 && str.byte_at(raw_s, 0) == 61 { str.slice(raw_s, 1, str.len(raw_s)) }
-                             else { raw_s }
-                let ln = if idx < g_stack_line.len() { g_stack_line[idx] } else { 1 }
-                raise_err_val(V.mk_str(str.concat(disp_s, str.concat(":", str.concat(str.from_i64(ln), str.concat(": ", V.raw_str(a1)))))))
-                return VID_NIL
+                if idx >= 0 && idx < g_stack_src.len() {
+                    let raw_s = g_stack_src.get(idx)
+                    let disp_s = if str.len(raw_s) > 1 && str.byte_at(raw_s, 0) == 64 { str.slice(raw_s, 1, str.len(raw_s)) }
+                                 else if str.len(raw_s) > 1 && str.byte_at(raw_s, 0) == 61 { str.slice(raw_s, 1, str.len(raw_s)) }
+                                 else { raw_s }
+                    let ln = if idx < g_stack_line.len() { g_stack_line[idx] } else { 1 }
+                    ev_e = V.mk_str(str.concat(disp_s, str.concat(":", str.concat(str.from_i64(ln), str.concat(": ", V.raw_str(a1))))))
+                }
             }
         }
-        raise_err_val(a1); return VID_NIL
+        g_stack_src.push("[C]"); g_stack_line.push(-1); g_stack_fn.push(V.mk_func(BI_ERROR, "error")); g_stack_tail.push(0)
+        raise_err_val(ev_e)
+        let _ = g_stack_src.pop(); let _ = g_stack_line.pop(); let _ = g_stack_fn.pop(); let _ = g_stack_tail.pop()
+        return VID_NIL
     }
     if fid == BI_ASSERT {
         if V.is_truthy_lua(a1) == 0 {
@@ -3245,6 +3258,19 @@ fn call_io_lib(fid: i64, args: i64) -> i64 {
         var i: i64 = 1
         while i <= n { ST.emit_raw_out(V.as_str(V.tbl_get_i(args, i))); i += 1 }
         set_mret1(VID_TRUE); return VID_TRUE
+    }
+    if fid == BI_IO_POPEN {
+        let cmd = V.as_str(a1)
+        let m = if n >= 2 && V.kind(a2) == VK_STR { V.raw_str(a2) } else { "r" }
+        let cap = pos.exec_capture(cmd, "")
+        let id = g_fh_path.len()
+        g_fh_path.push(""); g_fh_mode.push(m)
+        g_fh_buf.push(cap.get(1))
+        g_fh_pos.push(0); g_fh_open.push(1)
+        let fh = V.mk_table()
+        V.tbl_set_s(fh, "__fh", V.mk_int(id))
+        V.tbl_set_mt(fh, g_fh_mt)
+        set_mret1(fh); return fh
     }
     if fid == BI_IO_OPEN {
         let p = V.as_str(a1)
@@ -5092,13 +5118,33 @@ fn bc_run_frame_at(pid: i64, uv_off: i64, bp: i64, va_bp: i64, va_n: i64, host: 
             continue
         }
         if op == BC_ADD {
-            let va = g_bc_regs[bp + ((inst >> 20) & 65535)]
-            let vb = g_bc_regs[bp + ((inst >> 36) & 65535)]
+            let rb_a = (inst >> 20) & 65535
+            let rc_a = (inst >> 36) & 65535
+            let va = g_bc_regs[bp + rb_a]
+            let vb = g_bc_regs[bp + rc_a]
             if va >= INT_TAG_VM && vb >= INT_TAG_VM {
                 g_bc_regs[bp + a] = V.mk_int(((va - INT_TAG_VM) - INT_BIAS_VM) + ((vb - INT_TAG_VM) - INT_BIAS_VM))
             } else {
                 g_bc_regs[bp + a] = eval_binop(LOP_ADD, va, vb, host)
-                if g_err_flag == 1 { return VID_NIL }
+                if g_err_flag == 1 {
+                    if str.eq(V.as_str(g_err_val), "attempt to perform arithmetic on non-number value") == 1 {
+                        let bad_reg = if to_num_val(va) == VID_NIL { rb_a } else { rc_a }
+                        let bad_val = g_bc_regs[bp + bad_reg]
+                        var scan_p = pc - 2
+                        let pstart = g_bc_p_cstart[pid]
+                        var steps_a: i64 = 0
+                        while scan_p >= pstart && steps_a < 4 {
+                            let pi = g_bc_code[scan_p]
+                            if (pi & 255) == BC_GETGLOBAL && ((pi >> 8) & 4095) == bad_reg {
+                                let gnm = g_bc_kstr.get(ks + ((pi >> 20) & 65535))
+                                g_err_val = V.mk_str(str.concat("attempt to perform arithmetic on global '", str.concat(gnm, str.concat("' (a ", str.concat(V.lua_type_name(bad_val), " value)")))))
+                                break
+                            }
+                            scan_p -= 1; steps_a += 1
+                        }
+                    }
+                    return VID_NIL
+                }
             }
             continue
         }
@@ -5428,14 +5474,24 @@ fn bc_run_frame_at(pid: i64, uv_off: i64, bp: i64, va_bp: i64, va_n: i64, host: 
             continue
         }
         if op == BC_GETFIELD {
-            let obj = g_bc_regs[bp + ((inst >> 20) & 65535)]
+            let rb_f = (inst >> 20) & 65535
+            let obj = g_bc_regs[bp + rb_f]
             let fnm = g_bc_kstr.get(ks + ((inst >> 36) & 65535))
             if V.kind(obj) == VK_TABLE {
                 let v = V.tbl_get_s(obj, fnm)
                 if v != VID_NIL { g_bc_regs[bp + a] = v; continue }
             }
             g_bc_regs[bp + a] = lua_index_s(obj, fnm, host)
-            if g_err_flag == 1 { return VID_NIL }
+            if g_err_flag == 1 {
+                if pc - 2 >= g_bc_p_cstart[pid] && V.kind(obj) != VK_TABLE && V.kind(obj) != VK_STR && V.kind(obj) != VK_VIM_NIL {
+                    let pi_f = g_bc_code[pc - 2]
+                    if (pi_f & 255) == BC_GETGLOBAL && ((pi_f >> 8) & 4095) == rb_f {
+                        let gnm = g_bc_kstr.get(ks + ((pi_f >> 20) & 65535))
+                        g_err_val = V.mk_str(str.concat("attempt to index global '", str.concat(gnm, str.concat("' (a ", str.concat(V.lua_type_name(obj), " value)")))))
+                    }
+                }
+                return VID_NIL
+            }
             continue
         }
         if op == BC_SETFIELD {

@@ -4,6 +4,37 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [0.29.0] - 2027-01-01
+
+### Summary — `ivim`: Neovim v0.13.0 Parity Milestone (**339 / 492 Specs 100% PASS — 68.9%**, `+26` Net New Passing Specs, `0` Regressions, `0` OOMs)
+
+Completed Wave 70 of upstream Neovim v0.13.0 functional test parity across pure-Ichor `ivim` (`13` `.ichor` files updated, `0%` C / Go / Rust / Python / Lua), advancing from **`313 -> 339 / 492` passing upstream specs (`68.9%`)** with **`+26` net new passing specs**, **`0` regressions**, **`0` OOMs**, and a **2.5×–8× UI redraw speedup** from incremental `ext_linegrid` RPC frame diffing:
+
+- **Incremental `ext_linegrid` UI RPC Diffing & Mode/Split Safety ([`ivim/ui.ichor`](ivim/ui.ichor), [`ivim/rpc.ichor`](ivim/rpc.ichor), [`ivim/state.ichor`](ivim/state.ichor), [`ivim/vimscript.ichor`](ivim/vimscript.ichor))**:
+  - Implemented incremental `ext_linegrid` frame caching (`build_ui_redraw_events_for`): only emits `default_colors_set`, `mode_info_set`, `grid_resize`, `hl_attr_define`, `option_set`, dirty `grid_line` rows, `mode_change` (via unified `ui_cur_mode_idx()`), `grid_cursor_goto`, and `flush` when state actually changes, skipping no-op frames entirely (`plugin/lsp/codelens_spec.lua` `7.0s FAIL -> 2.04s 3/3 PASS`, `semantic_tokens_spec.lua` `9.5s -> 3.8s`, `document_color_spec.lua` `2.8s -> 1.1s`, `vimscript/api_functions_spec.lua` `4.1s -> 0.5s`, `ui/mode_spec.lua` PASS).
+  - Implemented `lt_min_width_split()` / `lt_min_height_split()` `E36: Not enough room` bounds checks for both vertical (`:vsplit` / `:wincmd v`) and horizontal (`:split` / `:wincmd s`) splits with error propagation out of `:split` and `:wincmd`, eliminating unbounded split allocation on `#33883` (`ui/screen_basic_spec.lua` T48 — **0 OOMs across all 492 specs**).
+  - Added `:syntax match` `contained` tracking + comment/string guard, restored default highlight groups (`LspCodeLens*`, `@lsp.type.*`) on `:hi clear` / `colorscheme vim`, guarded non-current window `scrolloff` in cmdwin, scrolled multiline error `Press ENTER` prompts to the tail, and fixed `:list` duplicate newline under `:redir` (`legacy/ex_mode_spec.lua`, `legacy/highlight_spec.lua`, `plugin/vim_syntax_spec.lua`, `api/highlight_spec.lua`).
+- **Lua Stdlib, System/Watch/Net/UI, Core Process/Path/Log/Exit & API Parity ([`ivim/api_core.ichor`](ivim/api_core.ichor), [`ivim/engine.ichor`](ivim/engine.ichor), [`ivim/lua_parse.ichor`](ivim/lua_parse.ichor), [`ivim/lua_vm.ichor`](ivim/lua_vm.ichor), [`ivim/main.ichor`](ivim/main.ichor), [`ivim/options.ichor`](ivim/options.ichor), [`ivim/val.ichor`](ivim/val.ichor))**:
+  - Passed 8 Lua stdlib suites (`lua/api_spec.lua`, `lua/command_line_completion_spec.lua`, `lua/commands_spec.lua`, `lua/net_spec.lua`, `lua/secure_spec.lua`, `lua/system_spec.lua`, `lua/ui_spec.lua`, `lua/watch_spec.lua`), 3 core suites (`core/exit_spec.lua`, `core/log_spec.lua`, `core/path_spec.lua`), `api/proc_spec.lua`, `terminal/clipboard_spec.lua`, and 3 vimscript suites (`vimscript/api_functions_spec.lua`, `vimscript/buf_functions_spec.lua`, `vimscript/timer_spec.lua`).
+  - Added `win_gettype([nr])`, `settagstack()`, and UTF-8/list/blob `slice()`, expanded `is_fast_api()` / `is_fast_vim_fn()`, fixed `cfile_under_cursor()` `'isfname'` `\` and `:\\` URLs, raised `uv.run` poll sleep to 50ms (clamped to earliest timer + instant `poll_many` wakeup), and fixed empty-list headless `inputlist()`.
+- **Undo/Undotree, Marks, Join, Debug, Autocmds & Options ([`ivim/state.ichor`](ivim/state.ichor), [`ivim/normal.ichor`](ivim/normal.ichor), [`ivim/regex.ichor`](ivim/regex.ichor), [`ivim/vimscript.ichor`](ivim/vimscript.ichor))**:
+  - Fixed `undo_group_begin`/`undo_group_end` `:undojoin` preservation, `buf_redo` alternate-branch flag, and `TextChanged` scoping so `plugin/undotree_spec.lua`, `plugin/lsp/linked_editing_range_spec.lua`, and `legacy/061_undo_tree_spec.lua` all pass cleanly.
+  - Added `[...]`/`[^...]`/`[a-z]` character classes to `RX.autocmd_match_rec()`, fixed `:luafile` vs `:source *.lua` verbose tracking, recorded `@` history in `input()`, and passed `editor/mark_spec.lua`, `ex_cmds/debug_spec.lua`, `legacy/command_count_spec.lua`, `legacy/join_spec.lua`, `options/autoread_spec.lua`, and `options/mousescroll_spec.lua`.
+- **Verification**:
+  - **12/12 internal pure-Ichor conformance layers** (`ivim/test_suite.ichor`) passed on `mote` (`2124 ms`).
+  - **Full 492-spec Neovim functional verification sweep** on `mote` (`run_specs.py -j 4 -t 30`, 2 GiB RSS watchdog + tree killpg, `0` orphan processes, `0` OOMs, `0` regressions): **`339 / 492` specs 100% PASS (`68.9%`, `+26` net new vs `v0.28.0`)**.
+  - Bit-identical `PATH=/nonexistent` double-builds across `darwin-arm64`, `linux-x64`, and `linux-arm64` (`mote`), `codesign --verify --strict` on `darwin-arm64`, independent GitHub Release download + SHA-256 verification, and live `40×120` `~/.config/nvim` PTY smoke verification (`hq`).
+
+### Verified Cross-Arch Bit-Identical `ivim v0.29.0` Binaries
+
+```text
+2de4f57698248a420925878313c401487e1b956e2014b54246b65fcc427b439b  ivim-0.29.0-darwin-arm64  (4,377,111 B)
+d9ee11323c46433d1bacbe3eafc91941d595bb04b2ea9ceb4f2cb79b0d244fe1  ivim-0.29.0-linux-x64     (4,734,608 B)
+3f8784954225aa83ea9810a7d2b27d686873407a28bbfdeb9187718877355e4b  ivim-0.29.0-linux-arm64   (4,337,272 B)
+```
+
+---
+
 ## [0.28.0] - 2027-01-01
 
 ### Summary — `ivim`: Neovim v0.13.0 Parity Milestone (**313 / 492 Specs 100% PASS — 63.6%**, `+31` Net New Passing Specs, `0` Regressions, `0` OOMs)
