@@ -1,0 +1,75 @@
+use std.http
+use std.thread
+
+fn send_reply(listener: i64, reply: str) -> i64 {
+    let fd = net.tcp_accept(listener)
+    assert fd >= 0
+    let _ = http.read_request(fd)
+    let sent = net.tcp_send_str(fd, reply)
+    let _ = net.tcp_close(fd)
+    let _ = net.tcp_close(listener)
+    if sent == str.len(reply) { 1 } else { 0 }
+}
+
+fn fetch_reply(serve: fn(i64) -> i64) -> HttpResponse {
+    let listener = net.tcp_listen("127.0.0.1", 0)
+    assert listener >= 0
+    let port = net.tcp_local_port(listener)
+    assert port > 0
+    let worker = thread.spawn(serve, listener)
+    let response = http.get(str.concat("http://127.0.0.1:", str.from_i64(port)))
+    assert thread.join(worker) == 1
+    response
+}
+
+test "informational heads do not contribute headers or body" {
+    let response = fetch_reply(|listener: i64| -> i64 {
+        let interim = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nX-Hint: early\r\nX-Value: first\r\n\r\n"
+        let final_reply = "HTTP/1.1 200 OK\r\nX-Value: final\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+        send_reply(listener, str.concat(interim, final_reply))
+    })
+    assert response.status_code() == 200
+    assert str.eq(response.reason, "OK") == 1
+    assert str.eq(response.header("X-Hint"), "") == 1
+    assert str.eq(response.header("X-Value"), "final") == 1
+    assert str.eq(response.text(), "abc") == 1
+}
+
+test "switching protocols ends HTTP response parsing" {
+    let response = fetch_reply(|listener: i64| -> i64 {
+        send_reply(listener, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: demo\r\n\r\nHTTP/1.1 200 OK\r\n\r\n")
+    })
+    assert response.status_code() == 101
+    assert str.eq(response.text(), "HTTP/1.1 200 OK\r\n\r\n") == 1
+}
+
+test "informational response requires a final header block" {
+    let response = fetch_reply(|listener: i64| -> i64 {
+        send_reply(listener, "HTTP/1.1 103 Early Hints\r\n\r\n")
+    })
+    assert str.len(response.error()) > 0
+}
+
+test "a truncated final header block is an error" {
+    let response = fetch_reply(|listener: i64| -> i64 {
+        send_reply(listener, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n")
+    })
+    assert str.len(response.error()) > 0
+}
+
+test "an unrecognized informational code can precede an error response" {
+    let response = fetch_reply(|listener: i64| -> i64 {
+        send_reply(listener, "HTTP/1.1 199 Interim\r\n\r\nHTTP/1.1 404 Not Found\r\n\r\nmissing")
+    })
+    assert response.status_code() == 404
+    assert str.eq(response.reason, "Not Found") == 1
+    assert str.eq(response.text(), "missing") == 1
+}
+
+test "an ordinary body is never scanned for more responses" {
+    let response = fetch_reply(|listener: i64| -> i64 {
+        send_reply(listener, "HTTP/1.1 200 OK\r\n\r\nHTTP/1.1 103 Early Hints\r\n\r\n")
+    })
+    assert response.status_code() == 200
+    assert str.eq(response.text(), "HTTP/1.1 103 Early Hints\r\n\r\n") == 1
+}
