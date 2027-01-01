@@ -304,10 +304,96 @@ impl HttpRequest {
         ""
     }
 
+    fn chunk_line_end(s: str, start: i64) -> i64 {
+        let n = str.len(s)
+        var i = start
+        while i < n {
+            if str.byte_at(s, i) == 10 { return i }
+            i += 1
+        }
+        return -1
+    }
+
+    fn chunk_size(line: str) -> i64 {
+        let s = HttpResponse.trim_str(line)
+        let n = str.len(s)
+        var i: i64 = 0
+        var v: i64 = 0
+        var digits: i64 = 0
+        while i < n {
+            let c = str.byte_at(s, i)
+            if c >= 48 && c <= 57 { v = v * 16 + c - 48 }
+            else if c >= 97 && c <= 102 { v = v * 16 + c - 87 }
+            else if c >= 65 && c <= 70 { v = v * 16 + c - 55 }
+            else if c == 59 { break }
+            else { return -1 }
+            digits += 1
+            i += 1
+        }
+        if digits == 0 { return -1 }
+        return v
+    }
+
+    fn chunked_end(s: str, start: i64) -> i64 {
+        let n = str.len(s)
+        var pos = start
+        loop {
+            let line_end = HttpRequest.chunk_line_end(s, pos)
+            if line_end < 0 { return -1 }
+            let size = HttpRequest.chunk_size(str.slice(s, pos, line_end))
+            if size < 0 { return -1 }
+            let data_start = line_end + 1
+            if size == 0 {
+                pos = data_start
+                loop {
+                    let trailer_end = HttpRequest.chunk_line_end(s, pos)
+                    if trailer_end < 0 { return -1 }
+                    if trailer_end == pos || (trailer_end == pos + 1 && str.byte_at(s, pos) == 13) {
+                        return trailer_end + 1
+                    }
+                    pos = trailer_end + 1
+                }
+            }
+            if data_start + size > n { return -1 }
+            let data_end = data_start + size
+            if data_end >= n { return -1 }
+            if str.byte_at(s, data_end) == 13 {
+                if data_end + 1 >= n || str.byte_at(s, data_end + 1) != 10 { return -1 }
+                pos = data_end + 2
+            } else if str.byte_at(s, data_end) == 10 {
+                pos = data_end + 1
+            } else {
+                return -1
+            }
+        }
+        return -1
+    }
+
+    fn decode_chunked(s: str, start: i64, end: i64) -> str {
+        var pos = start
+        var sb = StringBuilder.with_capacity(end - start + 2)
+        loop {
+            let line_end = HttpRequest.chunk_line_end(s, pos)
+            if line_end < 0 || line_end >= end { break }
+            let size = HttpRequest.chunk_size(str.slice(s, pos, line_end))
+            if size <= 0 { break }
+            let data_start = line_end + 1
+            let data_end = data_start + size
+            if data_end > end { break }
+            var i = data_start
+            while i < data_end { sb.push_byte(str.byte_at(s, i) & 255); i += 1 }
+            if data_end < end && str.byte_at(s, data_end) == 13 { pos = data_end + 2 }
+            else { pos = data_end + 1 }
+        }
+        sb.finish()
+    }
+
     pub fn read_from(fd: i64) -> HttpRequest with net.Connect {
         var raw_sb = StringBuilder.with_capacity(2048)
         var hdr_end: i64 = -1
         var clen: i64 = 0
+        var is_chunked: i64 = 0
+        var body_end: i64 = -1
         loop {
             let chunk = net.tcp_recv(fd, 4096)
             if chunk.len() <= 0 { break }
@@ -328,6 +414,7 @@ impl HttpRequest {
                 }
                 if hdr_end >= 0 {
                     let hpart = HttpResponse.to_lower(str.slice(cur, 0, hdr_end))
+                    if str.contains(hpart, "transfer-encoding:") == 1 && str.contains(hpart, "chunked") == 1 { is_chunked = 1 }
                     if str.contains(hpart, "content-length:") == 1 {
                         var p: i64 = 0
                         while p + 15 < str.len(hpart) {
@@ -342,7 +429,12 @@ impl HttpRequest {
                     }
                 }
             }
-            if hdr_end >= 0 && cur_len >= hdr_end + 4 + clen { break }
+            if hdr_end >= 0 {
+                if is_chunked == 1 {
+                    body_end = HttpRequest.chunked_end(cur, hdr_end + 4)
+                    if body_end >= 0 { break }
+                } else if cur_len >= hdr_end + 4 + clen { break }
+            }
         }
         let raw = raw_sb.finish()
         var hkeys = StrVec.with_capacity(8)
@@ -351,7 +443,9 @@ impl HttpRequest {
             return HttpRequest { method: "", path: "", header_keys: hkeys, header_vals: hvals, body: "" }
         }
         let hdr_blk = str.slice(raw, 0, hdr_end)
-        let body = if clen > 0 && hdr_end + 4 + clen <= str.len(raw) {
+        let body = if is_chunked == 1 {
+            if body_end >= 0 { HttpRequest.decode_chunked(raw, hdr_end + 4, body_end) } else { "" }
+        } else if clen > 0 && hdr_end + 4 + clen <= str.len(raw) {
             str.slice(raw, hdr_end + 4, hdr_end + 4 + clen)
         } else {
             str.slice(raw, hdr_end + 4, str.len(raw))

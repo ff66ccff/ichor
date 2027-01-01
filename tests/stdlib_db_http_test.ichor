@@ -6,7 +6,7 @@
 //   3. `std.pg`:     REAL loopback TCP PostgreSQL v3 (full RFC 7677 SCRAM-SHA-256 + MD5 + Parse/Bind/Execute + NULL + SQLSTATE)
 //   4. `std.mysql`:  REAL loopback TCP MySQL v10 (HandshakeV10 + caching_sha2_password + AuthSwitch mysql_native_password + rows/NULL/ERR)
 //   5. `std.redis`:  REAL loopback TCP Redis RESP2 & RESP3 (AUTH, PING, SET/GET, INCR, HSET/HGET, LRANGE, nil/bool/double/ERR)
-//   6. `std.http`:   REAL loopback TCP HTTP/1.1 Client & Server (GET, POST JSON, headers, Transfer-Encoding: chunked)
+//   6. `std.http`:   REAL loopback TCP HTTP/1.1 Client & Server (GET, POST JSON, headers, chunked response and request)
 
 use std.crypto
 use std.sqlite
@@ -479,6 +479,12 @@ fn run_http_server(lfd: i64) {
     let _ = net.tcp_send_str(c2, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Ichor: native\r\nConnection: close\r\n\r\n5\r\nHello\r\n7\r\n Ichor!\r\n0\r\n\r\n")
     let _ = net.tcp_close(c2)
 
+    // Request 3: raw chunked POST -> decoded body via http.read_request
+    let c3 = net.tcp_accept(lfd)
+    let req3 = http.read_request(c3)
+    let _ = http.write_response(c3, 200, "text/plain", req3.body)
+    let _ = net.tcp_close(c3)
+
     let _ = net.tcp_close(lfd)
     sys.exit_now(0)
 }
@@ -501,8 +507,24 @@ fn test_http_loopback() {
     let r2 = http.get(str.concat(base, "/chunked"))
     assert r2.is_ok() == 1 && str.eq(r2.header("x-ichor"), "native") == 1 && str.eq(r2.text(), "Hello Ichor!") == 1
 
+    let c3 = net.tcp_connect("127.0.0.1", port)
+    assert c3 >= 0
+    let req3 = "POST /chunked-upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nHello\r\n6;ext=x\r\n Ichor\r\n0\r\nX-Trailer: done\r\n\r\n"
+    assert net.tcp_send_str(c3, req3) == str.len(req3)
+    var resp3 = Bytes.with_capacity(128)
+    loop {
+        let chunk = net.tcp_recv(c3, 4096)
+        if chunk.len() <= 0 { break }
+        resp3.append(chunk)
+    }
+    let _ = net.tcp_close(c3)
+    var resp3s = StringBuilder.with_capacity(resp3.len() + 1)
+    var ri: i64 = 0
+    while ri < resp3.len() { resp3s.push_byte(resp3[ri] & 255); ri += 1 }
+    assert str.contains(resp3s.finish(), "Hello Ichor") == 1
+
     assert sys.wait_pid(pid) == 0
-    println("  [6/6] PASS  std.http (real TCP HTTP/1.1 server+client: POST JSON, headers, Transfer-Encoding: chunked)")
+    println("  [6/6] PASS  std.http (real TCP HTTP/1.1 server+client: POST JSON, headers, chunked response and request)")
 }
 
 pub fn main() -> i64 {

@@ -4,6 +4,10 @@ All notable changes to Ichor are documented in this file. Every benchmark, check
 
 ---
 
+## [Unreleased]
+
+- Fixed `std.http.read_request` so HTTP/1.1 `Transfer-Encoding: chunked` request bodies are collected through the terminating chunk, trailer lines are consumed, and only decoded payload bytes reach the server handler. The loopback integration suite covers chunk extensions and trailers.
+
 ## [0.28.0] - 2027-01-01
 
 ### Summary — `ivim`: Neovim v0.13.0 Parity Milestone (**313 / 492 Specs 100% PASS — 63.6%**, `+31` Net New Passing Specs, `0` Regressions, `0` OOMs)
